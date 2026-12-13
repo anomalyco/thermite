@@ -1,0 +1,118 @@
+[
+ {
+  "area": "refresh",
+  "name": "scenario 07-stateful-data/1-pending-maintenance step 4 (refresh: nothing drifted, and the version is listed as accepted and not live)",
+  "fixture": "scenario-07-stateful-data-1-pending-maintenance-4",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--check"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 07-stateful-data/1-pending-maintenance step 5 (the platform's automatic minor upgrade moves it to 16.5: a plan doesn't notice, refresh does)",
+  "fixture": "scenario-07-stateful-data-1-pending-maintenance-5",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--check"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 07-stateful-data/1-pending-maintenance step 6 (written to state)",
+  "fixture": "scenario-07-stateful-data-1-pending-maintenance-6",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--write"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 10-operations/1-drift step 3 (refresh reports the drift and changes nothing)",
+  "fixture": "scenario-10-operations-1-drift-3",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 10-operations/1-drift step 4 (refresh --check says it with the exit code)",
+  "fixture": "scenario-10-operations-1-drift-4",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--check"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 10-operations/1-drift step 5 (the route table is deleted by hand; refresh --write records what it found, in state only)",
+  "fixture": "scenario-10-operations-1-drift-5",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--write"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 10-operations/1-drift step 8 (clean again)",
+  "fixture": "scenario-10-operations-1-drift-8",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--check"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 10-operations/1-drift step 10 (refresh, and the plan shows a create)",
+  "fixture": "scenario-10-operations-1-drift-10",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--write"
+  ],
+  "tape": true
+ },
+ {
+  "area": "refresh",
+  "name": "scenario 10-operations/2-kill-9-resume step 3 (a refresh between the two checks nothing: the deploy was interrupted)",
+  "fixture": "scenario-10-operations-2-kill-9-resume-3",
+  "args": [
+   "refresh",
+   "--stage",
+   "prod",
+   "--json",
+   "--check"
+  ],
+  "tape": true
+ }
+]

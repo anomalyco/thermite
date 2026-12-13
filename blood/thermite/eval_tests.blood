@@ -1,0 +1,82 @@
+namespace thermite;
+
+// Tests of the eval host's pure parts: where a stack points, what a decision asks, what a failed run means, what a
+// missing name says, and whether an approved change covers a later one.
+
+test "a stack points at the program's line, past the prelude and a plugin's components" {
+    let stack: str = "Error: at\n    at at (thermite:prelude:10:10)\n    at declare (thermite:prelude:138:17)\n    at thermite.js:12:13\n    at <program>:2:12"
+    let l = thermite.location(stack).get()?
+    assert l.at == "thermite.js:12"
+    assert l.file == "thermite.js"
+    let inside: str = "Error: at\n    at x (plugin:fake/components.js:4:3)\n    at lib/site.js:7:1\n    at <program>:2:12"
+    let m = thermite.location(inside).get()?
+    assert m.at == "lib/site.js:7"
+    assert m.file == "plugin:fake/components.js"
+    let only: str = "Error: at\n    at x (plugin:fake/components.js:4:3)"
+    assert thermite.location(only).get()?.at == "plugin:fake/components.js:4"
+    assert thermite.location("Error: boom\n    at <program>:1:1").is_none()
+}
+
+test "a question about null or truthiness is one the pass can settle" {
+    let nothing: rt.Value = rt.Value.Null
+    let x: rt.Value = rt.labeled(rt.str("p"), rt.labels(["pending:a.b"]))
+    let present = thermite.plain_ask("===", [x.clone(), nothing.clone()]).get()?
+    let k = thermite.known_none()
+    assert thermite.Known.settles(k, present, false).is_none()
+    thermite.Known.assume(mut k, present, false)
+    // x === null was false: x is there, and so x !== null is true.
+    let other = thermite.plain_ask("!==", [x.clone(), nothing.clone()]).get()?
+    assert thermite.Known.settles(k, other, false) == .Some(true)
+    // A value that is known after apply is null when it isn't there, never undefined.
+    let fixed = thermite.plain_ask("===", [x.clone(), rt.Value.Undefined]).get()?
+    assert thermite.Known.settles(thermite.known_none(), fixed, false) == .Some(false)
+    // ! of a boolean may be the answer to another question.
+    assert thermite.plain_ask("!", [rt.Value.Bool { value: true }]).is_none()
+    // A record that is there is truthy.
+    let truthy = thermite.plain_ask("!", [x.clone()]).get()?
+    assert thermite.Known.settles(k, truthy, true) == .Some(false)
+}
+
+test "a run's failure is the program's, plan mode's or thermite's own" {
+    let refused = rt.RunError { kind: "ExecutionFailure", message: "Error: ${thermite.NO_CLOCK}\n    at thermite.js:3:9\n    at <program>:2:12", line: 0u32, column: 0u32, located: false, suggestions: [] }
+    let d = thermite.program_error(refused)
+    assert d.code == "E_NONDETERMINISTIC"
+    assert d.at == .Some("thermite.js:3")
+    let ours = rt.RunError { kind: "E_UNKNOWN_TYPE", message: "Error: plugin fake has no type x\n    at thermite.js:5:1", line: 0u32, column: 0u32, located: false, suggestions: ["use one of: s3.Bucket"] }
+    let e = thermite.program_error(ours)
+    assert e.code == "E_UNKNOWN_TYPE"
+    assert e.message == "plugin fake has no type x"
+    assert e.fix == "use one of: s3.Bucket"
+    let js = rt.RunError { kind: "ExecutionFailure", message: "TypeError: x is not a function\n    at thermite.js:9:2", line: 0u32, column: 0u32, located: false, suggestions: [] }
+    assert thermite.program_error(js).message == "the program failed: TypeError: x is not a function"
+}
+
+test "a missing name says what the record has" {
+    let field = thermite.missing_diagnostic(thermite.Missing { kind: "field", subject: "read:fake.getThing#abc.state", name: "stat", names: ["state"] })
+    assert field.code == "E_NO_SUCH_ATTR"
+    assert field.message == "the result of fake.getThing.state has no field stat"
+    assert field.fix == "use one of: state"
+    let output = thermite.missing_diagnostic(thermite.Missing { kind: "record", subject: "fake.s3.Bucket:data", name: "nme", names: ["name", "arn"] })
+    assert output.message == "fake.s3.Bucket has no output nme"
+    let gone = thermite.missing_diagnostic(thermite.Missing { kind: "outputs", subject: "shared@dev", name: "url", names: [] })
+    assert gone.code == "E_OUTPUT_MISSING"
+    assert gone.fix == "return the output from that stack and deploy it first"
+}
+
+test "an approved change covers a later one that is no worse and knows what it didn't" {
+    let shown = jv.parse("{\"actions\":[\"update\",\"replace\"],\"diff\":{\"size\":{\"from\":1,\"to\":{\"$$pending\":\"x.size\"}}}}")?
+    let now = jv.parse("{\"actions\":[\"update\"],\"diff\":{\"size\":{\"from\":1,\"to\":4}}}")?
+    assert thermite.covers(shown, now)
+    let worse = jv.parse("{\"actions\":[\"delete\"]}")?
+    assert !thermite.covers(shown, worse)
+    let more = jv.parse("{\"actions\":[\"update\"],\"diff\":{\"name\":{\"from\":1,\"to\":2}}}")?
+    assert !thermite.covers(shown, more)
+}
+
+test "ids and keys are what Rust makes" {
+    assert thermite.make_key("fake.s3.Bucket", "", "data") == "fake.s3.Bucket:data"
+    assert thermite.make_key("fake.s3.Bucket", "web/assets", "data") == "fake.s3.Bucket:web/assets/data"
+    let id: str = thermite.read_id("fake~1a2b3c", "fake.s3.getBucket", jv.parse("{\"name\":\"x\"}")?)
+    assert id.starts_with("fake.s3.getBucket#")
+    assert id.len == "fake.s3.getBucket#".len + 8
+}

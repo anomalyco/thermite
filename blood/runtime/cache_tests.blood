@@ -1,0 +1,47 @@
+namespace rt;
+
+// Exercise the same cache through the runtime seam, with fresh globals and bindings on every run.
+test "cached scripts and modules respect source, ordered bindings, labels and fresh globals" {
+    provide { std.sys.ProcSys, std.tasks.BlockingTasks, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.TapeTestSecrets } {
+        let spec = rt_tt_program_spec()
+        spec.labels = false
+        let script = rt.Script { name: "entry.js", code: "const m = __ps_module('x'); m.count = (m.count || 0) + 1; globalThis.n = (globalThis.n || 0) + 1; return Object.keys(input).join('') + m.count + n" }
+        let orders: Vec<Vec<str>> = [["b", "a"], ["a", "b"]]
+        for keys in orders {
+            spec.bindings = [rt.Global.Value { name: "input", value: rt.Value.Object { keys: keys.clone(), values: [rt.num(1.0), rt.num(2.0)] } }]
+            assert rt_tt_done(rt.run(spec, script)) == jv.quote("${keys[0]}${keys[1]}11")
+        }
+        assert ps.CodeStore.get(false, false, script.name, script.code).is_some()
+        scope {
+            let reader = fork { ps.CodeStore.get(true, false, "x", "return {}").is_some() }
+            assert (reader.join_ok() ?? false)
+        }
+        assert ps.CodeStore.get(false, true, script.name, script.code).is_none()
+        spec.labels = true
+        assert rt.run(spec, script).result is rt.RunResult.Done { .. }
+        assert ps.CodeStore.get(false, true, script.name, script.code).is_some()
+        script.code = "return 'changed'"
+        assert rt_tt_done(rt.run(spec, script)) == jv.quote("changed")
+    }
+}
+
+test "a cached driver script still runs with the next plan's clock policy and source limit" {
+    provide { std.sys.ProcSys, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.TapeTestSecrets } {
+        let script = rt.Script { name: "clock.js", code: "return Date.now()" }
+        let driver = rt_tt_driver_spec("one")
+        assert rt.run(driver, script).result is rt.RunResult.Done { .. }
+        assert rt_tt_kind(rt.run_pure(driver, script)) == "InvalidSpec"
+        assert ps.CodeStore.get(false, false, script.name, script.code).is_some()
+        let plan = rt_tt_program_spec()
+        plan.labels = false
+        match rt.run_pure(plan, script).result {
+            rt.RunResult.Failed { error } => assert error.message.contains("no clock") && error.message.contains("clock.js:1:"),
+            _ => assert false,
+        }
+        plan.limits.max_source_bytes = .Some(8)
+        match rt.run_pure(plan, script).result {
+            rt.RunResult.Failed { error } => assert error.kind == "ParseError" && error.message.contains("larger than 8 bytes"),
+            _ => assert false,
+        }
+    }
+}

@@ -1,0 +1,117 @@
+{
+  "id": "07-3",
+  "title": "Replacements that destroy data: an S3 rename",
+  "source": "07-stateful-data.md, scenario 3",
+  "verdict": "passes",
+  "notes": "The staged rename is plain edits: commit 1 creates the new bucket, copies and flips the CDN with no delete in its plan; commit 2 removes the old bucket, which protect refuses until the flag is taken off in a deploy of its own. Moving the bucket into a component without renamedFrom would delete it and create an empty twin: the plan stops with E_RECREATE_AMBIGUOUS. With renamedFrom the move is a rename that calls no plugin. Open in the design: how a program says that a twin really is a new resource.",
+  "issues": [
+    "I9"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 3
+      }
+    },
+    {
+      "name": "commit 1: nothing is deleted",
+      "use": "commit1",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.s3.Bucket:assets-v2": "create",
+          "fake.s3.Sync:assets-copy": "create",
+          "fake.cloudfront.Distribution:web": "update",
+          "fake.command.Command:invalidate": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "commit 2: the old bucket is protected",
+      "use": "commit2",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    },
+    {
+      "name": "unprotect it, as a deploy of its own",
+      "use": "unprotect",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "commit 2",
+      "use": "commit2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.s3.Sync:assets-copy": "delete",
+          "fake.s3.Bucket:assets": "delete"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 3
+      }
+    },
+    {
+      "name": "a refactor moves the bucket into a component",
+      "use": "accident",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_RECREATE_AMBIGUOUS"
+        ]
+      }
+    },
+    {
+      "name": "with renamedFrom it is a rename: the row moves and no plugin is called",
+      "use": "renamed",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.s3.Bucket:cdn/assets-v2": "rename"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0,
+        "live": 3
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

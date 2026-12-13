@@ -1,0 +1,331 @@
+namespace thermite;
+
+// What one evaluation of a program yields: the instances it made, the resources it declared, where it stopped (Rust:
+// model.rs).
+
+/// What happens to a resource (design.md, section 2.3), in the order Rust's derive compares them.
+copy enum thermite.Action { Create, Update, Replace, Delete, Rename, Adopt }
+
+fn thermite.Action.name(a: thermite.Action) -> str {
+    match a {
+        thermite.Action.Create => "create",
+        thermite.Action.Update => "update",
+        thermite.Action.Replace => "replace",
+        thermite.Action.Delete => "delete",
+        thermite.Action.Rename => "rename",
+        thermite.Action.Adopt => "adopt",
+    }
+}
+
+fn thermite.Action.rank(a: thermite.Action) -> u64 {
+    match a {
+        thermite.Action.Create => 0,
+        thermite.Action.Update => 1,
+        thermite.Action.Replace => 2,
+        thermite.Action.Delete => 3,
+        thermite.Action.Rename => 4,
+        thermite.Action.Adopt => 5,
+    }
+}
+
+fn thermite.Action.same(a: thermite.Action, b: thermite.Action) -> bool { thermite.Action.rank(a) == thermite.Action.rank(b) }
+
+fn thermite.actions_have(actions: Vec<thermite.Action>, a: thermite.Action) -> bool {
+    for x in actions { if thermite.Action.same(x, a) { return true } }
+    false
+}
+
+/// Whether the actions are exactly `[a]`.
+fn thermite.actions_only(actions: Vec<thermite.Action>, a: thermite.Action) -> bool {
+    actions.len() == 1 && thermite.Action.same(actions[0], a)
+}
+
+/// A configured plugin instance, or a plugin loaded without config for its components.
+struct thermite.Instance {
+    /// The plugin name and a hash of the config: "fake~7c1e02".
+    id: str
+    /// The plugin, by where it is among the command's (EvalCtx.plugins).
+    plugin: u64
+    source: str
+    at: str
+    configured: bool
+    config: jv.Json
+    target: jv.Json
+    ctx: str
+    pending: bool
+    /// The resources its config depends on, sorted.
+    deps: Vec<str>
+    pinning: Vec<jv.Json>
+    identity: Option<jv.Json>
+    resolved: bool
+}
+
+/// A resource's options (api.md, section 3.3).
+struct thermite.Options {
+    depends_on: Vec<str>
+    protect: bool
+    retain: bool
+    renamed_from: Option<str>
+    adopt: Option<jv.Json>
+    attempts: u64
+    timeouts: thermite.Timeouts
+}
+
+fn thermite.options_none() -> thermite.Options {
+    thermite.Options { depends_on: [], protect: false, retain: false, renamed_from: .None, adopt: .None, attempts: 1, timeouts: thermite.timeouts_none() }
+}
+
+/// One resource declaration.
+struct thermite.Decl {
+    key: str
+    type_name: str
+    component: str
+    id: str
+    instance: str
+    at: str
+    props: jv.Json
+    refs: thermite.Refs
+    options: thermite.Options
+    /// Sorted.
+    deps: Vec<str>
+    aliases: Vec<str>
+}
+
+/// One entry of a diff: its path, and what it was and becomes.
+struct thermite.DiffEntry {
+    path: str
+    from: jv.Json
+    to: jv.Json
+}
+
+/// What a declaration means against state.
+struct thermite.Planned {
+    actions: Vec<thermite.Action>
+    diff: Vec<thermite.DiffEntry>
+    replace_because: Vec<str>
+    replace_order: thermite.ReplaceOrder
+    /// The outputs as the program sees them: an object.
+    outputs: jv.Json
+    cause: Option<str>
+    renamed_from: Option<str>
+    adopted: Option<jv.Json>
+    uncompared: Vec<str>
+}
+
+fn thermite.planned_none() -> thermite.Planned {
+    thermite.Planned {
+        actions: [], diff: [], replace_because: [], replace_order: thermite.ReplaceOrder.CreateFirst, outputs: jv.obj(),
+        cause: .None, renamed_from: .None, adopted: .None, uncompared: [],
+    }
+}
+
+/// A planned declaration by its key (a BTreeMap of them is a sorted Vec).
+struct thermite.PlannedEntry {
+    key: str
+    planned: thermite.Planned
+}
+
+/// Where an evaluation stopped (design.md, section 1.5).
+struct thermite.Cut {
+    at: str
+    /// "boolean" or "plain".
+    kind: str
+    why: str
+    needs: Vec<str>
+    producers: Vec<str>
+}
+
+/// A read a pass asked for and the cache didn't have.
+struct thermite.ReadRequest {
+    id: str
+    instance: str
+    type_name: str
+    args: jv.Json
+    at: str
+}
+
+/// The read of a resource an adopt names, which a pass asked for and the command doesn't have yet.
+struct thermite.AdoptRequest {
+    id: str
+    instance: str
+    type_name: str
+    key: str
+    physical: str
+    props: Option<jv.Json>
+    at: Option<str>
+}
+
+/// A read's result, as a plan pins it.
+struct thermite.ReadResult {
+    instance: str
+    type_name: str
+    at: str
+    args: jv.Json
+    value: jv.Json
+    hash: str
+    /// The pins of the secret fields in it: handle ID to { pin, fingerprint }, sorted.
+    secrets: jv.Json
+    handles: Vec<str>
+    ephemeral: bool
+}
+
+/// As serde writes it.
+fn thermite.ReadResult.json(r: thermite.ReadResult) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "instance", jv.s(r.instance))
+    jv.Json.set(mut out, "type", jv.s(r.type_name))
+    jv.Json.set(mut out, "at", jv.s(r.at))
+    jv.Json.set(mut out, "args", r.args.clone())
+    jv.Json.set(mut out, "value", r.value.clone())
+    jv.Json.set(mut out, "hash", jv.s(r.hash))
+    if r.secrets.keys.len() > 0 { jv.Json.set(mut out, "secrets", r.secrets.clone()) }
+    if r.handles.len() > 0 { jv.Json.set(mut out, "handles", jv.strs(r.handles)) }
+    jv.Json.set(mut out, "ephemeral", jv.b(r.ephemeral))
+    out
+}
+
+/// A read's result by its ID (a BTreeMap of them is a sorted Vec).
+struct thermite.ReadEntry {
+    id: str
+    result: thermite.ReadResult
+}
+
+/// Names by an ID (a BTreeMap of BTreeSets).
+struct thermite.NamesEntry {
+    id: str
+    names: Vec<str>
+}
+
+/// An answer a preview assumed: where, and which.
+struct thermite.Assumed {
+    at: str
+    value: bool
+}
+
+/// What a pass produced.
+struct thermite.PassOutput {
+    instances: Vec<thermite.Instance>
+    decls: Vec<thermite.Decl>
+    /// Sorted by key.
+    planned: Vec<thermite.PlannedEntry>
+    outputs: Option<jv.Json>
+    cut: Option<thermite.Cut>
+    read_requests: Vec<thermite.ReadRequest>
+    adopt_requests: Vec<thermite.AdoptRequest>
+    reads_used: Vec<str>
+    outputs_used: Vec<thermite.NamesEntry>
+    stacks_read: jv.Json
+    diagnostics: Vec<thermite.Diag>
+    assumed: Vec<thermite.Assumed>
+    logs: Vec<str>
+}
+
+fn thermite.pass_output_none() -> thermite.PassOutput {
+    thermite.PassOutput {
+        instances: [], decls: [], planned: [], outputs: .None, cut: .None, read_requests: [], adopt_requests: [],
+        reads_used: [], outputs_used: [], stacks_read: jv.obj(), diagnostics: [], assumed: [], logs: [],
+    }
+}
+
+fn thermite.PassOutput.complete(p: thermite.PassOutput) -> bool {
+    p.cut.is_none() && p.read_requests.len() == 0 && p.adopt_requests.len() == 0
+}
+
+fn thermite.PassOutput.decl(p: thermite.PassOutput, key: str) -> Option<thermite.Decl> {
+    for d in p.decls { if d.key == key { return .Some(d.clone()) } }
+    .None
+}
+
+fn thermite.PassOutput.instance(p: thermite.PassOutput, id: str) -> Option<thermite.Instance> {
+    for i in p.instances { if i.id == id { return .Some(i.clone()) } }
+    .None
+}
+
+/// A sorted map or set has unique keys. Stop on equality; on a miss return
+/// the insertion point. Inline the comparison in this loop.
+@inline
+priv fn thermite_graph_search(len: u64, compare: |u64| -> Ordering) -> u64 {
+    let lo: u64 = 0
+    let hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match compare(mid) {
+            Ordering.Less => lo = mid + 1,
+            Ordering.Greater => hi = mid,
+            Ordering.Equal => return mid,
+        }
+    }
+    lo
+}
+
+/// Sorted input often appends, so check the last entry first on insert.
+priv fn thermite_graph_slot(len: u64, compare: |u64| -> Ordering) -> u64 {
+    if len == 0 || compare(len - 1) is Ordering.Less { return len }
+    thermite_graph_search(len - 1, compare)
+}
+
+priv fn thermite_planned_slot(entries: Vec<thermite.PlannedEntry>, key: str) -> u64 {
+    thermite_graph_search(entries.len(), |i: u64| -> Ordering { thermite.cmp_str(entries[i].key, key) })
+}
+
+priv fn thermite_read_slot(reads: Vec<thermite.ReadEntry>, id: str) -> u64 {
+    thermite_graph_slot(reads.len(), |i: u64| -> Ordering { thermite.cmp_str(reads[i].id, id) })
+}
+
+/// Where a key is among planned entries.
+fn thermite.planned_index(entries: Vec<thermite.PlannedEntry>, key: str) -> Option<u64> {
+    let i = thermite_planned_slot(entries, key)
+    if i < entries.len() && entries[i].key == key { return .Some(i) }
+    .None
+}
+
+fn thermite.planned_get(entries: Vec<thermite.PlannedEntry>, key: str) -> Option<thermite.Planned> {
+    match thermite.planned_index(entries, key) {
+        .Some(i) => .Some(entries[i].planned.clone()),
+        .None => .None,
+    }
+}
+
+/// Puts a planned declaration in its place by key.
+fn thermite.planned_put(mut entries: Vec<thermite.PlannedEntry>, key: str, move planned: thermite.Planned) {
+    let i = thermite_graph_slot(entries.len(), |j: u64| -> Ordering { thermite.cmp_str(entries[j].key, key) })
+    if i < entries.len() && entries[i].key == key {
+        entries[i].planned = planned
+        return
+    }
+    let _ = try entries.insert(i, thermite.PlannedEntry { key: key.clone(), planned })
+}
+
+/// Where an ID is among read results.
+fn thermite.reads_get(reads: Vec<thermite.ReadEntry>, id: str) -> Option<thermite.ReadResult> {
+    let i = thermite_read_slot(reads, id)
+    if i < reads.len() && reads[i].id == id { return .Some(reads[i].result.clone()) }
+    .None
+}
+
+/// Puts a read result in its place by ID.
+fn thermite.reads_put(mut reads: Vec<thermite.ReadEntry>, id: str, move result: thermite.ReadResult) {
+    let i = thermite_read_slot(reads, id)
+    if i < reads.len() && reads[i].id == id {
+        reads[i].result = result
+        return
+    }
+    let _ = try reads.insert(i, thermite.ReadEntry { id: id.clone(), result })
+}
+
+/// Deferred reads are sorted by ID, like the planned resources.
+priv fn thermite_deferred_index(entries: Vec<thermite.NamesEntry>, id: str) -> Option<u64> {
+    let i = thermite_graph_search(entries.len(), |j: u64| -> Ordering { thermite.cmp_str(entries[j].id, id) })
+    if i < entries.len() && entries[i].id == id { return .Some(i) }
+    .None
+}
+
+/// Adds a name under an ID of a sorted list of entries.
+fn thermite.names_add(mut entries: Vec<thermite.NamesEntry>, id: str, name: str) {
+    let i = thermite_graph_slot(entries.len(), |j: u64| -> Ordering { thermite.cmp_str(entries[j].id, id) })
+    if i < entries.len() && entries[i].id == id {
+        thermite.set_insert(mut entries[i].names, name)
+        return
+    }
+    let _ = try entries.insert(i, thermite.NamesEntry { id: id.clone(), names: [name.clone()] })
+}

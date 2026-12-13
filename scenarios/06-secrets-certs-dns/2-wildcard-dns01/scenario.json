@@ -1,0 +1,97 @@
+{
+  "id": "06-2",
+  "title": "Wildcard DNS-01 certificate, propagation waits, renewal",
+  "source": "06-secrets-certs-dns.md, scenario 2",
+  "verdict": "passes",
+  "notes": "cert.validationOptions[\"*.anoma.ly\"] is a literal key into a pending map: a data position, so the first plan is complete with five creates and no cut. The propagation wait is an http resource with retries. A renewal changes the certificate's outputs and no input, and a plan compares inputs, so it stays empty. That is also the limit: v3 has no drift or refresh (O25), so a failed renewal is invisible too.",
+  "issues": [
+    "I1",
+    "I10"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-anomaly",
+          "name": "anoma.ly"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "one complete plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 5
+        },
+        "cut": null
+      }
+    },
+    {
+      "name": "the resolver answers on the fourth try",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.http.Request:wait-dns01"
+              },
+              "times": 3,
+              "fail": {
+                "tag": "fake.http.UnexpectedStatus",
+                "message": "no Answer yet",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "retry"
+        ],
+        "live": 5
+      }
+    },
+    {
+      "name": "the certificate renews by itself: an empty plan",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.acm.Certificate:wild",
+            "set": {
+              "status": "ISSUED",
+              "notAfter": "2028-01-05"
+            }
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 0,
+          "update": 0,
+          "replace": 0,
+          "delete": 0
+        }
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+ "about": "scenarios/10-operations/6-lost-state as its runner leaves it before step 6 (apply: every create finds a resource this state doesn't own, and creates nothing).",
+ "scenario": "10-operations/6-lost-state",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "props": {
+     "key": "fake.rds.Instance:main",
+     "set": {
+      "instanceClass": "db.t4g.xlarge"
+     }
+    }
+   }
+  },
+  {
+   "do": "rm",
+   "path": ".thermite/state/_root/prod.json"
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  }
+ ]
+}

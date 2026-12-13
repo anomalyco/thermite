@@ -1,0 +1,75 @@
+{
+  "id": "08-5",
+  "title": "Step Functions: folded JSON and IAM propagation",
+  "source": "08-event-driven-cycles.md, scenario 5",
+  "verdict": "passes",
+  "notes": "JSON.stringify over pending ARNs yields a string that keeps its parts, so the definition is in the first plan. The state machine's create retries the propagation error its type declares transient. In prod the branch on the table's stream is a boolean cut whose outcome equals an approved preview; in dev the plugin's plan() already knows the stream is null and the plan is complete, with nothing to preview.",
+  "issues": [],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "prod: everything before the branch, and a preview of each answer",
+      "run": "plan",
+      "expect": {
+        "complete": false,
+        "summary": {
+          "create": 11
+        },
+        "cut": {
+          "kind": "boolean",
+          "previews": 2
+        },
+        "includes": [
+          "$join"
+        ]
+      }
+    },
+    {
+      "name": "one apply; the role takes two tries to be assumable",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.stepfunctions.StateMachine:orders"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.states.RoleNotAssumable",
+                "message": "not authorized to assume the provided role",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "retry"
+        ],
+        "live": 13
+      }
+    },
+    {
+      "name": "dev: the plan is complete, the branch is decided at plan",
+      "stage": "dev",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 12
+        },
+        "cut": null
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

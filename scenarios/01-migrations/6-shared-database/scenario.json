@@ -1,0 +1,137 @@
+{
+  "id": "01-6",
+  "title": "Many services, one database, separate stacks",
+  "source": "01-migrations.md, scenario 6",
+  "verdict": "out-of-v1",
+  "notes": "Out of v1 by decision (D18, D25, D27): coordinating stacks is CI's job, as it is with Terraform and Pulumi, and a plan marks no change as irreversible. The steps show what v1 does. Cross-stack outputs work: the service stacks read the database from core with per-output pins, a secret output crosses as a handle, planning a consumer before its producer is E_STACK_GONE, and destroying core while it has consumers is E_HAS_CONSUMERS. A lock is per stack, so two stacks apply migrations to the same database at the same time and nothing in thermite serializes them, and rolling the app back after its migration dropped a column plans a plain update, as in Terraform and Pulumi.",
+  "issues": [
+    "I3"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "a consumer before its producer",
+      "dir": "checkout",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_STACK_GONE"
+        ]
+      }
+    },
+    {
+      "name": "core",
+      "dir": "core",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "checkout",
+      "dir": "checkout",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "billing",
+      "dir": "billing",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "core can't go while it has consumers",
+      "dir": "core",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "name": "checkout migrates...",
+      "dir": "checkout",
+      "use": "checkout-v2",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect"
+              },
+              "times": -1,
+              "latencyMs": 400
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "background": true
+    },
+    {
+      "name": "...and billing migrates the same database at the same time",
+      "dir": "billing",
+      "use": "billing-v2",
+      "run": "apply",
+      "expect": {
+        "exit": 0,
+        "outcome": "converged",
+        "effects": 2
+      }
+    },
+    {
+      "name": "both ran",
+      "dir": "checkout",
+      "join": "checkout migrates...",
+      "run": "apply",
+      "expect": {
+        "exit": 0,
+        "outcome": "converged"
+      }
+    },
+    {
+      "name": "app-only rollback after the drop was applied",
+      "dir": "checkout",
+      "use": "checkout-v1",
+      "cloud": [
+        {
+          "chaos": []
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.lambda.Function:service": "update"
+        }
+      }
+    },
+    {
+      "dir": "billing",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "dir": "checkout",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "dir": "core",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

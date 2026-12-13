@@ -1,0 +1,40 @@
+namespace thermite;
+
+// Plan and apply share these adapters. A pass may request reads and adoptions;
+// the planner has no general driver operation.
+service thermite.PlanPass {
+    fn run(input: thermite.PassInput) -> thermite.PassOutput;
+    fn reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead>;
+    fn adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>);
+}
+
+// Pins need metadata, never the ability to open a secret or write the store.
+service thermite.PlanInputs {
+    fn consumers(ctx: thermite.EvalCtx) -> jv.Json fails { thermite.StoreError };
+    fn outputs(store: thermite.Store, stack: str, stage: str) -> Option<jv.Json> fails { thermite.StoreError };
+    fn fingerprint(id: str) -> Option<str>;
+    fn pin(id: str) -> Option<jv.Json>;
+}
+
+layer thermite.PlanHost: thermite.PlanPass, thermite.PlanInputs needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    fn run(input: thermite.PassInput) -> thermite.PassOutput { thermite.run_pass(input) }
+    fn reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead> { thermite.fetch_reads(requests, instances) }
+    fn adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>) { thermite.fetch_adoptions(requests, instances) }
+    fn consumers(ctx: thermite.EvalCtx) -> jv.Json fails { thermite.StoreError } { thermite.Store.consumers(ctx.store, ctx.stack, ctx.stage)? }
+    fn outputs(store: thermite.Store, stack: str, stage: str) -> Option<jv.Json> fails { thermite.StoreError } {
+        let loaded: Option<thermite.State> = thermite.Store.load(store, stack, stage)?
+        match loaded { .Some(s) => .Some(s.outputs.clone()), .None => .None }
+    }
+    fn fingerprint(id: str) -> Option<str> { thermite.HandleStore.fingerprint_of(id) }
+    fn pin(id: str) -> Option<jv.Json> { thermite.HandleStore.pin_of(id) }
+}
+
+fn thermite.evaluate(rows: Vec<thermite.Row>, targets: jv.Json, mut reads: Vec<thermite.ReadEntry>, assumptions: Vec<bool>) -> thermite.PassOutput needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    provide { thermite.PlanHost } { thermite_evaluate(rows, targets, mut reads, assumptions) }
+}
+
+fn thermite.build_plan(state: thermite.State, pass: thermite.PassOutput, mut reads: Vec<thermite.ReadEntry>, with_previews: bool) -> thermite.Plan needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    provide { thermite.PlanHost } {
+        thermite_build_plan(state, pass, mut reads, with_previews)
+    }
+}

@@ -1,0 +1,71 @@
+{
+ "about": "scenarios/00-model/3-plugin-contract as its runner leaves it before step 4 (a driver that breaks what plan() promised).",
+ "scenario": "00-model/3-plugin-contract",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "dev",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "dev",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/3-plugin-contract/config-on-components",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/3-plugin-contract/no-config",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/3-plugin-contract/liar",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

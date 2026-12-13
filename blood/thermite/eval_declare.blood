@@ -1,0 +1,466 @@
+namespace thermite;
+
+// A resource call: it records a declaration and returns a record at once (Rust: eval/declare.rs).
+
+priv fn thermite_option_wrong(name: str, takes: str, at: Option<str>) -> thermite.Raise {
+    thermite.raise_diag("E_OPTION", "the option $name takes $takes", "pass $takes", at)
+}
+
+priv fn thermite_parse_options(s: thermite.PassState, value: jv.Json, at: Option<str>) -> thermite.Options fails { thermite.Raise } {
+    let options = thermite.options_none()
+    if !jv.Json.is_obj(value) { return options }
+    for i in 0..value.keys.len() {
+        let name: str = value.keys[i]
+        let v: jv.Json = value.items[i]
+        if name == "dependsOn" {
+            if jv.Json.is_arr(v) {
+                for k in v.items {
+                    let key: str = thermite.eval_text(k)
+                    if thermite.planned_index(s.planned, key).is_none() {
+                        fail thermite_option_wrong("dependsOn", "records of resources this program declared", at)
+                    }
+                    options.depends_on.push(key)
+                }
+            }
+        } else if name == "protect" {
+            options.protect = match v.as_bool() { .Some(b) => b, .None => fail thermite_option_wrong("protect", "true or false", at) }
+        } else if name == "retain" {
+            options.retain = match v.as_bool() { .Some(b) => b, .None => fail thermite_option_wrong("retain", "true or false", at) }
+        } else if name == "renamedFrom" {
+            match v.as_str() {
+                .Some(k) => { options.renamed_from = .Some(k) },
+                .None => fail thermite_option_wrong("renamedFrom", "the old key, as a string", at),
+            }
+        } else if name == "adopt" {
+            let refs: thermite.Refs = thermite.refs_of(v)
+            if thermite.Refs.waits_on_read(refs) { fail thermite.Raise.Wait }
+            if !jv.Json.is_str(v) && !thermite.Refs.is_pending(refs) {
+                fail thermite_option_wrong("adopt", "the physical ID of the resource to take over", at)
+            }
+            options.adopt = .Some(v.clone())
+        } else if name == "retry" {
+            let n: Option<u64> = v.as_u64()
+            if n.is_none() { n = jv.Json.get(v, "attempts").as_u64() }
+            let attempts: u64 = match n { .Some(a) => a, .None => fail thermite_option_wrong("retry", "{ attempts: n }", at) }
+            options.attempts = if attempts < 1 { 1 } else if attempts > 50 { 50 } else { attempts }
+        } else if name == "timeouts" {
+            let t: thermite.Timeouts = try { thermite.timeouts_from_json(v)? } catch {
+                thermite.SerdeError { .. } => fail thermite_option_wrong("timeouts", "{ create, update, delete }, each a duration such as \"30m\"", at),
+            }
+            match thermite.Timeouts.invalid(t) {
+                .Some(bad) => fail thermite.raise_diag("E_OPTION", "timeouts.${bad.0} is ${thermite.debug_str(bad.1)}, which is not a duration", "write a duration as numbers each with a unit, h, m, s or ms: \"90s\", \"30m\", \"1h30m\"", at),
+                .None => (),
+            }
+            options.timeouts = t
+        } else {
+            let known: Vec<str> = ["dependsOn", "protect", "retain", "renamedFrom", "adopt", "retry", "timeouts"]
+            fail thermite.raise_diag("E_OPTION", "there is no resource option $name", "use one of: ${std.text.join(thermite.nearest(name, known), ", ")}", at)
+        }
+    }
+    options
+}
+
+/// The resolved type, its validation fields and the output shapes sent to the prelude.
+struct thermite.DeclSchema {
+    def: thermite.ResourceDef
+    fields: thermite.Spec
+    shapes: jv.Json
+}
+
+priv fn thermite_declare_schema(mut schemas: Map<str, thermite.DeclSchema>, plugin: thermite.Plugin, name: str, at: Option<str>) -> u64 fails { thermite.Raise } {
+    // The data handle identifies the immutable type table, even across versions
+    // of a plugin with the same name. This cache lives only for the pass.
+    let key: str = "${plugin.data}:$name"
+    match schemas.index_of_str_opt(key) { .Some(i) => return i, .None => () }
+    let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, name) {
+        .Some(d) => d,
+        .None => fail thermite.raise_diag("E_UNKNOWN_TYPE", "there is no resource type $name", "use a type the plugin has", at),
+    }
+    let fields = thermite.fields_of(def.props)
+    let shapes = jv.obj()
+    for o in def.outputs {
+        shapes.keys.push(o.name.clone())
+        shapes.items.push(thermite.Spec.shape(o.def.spec))
+    }
+    schemas.put(key, thermite.DeclSchema { def, fields, shapes })
+}
+
+/// plan_resource emits all outputs in definition order. A plan hook can
+/// overwrite a value, but can't add or reorder fields. Reuse the same shape
+/// for pending markers and the record the prelude checks at every depth.
+priv fn thermite_record(schema: thermite.DeclSchema, key: str, outputs: jv.Json) -> jv.Json {
+    let out = jv.obj()
+    out.keys = outputs.keys.clone()
+    out.items = Vec.with_capacity<jv.Json>(outputs.items.len())
+    for i in 0..outputs.items.len() {
+        let value = outputs.items[i]
+        match jv.Json.field_view(value, "$$pending") {
+            .Some(reference) => if reference.kind is jv.Kind.Str {
+                out.items.push(thermite.marker(reference.s, schema.shapes.items[i], schema.def.outputs[i].def.nullable))
+                continue
+            },
+            .None => (),
+        }
+        if thermite.as_secret(value).is_some() {
+            out.items.push(value.clone())
+        } else {
+            out.items.push(thermite.known(key, value))
+        }
+    }
+    out
+}
+
+/// What the read of a resource an adopt names is kept under for the rest of a command.
+priv fn thermite_adoption_id(instance: str, type_name: str, key: str, physical: str, declared: Option<jv.Json>) -> str {
+    let d: str = match declared { .Some(v) => thermite.digest(v), .None => "" }
+    "$instance|$type_name|$key|$physical|$d"
+}
+
+/// What is live of what the program declares, of a resource an adoption takes over.
+priv fn thermite_declared_of(live: jv.Json, props: jv.Json) -> jv.Json {
+    let inputs: jv.Json = if jv.Json.has(live, "props") { jv.Json.get(live, "props") } else { jv.obj() }
+    if jv.Json.is_obj(inputs) && jv.Json.is_obj(props) {
+        let kept = jv.obj()
+        for i in 0..inputs.keys.len() {
+            if jv.Json.has(props, inputs.keys[i]) { jv.Json.set(mut kept, inputs.keys[i], inputs.items[i].clone()) }
+        }
+        return kept
+    }
+    inputs
+}
+
+/// Reads the live resources the adoptions of a pass name, and keeps what each read found for the rest of the command
+/// (Rust: `fetch_adoptions`).
+fn thermite.fetch_adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    for request in requests {
+        let w: thermite.World = thermite.EvalBox.take()
+        let found: Option<thermite.Instance> = .None
+        for i in instances { if found.is_none() && i.id == request.instance { found = .Some(i.clone()) } }
+        let outcome = thermite.Outcome { key: request.id.clone(), ok: false, value: jv.null(), diag: thermite.diag("E_INTERNAL", "an adoption names no instance", "report it") }
+        match found {
+            .Some(instance) => {
+                let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)
+                let cwd: str = w.ctx.stack_dir.clone()
+                thermite.EvalBox.put(w)
+                try {
+                    outcome.value = thermite_read_adoption(plugin, cwd, instance, request)?
+                    outcome.ok = true
+                } catch {
+                    d => { outcome.diag = d.clone() },
+                }
+                w = thermite.EvalBox.take()
+            },
+            .None => (),
+        }
+        let kept: Vec<thermite.Outcome> = []
+        for o in w.ctx.adoptions { if o.key != request.id { kept.push(o.clone()) } }
+        kept.push(outcome)
+        w.ctx.adoptions = kept
+        thermite.EvalBox.put(w)
+    }
+}
+
+/// Reads the live resource an adopt names. A secret among its outputs is the adopted resource's from here on.
+priv fn thermite_read_adoption(plugin: thermite.Plugin, cwd: str, instance: thermite.Instance, request: thermite.AdoptRequest) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let input = jv.obj()
+    jv.Json.set(mut input, "type", jv.s(request.type_name))
+    jv.Json.set(mut input, "def", thermite.Plugin.raw_type(plugin, request.type_name))
+    jv.Json.set(mut input, "defaults", plugin.raw_defaults.clone())
+    jv.Json.set(mut input, "physical", jv.s(request.physical))
+    jv.Json.set(mut input, "config", thermite.driver_config(instance.config, instance.target))
+    match request.props {
+        .Some(p) => jv.Json.set(mut input, "props", p.clone()),
+        .None => (),
+    }
+    let live: jv.Json = try { thermite.call_driver(plugin, cwd, "read", .None, input)? } catch {
+        e => match e {
+            thermite.DriverError.Typed { tag, message, .. } => fail thermite.Diag.at_opt(thermite.diag("E_ADOPT_FAILED", "reading ${request.physical} failed: $message ($tag)", "fix the cause and plan again"), request.at),
+            thermite.DriverError.Coded { code, message, fix } => fail thermite.Diag.at_opt(thermite.diag(code, message, fix.clone() ?? "fix the cause and plan again"), request.at),
+            thermite.DriverError.Bug { message } => fail thermite.Diag.at_opt(thermite.diag("E_PLUGIN_ERROR", message, "patch the plugin"), request.at),
+        },
+    }
+    if jv.Json.is_null(live) {
+        fail thermite.Diag.at_opt(thermite.diag("E_ADOPT_NOT_FOUND", "there is no ${request.type_name} with the physical ID ${request.physical} in ${instance.ctx}", "check the ID and the instance's target, or remove adopt to create the resource"), request.at)
+    }
+    // Keep the read's handles intact for the adoption checkpoint. An update
+    // or replacement can invalidate the planned output before that write.
+    live
+}
+
+fn thermite.h_declare(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    // Loops often declare many resources at the same call site. Match the
+    // entire stack, including outer component frames, before reusing a location.
+    let stack = thermite.eval_text(thermite.eval_arg(args, 5))
+    if stack != w.state.last_stack {
+        w.state.last_at = match thermite.location(stack) { .Some(site) => .Some(site.at.clone()), .None => .None }
+        w.state.last_stack = stack
+    }
+    let at = w.state.last_at.clone()
+    let type_name: str = thermite.eval_text(thermite.eval_arg(args, 1))
+    let index: u64 = match thermite.PassState.instance(w.state, thermite.eval_text(thermite.eval_arg(args, 0))) {
+        .Some(i) => i,
+        .None => fail thermite.raise_diag("E_INTERNAL", "the call names no instance", "report it", at),
+    }
+    thermite.resolve_instance(mut w, index)?
+    let instance = w.state.instances[index]
+    let pi: u64 = if instance.plugin < w.ctx.plugins.len() { instance.plugin } else { 0 }
+    let plugin = w.ctx.plugins[pi].plugin
+    let slot = thermite_declare_schema(mut w.state.schemas, plugin, type_name, at)?
+    let schema = w.state.schemas.values_view()[slot]
+    let def = schema.def
+    let id: str = thermite.logical_id(w.state, thermite.eval_arg(args, 2), 2, "the logical ID of this $type_name", at)?
+    let component: str = thermite.PassState.component(w.state)
+    let key: str = thermite.make_key(type_name, component, id)
+    if thermite.planned_index(w.state.planned, key).is_some() {
+        fail thermite.raise_diag("E_DUPLICATE_KEY", "$key is declared twice. The instance isn't part of a key", "change one ID. Put the region or the account in the ID when the same resource goes to two targets", at)
+    }
+    thermite.checked(w.state, 3, at)?
+    thermite.checked(w.state, 4, at)?
+    let props: jv.Json = match jv.Json.field(w.ctx.override_props, key) { .Some(p) => p, .None => thermite.eval_arg(args, 3) }
+    let refs: thermite.Refs = thermite.refs_of(props)
+    if !jv.Json.is_obj(props) {
+        fail thermite.raise_diag("E_PROP_TYPE", "the props of $type_name are an object", "pass an object, {} when there is nothing to set", at)
+    }
+    if refs.secrets.len() > 0 || refs.joined { props = thermite.decorate_refs(props, refs) }
+    for p in thermite.check_props(schema.fields, type_name, props, refs) {
+        w.state.diagnostics.push(thermite.Diag.with(thermite.Diag.at_opt(thermite.diag(p.code, p.message, p.fix), at), "key", jv.s(key)))
+    }
+    let options: thermite.Options = thermite_parse_options(w.state, thermite.eval_arg(args, 4), at)?
+    if options.adopt.is_none() {
+        match jv.Json.field(w.ctx.override_adopt, key) {
+            .Some(physical) => { options.adopt = .Some(physical) },
+            .None => (),
+        }
+    }
+    // What the resource's values came from: pending values, known outputs (D31), dependsOn and its instance.
+    let deps: Vec<str> = thermite.PassState.producers_of(w.state, refs)
+    thermite.set_extend(mut deps, thermite.from_of(w.state, 3))
+    thermite.set_extend(mut deps, thermite.from_of(w.state, 4))
+    thermite.set_extend(mut deps, options.depends_on)
+    thermite.set_extend(mut deps, instance.deps)
+    match options.adopt {
+        .Some(a) => thermite.set_extend(mut deps, thermite.PassState.producers_of(w.state, thermite.refs_of(a))),
+        .None => (),
+    }
+    thermite.set_remove(mut deps, key)
+
+    // The row this declaration continues: its own, or one it was renamed from.
+    let aliases: Vec<str> = []
+    match options.renamed_from { .Some(r) => aliases.push(r.clone()), .None => () }
+    for depth in 0..w.state.frames.len() {
+        match w.state.frames[depth].renamed_from {
+            .Some(old) => {
+                let steps: Vec<str> = []
+                for i in 0..depth { steps.push(w.state.frames[i].id.clone()) }
+                for step in old.split("/") { if step.len > 0 { steps.push(step.clone()) } }
+                for i in (depth + 1)..w.state.frames.len() { steps.push(w.state.frames[i].id.clone()) }
+                aliases.push(thermite.make_key(type_name, std.text.join(steps, "/"), id))
+            },
+            .None => (),
+        }
+    }
+    let own: Option<thermite.Row> = thermite.rows_get(w.input.rows, key)
+    let renamed_from: Option<str> = .None
+    if own.is_none() {
+        for alias in aliases {
+            if renamed_from.is_none() && thermite.rows_get(w.input.rows, alias).is_some() && thermite.planned_index(w.state.planned, alias).is_none() {
+                renamed_from = .Some(alias.clone())
+            }
+        }
+    }
+    let row: Option<thermite.Row> = if own.is_some() { own } else {
+        match renamed_from { .Some(alias) => thermite.rows_get(w.input.rows, alias), .None => .None }
+    }
+    // An adoption by an ID that is known, while there is no row.
+    let adopting: bool = false
+    let adopt_physical: str = ""
+    let adopt_declared: Option<jv.Json> = .None
+    let adopt_id: str = ""
+    match options.adopt {
+        .Some(a) => if row.is_none() && !thermite.Refs.waits_on_read(refs) {
+            match a.as_str() {
+                .Some(physical) => {
+                    adopting = true
+                    adopt_physical = physical
+                    if !thermite.Refs.is_pending(thermite.refs_of(props)) { adopt_declared = .Some(props.clone()) }
+                    adopt_id = thermite_adoption_id(instance.id, type_name, key, adopt_physical, adopt_declared)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let found: Option<thermite.Outcome> = .None
+    if adopting {
+        for o in w.ctx.adoptions { if o.key == adopt_id { found = .Some(o.clone()) } }
+    }
+
+    let hook: jv.Json = jv.null()
+    if def.plan && thermite.Plugin.has_module(plugin, "plan.js") {
+        // What is there before the change: the row, or what is live of the resource an adoption takes over.
+        let prior: jv.Json = jv.null()
+        match row {
+            .Some(r) => {
+                prior = jv.obj()
+                jv.Json.set(mut prior, "inputs", r.inputs.clone())
+                jv.Json.set(mut prior, "outputs", r.outputs.clone())
+            },
+            .None => match found {
+                .Some(o) => if o.ok {
+                    prior = jv.obj()
+                    jv.Json.set(mut prior, "inputs", thermite_declared_of(o.value, props))
+                    jv.Json.set(mut prior, "outputs", if jv.Json.has(o.value, "outputs") { jv.Json.get(o.value, "outputs") } else { jv.obj() })
+                },
+                .None => (),
+            },
+        }
+        let input = jv.obj()
+        jv.Json.set(mut input, "type", jv.s(type_name))
+        jv.Json.set(mut input, "prior", prior)
+        jv.Json.set(mut input, "props", props.clone())
+        hook = try { thermite.call_plan(plugin, input)? } catch {
+            e => fail thermite.raise_diag("E_PLUGIN_ERROR", thermite.DriverError.message(e), "patch the plugin", at),
+        }
+    }
+    match jv.Json.field(hook, "order") {
+        .Some(order) => {
+            let o: str = order.as_str() ?? ""
+            if o != "create-first" && o != "destroy-first" {
+                fail thermite.raise_diag("E_PLUGIN_ERROR", "plan() of plugin ${plugin.name} says the order of a replace of $type_name is ${jv.Json.write(order)}, and an order is \"create-first\" or \"destroy-first\"", "patch the plugin", at)
+            }
+        },
+        .None => (),
+    }
+    match jv.Json.field(hook, "refuse") {
+        .Some(refusal) => {
+            // The plugin refuses the change (D29). The pass goes on, so that one plan reports every refusal.
+            let d = thermite.Diag.at_opt(thermite.diag("E_PLUGIN_REFUSED", thermite.eval_text(jv.Json.get(refusal, "message")), thermite.eval_text(jv.Json.get(refusal, "fix"))), at)
+            w.state.diagnostics.push(thermite.Diag.with(d, "key", jv.s(key)))
+        },
+        .None => (),
+    }
+
+    let planned: thermite.Planned = thermite.planned_none()
+    if adopting && found.is_none() {
+        // Not read yet. It is read with every other resource this pass adopts, and the pass is run again.
+        w.state.adopt_requests.push(thermite.AdoptRequest {
+            id: adopt_id.clone(), instance: instance.id.clone(), type_name: type_name.clone(), key: key.clone(),
+            physical: adopt_physical.clone(), props: adopt_declared.clone(), at: at.clone(),
+        })
+        planned = thermite.plan_resource(def, key, props, .None, instance.ctx, instance.pending, hook)
+        planned.actions = [thermite.Action.Adopt]
+    } else if adopting {
+        let o: thermite.Outcome = found ?? thermite.Outcome { key: "", ok: false, value: jv.null(), diag: thermite.diag("", "", "") }
+        if !o.ok { fail thermite.Raise.Diag { diag: o.diag.clone() } }
+        let live: jv.Json = o.value.clone()
+        // A write-only prop is never given back (D46).
+        let uncompared: Vec<str> = []
+        for p in def.props {
+            if p.def.write_only {
+                match jv.Json.field(props, p.name) {
+                    .Some(v) => if !jv.Json.is_null(v) { uncompared.push(p.name.clone()) },
+                    .None => (),
+                }
+            }
+        }
+        let inputs: jv.Json = thermite_declared_of(live, props)
+        if jv.Json.is_obj(inputs) {
+            for name in uncompared { jv.Json.set(mut inputs, name, jv.Json.get(props, name)) }
+        }
+        let taken = thermite.Row {
+            key: key.clone(), type_name: type_name.clone(),
+            plugin: thermite.PluginRef { name: plugin.name.clone(), hash: plugin.hash.clone(), config: jv.null(), target: jv.null() },
+            instance: instance.id.clone(), ctx: instance.ctx.clone(), physical: adopt_physical.clone(), generation: 1,
+            inputs, outputs: if jv.Json.has(live, "outputs") { jv.Json.get(live, "outputs") } else { jv.obj() },
+            deps: [], protect: false, retain: false, timeouts: thermite.StoreTimeouts.empty(), pending: .None, deferred: [],
+            drift: jv.obj(), replaced: [],
+        }
+        planned = thermite.plan_resource(def, key, props, .Some(taken), instance.ctx, false, hook)
+        let kept: Vec<thermite.Action> = [thermite.Action.Adopt]
+        for a in planned.actions {
+            if thermite.Action.same(a, thermite.Action.Update) || thermite.Action.same(a, thermite.Action.Replace) { kept.push(a) }
+        }
+        planned.actions = kept
+        planned.adopted = .Some(live)
+        planned.uncompared = uncompared
+    } else if options.adopt.is_some() && row.is_none() {
+        // An adoption whose ID isn't known yet, or whose props wait for a read.
+        planned = thermite.plan_resource(def, key, props, .None, instance.ctx, instance.pending, hook)
+        planned.actions = [thermite.Action.Adopt]
+    } else {
+        planned = thermite.plan_resource(def, key, props, row, instance.ctx, instance.pending, hook)
+    }
+    match row {
+        .Some(r) => {
+            if r.protect != options.protect {
+                planned.diff.push(thermite.DiffEntry { path: "$$options.protect", from: jv.b(r.protect), to: jv.b(options.protect) })
+                if planned.actions.len() == 0 { planned.actions = [thermite.Action.Update] }
+            }
+            if r.retain != options.retain {
+                planned.diff.push(thermite.DiffEntry { path: "$$options.retain", from: jv.b(r.retain), to: jv.b(options.retain) })
+                if planned.actions.len() == 0 { planned.actions = [thermite.Action.Update] }
+            }
+            // The row keeps the program's timeouts for a delete after the program stops declaring the resource.
+            let row_timeouts: jv.Json = thermite.StoreTimeouts.json(r.timeouts)
+            let own_timeouts: jv.Json = thermite.Timeouts.json(options.timeouts)
+            if !jv.Json.eq(row_timeouts, own_timeouts) {
+                planned.diff.push(thermite.DiffEntry { path: "$$options.timeouts", from: row_timeouts, to: own_timeouts })
+                if planned.actions.len() == 0 { planned.actions = [thermite.Action.Update] }
+            }
+        },
+        .None => (),
+    }
+    if renamed_from.is_some() {
+        if planned.actions.len() == 0 { planned.actions = [thermite.Action.Rename] }
+        if planned.cause.is_none() { planned.cause = .Some("renamed from ${renamed_from ?? ""}") }
+    }
+    planned.renamed_from = renamed_from.clone()
+
+    for o in def.outputs {
+        if !o.def.secret { continue }
+        // A secret output keeps its fingerprint while the resource is untouched, and across an in-place update when the
+        // type says it is stable.
+        let changing: bool = false
+        for a in planned.actions {
+            if thermite.Action.same(a, thermite.Action.Create) || thermite.Action.same(a, thermite.Action.Update) || thermite.Action.same(a, thermite.Action.Replace) { changing = true }
+        }
+        let only_options: bool = true
+        for d in planned.diff { if !d.path.starts_with("$$options.") { only_options = false } }
+        let calls: bool = changing && !only_options
+        let keeps: bool = !calls || (o.def.stable && !thermite.actions_have(planned.actions, thermite.Action.Replace))
+        let handle: str = thermite.output_handle(key, o.name)
+        // Only an unchanged output can expose the adopted value to the program.
+        // The journal still needs the original read even when the output changes.
+        if keeps && planned.adopted is .Some(live) {
+            if thermite.as_secret(jv.Json.dig(live, ["outputs", o.name.clone()])) is .Some(source) {
+                thermite.HandleStore.copy_output(source, handle)
+                jv.Json.set(mut planned.outputs, o.name, thermite.secret_marker(handle))
+                continue
+            }
+        }
+        let fingerprint: Option<str> = .None
+        if keeps {
+            match row {
+                .Some(r) => match thermite.as_sealed(jv.Json.get(r.outputs, o.name)) {
+                    .Some(sealed) => { fingerprint = .Some(sealed.fingerprint.clone()) },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        let pin = jv.obj()
+        jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+        thermite.HandleStore.declare(handle, fingerprint, pin)
+    }
+
+    let result = jv.obj()
+    jv.Json.set(mut result, "key", jv.s(key))
+    jv.Json.set(mut result, "record", thermite_record(schema, key, planned.outputs))
+    jv.Json.set(mut result, "shape", schema.shapes.clone())
+    w.state.decls.push(thermite.Decl {
+        key: key.clone(), type_name: type_name.clone(), component, id, instance: instance.id.clone(), at: at ?? "",
+        props, refs, options, deps, aliases,
+    })
+    thermite.planned_put(mut w.state.planned, key, planned)
+    result
+}

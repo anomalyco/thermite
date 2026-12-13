@@ -1,0 +1,216 @@
+namespace thermite;
+
+// What a decision in a program file is, by the place the VM reports it at (Rust: eval/site.rs).
+//
+// psychoscript's hook is told the kind of a decision, the labels of the value that decides it and where it is: the
+// line and column at which the statement or the expression that decides starts. It isn't told the value, or the
+// operation that made it (docs/design/v3/executable-model.md, section 3.6). The syntax at that place says the rest:
+// whether a branch is a loop's test or a switch, which no preview can answer, and whether its test asks about a value's
+// type or about null, which the declared type answers, compares it, or is text with something around its parts, which
+// is never empty.
+
+/// The syntax that decides: `if` or `?:` (Branch), the test of a `while`, `do` or `for` loop, a switch, `&&`
+/// or `||`.
+@derive(Eq)
+copy enum thermite.Construct { Branch, Loop, Switch, Logical }
+
+/// What the deciding expression asks: `typeof x === "string"` and the like (Type), `x === null` and the like
+/// (Null), another comparison (Compare), text with something around its parts or a constant that holds such text
+/// (Text), the value itself (Plain).
+@derive(Eq)
+copy enum thermite.Question { Type, Null, Compare, Text, Plain }
+
+@derive(Eq)
+copy struct thermite.Site {
+    construct: thermite.Construct
+    question: thermite.Question
+}
+
+/// The decisions of one file, by the line and the column (1-based, in UTF-16 units) where each starts, in order of
+/// place and, at one place, in the order the walk found them.
+struct thermite.Sites {
+    lines: Vec<u64>
+    columns: Vec<u64>
+    sites: Vec<thermite.Site>
+    /// The line of the file's last top-level return: where an entry file hands back the stack's outputs.
+    returns: Option<u64>
+}
+
+/// One decision as the walk finds it, before the names in it are known: `name` is the constant whose value it asks
+/// about, when it is a name.
+struct thermite.SiteFound {
+    at: u64
+    construct: thermite.Construct
+    question: thermite.Question
+    name: str
+    is_name: bool
+}
+
+struct thermite.SiteCollect {
+    depth: u64
+    found: Vec<thermite.SiteFound>
+    bindings: Map<str, u64>
+    texts: Map<str, bool>
+    returns: Option<u64>
+}
+
+fn thermite.sites_of(code: str) -> thermite.Sites {
+    let out = thermite.Sites { lines: [], columns: [], sites: [], returns: .None }
+    let p = thermite.js_new(code, false)
+    let root: u64 = try { thermite.js_program(mut p)? } catch { _ => thermite.JS_NONE }
+    if root == thermite.JS_NONE { return out }
+    let c = thermite.SiteCollect { depth: 0, found: [], bindings: Map.new(), texts: Map.new(), returns: .None }
+    thermite_site_visit(p, root, mut c)
+    // The pre-order walk visits starts in source order, including outer before inner at a shared
+    // offset. Advance once through the intervening text, even for a long line of decisions.
+    let line: u64 = 1
+    let column: u64 = 1
+    let cursor: u64 = 0
+    for f in c.found {
+        let q: thermite.Question = f.question
+        if f.is_name {
+            let once: bool = (c.bindings.lookup(f.name) ?? 0) == 1
+            let text: bool = c.texts.lookup(f.name) ?? false
+            q = if once && text { thermite.Question.Text } else { thermite.Question.Plain }
+        }
+        while cursor < f.at {
+            let b: u8 = code.byte(cursor)
+            if b == 10u8 {
+                line += 1
+                column = 1
+            } else {
+                // One UTF-16 unit per leading byte, two outside the BMP.
+                if b < 128u8 || b >= 192u8 { column += if b >= 240u8 { 2 } else { 1 } }
+            }
+            cursor += 1
+        }
+        out.lines.push(line)
+        out.columns.push(column)
+        out.sites.push(thermite.Site { construct: f.construct, question: q })
+    }
+    out.returns = match c.returns {
+        .Some(at) => .Some(thermite.js_line_of(code, at)),
+        .None => .None,
+    }
+    out
+}
+
+/// The site of a decision at a place: an `&&` or `||` for a logical one, the rest for a branch. None when the
+/// place has none, or more than one.
+fn thermite.Sites.find(s: thermite.Sites, line: u64, column: u64, logical: bool) -> Option<thermite.Site> {
+    let lo: u64 = 0
+    let hi: u64 = s.lines.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if s.lines[mid] < line || (s.lines[mid] == line && s.columns[mid] < column) { lo = mid + 1 } else { hi = mid }
+    }
+    let found: Option<thermite.Site> = .None
+    let count: u64 = 0
+    let i: u64 = lo
+    while i < s.lines.len() && s.lines[i] == line && s.columns[i] == column {
+        let site: thermite.Site = s.sites[i]
+        if (site.construct == thermite.Construct.Logical) == logical {
+            found = .Some(site)
+            count += 1
+        }
+        i += 1
+    }
+    if count == 1 { found } else { .None }
+}
+
+/// The node an expression is, through parentheses.
+priv fn thermite_site_bare(p: thermite.Js, n: u64) -> u64 {
+    let at: u64 = n
+    while p.nodes[at].kind == thermite.JN_PAREN { at = p.nodes[at].kids[0] }
+    at
+}
+
+/// Whether an expression is text with something around its parts: a template with text in it, or `+` with a string
+/// that isn't empty.
+priv fn thermite_site_is_text(p: thermite.Js, n: u64) -> bool {
+    let e: u64 = thermite_site_bare(p, n)
+    let k: u8 = p.nodes[e].kind
+    if k == thermite.JN_TPL { return (p.nodes[e].flags & 1) != 0 }
+    if k == thermite.JN_STR { return p.nodes[e].text.len > 0 }
+    if k == thermite.JN_BINARY && p.nodes[e].text == "+" {
+        return thermite_site_is_text(p, p.nodes[e].kids[0]) || thermite_site_is_text(p, p.nodes[e].kids[1])
+    }
+    false
+}
+
+priv fn thermite_site_compares(p: thermite.Js, e: u64) -> thermite.Question {
+    let op: str = p.nodes[e].text.clone()
+    let equality: bool = op == "==" || op == "!=" || op == "===" || op == "!=="
+    let left: u64 = thermite_site_bare(p, p.nodes[e].kids[0])
+    let right: u64 = thermite_site_bare(p, p.nodes[e].kids[1])
+    let typeof_l: bool = p.nodes[left].kind == thermite.JN_UNARY && p.nodes[left].text == "typeof"
+    let typeof_r: bool = p.nodes[right].kind == thermite.JN_UNARY && p.nodes[right].text == "typeof"
+    let text_l: bool = p.nodes[left].kind == thermite.JN_STR || p.nodes[left].kind == thermite.JN_TPL
+    let text_r: bool = p.nodes[right].kind == thermite.JN_STR || p.nodes[right].kind == thermite.JN_TPL
+    if equality && ((typeof_l && text_r) || (typeof_r && text_l)) { return thermite.Question.Type }
+    if equality && (thermite_site_nothing(p, left) || thermite_site_nothing(p, right)) { return thermite.Question.Null }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "in" || op == "instanceof" || equality {
+        return thermite.Question.Compare
+    }
+    thermite.Question.Plain
+}
+
+priv fn thermite_site_nothing(p: thermite.Js, n: u64) -> bool {
+    let k: u8 = p.nodes[n].kind
+    if k == thermite.JN_NULL { return true }
+    if k == thermite.JN_IDENT { return p.nodes[n].text == "undefined" }
+    if k == thermite.JN_UNARY { return p.nodes[n].text == "void" }
+    false
+}
+
+/// What an expression asks, read through parentheses and `!`.
+priv fn thermite_site_question(p: thermite.Js, n: u64, at: u64, construct: thermite.Construct) -> thermite.SiteFound {
+    let e: u64 = thermite_site_bare(p, n)
+    let k: u8 = p.nodes[e].kind
+    if k == thermite.JN_UNARY && p.nodes[e].text == "!" { return thermite_site_question(p, p.nodes[e].kids[0], at, construct) }
+    let q: thermite.Question = thermite.Question.Plain
+    if k == thermite.JN_BINARY {
+        q = if thermite_site_is_text(p, n) { thermite.Question.Text } else { thermite_site_compares(p, e) }
+    } else {
+        if k == thermite.JN_IDENT {
+            return thermite.SiteFound { at, construct, question: thermite.Question.Plain, name: p.nodes[e].text.clone(), is_name: true }
+        }
+        if thermite_site_is_text(p, n) { q = thermite.Question.Text }
+    }
+    thermite.SiteFound { at, construct, question: q, name: "", is_name: false }
+}
+
+priv fn thermite_site_add(mut c: thermite.SiteCollect, at: u64, construct: thermite.Construct) {
+    c.found.push(thermite.SiteFound { at, construct, question: thermite.Question.Plain, name: "", is_name: false })
+}
+
+priv fn thermite_site_visit(p: thermite.Js, n: u64, mut c: thermite.SiteCollect) {
+    let k: u8 = p.nodes[n].kind
+    let start: u64 = p.nodes[n].start
+    if k == thermite.JN_BIND {
+        let had: u64 = c.bindings.lookup(p.nodes[n].text) ?? 0
+        c.bindings.insert(p.nodes[n].text.clone(), had + 1)
+        return
+    }
+    if k == thermite.JN_VAR && p.nodes[n].text == "const" {
+        for d in p.nodes[n].kids {
+            let id: u64 = p.nodes[d].kids[0]
+            if p.nodes[id].kind == thermite.JN_BIND && p.nodes[d].flags == 1 {
+                c.texts.insert(p.nodes[id].text.clone(), thermite_site_is_text(p, p.nodes[d].kids[1]))
+            }
+        }
+    }
+    if k == thermite.JN_IF || k == thermite.JN_COND {
+        c.found.push(thermite_site_question(p, p.nodes[n].kids[0], start, thermite.Construct.Branch))
+    }
+    if k == thermite.JN_LOGICAL && p.nodes[n].text != "??" {
+        c.found.push(thermite_site_question(p, p.nodes[n].kids[0], start, thermite.Construct.Logical))
+    }
+    if k == thermite.JN_WHILE || k == thermite.JN_DO || k == thermite.JN_FOR { thermite_site_add(mut c, start, thermite.Construct.Loop) }
+    if k == thermite.JN_SWITCH { thermite_site_add(mut c, start, thermite.Construct.Switch) }
+    if k == thermite.JN_RETURN && c.depth == 0 { c.returns = .Some(start) }
+    let function: bool = k == thermite.JN_FUNC || k == thermite.JN_ARROW
+    if function { c.depth += 1 }
+    for kid in p.nodes[n].kids { thermite_site_visit(p, kid, mut c) }
+    if function { c.depth -= 1 }
+}

@@ -1,0 +1,160 @@
+# Worker report: fetching plugin sources and descriptions
+
+Area: `fetch.rs`, `archive.rs`, psychoscript-std's `download` as the engine calls it, and the two places that fetch: `thermite lock` for a source that
+isn't a folder (project.rs's `resolve` and `install`) and `thermite plugin new --from <URL>` (scaffold/mod.rs's `description`). Branch `blood-fetch`.
+
+## What is ported
+
+- **A source's forms** (`fetch.rs` `parse`: folder, registry name, GitHub folder at a ref, archive at a URL): already `thermite.project_parse_source` in
+  project.blood (the project port wrote it); its Rust unit test is now `fetch_tests.blood`.
+- **Fetching** (`fetch.blood`): `fetch_git` (the archive GitHub serves at a ref; `GITHUB_TOKEN` or `GH_TOKEN`, empty ones skipped; with a token and no
+  `THERMITE_GITHUB_URL` the API's `/repos/<repo>/tarball/<ref>`, else codeload; `THERMITE_GITHUB_URL` for a mirror or a test; the commit from the
+  archive's global pax comment, or from the ref when it is forty hex digits), `fetch_url` (plain `http://` refused unless it is `localhost`, `127.0.0.1`
+  or `[::1]`, the folder named from the top or from inside the one folder a release tarball wraps everything in), every `E_LOCK_FETCH` and
+  `E_PLUGIN_SOURCE` message with its fix, 404 and 401/403 worded as Rust words them.
+- **The download** (psychoscript-std's `download`, in `fetch.blood`): GET with headers, `User-Agent: thermite/<version>`, twenty redirects with the
+  credential sent to the first URL only (ureq's rule), a size limit (64 MiB for an archive, 256 MiB for a description) that fails "the body is larger than N
+  bytes", status not 2xx failing "the server answered N", and ureq's words for the transport errors that can be matched ("host not found",
+  "io: Connection refused (os error 111)", "too many redirects", "Peer disconnected").
+- **The archive** (`archive.blood`): `unpack` (gzip, then `read_tar`), `archive_folder`, `archive_wrapped`, and `archive_pack` (Rust's test-only `pack`).
+  `read_tar` is Rust's reader line by line: ustar prefix and name, pax `path` and the global `comment`, GNU `L` long names, directories and links and
+  devices passed over, paths that leave the archive refused with "the path X leaves the archive", "the archive ends in the middle of an entry", "an entry's
+  size is not a number", `from_str_radix`'s reading of an octal field, zero blocks ending it. It is not pkg/tar: that refuses the entry types Rust passes
+  over and has no global-comment (where `git archive` puts the commit).
+- **gzip as flate2 words it**: the decoder is `std.compress.gzip`, and `archive_gzip_text` turns what it refuses into flate2's messages ("invalid
+  gzip header", "unexpected end of file", "incomplete deflate stream", "corrupt deflate stream", "corrupt gzip stream does not have a matching
+  checksum"), reading the header as flate2 does (reserved flags, method, header checksum) and telling a cut trailer from cut data by decoding again with the
+  trailer the output would have. Only the first member is read, what follows it (padding, garbage, another member) is ignored, as `GzDecoder` does.
+- **Resolving** (`project_fetch.blood`): the end of Rust's `resolve` and `install`: a pin that stands is kept, and its pack is fetched again when the store
+  doesn't hold it, at the pinned commit; `--update` resolves again; the content hash is held against the pin (`E_LOCK_MISMATCH`); the files are stored, loaded
+  as a plugin, and removed again when they aren't one (`E_PLUGIN_LOAD`, "what X gives is not a plugin: ...").
+- **`thermite lock`** and **`thermite plugin new --from <URL>`** no longer fail `E_NOT_PORTED`: `thermite_project_resolve` ends in
+  `thermite.project_fetched`, and `sc_description` calls `thermite.download` with `accept: application/json` and words `E_SPEC` as Rust does.
+
+## What isn't, and why
+
+- **A proxy** (`HTTPS_PROXY` and the rest): `pkg/http` has none. A download that can't connect says one is set (BLOOD-FINDINGS.md, 26).
+- **TLS 1.2**: `pkg/tls` is 1.3 only; a server that speaks only 1.2 fails (25). One of 14 public hosts tried did.
+- **The web PKI's roots compiled in**: the Blood host trusts the system's bundle (27). Certificate errors read differently.
+- **`Content-Encoding: gzip`**: ureq sends `accept-encoding: gzip` and undoes a gzip content encoding; this client sends none and undoes none.
+- **Transport error texts** that are ureq's or rustls's own (TLS, a name that doesn't resolve for another reason, a server that hangs up before the head: Rust
+  retries once and says "io: Peer disconnected") are as close as the Blood client's errors allow, not byte for byte; the ones a plugin author is likely to meet
+  (404, 401/403, refused connection, redirects, a short body, a bad archive) are.
+- `THERMITE_GITHUB_URL` is the only server the parity cases reach; the real hosts were tried by hand (below), not in CI.
+
+## How it was verified
+
+- **Parity** (`parity/cases/fetch.json`, 150 cases, generated by `scripts/fetch_cases.mjs`): all 150 the same, comparing stdout, stderr, the exit code,
+  `thermite.lock`, the pack store and **the requests the server got** (path, `Authorization`, `User-Agent`, `Accept`). They are tests/fetch.rs's cases (a folder of
+  a repository at a ref, the pin standing while the tag moves, the pack fetched again at the pinned commit, a pinned commit that gives other content,
+  `--update`, a private repository's token, an archive at a URL with and without a subfolder, a registry name, every `E_LOCK_FETCH`/`E_PLUGIN_SOURCE`/`E_PLUGIN_LOAD`
+  case of its table) and more: GH_TOKEN, an empty token, a trailing slash on the mirror, a ref that is a commit, a comment that isn't one, refs with slashes;
+  301/302/303/307/308, a redirect chain of 20 and of 21, a token across origins and within one; 500, 403, 401, 204; plain HTTP to a non-local name; a refused
+  connection; a body that ends before its length, chunked and close-delimited bodies, 20 MB and over 64 MiB; thirty ways an archive can be wrong (not gzip, empty,
+  cut at every byte of the header and of the trailer, every field of the gzip header, a bad header checksum, a reserved flag, another method, garbage, zeros and another member after
+  the first, bytes inverted, pax and GNU long names, a pax header that names a path out or isn't whole, ustar prefixes, directories, links and devices,
+  paths with dots and doubled slashes, absolute and escaping paths, an entry size that isn't a number, wrapped in one folder, two folders, a folder and a
+  file, several plugins by subfolder); several sources in one lock, a failing one leaving the lock as it was, one source named by two files; and
+  `plugin new --from <URL>` (a redirect, 404, 500, not JSON, empty, not OpenAPI, not UTF-8, nothing listening, the plugin already there, `--only`, human and `--json`).
+- **The harness** grew what the cases need (header of parity.mjs says how): `server` (a Node process, `parity/server.mjs`, started per side and per case, serving
+  tar files built as `archive.rs`'s `pack` builds them, with the gzip header, cuts, redirects, chunking and the rest a case asks for, in phases a setup step
+  switches between), `env`, `write` (files made before anything runs, with `$SERVER` for the server's URL), setup steps as objects (`{ args, rm, phase }`), the
+  server's request log as the pseudo-file `requests`, `--show` (prints both outputs of every case that differs), and the proxy variables removed from both binaries'
+  environment. The Rust side of a case that was recorded is in `parity/golden/fetch/`.
+- **By hand, over real HTTPS**, Blood binary against Rust binary: `github:octocat/Hello-World` (codeload, TLS 1.3: same pack hash, same error); with
+  `GITHUB_TOKEN` from `gh auth token`, `github:anomalyco/thermite//plugins/cloudflare@dev` and `//plugins/github@dev` (the API, its redirect to codeload, a few MB:
+  same hashes, same commit, same lockfile); `thermite plugin new --from` GitHub's REST description (raw.githubusercontent.com, 10+ MB): the same files; OpenAPI of
+  petstore3.swagger.io: the TLS 1.2 failure (25). 14 public hosts for TLS 1.3 compatibility.
+- **Tests**: `archive_tests.blood` (Rust's three tests, an octal field) and `fetch_tests.blood` (Rust's `parse` test, the commit check, a header, the error texts).
+
+## Files
+
+New: `blood/thermite/fetch.blood` (256), `archive.blood` (398), `project_fetch.blood` (88), `fetch_tests.blood`, `archive_tests.blood`; `blood/pkg/http/`, `blood/pkg/tls/` (vendored,
+below); `blood/parity/server.mjs`, `blood/parity/cases/fetch.json`, `blood/parity/golden/fetch/*.json` (150, 0.9 MB), `blood/scripts/fetch_cases.mjs`.
+Changed: `thermite/project.blood` (`thermite_project_resolve` ends in `project_fetched`; `thermite_project_no_fetch` gone; `needs` on resolve, `cmd_lock`, `cmd_init`),
+`scaffold.blood` (`sc_description`, `cmd_plugin_new`'s `needs`), `cli.blood` (`needs` of `cli` and `run`), `main.blood` (provides `http.DnsLookup, tls.NativeAes`),
+`thermite/package.blood` (deps `http`, `tls` with `allow_ffi`, `ffi`), `parity/parity.mjs`, `PARITY.md` (the fetch row), `BLOOD-FINDINGS.md` (23 to 29).
+No file is over 1,500 lines.
+
+## The vendored packages
+
+`blood/pkg/http` (12 sources, 7.3k lines, Blood 0.0.2's `pkg/http`) and `blood/pkg/tls` (24 sources, 9.3k lines, `pkg/tls`), MIT, copied from
+`~/dev/projects/scratch/blood-v0.0.2/pkg` (the `v0.0.2` tag), each with a line at the top of its README and of its `package.blood` saying so. Left out: their
+tests (`*_tests.blood`, `tests.blood`, `refusals/`, `c/aes_gcm_test.c`) and, from http's `package.blood`, the `verify` dependency and the batches (only
+tests used `verify`). **`pkg/tar` and `pkg/tlsio` are not vendored**: tar for the reasons above, tlsio because http does its own non-blocking I/O.
+- **http** pulls in `tls` (`allow_ffi`), `std.sys` (Net, Dns, Poll, Clock, Time, Random) and nothing else; its server half (reactor, routes, `SafeHtml`,
+  forms) comes along unused; the binary is 2.3 MB, as before.
+- **tls** has one C file, `c/aes_gcm.c` (453 lines, AES-NI/PMULL/fallback AES-GCM), which `aead.blood` binds and `package.blood`'s `c_sources` compiles: **kept, because
+  the ClientHello offers `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384` and servers choose them**. It needs a C compiler at `blood build` (CI's runners
+  have one) and the thermite package declares `ffi`. Everything else is Blood: X25519, P-256/P-384 ECDSA, Ed25519 verification, RSA-PSS, ChaCha20-Poly1305,
+  SHA-2, HKDF, X.509 path validation.
+- One change to the vendored source: `pkg/http/client.blood`'s request head omits its own `User-Agent: blood` when the caller's headers have a `User-Agent`
+  (noted in `pkg/http/package.blood`). `blood check` also normalized the files (`let mut` to `let`), 24 in BLOOD-FINDINGS.md.
+
+## Final output of the checks (in `blood/`)
+
+```
+$ blood check
+ok: 2740 definitions checked
+$ blood test
+ok passed=100 failed=0
+$ blood build thermite.main -o out/thermite
+ok: built thermite.main -> out/thermite (74 objects, 74 kept)
+$ node blood/parity/parity.mjs --rust ../thermite-blood/target/debug/thermite
+parity: 339/341 cases the same (99%)
+  cli: 15/15   fetch: 150/150   project: 101/101   reference: 2/2   scaffold: 47/47   schema: 12/12   tape: 0/2   vault: 12/12
+```
+
+(The two that differ are `tape/plan of a fresh project`, a plan, which waits for the eval host.) `passing.txt` and PARITY.md's table are left to the merge
+(`--write-passing`, `--update-parity`); the 150 `fetch/...` ids should join `passing.txt`.
+
+## Blood findings added (BLOOD-FINDINGS.md, numbered after 22; the merge renumbers if another worker used the same)
+
+23. A service over an extern service (`tls.NativeAes`) can only be provided from `main` or a test, so `needs { http.HostLookup, tls.Aes }` runs from `main` down.
+24. `blood check` rewrites the files it checks (the tag's `let mut`).
+25. TLS 1.2-only servers fail with an alert, not a message.
+26. `pkg/http` has no proxy.
+27. TLS trust is the system's bundle; a missing bundle is an error, and certificate errors read differently from rustls's.
+28. `http.fetch` detects redirect loops itself, keeps credentials within an origin, fixes `User-Agent: blood`, refuses a `204` with a length.
+29. `std.compress.gzip` doesn't say where a stream was cut; the decoder holds the last symbols until `finish`; `compress` writes stored blocks only.
+
+## What other modules call
+
+```blood
+// fetch.blood
+const thermite.REGISTRY_REPOSITORY: str = "anomalyco/thermite"
+const thermite.MAX_ARCHIVE: u64              // 64 MiB
+const thermite.GITHUB_URL: str = "THERMITE_GITHUB_URL"
+const thermite.MAX_REDIRECTS: u8 = 20
+struct thermite.Fetched { files: Vec<thermite.PackFile>, commit: Option<str> }
+enum thermite.DownloadError { Transport { text: str }, Status { code: u16 }, TooLarge { limit: u64 } }
+fn thermite.DownloadError.text(e: thermite.DownloadError) -> str            // psychoscript-std's DownloadError Display
+fn thermite.download(url: str, headers: Vec<str> /* "Name: value\r\n" */, agent: str, limit: u64) -> Vec<u8>
+    needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.DownloadError }
+fn thermite.fetch_git(source: str, repository: str, subdir: str, reference: str) -> thermite.Fetched
+    needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag }
+fn thermite.fetch_url(source: str, url: str, subdir: str) -> thermite.Fetched
+    needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag }
+// project_fetch.blood
+fn thermite.project_fetched(store: thermite.Store, source: str, form: thermite.ProjectSource, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin
+    needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag }
+// archive.blood
+const thermite.MAX_UNPACKED: u64             // 256 MiB
+struct thermite.Archive { comment: Option<str>, files: Vec<thermite.PackFile> }
+struct thermite.ArchiveError { text: str }
+fn thermite.unpack(gzipped: [u8]) -> thermite.Archive fails { thermite.ArchiveError }
+fn thermite.read_tar(tar: [u8]) -> thermite.Archive fails { thermite.ArchiveError }
+fn thermite.archive_folder(a: thermite.Archive, strip: u64, subdir: str) -> Vec<thermite.PackFile>
+fn thermite.archive_wrapped(a: thermite.Archive) -> u64
+fn thermite.archive_pack(files: Vec<thermite.PackFile>, comment: Option<str>) -> Vec<u8>    // for tests
+```
+
+**Anything that fetches** (Rust's engine does so only in `lock` and `plugin new`) needs `http.HostLookup, tls.Aes` in its `needs`, and a test that
+calls such a function provides `std.sys.Host, http.DnsLookup, tls.NativeAes` itself. `thermite.cmd_lock`, `cmd_init`, `cmd_plugin_new`, `thermite.cli` and
+`thermite.run` already do; `thermite.cmd_plan` and the other commands that run no fetch don't.
+
+## Temporary stubs the merge must drop
+
+None. This port added none and removed one: `thermite_project_no_fetch` (the `E_NOT_PORTED` of `lock`) and the `E_NOT_PORTED` of `plugin new --from <URL>`. For the merge:
+`project.blood`, `scaffold.blood`, `cli.blood`, `main.blood`, `thermite/package.blood`, `parity.mjs`, `PARITY.md` and `BLOOD-FINDINGS.md` are touched by other areas too; the
+changes here are small and listed above. `thermite.project_parse_source` stays where project.blood has it (it is `fetch::parse`).

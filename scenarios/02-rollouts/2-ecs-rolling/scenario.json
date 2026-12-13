@@ -1,0 +1,108 @@
+{
+  "id": "02-2",
+  "title": "ECS rolling update with circuit breaker and alarm rollback",
+  "source": "02-rollouts.md, S2",
+  "verdict": "passes",
+  "notes": "The guardrails are data in the plan. When the platform rolls back, the waiter returns fake.ecs.DeploymentRolledBack, the run is red and the row keeps the old revision, so the next plan shows the same update instead of a false no-op. A kill -9 during the wait is recovered by running apply again: the update is issued again and folds into the same deployment.",
+  "issues": [],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "first deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "new image",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "changesInclude": {
+          "fake.build.Build:api": "update",
+          "fake.ecs.Service:api": "update"
+        }
+      }
+    },
+    {
+      "name": "the platform rolls the deployment back",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.ecs.Service:api"
+              },
+              "live": {
+                "status": "ROLLED_BACK"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.ecs.Service:api": "fake.ecs.DeploymentRolledBack"
+        }
+      }
+    },
+    {
+      "name": "not a false no-op",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.ecs.Service:api": "update"
+        }
+      }
+    },
+    {
+      "name": "a fixed image; killed while the waiter waits",
+      "use": "v3",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.ecs.Service:api",
+            "set": {
+              "status": "COMPLETED"
+            }
+          }
+        },
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.ecs.Service:api"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "apply again",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

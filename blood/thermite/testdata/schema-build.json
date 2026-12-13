@@ -1,0 +1,78 @@
+{
+  "plugin": "build",
+  "source": "./plugins/build",
+  "hash": "sha256:b7ce7627e7fbd57300998173af1a92334a6b58f427ff9994dd682e1f236efd34",
+  "config": {},
+  "types": {
+    "build.Build": {
+      "kind": "resource",
+      "props": {
+        "command": {
+          "type": {
+            "list": "string"
+          },
+          "required": true
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "env": {
+          "type": {
+            "map": "string"
+          },
+          "secret": "allowed"
+        },
+        "inherit": {
+          "type": {
+            "list": "string"
+          }
+        },
+        "inputs": {
+          "type": "any"
+        },
+        "output": {
+          "type": "string",
+          "required": true
+        },
+        "timeoutMs": {
+          "type": "number"
+        }
+      },
+      "outputs": {
+        "hash": {
+          "type": "string",
+          "restore": true
+        },
+        "key": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "replace": "create-first",
+      "errors": [
+        {
+          "tag": "build.Failed",
+          "transient": false
+        },
+        {
+          "tag": "build.NotFound",
+          "transient": false
+        },
+        {
+          "tag": "build.TimedOut",
+          "transient": false
+        },
+        {
+          "tag": "build.NoOutput",
+          "transient": false
+        }
+      ],
+      "delete": "none",
+      "effect": true,
+      "stateful": false
+    }
+  },
+  "components": []
+}

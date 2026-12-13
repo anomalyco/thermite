@@ -1,0 +1,1232 @@
+[
+ {
+  "area": "project",
+  "name": "status outside a project",
+  "args": [
+   "status",
+   "--stage",
+   "dev"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "status outside a project json",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init",
+  "args": [
+   "init"
+  ],
+  "files": [
+   "thermite.js",
+   "thermite.lock",
+   ".gitignore",
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init json",
+  "args": [
+   "init",
+   "--json"
+  ],
+  "files": [
+   "thermite.js",
+   "thermite.lock",
+   ".gitignore",
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init ts",
+  "args": [
+   "init",
+   "--ts",
+   "--json"
+  ],
+  "files": [
+   "thermite.ts",
+   "thermite.lock",
+   ".gitignore"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init keeps a gitignore",
+  "args": [
+   "init",
+   "--json"
+  ],
+  "setup": [
+   [
+    "rename",
+    "x"
+   ]
+  ],
+  "files": [
+   ".gitignore"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init twice",
+  "args": [
+   "init"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.js"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init twice json",
+  "args": [
+   "init",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.js"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init under a project",
+  "args": [
+   "init",
+   "--json",
+   "--dir",
+   "services/api"
+  ],
+  "fixture": "project",
+  "files": [
+   "services/api/thermite.js",
+   "thermite.lock",
+   ".gitignore",
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "init with a broken lock",
+  "args": [
+   "init",
+   "--json"
+  ],
+  "fixture": "project-broken-lock",
+  "files": [
+   "thermite.js"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock",
+  "args": [
+   "lock"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock json",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock in a stack",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-applied",
+  "setup": [
+   [
+    "init",
+    "--dir",
+    "app"
+   ]
+  ],
+  "cwd": "app",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock a local plugin",
+  "args": [
+   "lock"
+  ],
+  "fixture": "project-plugin",
+  "files": [
+   "thermite.lock",
+   ".thermite/packs"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock a local plugin json",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-plugin",
+  "files": [
+   "thermite.lock",
+   ".thermite/packs"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock a local plugin again",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-plugin",
+  "setup": [
+   [
+    "lock"
+   ]
+  ],
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock removes a source",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "init",
+    "--dir",
+    "app"
+   ],
+   [
+    "lock"
+   ]
+  ],
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock from the wrong place",
+  "args": [
+   "lock"
+  ],
+  "fixture": "project-wrong-place"
+ },
+ {
+  "area": "project",
+  "name": "lock from the wrong place json",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-wrong-place"
+ },
+ {
+  "area": "project",
+  "name": "lock from another place",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-other-place"
+ },
+ {
+  "area": "project",
+  "name": "lock a bare name",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-bare-name"
+ },
+ {
+  "area": "project",
+  "name": "lock a variable",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-variable"
+ },
+ {
+  "area": "project",
+  "name": "lock a missing folder",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-no-folder"
+ },
+ {
+  "area": "project",
+  "name": "lock a registry name without a version",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-registry"
+ },
+ {
+  "area": "project",
+  "name": "lock a built-in at another version",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-registry-version"
+ },
+ {
+  "area": "project",
+  "name": "lock a broken lock",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-broken-lock"
+ },
+ {
+  "area": "project",
+  "name": "lock an extra field",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-extra-field"
+ },
+ {
+  "area": "project",
+  "name": "lock a missing field",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-missing-field"
+ },
+ {
+  "area": "project",
+  "name": "rename",
+  "args": [
+   "rename",
+   "web-2"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "rename json",
+  "args": [
+   "rename",
+   "web-2",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "rename a bad name",
+  "args": [
+   "rename",
+   "a b"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "rename a bad name json",
+  "args": [
+   "rename",
+   "a b",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "rename outside a project",
+  "args": [
+   "rename",
+   "x",
+   "--json"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "rename then lock",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "rename",
+    "renamed"
+   ]
+  ],
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "backend set local",
+  "args": [
+   "backend",
+   "set",
+   "local"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "backend set local json",
+  "args": [
+   "backend",
+   "set",
+   "local",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "backend set another",
+  "args": [
+   "backend",
+   "set",
+   "s3"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "backend set another json",
+  "args": [
+   "backend",
+   "set",
+   "s3",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   "thermite.lock"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "backend set outside a project",
+  "args": [
+   "backend",
+   "set",
+   "local"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage ls",
+  "args": [
+   "stage",
+   "ls"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "stage",
+    "new",
+    "prod"
+   ],
+   [
+    "stage",
+    "new",
+    "a-1"
+   ]
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage ls json",
+  "args": [
+   "stage",
+   "ls",
+   "--json"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "stage",
+    "new",
+    "prod"
+   ],
+   [
+    "stage",
+    "new",
+    "a-1"
+   ]
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage list",
+  "args": [
+   "stage",
+   "list",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage ls outside a project",
+  "args": [
+   "stage",
+   "ls",
+   "--json"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage ls in a stack",
+  "args": [
+   "stage",
+   "ls",
+   "--json",
+   "--dir",
+   "app"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "init",
+    "--dir",
+    "app"
+   ]
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage new",
+  "args": [
+   "stage",
+   "new",
+   "prod"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage new json",
+  "args": [
+   "stage",
+   "new",
+   "prod",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage new in a stack",
+  "args": [
+   "stage",
+   "new",
+   "prod",
+   "--json",
+   "--dir",
+   "app"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "init",
+    "--dir",
+    "app"
+   ]
+  ],
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage new that exists",
+  "args": [
+   "stage",
+   "new",
+   "dev"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage new that exists json",
+  "args": [
+   "stage",
+   "new",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage new that exists with dir",
+  "args": [
+   "stage",
+   "new",
+   "dev",
+   "--json",
+   "--dir",
+   "."
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage new bad name",
+  "args": [
+   "stage",
+   "new",
+   "bad!",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage new outside a project",
+  "args": [
+   "stage",
+   "new",
+   "dev",
+   "--json"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage new without a program",
+  "args": [
+   "stage",
+   "new",
+   "dev",
+   "--json",
+   "--dir",
+   "empty"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "stage",
+    "new",
+    "x",
+    "--dir",
+    "empty"
+   ]
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage new two entries",
+  "args": [
+   "stage",
+   "new",
+   "prod",
+   "--json"
+  ],
+  "fixture": "project-two-entries"
+ },
+ {
+  "area": "project",
+  "name": "stage new another backend",
+  "args": [
+   "stage",
+   "new",
+   "prod",
+   "--json"
+  ],
+  "fixture": "project-backend"
+ },
+ {
+  "area": "project",
+  "name": "stage new another version",
+  "args": [
+   "stage",
+   "new",
+   "prod",
+   "--json"
+  ],
+  "fixture": "project-version"
+ },
+ {
+  "area": "project",
+  "name": "stage rm",
+  "args": [
+   "stage",
+   "rm",
+   "dev"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm json",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm unknown",
+  "args": [
+   "stage",
+   "rm",
+   "nope"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage rm unknown json",
+  "args": [
+   "stage",
+   "rm",
+   "nope",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage rm unknown with dir",
+  "args": [
+   "stage",
+   "rm",
+   "nope",
+   "--json",
+   "--dir",
+   "."
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "stage rm not empty",
+  "args": [
+   "stage",
+   "rm",
+   "dev"
+  ],
+  "fixture": "project-applied",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm not empty json",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-applied",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm force",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--force"
+  ],
+  "fixture": "project-applied",
+  "files": [
+   ".thermite/state",
+   ".thermite/plans"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm force json",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--force",
+   "--json"
+  ],
+  "fixture": "project-applied",
+  "files": [
+   ".thermite/state",
+   ".thermite/plans"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm force with uses",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--force",
+   "--json"
+  ],
+  "fixture": "project-state",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "stage rm locked",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-locked"
+ },
+ {
+  "area": "project",
+  "name": "stage rm bad state",
+  "args": [
+   "stage",
+   "rm",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-bad-state"
+ },
+ {
+  "area": "project",
+  "name": "status",
+  "args": [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite/key"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "status applied",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-applied"
+ },
+ {
+  "area": "project",
+  "name": "status of a state",
+  "args": [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  "fixture": "project-state",
+  "files": [
+   ".thermite/packs/sha256-3460af1b43329627ad9e4ee1d15d7a1d24eb1cb63dc7918795d0b09199aff35c/manifest.json",
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "status locked",
+  "args": [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  "fixture": "project-locked"
+ },
+ {
+  "area": "project",
+  "name": "status unknown stage",
+  "args": [
+   "status",
+   "--stage",
+   "prod"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "status unknown stage json",
+  "args": [
+   "status",
+   "--stage",
+   "prod",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "status unknown stage with dir",
+  "args": [
+   "status",
+   "--stage",
+   "prod",
+   "--dir",
+   "."
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "status without a stage",
+  "args": [
+   "status"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "status without a stage json",
+  "args": [
+   "status",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "status bad stage name",
+  "args": [
+   "status",
+   "--stage",
+   "a.b",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "status broken lock",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-broken-lock"
+ },
+ {
+  "area": "project",
+  "name": "status another backend",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-backend"
+ },
+ {
+  "area": "project",
+  "name": "status another version",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-version"
+ },
+ {
+  "area": "project",
+  "name": "status bad state",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-bad-state"
+ },
+ {
+  "area": "project",
+  "name": "status bad key",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-bad-key"
+ },
+ {
+  "area": "project",
+  "name": "status in a stack",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--dir",
+   "app"
+  ],
+  "fixture": "project",
+  "setup": [
+   [
+    "init",
+    "--dir",
+    "app"
+   ]
+  ]
+ },
+ {
+  "area": "project",
+  "name": "abort",
+  "args": [
+   "abort",
+   "--stage",
+   "dev"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "abort json",
+  "args": [
+   "abort",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "abort locked",
+  "args": [
+   "abort",
+   "--stage",
+   "dev"
+  ],
+  "fixture": "project-locked",
+  "files": [
+   ".thermite/state"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "abort unknown stage",
+  "args": [
+   "abort",
+   "--stage",
+   "prod",
+   "--json"
+  ],
+  "fixture": "project"
+ },
+ {
+  "area": "project",
+  "name": "abort outside a project",
+  "args": [
+   "abort",
+   "--stage",
+   "dev"
+  ]
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-type",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-type"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-map",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-map"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-plugins-list",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-plugins-list"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-pin-type",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-pin-type"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-pin-missing",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-pin-missing"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-pin-extra",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-pin-extra"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-not-object",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-not-object"
+ },
+ {
+  "area": "project",
+  "name": "lock refuses lock-duplicate",
+  "args": [
+   "lock",
+   "--json"
+  ],
+  "fixture": "project-lock-duplicate"
+ },
+ {
+  "area": "project",
+  "name": "status refuses state-type",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-state-type"
+ },
+ {
+  "area": "project",
+  "name": "status refuses state-row",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-state-row"
+ },
+ {
+  "area": "project",
+  "name": "status refuses state-missing",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-state-missing"
+ },
+ {
+  "area": "project",
+  "name": "status refuses state-timeouts",
+  "args": [
+   "status",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "fixture": "project-state-timeouts"
+ }
+]

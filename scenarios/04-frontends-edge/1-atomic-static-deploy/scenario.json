@@ -1,0 +1,119 @@
+{
+  "id": "04-1",
+  "title": "Atomic static deploy with cache invalidation and rollback",
+  "source": "04-frontends-edge.md, scenario 1",
+  "verdict": "passes",
+  "notes": "The build, the upload and the purge are resources ordered by their edges. A failed build blocks the upload and the purge. A kill -9 after the upload and before the purge leaves the purge to the next apply, which runs it once. A plan never runs a build (D6), so the first plan can't show the file diff, and with no build cache (O33) a rollback rebuilds.",
+  "issues": [
+    "I14"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "plan runs no build",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 5
+        },
+        "effects": 0,
+        "mutations": 0
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "live": 5
+      }
+    },
+    {
+      "name": "new content; the build fails",
+      "use": "v2",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.build.Build:site"
+              },
+              "fail": {
+                "tag": "fake.build.Failed",
+                "message": "astro build exited 1"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.build.Build:site": "fake.build.Failed"
+        },
+        "blocked": [
+          "fake.command.Command:purge",
+          "fake.s3.Sync:files"
+        ]
+      }
+    },
+    {
+      "name": "the build is fixed; killed after the upload, before the purge",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.s3.Sync:files"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "effects": 1
+      }
+    },
+    {
+      "name": "apply again: the purge fires, once",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "rollback: revert the source",
+      "use": "v1",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.build.Build:site": "update",
+          "fake.s3.Sync:files": "update",
+          "fake.command.Command:purge": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+ "about": "a plugin whose code is: import-broken (blood/workers/bridge.md)",
+ "steps": [
+  {
+   "do": "write",
+   "path": "p/manifest.json",
+   "text": "{\"name\":\"x\",\"contract\":1,\"config\":{},\"ctx\":\"local\"}"
+  },
+  {
+   "do": "write",
+   "path": "thermite.js",
+   "text": "const x = thermite.plugin(\"./p\", {})\n"
+  },
+  {
+   "do": "write",
+   "path": "p/driver.js",
+   "text": "import { y } from \"./lib/y.js\"\nexport const x = y\n"
+  },
+  {
+   "do": "write",
+   "path": "p/lib/y.js",
+   "text": "export const y = ((\n"
+  }
+ ]
+}

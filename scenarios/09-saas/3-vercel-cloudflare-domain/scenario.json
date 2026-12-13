@@ -1,0 +1,99 @@
+{
+  "id": "09-3",
+  "title": "Vercel and Cloudflare: cross-SaaS domain verification",
+  "source": "09-saas-app-provisioning.md, scenario 3",
+  "verdict": "passes",
+  "notes": "Four instances, one plan, no cut: domain.verification[0] is a literal index into a pending list with a declared shape, where v2 cut on the same line. The wait for Vercel to verify the domain is the retry option on the redirect; when verification takes longer than the retries the redirect fails with a transient typed error and a later apply finishes it. There is no engine-level waiter for a state that flips outside: it is retries, or another apply.",
+  "issues": [
+    "I10",
+    "I13"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "gh-anomalyco,vercel-anomaly,cf-anomaly"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-anomaly",
+          "name": "anoma.ly"
+        }
+      ]
+    },
+    "secrets": [
+      {
+        "id": "vercel/api",
+        "version": "v1",
+        "fields": {
+          "token": "vercel_PLANTED_tok"
+        }
+      },
+      {
+        "id": "web/db",
+        "version": "v1",
+        "fields": {
+          "url": "postgres://web:PLANTED-vercel-db@db/web"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "one complete plan across four instances",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 8
+        },
+        "cut": null
+      }
+    },
+    {
+      "name": "Vercel hasn't verified the domain when the retries run out",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.vercel.ProjectRedirect:www"
+              },
+              "times": 5,
+              "fail": {
+                "tag": "fake.vercel.DomainNotVerified",
+                "message": "domain anoma.ly is not verified yet",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.vercel.ProjectRedirect:www": "fake.vercel.DomainNotVerified"
+        },
+        "live": 7
+      }
+    },
+    {
+      "name": "later: apply again",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1,
+        "live": 8
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

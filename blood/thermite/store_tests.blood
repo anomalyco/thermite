@@ -1,0 +1,343 @@
+namespace thermite;
+
+priv fn thermite_store_test_root() -> str needs { std.sys.Host } {
+    thermite.join(std.sys.Env.var("TMPDIR") ?? ".", "thermite-store-${thermite.hex(std.sys.Random.bytes(12) ?? [])}")
+}
+
+test "the store writes state with its backup, stages, locks, consumers and the key" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root: str = thermite_store_test_root()
+        let store = thermite.Store.new(root)
+        let state = thermite.State.new("prj_1", ".", "dev")
+        thermite.Store.save(store, mut state)?
+        assert !thermite.store_exists("$root/.thermite/state/_root/dev.json.bak")
+        jv.Json.set(mut state.outputs, "url", jv.s("https://one"))
+        thermite.Store.save(store, mut state)?
+        jv.Json.set(mut state.outputs, "url", jv.s("https://two"))
+        thermite.Store.save(store, mut state)?
+        let current = thermite.Store.load(store, ".", "dev")? ?? thermite.State.new("", "", "")
+        assert current.serial == 3
+        assert jv.Json.get(current.outputs, "url").text() == "https://two"
+        let kept = thermite.State.parse(std.sys.Fs.read_text("$root/.thermite/state/_root/dev.json.bak")?)?
+        assert kept.serial == 2
+        assert thermite.Store.list(store)?.len() == 1
+        let other = thermite.State.new("prj_1", "app", "prod")
+        thermite.Store.save(store, mut other)?
+        assert thermite.Store.stages(store, "app")?.len() == 1
+        assert thermite.Store.has_stage(store, "app", "prod")?
+        assert !thermite.Store.has_stage(store, "app", "qa")?
+
+        assert thermite.Store.lock(store, ".", "dev", "run_a", 1000, 60000)?.is_none()
+        let held = thermite.Store.lock(store, ".", "dev", "run_b", 2000, 60000)?
+        assert held.is_some()
+        // Expired: taken over.
+        assert thermite.Store.lock(store, ".", "dev", "run_b", 100000, 60000)?.is_none()
+        thermite.Store.unlock(store, ".", "dev", "run_b")?
+        assert thermite.Store.lock_holder(store, ".", "dev")?.is_none()
+
+        thermite.Store.set_consumer(store, ".", "dev", "web@dev", ["url"])?
+        thermite.Store.set_consumer(store, ".", "dev", "api@dev", ["a", "b"])?
+        assert jv.Json.write(thermite.Store.consumers(store, ".", "dev")?) == "{\"api@dev\":[\"a\",\"b\"],\"web@dev\":[\"url\"]}"
+        thermite.Store.set_consumer(store, ".", "dev", "web@dev", [])?
+        thermite.Store.set_consumer(store, ".", "dev", "api@dev", [])?
+        assert !thermite.store_exists("$root/.thermite/state/_root/dev.consumers")
+
+        let key: Vec<u8> = thermite.Store.key(store)?
+        assert key.len() == 32
+        let again: Vec<u8> = thermite.Store.key(store)?
+        assert thermite.hex(again) == thermite.hex(key)
+
+        thermite.Store.request_abort(store, ".", "dev", "")?
+        assert thermite.Store.abort_requested(store, ".", "dev")?
+        thermite.Store.remove_stage(store, ".", "dev")?
+        assert !thermite.Store.has_stage(store, ".", "dev")?
+        assert !thermite.Store.abort_requested(store, ".", "dev")?
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "store refuses stale leases and failed saves leave the serial and state alone" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = thermite.Store.new(root)
+        let state = thermite.State.new("p", ".", "prod")
+        let path = thermite.Store.state_path(s, ".", "prod")
+        thermite.Store.save(s, mut state)?
+        let before = std.sys.Fs.read_text(path)?
+        std.sys.Fs.create_dir("$path.bak")?
+        let failed = try { thermite.Store.save(s, mut state)?; false } catch { thermite.StoreError { .. } => true }
+        assert failed && state.serial == 1
+        assert std.sys.Fs.read_text(path)? == before
+        assert thermite.store_list_names(thermite.parent(path)).len() == 2
+
+        assert thermite.Store.lock(s, ".", "prod", "a", 10, 10)?.is_none()
+        thermite.Store.renew(s, ".", "prod", "a", 15, 10)?
+        assert thermite.Store.lock(s, ".", "prod", "b", 20, 10)?.is_some()
+        let expired = try { thermite.Store.renew(s, ".", "prod", "a", 25, 10)?; false } catch { thermite.StoreError { .. } => true }
+        assert expired
+        assert thermite.Store.lock(s, ".", "prod", "b", 25, 10)?.is_none()
+        let lost = try { thermite.Store.renew(s, ".", "prod", "a", 26, 10)?; false } catch { thermite.StoreError { .. } => true }
+        assert lost
+        thermite.Store.unlock(s, ".", "prod", "a")?
+        assert thermite.Store.lock(s, ".", "prod", "c", 27, 10)?.is_some()
+        thermite.Store.unlock(s, ".", "prod", "b")?
+        let missing = try { thermite.Store.renew(s, ".", "prod", "b", 28, 10)?; false } catch { thermite.StoreError { .. } => true }
+        assert missing && thermite.Store.lock_holder(s, ".", "prod")?.is_none()
+    }
+}
+
+priv fn thermite_store_contend(s: thermite.Store, name: str) -> str needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    let key = thermite.hex(thermite.Store.key(s)?)
+    thermite.Store.set_consumer(s, ".", "dev", name, ["url"])?
+    let lock = thermite.Store.lock(s, ".", "dev", name, 20, 10)?
+    if lock.is_none() { return "$key:won" }
+    "$key:held"
+}
+
+test "store concurrent writers share one key, preserve consumers and elect one expired lock successor" {
+    provide { std.tasks.BlockingTasks, std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = thermite.Store.new(root)
+        assert thermite.Store.lock(s, ".", "dev", "old", 10, 10)?.is_none()
+        let a: str = ""
+        let b: str = ""
+        scope {
+            let first = fork { thermite_store_contend(s, "a") ?? "failed" }
+            let second = fork { thermite_store_contend(s, "b") ?? "failed" }
+            a = first.join_ok() ?? "failed"
+            b = second.join_ok() ?? "failed"
+        }
+        let key = thermite.hex(thermite.Store.key(s)?)
+        assert (a == "$key:won" && b == "$key:held") || (b == "$key:won" && a == "$key:held")
+        assert thermite.Store.consumers(s, ".", "dev")?.keys.len() == 2
+        assert thermite_store_private(std.sys.Fs.stat("${s.root}/key")?)
+        assert thermite_store_private(std.sys.Fs.stat(thermite.Store.lock_path(s, ".", "dev"))?)
+    }
+}
+
+// THERMITE_TEST_RUST is the absolute path of the local Rust thermite binary.
+// init's starter program uses only the bundled random and file plugins.
+test "store round trips a Rust apply through Blood and back to Rust" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        if thermite.env("THERMITE_TEST_RUST") is .Some(bin) {
+            let root = thermite_store_test_root()
+            std.sys.Fs.make_dir_all(root)?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let cmd = std.sys.command(bin)
+            cmd.cwd = root.clone()
+            cmd.timeout_ns = 30000000000
+            cmd.args = ["init", "--json"]
+            let _ = std.sys.Process.run(cmd)?
+            cmd.args = ["apply", "--stage", "dev", "--json", "--yes"]
+            let _ = std.sys.Process.run(cmd)?
+            let s = thermite.Store.new(root)
+            let path = thermite.Store.state_path(s, ".", "dev")
+            let rust = std.sys.Fs.read_text(path)?
+            let state = thermite.Store.load(s, ".", "dev")? ?? thermite.State.new("", "", "")
+            assert state.rows.len() == 2
+            assert jv.Json.pretty(thermite.State.json(state)) == rust
+            thermite.Store.save(s, mut state)?
+            assert std.sys.Fs.read_text("$path.bak")? == rust
+            assert thermite_store_private(std.sys.Fs.stat(path)?)
+            assert thermite_store_private(std.sys.Fs.stat("$path.bak")?)
+            cmd.args = ["destroy", "--stage", "dev", "--json", "--yes"]
+            let _ = std.sys.Process.run(cmd)?
+            let empty = thermite.Store.load(s, ".", "dev")? ?? thermite.State.new("", "", "")
+            assert empty.serial > state.serial && empty.rows.len() == 0
+        }
+    }
+}
+
+priv fn thermite_store_race_save(s: thermite.Store, serial: u64, value: str) -> bool needs { std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let state = thermite.State.new("p", ".", "dev")
+    state.serial = serial
+    jv.Json.set(mut state.outputs, "winner", jv.s(value))
+    try { thermite.Store.save(s, mut state)?; true } catch { thermite.StoreError { .. } => false }
+}
+
+test "store concurrent saves from one serial commit exactly once" {
+    provide { std.tasks.BlockingTasks, std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = thermite.Store.new(root)
+        let state = thermite.State.new("p", ".", "dev")
+        thermite.Store.save(s, mut state)?
+        let serial = state.serial
+        let a = false
+        let b = false
+        scope {
+            let first = fork { thermite_store_race_save(s, serial, "a") }
+            let second = fork { thermite_store_race_save(s, serial, "b") }
+            a = first.join_ok() ?? false
+            b = second.join_ok() ?? false
+        }
+        assert a != b
+        let winner = thermite.Store.load(s, ".", "dev")? ?? thermite.State.new("", "", "")
+        assert winner.serial == 2
+        assert jv.Json.get(winner.outputs, "winner").text() == (if a { "a" } else { "b" })
+        let path = thermite.Store.state_path(s, ".", "dev")
+        assert std.sys.Fs.read_text("$path.bak")? == jv.Json.pretty(thermite.State.json(state))
+    }
+}
+
+test "store incomplete Rust lock is busy until its lease elapses" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = thermite.Store.new(root)
+        let path = thermite.Store.lock_path(s, ".", "dev")
+        thermite.store_write_whole(path, "")?
+        let start = std.sys.Fs.stat(path)?.modified.ns.to_u64() / 1000000
+        assert thermite.Store.lock(s, ".", "dev", "a", start, 100)?.is_some()
+        assert thermite.Store.lock(s, ".", "dev", "a", start + 100, 100)?.is_none()
+        let fake = thermite.LockRecord { holder: "a", pid: 0, expires: start + 200 }
+        thermite.store_write_whole(path, jv.Json.write(thermite.LockRecord.json(fake)))?
+        assert thermite.Store.lock(s, ".", "dev", "a", start + 101, 100)?.is_some()
+        thermite.Store.unlock(s, ".", "dev", "a")?
+        assert thermite.store_exists(path)
+    }
+}
+
+test "store backs up large private state byte for byte and cleans up staged files" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = thermite.Store.new(root)
+        let state = thermite.State.new("p", ".", "dev")
+        let payload: str = ""
+        for _i in 0..4097 { payload.push("0123456789abcdef") }
+        jv.Json.set(mut state.outputs, "data", jv.s(payload))
+        thermite.Store.save(store, mut state)?
+        let path = thermite.Store.state_path(store, ".", "dev")
+        let before = std.sys.Fs.read_text(path)?
+        assert before.len < std.sys.COPY_CHUNK
+        let previous = thermite.State.json(state)
+        state.outputs = jv.obj()
+        thermite.Store.save(store, mut state)?
+        assert std.sys.Fs.read_text("$path.bak")? == before
+        assert jv.Json.eq(thermite.State.json(thermite.local_state(store, "$path.bak", before)?), previous)
+        assert jv.Json.eq(thermite.State.json(thermite.local_state(store, path, std.sys.Fs.read_text(path)?)?), thermite.State.json(state))
+        assert thermite_store_private(std.sys.Fs.stat("$path.bak")?)
+        assert thermite_store_private(std.sys.Fs.stat(path)?)
+        assert thermite.store_list_names(thermite.parent(path)).len() == 2
+    }
+}
+
+test "store journal writer matches the JSON view including optional fields and escaped data" {
+    let state = thermite.State.new("project", "app", "dev")
+    state.serial = 17
+    state.run = .Some(thermite.RunRecord { id: "r", plan: "plan", base: 2, outcome: "running" })
+    let row = thermite_store_no_row()
+    row.key = "a\"b\\c\n"
+    row.type_name = "fake.T"
+    row.generation = 18446744073709551615u64
+    row.plugin.config = jv.parse("{\"cfg\":[true,null,{},[],1,-2,1.25,\"\\u0001\"]}")?
+    row.plugin.target = jv.parse("{\"account\":\"123\"}")?
+    row.inputs = jv.parse("{\"a\":{},\"b\":[[1,2],{\"nested\":[false]}]}")?
+    row.outputs = jv.parse("[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]")?
+    row.deps = ["one", "two\n"]
+    row.protect = true
+    row.retain = true
+    row.timeouts.create = .Some("1m")
+    row.deferred = ["a", "b"]
+    row.drift = jv.parse("{\"k\":\"ø\"}")?
+    row.pending = .Some(thermite.Intent { op: "create", plan: "pl", run: "r", physical: "id", inputs: row.inputs.clone(), nonce: .Some("nonce") })
+    let old = thermite.Replaced { physical: "id", plugin: row.plugin.clone(), inputs: row.inputs.clone(), outputs: jv.null() }
+    row.replaced = [old.clone(), old]
+    thermite.State.put_row(mut state, row)
+    let blank = thermite_store_no_row()
+    blank.key = "z"
+    thermite.State.put_row(mut state, blank)
+    let bytes = thermite_store_bytes(state, state.serial)
+    assert bytes.to_str()? == jv.Json.pretty(thermite.State.json(state))
+}
+
+test "store reuses only byte-identical private plans, including the pinned reads" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = thermite.Store.new(root)
+        let id = "sha256:abc123"
+        let path = thermite.Store.plan_path(store, ".", "dev", id)
+        let plan = jv.obj()
+        jv.Json.set(mut plan, "plan", jv.s(id))
+        jv.Json.set(mut plan, "$$reads", jv.parse("{\"v\":\"a\"}")?)
+        thermite.Store.save_plan(store, ".", "dev", id, plan)?
+        let first = std.sys.Fs.stat(path)?
+        assert thermite_store_private(first)
+        assert (std.sys.Fs.stat(thermite.parent(path))?.mode & 511u16) == 448u16
+        thermite.Store.save_plan(store, ".", "dev", id, plan)?
+        assert std.sys.Fs.stat(path)?.inode == first.inode
+
+        // Same ID and length, different saved bytes.
+        jv.Json.set(mut plan, "$$reads", jv.parse("{\"v\":\"b\"}")?)
+        thermite.Store.save_plan(store, ".", "dev", id, plan)?
+        assert std.sys.Fs.read_text(path)? == jv.Json.pretty(plan)
+        let loaded = thermite.Store.load_plan(store, ".", "dev", "abc")? ?? jv.null()
+        assert jv.Json.eq(loaded, plan)
+
+        // Identical contents in a legacy mode must be republished privately.
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 420)?
+        thermite.Store.save_plan(store, ".", "dev", id, plan)?
+        assert thermite_store_private(std.sys.Fs.stat(path)?)
+        assert std.sys.Fs.read_text(path)? == jv.Json.pretty(plan)
+        assert thermite.store_list_names(thermite.parent(path)).len() == 1
+    }
+}
+
+
+test "S3 CAS retries preserve abort and fence old holders even with identical PIDs" {
+    let state = thermite.State.new("p", ".", "dev")
+    state.serial = 4
+    state.generation = "a"
+    let first = thermite.LockRecord { holder: "first", pid: 42, expires: 120 }
+    let second = thermite.LockRecord { holder: "second", pid: 42, expires: 180 }
+    let r = thermite.RemoteStage {
+        path: "state/_root/dev.json", etag: "a", state: state.clone(), lock: .Some(first.clone()), abort: false,
+    }
+    let takeover = thermite.RemoteChange.Acquire { record: second.clone() }
+    assert thermite_remote_transition(mut r, "second", 119, takeover)?.is_some()
+    let _ = thermite_remote_transition(mut r, "first", 119, .Abort)?
+    assert r.abort
+    assert thermite_remote_transition(mut r, "second", 120, takeover)?.is_none()
+    assert !r.abort
+    let before = thermite_remote_encode(r)
+    let save = thermite.RemoteChange.Save { state: state.clone() }
+    let stale: Vec<thermite.RemoteChange> = [save.clone(), .Release, .Abort, thermite.RemoteChange.Renew { record: first }]
+    for change in stale {
+        let refused = try { let _ = thermite_remote_transition(mut r, "first", 121, change)?; false } catch { thermite.StoreError { .. } => true }
+        assert refused
+        assert thermite_remote_encode(r) == before
+    }
+    let _ = thermite_remote_transition(mut r, "second", 122, .Abort)?
+    let _ = thermite_remote_transition(mut r, "second", 123, save)?
+    assert r.abort && r.state.serial == 5
+    let refused = try { let _ = thermite_remote_transition(mut r, "second", 124, save)?; false } catch { thermite.StoreError { .. } => true }
+    assert refused
+    let _ = thermite_remote_transition(mut r, "second", 125, .Release)?
+    assert !r.abort && r.lock.is_none() && r.state.serial == 5
+}
+
+test "promoting a large legacy state preserves the exact standalone backup" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = thermite.Store.new(root)
+        let state = thermite.State.new("p", ".", "dev")
+        state.serial = 19
+        jv.Json.set(mut state.outputs, "data", jv.s(std.text.repeat("w", 70000)))
+        let path = thermite.Store.state_path(store, ".", "dev")
+        let old = jv.Json.pretty(thermite.State.json(state))
+        assert old.len > std.sys.COPY_CHUNK
+        thermite.store_write_whole(path, old)?
+        thermite.Store.save(store, mut state)?
+        assert std.sys.Fs.read_text("$path.bak")? == old
+        assert std.sys.Fs.read_text(path)?.len < 4096
+        assert thermite_store_private(std.sys.Fs.stat("$path.bak")?)
+        assert thermite.store_list_names(thermite.parent(path)).len() == 2
+    }
+}

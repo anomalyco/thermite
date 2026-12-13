@@ -1,0 +1,282 @@
+namespace thermite;
+
+// thermite destroy (Rust: apply/destroy.rs): deletes what a stage's state holds, from state alone, in reverse
+// dependency order, each delete bracketed by its intent and the row's removal in the journal. The program can be gone.
+// The coordinator owns the journal. Only independent calls within a wave can run concurrently.
+
+priv fn thermite_failed_has(failed: Vec<thermite.Failed>, key: str) -> bool {
+    for f in failed { if f.key == key { return true } }
+    false
+}
+
+/// A destroy of an opened stack, under its lock (Rust: `Engine::destroy_locked`). The command's world is in
+/// `thermite.EvalBox`.
+fn thermite.destroy_locked(o: thermite.Opened, m: thermite.Machine, run_id: str) -> jv.Json needs { thermite.WorkerMail, std.tasks.Tasks, http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    let state: thermite.State = thermite.Opened.state(o)?
+    let diagnostics: Vec<thermite.Diag> = []
+    let consumers: jv.Json = try { thermite.Store.consumers(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+    if consumers.keys.len() > 0 {
+        let names: Vec<str> = thermite.texts(consumers.items[0])
+        let d = thermite.diag("E_HAS_CONSUMERS", "${consumers.keys[0]} uses the outputs ${std.text.join(names, ", ")} of this stack", "change or destroy the consumers first")
+        diagnostics.push(thermite.Diag.with(d, "consumers", consumers.clone()))
+    }
+    let run = thermite.Run { o: o.clone(), id: run_id.clone(), plan: "", state: state.clone(), recovering: [], saves: 0 }
+    let changes = jv.arr()
+    let verified: Vec<str> = []
+    for row in state.rows {
+        changes.items.push(thermite.PlanChange.json(thermite.delete_marker(row)))
+        if thermite.Row.is_stub(row) { continue }
+        // Protect is checked before retain: a protected resource isn't forgotten either.
+        if row.protect {
+            let verb: str = if row.retain { "forget" } else { "delete" }
+            diagnostics.push(thermite.Diag.with(thermite.diag("E_PROTECTED", "${row.key} is protected, and a destroy would $verb it", "set protect to false and apply, then destroy"), "key", jv.s(row.key)))
+        }
+        if row.retain { continue }
+        let plugin: thermite.Plugin = match thermite.run_plugin(row.plugin.hash) {
+            .Some(p) => p,
+            .None => {
+                diagnostics.push(thermite.diag("E_PLUGIN_MISSING", "the pack of plugin ${row.plugin.name} (${row.plugin.hash}) that ${row.key} was written with is not in the store", "restore .thermite/packs"))
+                continue
+            },
+        }
+        match thermite.Plugin.resource(plugin, row.type_name) {
+            .Some(def) => match def.delete.refuse {
+                .Some(prop) => if jv.Json.get(row.inputs, prop).as_bool() == .Some(true) {
+                    diagnostics.push(thermite.Diag.with(thermite.diag("E_PLUGIN_REFUSED", "${row.key} has $prop on, so the plugin refuses to delete it", "set $prop to false and apply, then destroy"), "key", jv.s(row.key)))
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        // Credentials are resolved again, today, and verified against the target the row recorded.
+        let w: thermite.World = thermite.EvalBox.take()
+        let config: jv.Json = thermite.row_config(mut w.ctx, state.rows, state.recipes, row.plugin)
+        let target_key: str = "${row.plugin.hash}|${jv.Json.write(config)}"
+        if !thermite.has_str(verified, target_key) {
+            verified.push(target_key)
+            try { thermite.ctx_verify_target(mut w.ctx, plugin, config, row.plugin.target, row.ctx)? } catch {
+                d => {
+                    let shown: thermite.Diag = d.clone()
+                    shown.message.push(thermite.credential_note(w.ctx, state.recipes, row.plugin))
+                    diagnostics.push(shown)
+                },
+            }
+        }
+        thermite.EvalBox.put(w)
+    }
+    let named = jv.obj()
+    jv.Json.set(mut named, "destroy", changes.clone())
+    jv.Json.set(mut named, "serial", jv.u(state.serial))
+    run.plan = thermite.digest(named)
+    let first = jv.obj()
+    jv.Json.set(mut first, "plan", jv.s(run.plan))
+    let summary = jv.obj()
+    jv.Json.set(mut summary, "delete", jv.u(changes.items.len()))
+    jv.Json.set(mut first, "summary", summary)
+    thermite.run_event("plan", first)
+    if diagnostics.len() > 0 {
+        let out = jv.obj()
+        jv.Json.set(mut out, "outcome", jv.s("failed"))
+        jv.Json.set(mut out, "plan", jv.s(run.plan))
+        jv.Json.set(mut out, "serial", jv.u(state.serial))
+        jv.Json.set(mut out, "applied", jv.arr())
+        jv.Json.set(mut out, "failed", jv.arr())
+        jv.Json.set(mut out, "blocked", jv.arr())
+        jv.Json.set(mut out, "next", jv.null())
+        let ds = jv.arr()
+        for d in diagnostics { ds.items.push(thermite.Diag.json(d)) }
+        jv.Json.set(mut out, "diagnostics", ds)
+        return out
+    }
+    let uses: jv.Json = state.uses.clone()
+    // What a destroy leaves alone and forgets: a retained row's resource, by the physical ID it is found by again (D26).
+    let left = jv.arr()
+    for row in state.rows {
+        if row.retain && !thermite.Row.is_stub(row) {
+            let l = jv.obj()
+            jv.Json.set(mut l, "key", jv.s(row.key))
+            jv.Json.set(mut l, "physical", jv.s(row.physical))
+            jv.Json.set(mut l, "ctx", jv.s(row.ctx))
+            left.items.push(l)
+        }
+    }
+    let inline = m.inline || rt.Engine.kind() is rt.BackendKind.Tape || thermite.Schedule.follows()
+    // Reserve one of Blood's 64 blocking slots for renewal. A recording keeps
+    // its original wave width even when no worker threads are used.
+    let limit: u64 = if m.parallel == 0 { 1 } else if !inline && m.parallel > 63 { 63 } else { m.parallel }
+    let n: u64 = if inline { 0 } else if state.rows.len() < limit { state.rows.len() } else { limit }
+    let input = std.sync.Channel.unbounded<thermite.DriverWork>()
+    let result = thermite_destroy_pool(n, input, mut run, limit, inline, uses, left)
+    let _ = input.into_vec()
+    match result { .Ok(out) => out.clone(), .Err(e) => fail e.clone() }
+}
+
+// Each scope joins one isolated driver worker. Close both queues even on journal failure
+// so workers awaiting host services can finish before the renewer is stopped.
+priv fn thermite_destroy_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, parallel: u64, inline: bool, uses: jv.Json, left: jv.Json) -> Result<jv.Json, thermite.Diag> needs { http.HostLookup, tls.Aes, std.tasks.Tasks, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
+    if n == 0 {
+        let result: Result<jv.Json, thermite.Diag> = try {
+            .Ok(thermite_destroy_loop(input, mut run, parallel, inline, uses, left)?)
+        } catch { e => .Err(e.clone()) }
+        input.close()
+        thermite.WorkerMail.close()
+        result
+    } else {
+        scope {
+            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals, rt.PsBackend } {
+                fork { thermite_worker(input) }
+            }
+            let result = thermite_destroy_pool(n - 1, input, mut run, parallel, inline, uses, left)
+            let _ = std.tasks.Task.join(move task)
+            result
+        }
+    }
+}
+
+priv fn thermite_destroy_loop(input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, parallel: u64, inline: bool, uses: jv.Json, left: jv.Json) -> jv.Json needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Diag } {
+    let o = run.o.clone()
+    let applied: Vec<thermite.AppliedEntry> = []
+    let failed: Vec<thermite.Failed> = []
+    let aborted: bool = false
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        if !thermite_owns_lock(o, run.id) { fail thermite_lost_lock(run.id) }
+        if thermite_aborted(o)? {
+            aborted = true
+            break
+        }
+        // Killed on purpose: nothing new starts.
+        if thermite.Crash.dead() { break }
+        let remaining: Vec<thermite.Row> = []
+        for row in run.state.rows { if !thermite_failed_has(failed, row.key) { remaining.push(row.clone()) } }
+        if remaining.len() == 0 { break }
+        // Reverse dependency order: a row goes once nothing that is left depends on it.
+        let wave: Vec<str> = []
+        for row in remaining {
+            let needed: bool = false
+            for other in run.state.rows { if other.key != row.key && thermite.has_str(other.deps, row.key) { needed = true } }
+            if !needed { wave.push(row.key.clone()) }
+        }
+        if wave.len() == 0 {
+            if failed.len() > 0 { break }
+            // The recorded dependencies form a cycle, which only stale edges can do: take everything left.
+            for row in remaining { wave.push(row.key.clone()) }
+        }
+        // The wave's deletes run at once, and the next wave waits for all of them: on a tape, their writes in the
+        // order the Rust run's threads made them (thermite.Schedule).
+        let flights: Vec<thermite.Flight> = []
+        let keys: Vec<str> = []
+        let batch = thermite_immediate()
+        for key in wave {
+            if flights.len() >= parallel { break }
+            if !thermite_owns_lock(o, run.id) { fail thermite_lost_lock(run.id) }
+            if thermite_aborted(o)? || thermite.Crash.dead() { break }
+            let row: thermite.Row = match thermite.rows_get(run.state.rows, key) { .Some(r) => r, .None => continue }
+            let job = thermite.Job { change: thermite.delete_marker(row), decl: .None, planned: .None, instance: .None, declared: [], waited: [], cleanup: false, recipes: [] }
+            let f = thermite.flight_dispatch(mut run, mut batch, move job)
+            if thermite.Schedule.follows() {
+                keys.push(key.clone())
+            } else if inline {
+                thermite.flight_finish(mut run, mut f)
+                thermite_destroy_land(f, mut applied, mut failed)
+            } else {
+                thermite_submit(mut run, mut f, input)
+            }
+            flights.push(f)
+        }
+        if thermite.Schedule.follows() && flights.len() > 0 {
+            let iv: thermite.Interval = thermite.Schedule.next(keys)
+            thermite.flights_follow(mut run, mut flights, iv)
+            for i in 0..flights.len() {
+                thermite.flight_finish(mut run, mut flights[i])
+                thermite_destroy_land(flights[i], mut applied, mut failed)
+            }
+        } else if !inline {
+            // Drain even on abort. An immediate checkpoint keeps every completed
+            // sibling recoverable while another request is still outstanding.
+            while flights.len() > 0 {
+                let landed = thermite_collect_answers(mut run, mut batch, mut flights)
+                for key in landed {
+                    for i in 0..flights.len() {
+                        if flights[i].job.change.key != key { continue }
+                        let f = try { flights.remove(i)? } catch { _ => break }
+                        thermite_destroy_land(f, mut applied, mut failed)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let gone: bool = run.state.rows.len() == 0
+    let outcome: str = if aborted { "incomplete" } else if gone { "converged" } else { "failed" }
+    if gone {
+        // Everything is gone, and so is every record of what the stage read from other stacks. The stage stays, empty
+        // (D41); what it held is the ".bak" beside it. Its serial goes on.
+        let own: str = "${o.stack}@${o.stage}"
+        for producer in uses.keys {
+            match thermite.rfind(producer, "@") {
+                .Some(at) => try { thermite.Store.set_consumer(o.store, producer[0..at].clone(), producer[(at + 1)..producer.len].clone(), own, [])? } catch {
+                    e => fail thermite.store_failed(e),
+                },
+                .None => (),
+            }
+        }
+        let empty: thermite.State = thermite.State.new(run.state.project, o.stack, o.stage)
+        empty.generation = run.state.generation.clone()
+        empty.serial = run.state.serial
+        run.state = empty
+        thermite.run_save(mut run)?
+    }
+    let extra = jv.obj()
+    if left.items.len() > 0 { jv.Json.set(mut extra, "left", left.clone()) }
+    thermite.result_json(run, outcome, applied, failed, [], rounds, extra)
+}
+
+priv fn thermite_destroy_land(f: thermite.Flight, mut applied: Vec<thermite.AppliedEntry>, mut failed: Vec<thermite.Failed>) needs { thermite.Events } {
+    match thermite.flight_land(f) {
+        .None => applied.push(thermite.AppliedEntry { key: f.job.change.key.clone(), actions: [thermite.Action.Delete] }),
+        .Some(e) => failed.push(e.clone()),
+    }
+}
+
+/// thermite destroy --stage <stage>: prints its events and its result, and gives the exit code.
+fn thermite.cmd_destroy(dir: str, args: thermite.Args, m: thermite.Machine, dir_flag: str) -> u8 needs { http.HostLookup, tls.Aes, std.sys.Host, thermite.JournalCache, rt.Backend } fails { thermite.Diag } {
+    let opened = try { thermite.open_stack(dir, args.stage)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
+    }
+    if thermite.asks(args.yes, args.json) {
+        let state: thermite.State = thermite.Opened.state(opened)?
+        thermite.render_destroy(thermite.State.json(state))
+        if state.rows.len() > 0 && !thermite.confirm("Destroy all of it? There is no undo.") {
+            thermite.say("destroy cancelled: nothing was changed")
+            return thermite.EXIT_FAILED
+        }
+    }
+    let seed: Vec<u8> = thermite.handle_seed()?
+    let result: jv.Json = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {
+        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        thermite.EvalBox.put(thermite.eval_world(opened))
+        if args.json {
+            provide { thermite.JsonEvents } { thermite.engine_destroy(opened, m)? }
+        } else {
+            provide { thermite.TextEvents } { thermite.engine_destroy(opened, m)? }
+        }
+    }
+    if args.json { thermite.line(result) } else { thermite.render_result(result) }
+    thermite.exit_of(result)
+}
+
+/// thermite destroy of an opened stack (Rust: `Engine::destroy`): under the stack's lock, which it lets go of, with
+/// any abort asked of it, whatever happened. Its events go to `thermite.Events`.
+fn thermite.engine_destroy(o: thermite.Opened, m: thermite.Machine) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    thermite_locked_command(o, m, .Destroy)?
+}
+
+/// The exit code of an apply's or a destroy's result.
+fn thermite.exit_of(result: jv.Json) -> u8 {
+    let outcome: str = jv.Json.get(result, "outcome").as_str() ?? ""
+    if outcome == "converged" { return thermite.EXIT_OK }
+    if outcome == "incomplete" { return thermite.EXIT_INCOMPLETE }
+    thermite.EXIT_FAILED
+}

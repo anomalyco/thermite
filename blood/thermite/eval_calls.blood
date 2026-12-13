@@ -1,0 +1,431 @@
+namespace thermite;
+
+// What a program can call besides resources and reads (Rust: eval/calls.rs and eval/instance.rs): instances,
+// components, other stacks' outputs, the local secret store, assets, imports, and what a pending list or map is asked
+// that has no answer yet.
+
+fn thermite.h_plugin_components(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 2))
+    let index: u64 = match thermite.PassState.instance(w.state, thermite.eval_text(thermite.eval_arg(args, 0))) {
+        .Some(i) => i,
+        .None => fail thermite.raise_diag("E_INTERNAL", "the call names no instance", "report it", at),
+    }
+    let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, w.state.instances[index].plugin)
+    jv.s("plugin:${plugin.name}/components.js")
+}
+
+fn thermite.h_component_enter(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 2))
+    let id: str = thermite.logical_id(w.state, thermite.eval_arg(args, 0), 0, "a component ID", at)?
+    if thermite.has_text(id, "/") { fail thermite.raise_diag("E_ID", "a component ID has no /", "nest components instead", at) }
+    let given: jv.Json = thermite.eval_arg(args, 1)
+    let renamed_from: Option<str> = .None
+    match jv.Json.field(given, "renamedFrom") {
+        .Some(old) => match old.as_str() {
+            .Some(s) => { renamed_from = .Some(s) },
+            .None => fail thermite.raise_diag("E_OPTION", "renamedFrom takes the old component path, as a string", "pass a string", at),
+        },
+        .None => (),
+    }
+    w.state.frames.push(thermite.Frame { id, renamed_from })
+    jv.null()
+}
+
+priv fn thermite_rsplit_at(s: str) -> Option<(str, str)> {
+    match thermite.rfind(s, "@") {
+        .Some(i) => .Some((s[0..i].clone(), s[(i + 1)..s.len].clone())),
+        .None => .None,
+    }
+}
+
+fn thermite.h_outputs(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 2))
+    let path: str = match thermite.eval_arg(args, 0).as_str() {
+        .Some(p) => p,
+        .None => fail thermite.raise_diag("E_OUTPUTS_PATH", "the path of thermite.outputs must be a string literal", "write the path in the call", at),
+    }
+    let stack: str = thermite.ctx_stack_at(w.ctx, path)
+    // The stage is said, never inherited (O31, D33).
+    let stage: str = ""
+    match jv.Json.field(thermite.eval_arg(args, 1), "stage") {
+        .Some(s) => {
+            let named: str = s.as_str() ?? ""
+            if named.len == 0 {
+                fail thermite.raise_diag("E_OPTION", "the stage thermite.outputs reads is a stage's name", "pass { stage: thermite.stage } for the stage being planned, or a stage's name such as { stage: \"prod\" }", at)
+            }
+            stage = named
+        },
+        .None => fail thermite.raise_diag("E_OPTION", "thermite.outputs(\"$path\") says no stage: the stage of the other stack is always written out", "write thermite.outputs(\"$path\", { stage: thermite.stage }) for the stage being planned, or name another stage", at),
+    }
+    let id: str = "$stack@$stage"
+    let own: str = "${w.ctx.stack}@${w.ctx.stage}"
+    // Two stacks can't reference each other: follow what the other side reads, in state and in its source.
+    let seen: Vec<str> = []
+    let queue: Vec<(str, str)> = [(id.clone(), "")]
+    while queue.len() > 0 {
+        let edge = queue.pop() ?? { break }
+        let next = edge.0.clone()
+        if thermite.has_str(seen, next) { continue }
+        let parts: (str, str) = match thermite_rsplit_at(next) { .Some(p) => p, .None => continue }
+        let other: Option<thermite.State> = try { thermite.Store.load(w.ctx.store, parts.0, parts.1)? } catch { thermite.StoreError { text } => fail thermite.raise_diag("E_STATE", text, "check access to the producer state", at) }
+        // Source references follow the name; committed remote edges follow an incarnation.
+        if edge.1 != "" {
+            let current = match other { .Some(o) => o.generation.clone(), .None => continue }
+            if current != edge.1 { continue }
+        }
+        if next == own {
+            fail thermite.raise_diag("E_STACK_CYCLE", "$own reads the outputs of $id, which reads the outputs of $own", "move the shared part into a third stack that both read", at)
+        }
+        thermite.set_insert(mut seen, next)
+        if other is .Some(o) {
+            for k in o.uses.keys {
+                let generation = jv.Json.get(o.use_generations, k).as_str() ?? ""
+                if o.generation == "" || generation != "" { queue.push((k.clone(), generation)) }
+            }
+        }
+        for read in thermite.ctx_reads_of(w.ctx, parts.0) { queue.push(("$read@${parts.1}", "")) }
+    }
+    let loaded: Option<thermite.State> = try { thermite.Store.load(w.ctx.store, stack, stage)? } catch {
+        thermite.StoreError { text } => fail thermite.raise_diag("E_STATE", text, "repair the state file", at),
+    }
+    let producer: thermite.State = match loaded {
+        .Some(p) => p,
+        .None => fail thermite.raise_diag("E_STACK_GONE", "stack $stack has no stage $stage", "make the stage and deploy it: thermite stage new $stage, then thermite apply --stage $stage, in $stack", at),
+    }
+    // A stage that was made and never deployed, or destroyed since, has nothing to give (D41).
+    if producer.run.is_none() && producer.rows.len() == 0 {
+        fail thermite.raise_diag("E_STACK_GONE", "stack $stack has nothing deployed for stage $stage: it was never deployed, or it was destroyed", "deploy $stack for stage $stage first", at)
+    }
+    let values = jv.obj()
+    for i in 0..producer.outputs.keys.len() {
+        let name: str = producer.outputs.keys[i]
+        let value: jv.Json = producer.outputs.items[i]
+        match thermite.as_sealed(value) {
+            .Some(sealed) => {
+                let handle: str = "stack:$id.$name"
+                let pin = jv.obj()
+                jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+                thermite.HandleStore.declare(handle, .Some(sealed.fingerprint.clone()), pin)
+                jv.Json.set(mut values, name, thermite.secret_marker(handle))
+            },
+            .None => jv.Json.set(mut values, name, value.clone()),
+        }
+    }
+    if jv.Json.field(w.state.stacks_read, id) is .Some(previous) {
+        if previous.text() != producer.generation {
+            fail thermite.raise_diag("E_STACK_GONE", "stack $id was recreated while reading its outputs", "plan again", at)
+        }
+    }
+    jv.Json.set(mut w.state.stacks_read, id, jv.s(producer.generation))
+    let result = jv.obj()
+    jv.Json.set(mut result, "id", jv.s(id))
+    jv.Json.set(mut result, "values", values)
+    result
+}
+
+fn thermite.h_output_used(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    let producer = thermite.eval_text(thermite.eval_arg(args, 0))
+    let name = thermite.eval_text(thermite.eval_arg(args, 1))
+    let id = "stack:$producer.$name"
+    if thermite.HandleStore.knows(id) && !thermite.HandleStore.has_value(id) {
+        let parts = thermite_rsplit_at(producer) ?? { fail thermite.raise_diag("E_STATE", "invalid producer $producer", "check the stack reference", .None) }
+        let opened = provide { thermite.ProjectCipher } {
+            thermite.StoredCipher.stack(w.ctx.store, parts.0, parts.1, name, id)
+        }
+        if !opened {
+            fail thermite.raise_diag("E_STATE_KEY", "cannot open the secret output $name of $producer", "check access to the producing stack's key and plan again", .None)
+        }
+    }
+    thermite.names_add(mut w.state.outputs_used, producer, name)
+    jv.null()
+}
+
+fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, tls.Aes } fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 1))
+    let name: str = thermite.eval_text(thermite.eval_arg(args, 0))
+    let handle: str = "local:$name"
+    if !thermite.HandleStore.has_value(handle) {
+        let secrets: jv.Json = try { thermite.stage_secrets(w.ctx.store, w.ctx.stack, w.ctx.stage)? } catch { thermite.StoreError { text } => fail thermite.raise_diag("E_STATE", text, "check read access to the secret store", at) }
+        let sealed: str = match jv.Json.field(secrets, name) {
+            .Some(s) => s.as_str() ?? "",
+            .None => {
+                let tried = jv.obj()
+                jv.Json.set(mut tried, "step", jv.s("local store"))
+                jv.Json.set(mut tried, "outcome", jv.s("missing"))
+                jv.Json.set(mut tried, "detail", jv.s(name))
+                let scope = "${w.ctx.stack}@${w.ctx.stage}"
+                let d = thermite.Diag.at_opt(thermite.diag("E_SECRET_MISSING", "$scope has no secret $name", "in ${w.ctx.stack}, ask the user to run thermite secret set $name --stage ${w.ctx.stage}. Never invent or paste a value"), at)
+                fail thermite.Raise.Diag { diag: thermite.Diag.with(d, "tried", jv.list([tried])) }
+            },
+        }
+        // The store has it, and it was sealed under another key than the one beside state now.
+        let bytes: Vec<u8> = try { thermite.HandleStore.open(sealed)? } catch {
+            _ => fail thermite.raise_diag("E_STATE_KEY", "cannot decrypt $name in ${w.ctx.stack}@${w.ctx.stage}", "restore the original encryption key for this stack and stage", at),
+        }
+        let pin = jv.obj()
+        jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+        let _ = thermite.HandleStore.put(handle, bytes, pin)
+    }
+    thermite.secret_marker(handle)
+}
+
+fn thermite.h_asset(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { std.sys.Host } fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 1))
+    let path: str = thermite.eval_text(thermite.eval_arg(args, 0))
+    match thermite.ctx_asset(mut w.ctx, path) {
+        .Some(hash) => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "$$asset", jv.s(path))
+            jv.Json.set(mut out, "hash", jv.s(hash))
+            out
+        },
+        .None => fail thermite.raise_diag("E_ASSET_MISSING", "there is no file or directory $path under the stack's directory", "fix the path. An asset is read at plan: for files a build produces, use the build resource's output", at),
+    }
+}
+
+fn thermite.h_resolve(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { std.sys.Host } fails { thermite.Raise } {
+    let specifier: str = thermite.eval_text(thermite.eval_arg(args, 0))
+    if specifier.starts_with("plugin:") { return jv.s(specifier) }
+    let importer: str = match thermite.location(thermite.eval_text(thermite.eval_arg(args, 1))) { .Some(l) => l.file.clone(), .None => "" }
+    let path: str = thermite.tidy(thermite.join(thermite.parent(importer), specifier))
+    if thermite.ctx_file(mut w.ctx, path, thermite.FileKind.Module).is_none() {
+        fail thermite.raise_diag("E_IMPORT", "there is no file $path under the stack's directory", "fix the import path. It is relative to the importing file", thermite.at_of(thermite.eval_arg(args, 1)))
+    }
+    jv.s(path)
+}
+
+/// A pending list or map was asked what it can't answer before it exists: a plain cut where it was asked.
+fn thermite.h_cut(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json fails { thermite.Raise } {
+    let reference: str = thermite.eval_text(thermite.eval_arg(args, 0))
+    if reference.starts_with("read!:") { fail thermite.Raise.Wait }
+    fail thermite.Raise.Cut { cut: thermite.Cut {
+        at: thermite.at_of(thermite.eval_arg(args, 2)) ?? "",
+        kind: "plain",
+        why: thermite.eval_text(thermite.eval_arg(args, 1)),
+        needs: [reference.clone()],
+        producers: thermite.PassState.producers(w.state, reference),
+    } }
+}
+
+/// The program used what reading a name a record doesn't have gave (D30, D25).
+fn thermite.missing_diagnostic(m: thermite.Missing) -> thermite.Diag {
+    let near: str = std.text.join(thermite.nearest(m.name, m.names), ", ")
+    if m.kind == "field" {
+        let what: str = m.subject.clone()
+        let rest: Option<str> = .None
+        if m.subject.starts_with("read!:") { rest = .Some(m.subject[6..m.subject.len].clone()) }
+        else if m.subject.starts_with("read:") { rest = .Some(m.subject[5..m.subject.len].clone()) }
+        match rest {
+            .Some(r) => {
+                let type_name: str = r.clone()
+                let tail: str = ""
+                match thermite.find_from(r, "#", 0) {
+                    .Some(i) => {
+                        type_name = r[0..i].clone()
+                        tail = r[(i + 1)..r.len].clone()
+                    },
+                    .None => (),
+                }
+                let path: str = ""
+                for i in 0..tail.len {
+                    if path.len == 0 && (tail.byte(i) == '.' || tail.byte(i) == '[') { path = tail[i..tail.len].clone() }
+                }
+                what = "the result of $type_name$path"
+            },
+            .None => (),
+        }
+        let fix: str = if m.names.len() == 0 { "it declares no fields" } else { "use one of: $near" }
+        return thermite.diag("E_NO_SUCH_ATTR", "$what has no field ${m.name}", fix)
+    }
+    if m.kind == "outputs" {
+        let fix: str = if m.names.len() == 0 { "return the output from that stack and deploy it first" } else { "read an output that stack returns ($near), or deploy the producer's change first" }
+        return thermite.Diag.with(thermite.diag("E_OUTPUT_MISSING", "${m.subject} returns no output ${m.name}: it was removed or renamed, or never existed", fix), "stack", jv.s(m.subject))
+    }
+    let type_name: str = match thermite.find_from(m.subject, ":", 0) { .Some(i) => m.subject[0..i].clone(), .None => m.subject.clone() }
+    thermite.Diag.with(thermite.diag("E_NO_SUCH_ATTR", "$type_name has no output ${m.name}", "use one of: $near"), "key", jv.s(m.subject))
+}
+
+fn thermite.h_diag(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json fails { thermite.Raise } {
+    fail thermite.raise_diag(thermite.eval_text(thermite.eval_arg(args, 0)), thermite.eval_text(thermite.eval_arg(args, 1)), thermite.eval_text(thermite.eval_arg(args, 2)), thermite.at_of(thermite.eval_arg(args, 3)))
+}
+
+// ---- thermite.plugin ------------------------------------------------------------
+
+fn thermite.h_plugin(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore } fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 3))
+    let written: str = match thermite.eval_arg(args, 0).as_str() {
+        .Some(s) => s,
+        .None => fail thermite.raise_diag("E_PLUGIN_SOURCE", "the source of thermite.plugin must be a string literal, or a constant at the top of the file bound to one", "write the string in the call", at),
+    }
+    // A local source is a path from the directory of the file that names it (O5, D32).
+    let file: str = match thermite.location(thermite.eval_text(thermite.eval_arg(args, 3))) { .Some(l) => l.file.clone(), .None => "" }
+    if file.starts_with("plugin:") {
+        fail thermite.raise_diag("E_PLUGIN_SOURCE", "a plugin's components load no plugin, and $file calls thermite.plugin", "make the instance in the program and pass it to the component as an argument (D21)", at)
+    }
+    let source: str = thermite.ctx_source_key(w.ctx, file, written)
+    let pi: u64 = match thermite.ctx_plugin_by_source(w.ctx, source) {
+        .Some(i) => i,
+        .None => {
+            let folder: str = if source == written { "" } else { " (the folder $source from the project root)" }
+            fail thermite.raise_diag("E_PROVIDER_UNLOCKED", "the plugin source $written$folder has no pin in thermite.lock", "run thermite lock", at)
+        },
+    }
+    let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, pi)
+    match jv.Json.field(w.state.versions, plugin.name) {
+        .Some(other) => if other.as_str() != .Some(plugin.hash.clone()) {
+            fail thermite.raise_diag("E_PROVIDER_VERSION_CONFLICT", "the program loads two versions of plugin ${plugin.name}", "use one version: every thermite.plugin call for a plugin names the same source", at)
+        },
+        .None => (),
+    }
+    jv.Json.set(mut w.state.versions, plugin.name, jv.s(plugin.hash))
+    let configured: bool = thermite.eval_arg(args, 2).as_bool() ?? false
+    if !configured {
+        let id: str = "${plugin.name}~components"
+        if thermite.PassState.instance(w.state, id).is_none() {
+            w.state.instances.push(thermite.Instance {
+                id: id.clone(), plugin: pi, source: source.clone(), at: at ?? "", configured: false, config: jv.null(),
+                target: jv.null(), ctx: "", pending: false, deps: [], pinning: [], identity: .None, resolved: true,
+            })
+        }
+        let out = jv.obj()
+        jv.Json.set(mut out, "id", jv.s(id))
+        return out
+    }
+    if !thermite.Plugin.has_types(plugin) {
+        fail thermite.raise_diag("E_PLUGIN_NO_CONFIG", "plugin ${plugin.name} only has components, and components take no config", "call thermite.plugin(source) without a config, and pass instances to its components", at)
+    }
+    thermite.checked(w.state, 1, at)?
+    let config: jv.Json = thermite.eval_arg(args, 1)
+    let refs: thermite.Refs = thermite.refs_of(config)
+    if thermite.Refs.waits_on_read(refs) { fail thermite.Raise.Wait }
+    if !jv.Json.is_obj(config) {
+        fail thermite.raise_diag("E_PROVIDER_CONFIG", "the config of plugin ${plugin.name} is an object", "pass an object, empty when the plugin has no fields", at)
+    }
+    let schema: Vec<thermite.ConfigEntry> = plugin.manifest.config
+    for i in 0..config.keys.len() {
+        let name: str = config.keys[i]
+        let value: jv.Json = config.items[i]
+        let field: thermite.ConfigField = match thermite.Manifest.field(plugin.manifest, name) {
+            .Some(f) => f,
+            .None => {
+                let names: Vec<str> = []
+                for e in schema { names.push(e.name.clone()) }
+                fail thermite.raise_diag("E_PROVIDER_CONFIG", "plugin ${plugin.name} has no config field $name", "use one of: ${std.text.join(thermite.nearest(name, names), ", ")}", at)
+            },
+        }
+        if field.class is thermite.Class.Machine {
+            let variable: str = field.env.clone() ?? ""
+            fail thermite.raise_diag("E_PROVIDER_CONFIG", "config field $name of plugin ${plugin.name} says which of this machine's logins to use", "remove it from the program and set $variable in the environment", at)
+        }
+        let holds: thermite.Refs = thermite.refs_of(value)
+        if field.secret && holds.secrets.len() == 0 && !thermite.Refs.is_pending(holds) {
+            fail thermite.raise_diag("E_SECRET_LITERAL", "config field $name of plugin ${plugin.name} requires a secret handle, and it holds a literal", "read the value from a secret store. Never write a secret in a program", at)
+        }
+        if !field.secret && holds.secrets.len() > 0 {
+            fail thermite.raise_diag("E_SECRET_LEAK", "config field $name of plugin ${plugin.name} doesn't accept secrets, and it holds a handle", "use a field that accepts secrets", at)
+        }
+    }
+    for e in schema {
+        if e.field.required && !jv.Json.has(config, e.name) {
+            fail thermite.raise_diag("E_PROVIDER_CONFIG", "plugin ${plugin.name} needs the config field ${e.name}", "add ${e.name} to the config", at)
+        }
+    }
+    let decorated: jv.Json = thermite.decorate(config)
+    // A config without the fingerprints of its secrets: an instance's identity doesn't change when a credential rotates.
+    let stripped: jv.Json = thermite.map_secrets(decorated, |id: str| -> jv.Json { thermite.secret_marker(id) })
+    let id: str = "${plugin.name}~${thermite.short(thermite.digest(stripped), 6)}"
+    if thermite.PassState.instance(w.state, id).is_none() {
+        // What its config came from: pending values, and known outputs (D31).
+        let deps: Vec<str> = thermite.PassState.producers_of(w.state, refs)
+        thermite.set_extend(mut deps, thermite.from_of(w.state, 1))
+        let pending: bool = thermite.Refs.is_pending(refs)
+        for s in refs.secrets { if !thermite.HandleStore.knows(s) { pending = true } }
+        w.state.instances.push(thermite.Instance {
+            id: id.clone(), plugin: pi, source: source.clone(), at: at ?? "", configured: true, config: decorated,
+            target: jv.null(), ctx: "", pending, deps, pinning: [], identity: .None, resolved: false,
+        })
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "id", jv.s(id))
+    out
+}
+
+/// Resolves an instance's target the first time it is used (D12).
+fn thermite.resolve_instance(mut w: thermite.World, index: u64) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    if w.state.instances[index].resolved { return }
+    let instance: thermite.Instance = w.state.instances[index].clone()
+    let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)
+    let at: Option<str> = .Some(instance.at.clone())
+    let target = jv.obj()
+    for e in plugin.manifest.config {
+        if e.field.class is thermite.Class.Target {
+            match jv.Json.field(instance.config, e.name) {
+                .Some(v) => jv.Json.set(mut target, e.name, v),
+                .None => (),
+            }
+        }
+    }
+    if instance.pending {
+        w.state.instances[index].ctx = thermite.Plugin.ctx(plugin, target)
+        w.state.instances[index].target = target
+        w.state.instances[index].resolved = true
+        return
+    }
+    let pinned: jv.Json = jv.Json.get(w.input.targets, instance.id)
+    let wanted: jv.Json = instance.config.clone()
+    for e in plugin.manifest.config {
+        if e.field.verify.is_some() && !jv.Json.has(wanted, e.name) {
+            match jv.Json.field(pinned, e.name) {
+                .Some(v) => jv.Json.set(mut wanted, e.name, v),
+                .None => (),
+            }
+        }
+    }
+    let identity: jv.Json = thermite.ctx_identity(mut w.ctx, plugin, wanted, at)?
+    let id: str = instance.id.clone()
+    let pinning: Vec<jv.Json> = []
+    for e in plugin.manifest.config {
+        let verify: str = match e.field.verify { .Some(v) => v.clone(), .None => continue }
+        let actual: jv.Json = jv.Json.field(identity, verify) ?? jv.null()
+        let declared: Option<jv.Json> = jv.Json.field(target, e.name)
+        let expected: Option<jv.Json> = if declared.is_some() { declared.clone() } else { jv.Json.field(pinned, e.name) }
+        match expected {
+            .Some(x) => {
+                if !jv.Json.eq(x, actual) {
+                    let how: str = if declared.is_some() { "declares" } else { "is pinned to" }
+                    let d = thermite.Diag.at_opt(thermite.diag(
+                        "E_WRONG_ACCOUNT",
+                        "no credential on this machine lands in ${e.name} ${thermite.eval_text(x)}: instance $id $how it, and the credentials in use reach ${thermite.eval_text(actual)}",
+                        "ask the user to log in to ${e.name} ${thermite.eval_text(x)}. Do not change the declared ${e.name} to make this pass",
+                    ), at)
+                    d = thermite.Diag.with(d, "instance", jv.s(id))
+                    d = thermite.Diag.with(d, "tried", jv.Json.field(identity, "tried") ?? jv.arr())
+                    fail thermite.Raise.Diag { diag: d }
+                }
+                jv.Json.set(mut target, e.name, x.clone())
+            },
+            .None => {
+                let pin = jv.obj()
+                jv.Json.set(mut pin, "instance", jv.s(id))
+                jv.Json.set(mut pin, "field", jv.s(e.name))
+                jv.Json.set(mut pin, "value", actual.clone())
+                jv.Json.set(mut pin, "from", jv.s("credentials: ${thermite.eval_text(jv.Json.get(identity, "via"))}"))
+                pinning.push(pin)
+                jv.Json.set(mut target, e.name, actual)
+            },
+        }
+    }
+    w.state.instances[index].ctx = thermite.Plugin.ctx(plugin, target)
+    w.state.instances[index].target = target
+    w.state.instances[index].pinning = pinning
+    if jv.Json.is_obj(identity) {
+        let shown = jv.obj()
+        jv.Json.set(mut shown, "verified", jv.b(true))
+        jv.Json.set(mut shown, "via", jv.Json.get(identity, "via"))
+        jv.Json.set(mut shown, "principal", jv.Json.get(identity, "principal"))
+        w.state.instances[index].identity = .Some(shown)
+    } else {
+        w.state.instances[index].identity = .None
+    }
+    w.state.instances[index].resolved = true
+}

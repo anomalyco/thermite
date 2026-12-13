@@ -1,0 +1,110 @@
+namespace rt;
+
+/// What decides control flow (psychoscript's `DecisionKind`, #322; rust/LABELS.md, "What asks the hook").
+copy enum rt.DecisionKind {
+    /// `if`, `?:`, a loop test, a `switch` case, a fused comparison and jump; a callback's result that decides what
+    /// `filter` keeps (`detail` names the built-in).
+    Branch,
+    /// `&&`, `||`.
+    Logical,
+    /// `??`, `?.`, a default value.
+    Nullish,
+    /// `for-of`, `for-in`, a spread, a rest element, a callback built-in over a labeled array, `apply`.
+    Iterate,
+    /// A computed key.
+    Key,
+    /// A Map or Set key.
+    MapKey,
+    /// Calling a labeled function, a labeled callback, a labeled thenable's `then`.
+    Callee,
+    Throw,
+    Sort,
+    /// A built-in with no label semantics, `console.*` (`detail` names it).
+    Builtin,
+    /// The run's result holds labeled values; an uncaught error made of them (`detail` is `uncaught`).
+    Result,
+}
+
+/// Where the VM is: the module (None for the main script) and the 1-based line and column, in UTF-16 units, of the
+/// statement or expression that decides (psychoscript's `Decision::location` and `module`).
+struct rt.Place {
+    module: Option<str>
+    line: u32
+    column: u32
+    known: bool
+}
+
+/// What made the value a decision is on: the operation an allowed derivation ran and what it took, one step back
+/// (psychoscript's `Decision::origin`, #330).
+struct rt.Origin {
+    op: str
+    inputs: Vec<rt.Value>
+}
+
+/// A labeled value is about to decide control flow (psychoscript's `Decision`, #322).
+struct rt.Decision {
+    kind: rt.DecisionKind
+    labels: rt.Labels
+    at: rt.Place
+    /// The built-in for `Builtin`, a callback's built-in for `Branch`, `uncaught` for `Result`.
+    detail: Option<str>
+    /// The value that decides a `Branch`, `Logical` or `Nullish`, labeled, with its parts (#329).
+    value: Option<rt.Value>
+    origin: Option<rt.Origin>
+}
+
+/// A failure a hook or a host function ends or interrupts the run with: its kind (`ThermiteCut`, `E_SECRET_OP`),
+/// message and suggestions (psychoscript's `Failure`).
+struct rt.Failure {
+    kind: str
+    message: str
+    suggestions: Vec<str>
+}
+
+/// What the decision hook answers (psychoscript's `Result<Verdict, Failure>`).
+enum rt.Verdict {
+    /// The program goes on with the value.
+    Allow,
+    /// For `Branch`, `Logical` and `Nullish`: the way the program goes, whatever the value (a preview). For any
+    /// other kind it is `Allow`.
+    Take { answer: bool },
+    /// The run ends here with the failure; no `catch` or `finally` of the program runs.
+    Abort { failure: rt.Failure },
+    /// The failure is thrown where the decision is, and the program may catch it.
+    Throw { failure: rt.Failure },
+}
+
+/// An operation derived a value from one with a label the host picks (psychoscript's `Derivation`, #328): `op` as
+/// rust/LABELS.md names it (`+`, `===`, `typeof`, `template`, `String`, `get`, `Math.min`,
+/// `String.prototype.trim`), its inputs and its result, copied out.
+struct rt.Derivation {
+    op: str
+    labels: rt.Labels
+    inputs: Vec<rt.Value>
+    result: rt.Value
+    at: rt.Place
+}
+
+/// What the derivation hook answers (psychoscript's `Result<Derived, Failure>`).
+enum rt.Derived {
+    /// The result carries the labels.
+    Allow,
+    /// The program goes on with `value` in place of the result: with the labels a `Labeled` value has, or none.
+    Give { value: rt.Value },
+    /// The run ends at the operation.
+    Abort { failure: rt.Failure },
+    /// The failure is thrown at the operation.
+    Throw { failure: rt.Failure },
+}
+
+fn rt.failure(kind: str, message: str) -> rt.Failure { rt.Failure { kind: kind.clone(), message: message.clone(), suggestions: [] } }
+
+fn rt.Place.describe(p: rt.Place) -> str {
+    let module: str = p.module.clone() ?? "<program>"
+    if p.known { "$module:${p.line}" } else { module }
+}
+
+test "a place names its module and line" {
+    assert rt.Place.describe(rt.Place { module: .Some("thermite.js"), line: 7u32, column: 3u32, known: true }) == "thermite.js:7"
+    assert rt.Place.describe(rt.Place { module: .None, line: 0u32, column: 0u32, known: false }) == "<program>"
+}

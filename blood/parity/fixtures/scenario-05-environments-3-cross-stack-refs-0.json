@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/05-environments/3-cross-stack-refs as its runner leaves it before before its steps.",
+ "scenario": "05-environments/3-cross-stack-refs",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

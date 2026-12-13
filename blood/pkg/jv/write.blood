@@ -1,0 +1,85 @@
+namespace jv;
+
+/// Writes `s` as a JSON string, escaped as serde_json escapes it: `"`, `\\`, `\b`, `\t`, `\n`, `\f`, `\r`, any other
+/// control character as `\u00xx`, and nothing else (not `/`, not DEL, not U+2028).
+fn jv.put_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn jv_put(mut out: std.bytes.Bytes, v: jv.Json, pretty: bool, canonical: bool, depth: u64) {
+    if v.kind is jv.Kind.Null { out.push_str("null"); return }
+    if v.kind is jv.Kind.Bool { out.push_str(if v.b { "true" } else { "false" }); return }
+    if v.kind is jv.Kind.Int { out.push_i64(v.bits.to_i64()); return }
+    if v.kind is jv.Kind.UInt { out.push_u64(v.bits); return }
+    if v.kind is jv.Kind.Float {
+        let buf: [u8; 40] = [0u8; 40]
+        let at: u64 = 0
+        std.json.put_f64(mut buf, mut at, std.f64.from_bits(v.bits))
+        out.push_bytes(buf[0..at])
+        return
+    }
+    if v.kind is jv.Kind.Str { jv.put_str(mut out, v.s); return }
+    if v.items.len() == 0 {
+        out.push_str(if v.kind is jv.Kind.Arr { "[]" } else { "{}" })
+        return
+    }
+    let obj: bool = v.kind is jv.Kind.Obj
+    out.push_byte(if obj { '{' } else { '[' })
+    let order: Vec<u64> = []
+    if canonical && obj && v.keys.len() > 1 { order = jv_order(v) }
+    for pos in 0..v.items.len() {
+        let i = if order.len() > 0 { order[pos] } else { pos }
+        if pos > 0 { out.push_byte(',') }
+        if pretty { jv_newline(mut out, depth + 1) }
+        if obj {
+            jv.put_str(mut out, v.keys[i])
+            out.push_byte(':')
+            if pretty { out.push_byte(' ') }
+        }
+        jv_put(mut out, v.items[i], pretty, canonical, depth + 1)
+    }
+    if pretty { jv_newline(mut out, depth) }
+    out.push_byte(if obj { '}' } else { ']' })
+}
+
+priv fn jv_newline(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte(10u8)
+    let left = depth
+    while left >= 16 {
+        out.push_str("                                ")
+        left -= 16
+    }
+    out.push_str_range("                                ", 0, left * 2)
+}
+
+priv fn jv_text(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The value as serde_json's `to_string` writes it.
+fn jv.Json.write(v: jv.Json) -> str {
+    let out = std.bytes.Bytes.new()
+    jv_put(mut out, v, false, false, 0)
+    jv_text(out)
+}
+
+/// The value as serde_json's `to_string_pretty` writes it: two spaces a level, `"key": value`.
+fn jv.Json.pretty(v: jv.Json) -> str {
+    let out = std.bytes.Bytes.new()
+    jv_put(mut out, v, true, false, 0)
+    jv_text(out)
+}
+
+/// JSON with object keys sorted and no whitespace: the form digests are taken over (thermite's `util::canonical`).
+fn jv.Json.canonical(v: jv.Json) -> str {
+    let out = std.bytes.Bytes.new()
+    jv_put(mut out, v, false, true, 0)
+    jv_text(out)
+}
+
+/// A string as JSON text: `"a\"b"`.
+fn jv.quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    jv.put_str(mut out, s)
+    jv_text(out)
+}

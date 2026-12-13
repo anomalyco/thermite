@@ -1,0 +1,44 @@
+{
+  "base": "LATITUDESH_API_URL",
+  "token": "LATITUDESH_AUTH_TOKEN",
+  "fakeOnly": [
+    "baselines.Baseline",
+    "clusters.NodeGroup",
+    "clusters.Requirements",
+    "inference.Endpoint",
+    "kubernetes.Cluster",
+    "kubernetes.NodePool",
+    "networks.BgpSession",
+    "networks.ElasticIp",
+    "networks.FirewallAssignment",
+    "networks.PublicNetwork",
+    "networks.VirtualNetworkAssignment",
+    "sandboxes.Sandbox",
+    "servers.DeployConfig",
+    "servers.Server",
+    "storage.Bucket",
+    "storage.Filesystem",
+    "storage.FilesystemAttachment",
+    "storage.LifecycleRule",
+    "storage.Volume",
+    "team.Member",
+    "vms.Backup",
+    "vms.NetworkAttachment",
+    "vms.VirtualMachine"
+  ],
+  "unrecoverable": {
+    "latitude.inference.Endpoint": "its list needs project_id, which its create doesn't name, so it can't be searched for what an interrupted create made",
+    "latitude.networks.BgpSession": "its create answers with an ID Latitude.sh chooses, and nothing of it that Latitude.sh reports, beyond flags and numbers, tells its items apart in the list",
+    "latitude.networks.ElasticIp": "an elastic IP is told apart by its address, which Latitude.sh chooses: the project and the server the program names are sent as project_id and server_id, which the read answers as the project and the server themselves, so nothing a create sent finds the one an interrupted create made among the project's others",
+    "latitude.networks.FirewallAssignment": "its create answers with an ID Latitude.sh chooses, and nothing of it that Latitude.sh reports, beyond flags and numbers, tells its items apart in the list",
+    "latitude.networks.PublicNetwork": "its create answers with an ID Latitude.sh chooses, and nothing of it that Latitude.sh reports, beyond flags and numbers, tells its items apart in the list"
+  },
+  "history": {
+    "latitude.clusters.Requirements": {
+      "initialValue": "what the setting was before the stack took it over: nothing live says it, so an adoption, and a create that recovers from a crash and finds the setting already changed, record it as not known (null), and a delete leaves the setting as it is"
+    },
+    "latitude.servers.DeployConfig": {
+      "initialValue": "what the setting was before the stack took it over: nothing live says it, so an adoption, and a create that recovers from a crash and finds the setting already changed, record it as not known (null), and a delete leaves the setting as it is"
+    }
+  }
+}

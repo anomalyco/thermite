@@ -1,0 +1,54 @@
+{
+ "about": "scenarios/03-containers-k8s/1-build-ecr-fargate as its runner leaves it before step 2 (deploy; the health check answers on the third try).",
+ "scenario": "03-containers-k8s/1-build-ecr-fargate",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "effect",
+       "key": "fake.http.Request:smoke"
+      },
+      "times": 2,
+      "fail": {
+       "tag": "fake.http.UnexpectedStatus",
+       "message": "503",
+       "transient": true
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

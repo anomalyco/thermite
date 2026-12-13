@@ -1,0 +1,31 @@
+namespace thermite;
+
+priv fn pt_test_env_through_host(name: str) -> Option<str> needs { std.sys.Host } { thermite.env(name) }
+
+test "plugin test's variables are what its runs read, over the machine's" {
+    provide { std.sys.Host } {
+        provide { thermite.MachineEnvOf } {
+            provide { thermite.PtEnvMem, thermite.PtEnv } {
+                let vars = jv.obj()
+                jv.Json.set(mut vars, "THERMITE_PT_TEST_VAR", jv.s("planted"))
+                thermite.PtEnvBox.set(vars)
+                assert thermite.env("THERMITE_PT_TEST_VAR") == .Some("planted")
+                assert pt_test_env_through_host("THERMITE_PT_TEST_VAR") == .Some("planted")
+                assert thermite.env("HOME").is_some()
+            }
+        }
+    }
+}
+
+test "plugin test's scratch is removed with everything in it" {
+    provide { std.sys.Host } {
+        let root: str = "${thermite.pt_scratch()}-removal-test"
+        std.sys.Fs.make_dir_all(thermite.join(root, "0/case/thermite-test/.thermite"))?
+        std.sys.Fs.write(thermite.join(root, "0/case/thermite-test/.thermite/key"), thermite.pt_bytes("k"))?
+        assert thermite.store_is_dir(root)
+        thermite.pt_remove_scratch(root)
+        assert !thermite.store_exists(root)
+        // A scratch that was never made is no failure.
+        thermite.pt_remove_scratch(root)
+    }
+}

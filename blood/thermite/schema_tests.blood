@@ -1,0 +1,61 @@
+namespace thermite;
+
+// What `thermite schema` printed in the parity cases (parity/golden/schema), checked against `schema_json` over the
+// plugins of their fixture (parity/fixtures/schema.json): a plugin of the project's own and two built-in ones.
+
+priv fn sc_golden(name: str) -> jv.Json needs { std.sys.Fs } {
+    try { jv.parse(std.sys.Fs.read_text("parity/golden/schema/$name.json")?)? } catch {
+        std.sys.IoError { .. } => jv.null(),
+        std.Malformed { .. } => jv.null(),
+        jv.Bad { .. } => jv.null(),
+    }
+}
+
+priv fn sc_printed(plugins: Vec<thermite.Plugin>, name: Option<str>) -> str fails { thermite.Diag } {
+    "${jv.Json.pretty(thermite.schema_json(plugins, name)?)}\n"
+}
+
+test "thermite schema prints what the Rust host printed in the parity cases" {
+    provide { std.sys.Host } {
+        let fixture: jv.Json = jv.parse(std.sys.Fs.read_text("parity/fixtures/schema.json")?)?
+        let files: jv.Json = jv.Json.get(fixture, "files")
+        let scratch: str = "/tmp/thermite-blood-schema-test"
+        try { std.sys.Fs.remove_tree(scratch)? } catch { std.sys.IoError { .. } => () }
+        for k in 0..files.keys.len() {
+            if files.keys[k].starts_with("plugins/demo/") {
+                std.sys.Fs.make_dir_all("$scratch/plugins/demo")?
+                std.sys.Fs.write("$scratch/${files.keys[k]}", std.bytes.of_str(files.items[k].s))?
+            }
+        }
+        let plugins: Vec<thermite.Plugin> = []
+        let demo: str = "$scratch/plugins/demo"
+        plugins.push(thermite.Plugin.with_source(thermite.plugin_load_raw(demo, thermite.hash_folder_raw(demo)?)?, "./plugins/demo"))
+        for n in ["http", "random"] {
+            let pack: str = "$scratch/packs/$n"
+            let shipped: thermite.EmbeddedPlugin = thermite.builtin_find(n).get()?
+            thermite.EmbeddedPlugin.unpack(shipped, pack)?
+            plugins.push(thermite.Plugin.with_source(thermite.plugin_load_raw(pack, thermite.EmbeddedPlugin.hash(shipped))?, "thermite:$n"))
+        }
+        let problems: Vec<str> = []
+        let named: Vec<str> = ["all-plugins", "all-plugins-json"]
+        for g in named {
+            if sc_printed(plugins, .None)? != sc_golden(g).get("stdout").text() { problems.push("$g") }
+        }
+        let each: Vec<str> = ["a-plugin|demo", "a-built-in-plugin-json|random", "a-resource-type|demo.Bucket", "a-read|demo.getBucket", "a-built-in-type|random.Id", "a-type-with-no-source|http"]
+        for pair in each {
+            let parts: Vec<str> = pair.split("|")
+            if sc_printed(plugins, .Some(parts[1].clone()))? != sc_golden(parts[0]).get("stdout").text() { problems.push("${parts[0]}") }
+        }
+        let unknown: Vec<str> = ["an-unknown-name|nosuch", "a-name-near-types|bucket"]
+        for pair in unknown {
+            let parts: Vec<str> = pair.split("|")
+            let got: str = try { sc_printed(plugins, .Some(parts[1].clone()))?; "" } catch {
+                thermite.Diag { code, at, message, fix, extra } => "${thermite.Diag.text(thermite.Diag { code, at, message, fix, extra })}\n",
+            }
+            if got != sc_golden(parts[0]).get("stderr").text() { problems.push("${parts[0]}") }
+        }
+        try { std.sys.Fs.remove_tree(scratch)? } catch { std.sys.IoError { .. } => () }
+        for p in problems { std.sys.Stdio.write_out("schema mismatch: $p\n")? }
+        assert problems.len() == 0
+    }
+}

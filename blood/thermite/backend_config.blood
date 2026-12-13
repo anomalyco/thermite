@@ -1,0 +1,226 @@
+namespace thermite;
+
+/// Native storage selection. Only the URL and project ID are committed.
+struct thermite.S3 {
+    bucket: str
+    prefix: str
+    r#region: str
+    kms: str
+    project: str
+    endpoint: str
+    kms_endpoint: str
+    identity: Map<str, str>
+    credentials: Option<thermite.AwsCredentials>
+    cache: str
+}
+
+// Never quote a rejected URL: it may contain credentials.
+priv fn thermite_backend_bad(reason: str) -> thermite.Diag {
+    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1&kms=alias/thermite' without credentials or endpoints")
+}
+
+priv fn thermite_backend_decode(raw: str) -> str fails { thermite.Diag } {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len {
+        let c = raw.byte(i)
+        i += 1
+        if c == '%' {
+            if raw.len - i < 2 { fail thermite_backend_bad("incomplete percent escape in backend URL") }
+            let hi = thermite_unhexd(raw.byte(i))
+            let lo = thermite_unhexd(raw.byte(i + 1))
+            if hi > 15u8 || lo > 15u8 { fail thermite_backend_bad("invalid percent escape in backend URL") }
+            bytes.push_byte(hi * 16u8 + lo)
+            i += 2
+        } else {
+            if c <= 32u8 || c >= 127u8 { fail thermite_backend_bad("percent-encode spaces and non-ASCII characters in the backend URL") }
+            bytes.push_byte(c)
+        }
+    }
+    std.bytes.to_str_view(bytes.view_of()) ?? { fail thermite_backend_bad("backend URL must decode to UTF-8") }
+}
+
+priv fn thermite_backend_chars(text: str, allowed: str) -> bool {
+    if text.len == 0 { return false }
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if c >= 128u8 || !allowed.contains(text[i..(i + 1)]) { return false }
+    }
+    true
+}
+
+const thermite.BACKEND_ALPHA: str = "abcdefghijklmnopqrstuvwxyz"
+const thermite.BACKEND_DIGITS: str = "0123456789"
+
+priv fn thermite_backend_bucket(name: str) -> bool {
+    if name.len < 3 || name.len > 63 || name.starts_with("xn--") || name.starts_with("sthree-") || name.starts_with("amzn-s3-demo-") { return false }
+    for suffix in ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"] {
+        if name.ends_with(suffix) { return false }
+    }
+    let parts = name.split(".")
+    let address = parts.len() == 4
+    for part in parts {
+        if !thermite_backend_chars(part, "${thermite.BACKEND_ALPHA}${thermite.BACKEND_DIGITS}-") || part.starts_with("-") || part.ends_with("-") { return false }
+        if !thermite_backend_chars(part, thermite.BACKEND_DIGITS) { address = false }
+    }
+    !address
+}
+
+priv fn thermite_backend_region(name: str) -> bool {
+    let parts = name.split("-")
+    if parts.len() < 3 || parts[0].len != 2 || name.len > 63 { return false }
+    let last = parts.len() - 1
+    for i in 0..last {
+        if !thermite_backend_chars(parts[i], thermite.BACKEND_ALPHA) { return false }
+    }
+    thermite_backend_chars(parts[last], thermite.BACKEND_DIGITS) && !parts[last].starts_with("0")
+}
+
+priv fn thermite_backend_key_id(id: str) -> bool {
+    if id.len != 36 { return false }
+    if id.starts_with("mrk-") { return thermite.unhex(id[4..36]).is_some() }
+    let groups = id.split("-")
+    let widths: Vec<u64> = [8, 4, 4, 4, 12]
+    if groups.len() != widths.len() { return false }
+    for i in 0..widths.len() {
+        if groups[i].len != widths[i] || thermite.unhex(groups[i]).is_none() { return false }
+    }
+    true
+}
+
+priv fn thermite_backend_alias(name: str) -> bool {
+    name.starts_with("alias/") && name.len > 6 && name.len <= 256 && !name.ends_with("/") && !name.contains("//") &&
+        thermite_backend_chars(name, "${thermite.BACKEND_ALPHA}ABCDEFGHIJKLMNOPQRSTUVWXYZ${thermite.BACKEND_DIGITS}:/_-")
+}
+
+priv fn thermite_backend_kms(key: str, aws_region: str) -> bool {
+    if !key.starts_with("arn:") { return thermite_backend_alias(key) || thermite_backend_key_id(key) }
+    let fields = key.split(":")
+    if fields.len() < 6 || fields[2] != "kms" || fields[3] != aws_region || fields[4].len != 12 || !thermite_backend_chars(fields[4], thermite.BACKEND_DIGITS) { return false }
+    let partition = if aws_region.starts_with("cn-") { "aws-cn" } else if aws_region.starts_with("us-gov-") { "aws-us-gov" } else { "aws" }
+    if fields[1] != partition { return false }
+    let head = "arn:$partition:kms:$aws_region:${fields[4]}:"
+    let resource = key[head.len..key.len]
+    if resource.starts_with("key/") { return thermite_backend_key_id(resource[4..resource.len]) }
+    thermite_backend_alias(resource)
+}
+
+priv fn thermite_backend_prefix(raw: str) -> str fails { thermite.Diag } {
+    let path = thermite_backend_decode(raw)?
+    if path.len == 0 { return "" }
+    if path.len > 1024 { fail thermite_backend_bad("S3 prefix exceeds the object key length limit") }
+    if path.starts_with("/") || path.contains("//") { fail thermite_backend_bad("empty path segment in S3 prefix") }
+    let prefix = if path.ends_with("/") { path[0..(path.len - 1)].clone() } else { path.clone() }
+    for part in prefix.split("/") {
+        if part == "." || part == ".." { fail thermite_backend_bad("S3 prefix cannot contain . or .. segments") }
+    }
+    for i in 0..prefix.len {
+        let c = prefix.byte(i)
+        if c < 32u8 || c == 127u8 || c == '\\' || c == '#' || c == '?' {
+            fail thermite_backend_bad("invalid character in S3 prefix")
+        }
+    }
+    prefix
+}
+
+priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.S3> fails { thermite.Diag } {
+    if url == thermite.LOCAL_BACKEND { return .None }
+    if !url.starts_with("s3://") { fail thermite_backend_bad("unsupported backend: expected local or an S3 URL") }
+    if !thermite_backend_chars(project, "${thermite.BACKEND_ALPHA}ABCDEFGHIJKLMNOPQRSTUVWXYZ${thermite.BACKEND_DIGITS}_-") {
+        fail thermite.diag("E_BACKEND", "invalid project ID for S3 storage", "restore thermite.lock from version control")
+    }
+    let parts = url[5..url.len].clone().split("?")
+    if parts.len() != 2 || url.contains("#") { fail thermite_backend_bad("S3 requires a region and KMS key, with no URL fragment") }
+    let path = parts[0]
+    let bucket = path.split("/")[0].clone()
+    if !thermite_backend_bucket(bucket) { fail thermite_backend_bad("expected a DNS-compatible S3 bucket name without credentials or port") }
+    let prefix = if path.len > bucket.len { thermite_backend_prefix(path[(bucket.len + 1)..path.len])? } else { "" }
+    let aws_region: str = ""
+    let kms: str = ""
+    for pair in parts[1].split("&") {
+        let kv = pair.split("=")
+        if kv.len() != 2 || kv[1].len == 0 { fail thermite_backend_bad("expected nonempty name=value pairs for region and kms") }
+        let name = thermite_backend_decode(kv[0])?
+        let value = thermite_backend_decode(kv[1])?
+        if name == "region" && aws_region.len == 0 { aws_region = value }
+        else if name == "kms" && kms.len == 0 { kms = value }
+        else { fail thermite_backend_bad("only region and kms are allowed, once each") }
+    }
+    if !thermite_backend_region(aws_region) { fail thermite_backend_bad("missing or invalid S3 region") }
+    if !thermite_backend_kms(kms, aws_region) { fail thermite_backend_bad("expected kms to name a key ID, alias/name or KMS ARN in the pinned region") }
+    .Some(thermite.S3 { bucket, prefix, r#region: aws_region, kms, project: project.clone(), endpoint: "", kms_endpoint: "", identity: Map.new(), credentials: .None, cache: "" })
+}
+
+// Use an IP literal, never DNS. No paths, user info, query strings or fragments.
+priv fn thermite_backend_loopback(url: str) -> bool {
+    let base = "http://127.0.0.1:"
+    if !url.starts_with(base) { return false }
+    let port = url[base.len..url.len]
+    if port.len > 5 || port.starts_with("0") || !thermite_backend_chars(port, thermite.BACKEND_DIGITS) { return false }
+    let number = std.num.parse_u64(port) ?? 0
+    number > 0 && number <= 65535
+}
+
+priv fn thermite_backend_endpoints(mut s: thermite.S3, endpoint: Option<str>, kms_endpoint: Option<str>) fails { thermite.Diag } {
+    if endpoint.is_none() && kms_endpoint.is_none() { return }
+    let a = endpoint ?? ""
+    let b = kms_endpoint ?? ""
+    if !thermite_backend_loopback(a) || !thermite_backend_loopback(b) {
+        fail thermite.diag("E_BACKEND", "invalid S3/KMS test endpoint overrides", "unset THERMITE_S3_ENDPOINT and THERMITE_KMS_ENDPOINT or set both to http://127.0.0.1:<port>")
+    }
+    s.endpoint = a.clone()
+    s.kms_endpoint = b.clone()
+}
+
+fn thermite.backend_of(lock: thermite.Lock) -> Option<thermite.S3> needs { std.sys.Host } fails { thermite.Diag } {
+    let s = thermite_backend_parse(lock.backend, lock.id)? ?? { return .None }
+    thermite_backend_endpoints(mut s, std.sys.Env.var("THERMITE_S3_ENDPOINT"), std.sys.Env.var("THERMITE_KMS_ENDPOINT"))?
+    s.identity = thermite.identity_inputs()
+    .Some(s)
+}
+// Fail closed: Store.list skips unreadable directories and only returns live
+// JSON. A lease without a stage, backup, intent or secret also prevents a move.
+priv fn thermite_backend_files(dir: str) -> Vec<str> needs { std.sys.Host } fails { thermite.Diag } {
+    let files: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound { return files }
+            fail thermite.diag("E_BACKEND", "cannot inspect $dir before switching backends", "make the local store readable and retry")
+        },
+    }
+    for entry in entries {
+        if entry.name != "." && entry.name != ".." { files.push(entry.name.clone()) }
+    }
+    files
+}
+
+priv fn thermite_backend_busy() -> thermite.Diag {
+    thermite.diag("E_BACKEND", "switching backends would leave local state, locks or secrets behind", "keep the existing backend; select S3 in a fresh project before creating resources or secrets")
+}
+
+priv fn thermite_backend_check_local(root: str, project: str) needs { std.sys.Host } fails { thermite.Diag } {
+    let dir = thermite.join(root, ".thermite")
+    for name in thermite_backend_files(dir)? {
+        if name == "key" || name == "secrets.json" { fail thermite_backend_busy() }
+        if name == "keys" || name == "secrets" {
+            if thermite_backend_files(thermite.join(dir, name))?.len() > 0 { fail thermite_backend_busy() }
+        }
+    }
+    let state = thermite.join(dir, "state")
+    for stack in thermite_backend_files(state)? {
+        let folder = thermite.join(state, stack)
+        for name in thermite_backend_files(folder)? {
+            // Only init's pristine dev stage is disposable. Match the entire
+            // record, including the project, serial, outputs and journal.
+            if stack != "_root" || name != "dev.json" { fail thermite_backend_busy() }
+            let path = thermite.join(folder, name)
+            let content = std.sys.Fs.read_text(path) ?? { fail thermite_backend_busy() }
+            let initial = thermite_store_bytes(thermite.State.new(project, ".", thermite.STARTER_STAGE), 1)
+            if content != std.text.from_utf8_lossy(initial.view_of()) { fail thermite_backend_busy() }
+        }
+    }
+}
+
+priv fn thermite_backend_same(a: thermite.S3, b: thermite.S3) -> bool {
+    a.bucket == b.bucket && a.prefix == b.prefix && a.region == b.region && a.kms == b.kms
+}

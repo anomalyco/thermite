@@ -1,0 +1,28 @@
+namespace thermite;
+
+/// Use the same prepared module seam as a pinned plugin, with no files or drivers.
+priv fn plan_test_plugin(hash: str) -> thermite.Plugin {
+    thermite.Plugin {
+        hash: hash.clone(), name: "fixture", modules: ["plan.js"], folder: "", source: "", data: 0,
+        raw_defaults: jv.null(), components: .None, component_names: [],
+        manifest: thermite.Manifest { name: "fixture", contract: 1, config: [], ctx: "", auth: .None },
+    }
+}
+
+test "pure plan results respect pack, ordered input and run isolation" {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+        let p = plan_test_plugin("first")
+        let input = jv.parse("{\"type\":\"fixture.T\",\"prior\":null,\"props\":{\"a\":1,\"b\":2}}")?
+        thermite.PluginBox.keep("first|plan.js", "let n = 0; return { plan(x) { return { n: ++n, keys: Object.keys(x.props), prior: x.prior } } }")
+        let result = thermite.call_plan(p, input)?
+        assert jv.Json.write(result) == "{\"n\":1,\"keys\":[\"a\",\"b\"],\"prior\":null}"
+        jv.Json.set(mut result, "n", jv.i(9))
+        assert jv.Json.get(thermite.call_plan(p, input)?, "n").as_i64() == .Some(1)
+        let changed = jv.parse("{\"type\":\"fixture.T\",\"prior\":null,\"props\":{\"b\":2,\"a\":1}}")?
+        assert jv.Json.write(thermite.call_plan(p, changed)?) == "{\"n\":1,\"keys\":[\"b\",\"a\"],\"prior\":null}"
+        jv.Json.set(mut input, "prior", jv.b(true))
+        assert jv.Json.get(thermite.call_plan(p, input)?, "prior").as_bool() == .Some(true)
+        thermite.PluginBox.keep("second|plan.js", "return { plan(x) { return 7 } }")
+        assert thermite.call_plan(plan_test_plugin("second"), input)?.as_i64() == .Some(7)
+    }
+}

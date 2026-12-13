@@ -1,0 +1,109 @@
+namespace thermite;
+
+// RFC 8439 and Wycheproof vectors for the TLS primitives used by the vault.
+// What ring sealed (the Rust host's values) is checked in vault_tests.blood.
+
+fn thermite_cct_h(text: str) -> Vec<u8> { thermite.unhex(text) ?? [] }
+
+fn thermite_cct_key(text: str) -> [u8; 32] {
+    let v: Vec<u8> = thermite_cct_h(text)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+fn thermite_cct_nonce(text: str) -> [u8; 12] {
+    let v: Vec<u8> = thermite_cct_h(text)
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = v[i] }
+    out
+}
+
+/// Whether sealing `plain` gives `sealed` (ciphertext then tag) and opening `sealed` gives `plain`.
+fn thermite_cct_aead_is(key: str, nonce: str, aad: str, plain: str, sealed: str) -> bool {
+    let a: Vec<u8> = thermite_cct_h(aad)
+    let p: Vec<u8> = thermite_cct_h(plain)
+    let s: Vec<u8> = thermite_cct_h(sealed)
+    let out = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    tls.chacha20_poly1305_seal(thermite_cct_key(key), thermite_cct_nonce(nonce), a, p, mut out)
+    let opened: bool = try {
+        tls.chacha20_poly1305_open(thermite_cct_key(key), thermite_cct_nonce(nonce), a, s, mut back)?
+        true
+    } catch { tls.BadTag { .. } => false }
+    opened && thermite.hex(out.view_of()) == sealed && thermite.hex(back.view_of()) == plain
+}
+
+/// Whether opening `sealed` is refused, with the output buffer left as it was.
+fn thermite_cct_refused(key: str, nonce: str, aad: str, sealed: str) -> bool {
+    let a: Vec<u8> = thermite_cct_h(aad)
+    let s: Vec<u8> = thermite_cct_h(sealed)
+    let back = std.bytes.Bytes.new()
+    back.push_byte(90)
+    back.push_byte(90)
+    let refused: bool = try {
+        tls.chacha20_poly1305_open(thermite_cct_key(key), thermite_cct_nonce(nonce), a, s, mut back)?
+        false
+    } catch { tls.BadTag { .. } => true }
+    refused && thermite.hex(back.view_of()) == "5a5a"
+}
+
+fn thermite_cct_block_is(key: str, counter: u32, nonce: str, want: str) -> bool {
+    provide { Arena } {
+        let out: [u8] = std.slice.new<u8>(64, 0)
+        tls.chacha20_block(thermite_cct_key(key), counter, thermite_cct_nonce(nonce), mut out)
+        thermite.hex(out) == want
+    }
+}
+
+fn thermite_cct_mac_is(key: str, msg: str, want: str) -> bool {
+    let m: Vec<u8> = thermite_cct_h(msg)
+    provide { Arena } {
+        let tag: [u8] = std.slice.new<u8>(16, 0)
+        tls.poly1305_mac(thermite_cct_key(key), m, mut tag)
+        thermite.hex(tag) == want
+    }
+}
+
+test "the ChaCha20 block function (RFC 8439 §2.3.2, §2.6.2, §A.1)" {
+    assert thermite_cct_block_is("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", 1, "000000090000004a00000000", "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+    assert thermite_cct_block_is("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", 0, "000000000001020304050607", "8ad5a08b905f81cc815040274ab29471a833b637e3fd0da508dbb8e2fdd1a6468237a07d33a2839171d28a14d17367b45a87c13cf1de078686305cca87eb8570")
+    assert thermite_cct_block_is("0000000000000000000000000000000000000000000000000000000000000000", 0, "000000000000000000000000", "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586")
+    assert thermite_cct_block_is("0000000000000000000000000000000000000000000000000000000000000000", 1, "000000000000000000000000", "9f07e7be5551387a98ba977c732d080dcb0f29a048e3656912c6533e32ee7aed29b721769ce64e43d57133b074d839d531ed1f28510afb45ace10a1f4b794d6f")
+}
+
+test "Poly1305 (RFC 8439 §2.5.2 and §A.3)" {
+    assert thermite_cct_mac_is("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", "43727970746f6772617068696320466f72756d2052657365617263682047726f7570", "a8061dc1305136c6c22b8baf0c0127a9")
+    assert thermite_cct_mac_is("0200000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "03000000000000000000000000000000")
+    assert thermite_cct_mac_is("02000000000000000000000000000000ffffffffffffffffffffffffffffffff", "02000000000000000000000000000000", "03000000000000000000000000000000")
+    assert thermite_cct_mac_is("0200000000000000000000000000000000000000000000000000000000000000", "fdffffffffffffffffffffffffffffff", "faffffffffffffffffffffffffffffff")
+}
+
+test "AEAD_CHACHA20_POLY1305 seals and opens the RFC 8439 §2.8.2 example" {
+    assert thermite_cct_aead_is("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e", "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+}
+
+test "AEAD_CHACHA20_POLY1305 refuses anything it did not seal" {
+    // One bit off in the tag, in the ciphertext, in the additional data, in the nonce and in the key.
+    assert thermite_cct_refused("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600690")
+    assert thermite_cct_refused("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "531a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    assert thermite_cct_refused("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c6", "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    // Too short to hold a tag: 15 bytes, and none.
+    assert thermite_cct_refused("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "e10b594f09e26a7e902ecbd0600691")
+    assert thermite_cct_refused("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7", "")
+}
+
+test "AEAD_CHACHA20_POLY1305 with nothing to seal, and Wycheproof's edge cases" {
+    assert thermite_cct_aead_is("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "070000004041424344454647", "", "", "a0784d7a4716f3feb4f64e7f4b39bf04")
+    assert thermite_cct_aead_is("80ba3192c803ce965ea371d5ff073cf0f43b6a2ab576b208426e11409c09b9b0", "4da5bf8dfd5852c1ea12379d", "", "", "76acb342cf3166a5b63c0c0ea1383c8d")
+    assert thermite_cct_aead_is("7a4cd759172e02eb204db2c3f5c746227df584fc1345196391dbb9577a250742", "a92ef0ac991dd516a3c6f689", "bd506764f2d2c410", "", "906fa6284b52f87b7359cbaa7563c709")
+    assert thermite_cct_aead_is("cc56b680552eb75008f5484b4cb803fa5063ebd6eab91f6ab6aef4916a766273", "99e23ec48985bccdeeab60f1", "", "2a", "3acac27dec0968801e9f6eded69d807522")
+    assert thermite_cct_aead_is("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "000102030405060708090a0b", "00000000000000000000000000000000", "65b63bf074b7283992e24b1ac0df0d22b555dbe2254d94a43f1de748d3cc6f0d", "000000000000000000000000000000000000000000000000000000000000000039f4fce3026d83789ffd1ee6f2cd7c4f")
+    assert thermite_cct_aead_is("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", "000102030405060708090a0b", "ffffffffffffffffffffffffffffffff", "9a49c40f8b48d7c66d1db4e53f20f2dd4aaa241ddab26b5bc0e218b72c3390f2", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff37e3399d9ca696799f08f4f72bc0cdd8")
+}
+
+test "AEAD_CHACHA20_POLY1305 refuses Wycheproof's modified tags" {
+    assert thermite_cct_refused("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f", "000102030405060708090a0b", "000102", "f5409bb729039d0814ac514054323f44")
+    assert thermite_cct_refused("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f", "000102030405060708090a0b", "000102", "74409bb729039d0814ac514054323f44")
+    assert thermite_cct_refused("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f", "000102030405060708090a0b", "000102", "f4409bb72b039d0814ac514054323f44")
+}

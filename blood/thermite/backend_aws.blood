@@ -1,0 +1,175 @@
+namespace thermite;
+
+// The target and query are already URI-encoded, in wire order. The backend
+// uses only S3 (no path normalization) and KMS (always /).
+priv struct BackendRequest {
+    service: str
+    method: http.Method
+    path: str
+    query: str
+    condition: str
+    action: str
+    body: str
+}
+
+priv fn backend_component(value: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv fn backend_stamp(now: std.time.Timestamp) -> str {
+    let iso: str = std.time.format_rfc3339(now)
+    let seconds: str = iso[0..19].clone()
+    "${seconds.replace("-", "").replace(":", "")}Z"
+}
+
+priv fn backend_signature(secret: str, day: str, aws_region: str, service: str, message: str) -> str {
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes("AWS4")
+    seed.push_bytes(secret)
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    tls.hmac_into(tls.HashAlg.Sha256, seed.view_of(), day, mut a)
+    seed.zeroize()
+    tls.hmac_into(tls.HashAlg.Sha256, a, aws_region, mut b)
+    tls.hmac_into(tls.HashAlg.Sha256, b, service, mut a)
+    tls.hmac_into(tls.HashAlg.Sha256, a, "aws4_request", mut b)
+    tls.hmac_into(tls.HashAlg.Sha256, b, message, mut a)
+    let signature: str = thermite.hex(a)
+    std.mem.volatile_zero(mut a)
+    std.mem.volatile_zero(mut b)
+    signature
+}
+
+priv fn backend_header_value(value: str) -> bool {
+    for i in 0..value.len {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn backend_etag(value: str) -> bool {
+    if value.len < 3 || !value.starts_with("\"") || !value.ends_with("\"") { return false }
+    for i in 1..(value.len - 1) { if value.byte(i) == '"' { return false } }
+    backend_header_value(value)
+}
+
+priv fn backend_sign(req: BackendRequest, host: str, aws_region: str, creds: thermite.AwsCredentials, now: std.time.Timestamp) -> str fails { thermite.StoreError } {
+    if creds.access == "" || creds.secret == "" || !backend_header_value(creds.access) || !backend_header_value(creds.token) || !backend_header_value(req.action) {
+        fail thermite.StoreError { text: "invalid AWS credentials or request header" }
+    }
+    let stamp: str = backend_stamp(now)
+    let day: str = stamp[0..8].clone()
+    let payload: str = thermite.sha256_hex(req.body)
+    // Lexicographic order. pkg/http writes Host itself; sign it exactly once.
+    let fields: Vec<str> = []
+    if req.service == "kms" { fields.push("content-type:application/x-amz-json-1.1") }
+    fields.push("host:$host")
+    if req.condition == "*" && req.method is http.Method.Put {
+        fields.push("if-none-match:*")
+    } else if req.condition != "" || req.method is http.Method.Delete {
+        if !backend_etag(req.condition) { fail thermite.StoreError { text: "expected a quoted S3 ETag" } }
+        fields.push("if-match:${req.condition}")
+    }
+    if req.service == "s3" { fields.push("x-amz-content-sha256:$payload") }
+    fields.push("x-amz-date:$stamp")
+    if creds.token != "" { fields.push("x-amz-security-token:${creds.token}") }
+    if req.service == "kms" { fields.push("x-amz-target:TrentService.${req.action}") }
+    let headers: str = ""
+    let names: str = ""
+    let canonical: str = "${http.method_name(req.method)}\n${req.path}\n${req.query}\n"
+    for field in fields {
+        if names != "" { names.push(";") }
+        let end: u64 = field.find(":") ?? field.len
+        names.push(field[0..end])
+        canonical.push("$field\n")
+        if !field.starts_with("host:") { headers.push("$field\r\n") }
+    }
+    canonical.push("\n$names\n$payload")
+    let scope: str = "$day/$aws_region/${req.service}/aws4_request"
+    let message: str = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${thermite.sha256_hex(canonical)}"
+    let signature: str = backend_signature(creds.secret, day, aws_region, req.service, message)
+    headers.push("authorization:AWS4-HMAC-SHA256 Credential=${creds.access}/$scope, SignedHeaders=$names, Signature=$signature\r\n")
+    headers
+}
+
+priv fn backend_dns_part(value: str, dots: bool) -> bool {
+    if value.len == 0 { return false }
+    for i in 0..value.len {
+        let c: u8 = value.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || (dots && c == '.') { continue }
+        return false
+    }
+    true
+}
+
+priv fn backend_origin(cfg: thermite.S3, service: str) -> str fails { thermite.StoreError } {
+    if !backend_dns_part(cfg.r#region, false) || !backend_dns_part(cfg.bucket, true) {
+        fail thermite.StoreError { text: "invalid S3 bucket or AWS region" }
+    }
+    let endpoint: str = if service == "kms" { cfg.kms_endpoint.clone() } else { cfg.endpoint.clone() }
+    if endpoint == "" {
+        let name: str = if service == "kms" { "kms" } else if cfg.bucket.contains(".") { "s3" } else { "${cfg.bucket}.s3" }
+        let suffix: str = if cfg.r#region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" }
+        return "https://$name.${cfg.r#region}.$suffix"
+    }
+    // Only the numeric loopback origin the config admits. No DNS lookup,
+    // credentials in the URL, path, query or fragment.
+    let base: str = "http://127.0.0.1"
+    let bad = thermite.StoreError { text: "backend endpoint must be http://127.0.0.1:<port>" }
+    let u = try { http.parse_url(endpoint)? } catch { _ => fail bad.clone() }
+    if endpoint != "$base:${u.port}" { fail bad.clone() }
+    if u.port == 80 { return base }
+    endpoint.clone()
+}
+
+priv const BACKEND_TIMEOUT_MS: u64 = 30000
+priv const BACKEND_MAX_BYTES: u64 = 134217728
+
+priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let origin: str = backend_origin(cfg, req.service)?
+    let clear: bool = origin.starts_with("http://")
+    let start: u64 = if clear { 7 } else { 8 }
+    let host: str = origin[start..origin.len].clone()
+    let query: str = if req.query == "" { "" } else { "?${req.query}" }
+    let url: str = "$origin${req.path}$query"
+    let roots: tls.TrustStore = if clear { tls.TrustStore.new() } else {
+        try { tls.TrustStore.system()? } catch { _ => fail thermite.StoreError { text: "cannot load system TLS roots for AWS" } }
+    }
+    let creds = thermite.backend_credentials(cfg)?
+    let headers = backend_sign(req, host, cfg.r#region, creds, std.sys.Time.now())?
+    let body: http.FetchBody = if req.body == "" { http.FetchBody.Empty } else { http.FetchBody.Text { value: req.body.clone() } }
+    let request = http.FetchRequest {
+        url, method: req.method, headers, body, max_bytes: BACKEND_MAX_BYTES,
+        timeout_ms: BACKEND_TIMEOUT_MS, max_redirects: 0, allow_http: clear, allow_private_ips: true,
+    }
+    provide { http.DnsLookup } {
+        try { http.fetch(request, roots)? } catch {
+            http.FetchError.Timeout {} => fail thermite.StoreError { text: "AWS ${req.service} request timed out" },
+            http.FetchError.Tls { .. } => fail thermite.StoreError { text: "AWS ${req.service} TLS failure; check certificates and region" },
+            _ => fail thermite.StoreError { text: "AWS ${req.service} request failed; check endpoint and connectivity" },
+        }
+    }
+}
+
+priv fn backend_body(reply: http.FetchReply) -> str fails { thermite.StoreError } {
+    try { std.text.from_utf8_slice(reply.body)? } catch { _ => fail thermite.StoreError { text: "AWS returned invalid UTF-8" } }
+}
+
+priv fn backend_status(operation: str, status: u16) -> thermite.StoreError {
+    thermite.StoreError { text: "$operation returned HTTP $status; check region, credentials and permissions" }
+}
+
+fn thermite.kms_call(cfg: thermite.S3, action: str, body: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let reply = backend_send(cfg, BackendRequest {
+        service: "kms", method: http.Method.Post, path: "/", query: "", condition: "",
+        action: action.clone(), body: jv.Json.canonical(body),
+    })?
+    if reply.status != 200 { fail backend_status("KMS $action", reply.status) }
+    let text = backend_body(reply)?
+    let bad = thermite.StoreError { text: "invalid KMS JSON response" }
+    let value = try { jv.parse(text)? } catch { _ => fail bad.clone() }
+    if !jv.Json.is_obj(value) { fail bad.clone() }
+    value
+}

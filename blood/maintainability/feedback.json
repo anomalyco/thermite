@@ -1,0 +1,147 @@
+{
+  "revision": "53dfaa88c3236c8d8b0a2ebb795c290e1d23e222",
+  "blood": {
+    "warm_test": "blood: branch main #29ba5fea | compiler #cafc379c | manifest #1ff24a26\nok passed=1 failed=0 ms=52\nserving branch main head #29ba5fea\n",
+    "edits_ms": [
+      [
+        7065.3,
+        761.3
+      ],
+      [
+        5775.9,
+        348.2
+      ],
+      [
+        5355.4,
+        305.5
+      ],
+      [
+        4646.7,
+        322
+      ],
+      [
+        5032.8,
+        336.4
+      ]
+    ],
+    "mistakes": {
+      "type": {
+        "line": 114,
+        "ms": 6300.4,
+        "exit": 1,
+        "compiler": [
+          {
+            "code": "type_mismatch",
+            "stage": "check",
+            "severity": "Error",
+            "symbol": "thermite.duration_parse",
+            "message": "rejected type_mismatch: expected `u64`, found `bool`",
+            "span": {
+              "file": "thermite/timeouts.blood",
+              "byte_lo": 5142,
+              "byte_hi": 5147,
+              "line": 114,
+              "col": 22,
+              "snippet": "false"
+            },
+            "notes": [],
+            "fix": null,
+            "blocked_callers": 0
+          }
+        ]
+      },
+      "field": {
+        "line": 31,
+        "ms": 5563.7,
+        "exit": 1,
+        "compiler": [
+          {
+            "code": "unknown_field",
+            "stage": "check",
+            "severity": "Error",
+            "symbol": "thermite.Timeouts.is_empty",
+            "message": "rejected unknown_field: no `creat` field on thermite.Timeouts: it has `create`, `update`, `delete`",
+            "span": {
+              "file": "thermite/timeouts.blood",
+              "byte_lo": 1088,
+              "byte_hi": 1095,
+              "line": 31,
+              "col": 5,
+              "snippet": "t.creat"
+            },
+            "notes": [],
+            "fix": "no `creat` field on thermite.Timeouts: it has `create`, `update`, `delete`",
+            "blocked_callers": 0
+          }
+        ]
+      },
+      "borrow": {
+        "line": 44,
+        "ms": 5584.6,
+        "exit": 0,
+        "compiler": []
+      },
+      "enum": {
+        "line": 16,
+        "ms": 7435.3,
+        "exit": 1,
+        "compiler": [
+          {
+            "code": "non_exhaustive_match",
+            "stage": "check",
+            "severity": "Error",
+            "symbol": "thermite.Action.name",
+            "message": "rejected non_exhaustive_match: no arm matches `Adopt`; add an arm for each, or a `_ =>` arm",
+            "span": {
+              "file": "thermite/model.blood",
+              "byte_lo": 388,
+              "byte_hi": 634,
+              "line": 10,
+              "col": 5,
+              "snippet": "match a {\n        thermite.Action.Create => \"create\",\n        thermite.Action.Update => \"update\",\n        thermite.Action.Replace => \"replace\",\n        thermite"
+            },
+            "notes": [],
+            "fix": null,
+            "blocked_callers": 0
+          }
+        ]
+      },
+      "clock": {
+        "line": 114,
+        "ms": 6474.8,
+        "exit": 1,
+        "compiler": [
+          {
+            "code": "service_wiring",
+            "stage": "check",
+            "severity": "Error",
+            "symbol": "thermite.duration_parse",
+            "message": "rejected service_wiring: this call needs `std.sys.Time`, which the enclosing definition does not hold — write `needs { std.sys.Time }` on it, or provide it at the root",
+            "span": {
+              "file": "thermite/timeouts.blood",
+              "byte_lo": 5142,
+              "byte_hi": 5159,
+              "line": 114,
+              "col": 22,
+              "snippet": "thermite.now_ms()"
+            },
+            "notes": [],
+            "fix": "add `needs { std.sys.Time }` after the return type (`fn f(...) -> R needs { std.sys.Time }`), or wire it at a root (`main` / `test`) with `provide { std.sys.Time } { ... }` (or `provide { std.sys.Time: MyLayer } { ... }`)",
+            "blocked_callers": 0
+          }
+        ]
+      }
+    },
+    "last_test": "blood: branch main #18155cfd | compiler #cafc379c | manifest #1ff24a26\nok passed=1 failed=0 ms=295\nserving branch main head #18155cfd\n"
+  },
+  "blood_file": {
+    "checked": 18,
+    "edits_ms": [
+      97,
+      113,
+      104,
+      109,
+      105
+    ]
+  }
+}

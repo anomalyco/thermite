@@ -1,0 +1,75 @@
+{
+ "about": "scenarios/04-frontends-edge/6-volatile-reads as its runner leaves it before step 3 (the PR falls behind; the saved plan is applied as approved).",
+ "scenario": "04-frontends-edge/6-volatile-reads",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "plan",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "plan",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "data": {
+     "collection": "pulls",
+     "items": [
+      {
+       "repo": "anomalyco/shop",
+       "number": 482,
+       "branch": "feat",
+       "mergeable": "blocked"
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

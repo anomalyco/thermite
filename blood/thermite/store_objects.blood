@@ -1,0 +1,153 @@
+namespace thermite;
+
+// Only immutable, digest-verified objects enter this cache. Every head read
+// still checks S3. A worker never waits on the mutex for a network operation.
+struct thermite.ObjectCache {
+    bytes: u64
+    values: Map<str, str>
+    seen: Map<str, bool>
+}
+
+service thermite.JournalCache {
+    fn get(path: str) -> Option<str>
+    fn contains(path: str) -> bool
+    fn remember(path: str, content: str)
+}
+
+layer thermite.JournalMemory: thermite.JournalCache {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.ObjectCache>> =
+        std.sync.Shared.new_mutex<thermite.ObjectCache>(thermite.ObjectCache { bytes: 0, values: Map.new(), seen: Map.new() })
+    fn get(path: str) -> Option<str> {
+        std.sync.Shared.with_mutex<thermite.ObjectCache, Option<str>>(state, |mut c: thermite.ObjectCache| -> Option<str> {
+            c.values.lookup_str(path)
+        })
+    }
+    fn contains(path: str) -> bool {
+        std.sync.Shared.with_mutex<thermite.ObjectCache, bool>(state, |mut c: thermite.ObjectCache| -> bool {
+            c.seen.lookup_str(path) ?? false
+        })
+    }
+    fn remember(path: str, content: str) {
+        std.sync.Shared.with_mutex<thermite.ObjectCache, ()>(state, |mut c: thermite.ObjectCache| {
+            if c.seen.len() < 65536 { let _ = c.seen.put(path.clone(), true) }
+            if content.len <= 16777216 - c.bytes && c.values.len() < 4096 {
+                if c.values.lookup_str(path).is_none() {
+                    c.values.insert(path.clone(), content.clone())
+                    c.bytes += content.len
+                }
+            }
+        })
+    }
+}
+
+priv fn thermite_object_path(generation: str, kind: str, digest: str) -> str fails { thermite.StoreError } {
+    if generation.len != 32 || thermite.unhex(generation).is_none() || digest.len != 64 || thermite.unhex(digest).is_none() ||
+        (kind != "journal" && kind != "snapshots" && kind != "blobs") {
+        fail thermite.StoreError { text: "invalid remote state object reference; restore a consistent stage version" }
+    }
+    "journal/$generation/$kind/$digest.json"
+}
+
+// A bounded, disposable disk cache for large objects. One atomic file per
+// slot, never a second source of truth. Validate the bytes and the remote
+// ETag before reuse, even with a warm checkout. Cache I/O is best effort.
+priv const OBJECT_CACHE_LIMIT: u64 = 16777216
+
+priv fn thermite_object_slot(cfg: thermite.S3, digest: str) -> str {
+    let slot = digest.byte(0).to_u64() * 16 + digest.byte(1).to_u64()
+    thermite.join(cfg.cache, "${slot % 32}")
+}
+
+priv fn thermite_object_keep(cfg: thermite.S3, digest: str, etag: str, content: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    if cfg.cache == "" || content.len < 65536 || content.len > OBJECT_CACHE_LIMIT || etag.len > 256 { return }
+    let path = thermite_object_slot(cfg, digest)
+    let dir = thermite_store_temp(path)
+    thermite_store_mkdir(cfg.cache, false)?
+    thermite_store_stage(dir, "$etag\n$content", false)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.rename("$dir/data", path)?
+}
+
+priv fn thermite_object_cached(cfg: thermite.S3, digest: str) -> Option<thermite.S3Object> needs { std.sys.Host } {
+    if cfg.cache == "" { return .None }
+    let path = thermite_object_slot(cfg, digest)
+    let stat = std.sys.Fs.stat(path) ?? { return .None }
+    if !thermite_store_private(stat) || stat.len > OBJECT_CACHE_LIMIT + 257 { return .None }
+    let text = std.sys.Fs.read_text(path) ?? { return .None }
+    let split = text.find("\n") ?? { return .None }
+    if split > 256 || !backend_etag(text[0..split]) { return .None }
+    let content = text[(split + 1)..text.len].clone()
+    if thermite.sha256_hex(content) != digest { return .None }
+    .Some(thermite.S3Object { content, etag: text[0..split].clone() })
+}
+
+priv fn thermite_object_etag(cfg: thermite.S3, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let reply = backend_s3(cfg, http.Method.Head, path, "", "", "")?
+    if reply.status == 404 { return .None }
+    if reply.status != 200 { fail backend_status("S3 HeadObject", reply.status) }
+    .Some(backend_s3_etag(reply.headers)?)
+}
+
+priv fn thermite_object_fetch(cfg: thermite.S3, path: str, digest: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let object = thermite.s3_get(cfg, path)? ?? {
+        fail thermite.StoreError { text: "$path: missing committed object; restore the referenced object version" }
+    }
+    if thermite.sha256_hex(object.content) != digest {
+        fail thermite.StoreError { text: "$path: state object checksum mismatch; restore the referenced object version" }
+    }
+    thermite.JournalCache.remember(path, object.content)
+    let _ = try thermite_object_keep(cfg, digest, object.etag, object.content)
+    object.content
+}
+
+priv fn thermite_remote_get_object(cfg: thermite.S3, path: str, kind: str, digest: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if thermite.JournalCache.get(path) is .Some(content) { return content.clone() }
+    if kind == "blobs" {
+        if thermite_object_cached(cfg, digest) is .Some(local) {
+            if thermite_object_etag(cfg, path)? == .Some(local.etag.clone()) {
+                thermite.JournalCache.remember(path, local.content)
+                return local.content.clone()
+            }
+        }
+    }
+    thermite_object_fetch(cfg, path, digest)?
+}
+
+priv fn thermite_remote_put_object(cfg: thermite.S3, path: str, kind: str, digest: str, content: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if thermite.JournalCache.contains(path) { return digest.clone() }
+    // A saved plan or another process may already have uploaded this payload.
+    // Probe large candidates before sending their bytes, even on a cold client.
+    if kind == "blobs" && thermite_object_etag(cfg, path)? is .Some(existing) {
+        if thermite_object_cached(cfg, digest) is .Some(local) {
+            if existing == local.etag {
+                thermite.JournalCache.remember(path, content)
+                return digest.clone()
+            }
+        }
+        let _ = thermite_object_fetch(cfg, path, digest)?
+        return digest.clone()
+    }
+    match thermite.s3_put(cfg, path, content, "*")? {
+        .Some(etag) => {
+            thermite.JournalCache.remember(path, content)
+            let _ = try thermite_object_keep(cfg, digest, etag, content)
+        },
+        .None => {
+            // A 412 alone doesn't prove that the winner has the required bytes.
+            let _ = thermite_object_fetch(cfg, path, digest)?
+        },
+    }
+    digest.clone()
+}
+
+priv fn thermite_remove_objects(cfg: thermite.S3, generation: str) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let prefix = "journal/$generation/"
+    for path in thermite.s3_list(cfg, prefix)? {
+        if !path.starts_with(prefix) { continue }
+        if thermite_object_etag(cfg, path)? is .Some(etag) {
+            if !thermite.s3_delete(cfg, path, etag)? {
+                fail thermite.StoreError { text: "$path: removed stage object changed during cleanup" }
+            }
+        }
+    }
+}

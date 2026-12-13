@@ -1,0 +1,166 @@
+namespace thermite;
+
+// thermite schema: what a plugin's types are, as their schemas say it (D30). It is how an agent looks a type up: every
+// type and read declares its props and its outputs in full, so the answer is the data the engine itself checks a
+// declaration against. It reads the lockfile and the pack store and runs nothing; finding the plugins that way is the
+// project's (`pinned_plugins`), and this takes them. Rust: schema.rs.
+
+/// Where a program's author reads what a program can say (project.rs's `REFERENCE_HINT`, which is what
+/// `thermite schema` ends its list with).
+const thermite.SCHEMA_REFERENCE_HINT: str = "thermite reference prints what a program can say, on one page: read it before writing one"
+
+fn thermite.schema_prop(def: thermite.PropDef) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "type", thermite.Spec.json(def.spec))
+    if def.required { jv.Json.set(mut out, "required", jv.b(true)) }
+    if def.replace { jv.Json.set(mut out, "replace", jv.b(true)) }
+    match thermite.SecretRule.json(def.secret) { .Some(rule) => jv.Json.set(mut out, "secret", rule), .None => () }
+    if def.write_only { jv.Json.set(mut out, "writeOnly", jv.b(true)) }
+    out
+}
+
+fn thermite.schema_output(def: thermite.OutputDef) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "type", thermite.Spec.json(def.spec))
+    match def.echo { .Some(echo) => jv.Json.set(mut out, "echo", jv.s(echo)), .None => () }
+    if def.stable { jv.Json.set(mut out, "stable", jv.b(true)) }
+    if def.secret { jv.Json.set(mut out, "secret", jv.b(true)) }
+    if def.nullable { jv.Json.set(mut out, "nullable", jv.b(true)) }
+    if def.restore { jv.Json.set(mut out, "restore", jv.b(true)) }
+    out
+}
+
+fn thermite.schema_resource(def: thermite.ResourceDef) -> jv.Json {
+    let props = jv.obj()
+    for p in def.props { jv.Json.set(mut props, p.name, thermite.schema_prop(p.def)) }
+    let outputs = jv.obj()
+    for o in def.outputs { jv.Json.set(mut outputs, o.name, thermite.schema_output(o.def)) }
+    let errors = jv.arr()
+    for e in def.errors {
+        let item = jv.obj()
+        jv.Json.set(mut item, "tag", jv.s(e.tag))
+        jv.Json.set(mut item, "transient", jv.b(e.transient))
+        jv.Json.push(mut errors, item)
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "kind", jv.s("resource"))
+    jv.Json.set(mut out, "props", props)
+    jv.Json.set(mut out, "outputs", outputs)
+    jv.Json.set(mut out, "replace", jv.s(thermite.ReplaceOrder.name(def.replace)))
+    jv.Json.set(mut out, "errors", errors)
+    jv.Json.set(mut out, "delete", jv.s(def.delete.kind))
+    jv.Json.set(mut out, "effect", jv.b(def.effect))
+    jv.Json.set(mut out, "stateful", jv.b(def.stateful))
+    if !thermite.Timeouts.is_empty(def.timeouts) { jv.Json.set(mut out, "timeouts", thermite.Timeouts.json(def.timeouts)) }
+    out
+}
+
+fn thermite.schema_read(def: thermite.ReadDef) -> jv.Json {
+    let args = jv.obj()
+    for a in def.args { jv.Json.set(mut args, a.name, thermite.schema_prop(a.def)) }
+    let out = jv.obj()
+    jv.Json.set(mut out, "kind", jv.s("read"))
+    jv.Json.set(mut out, "args", args)
+    jv.Json.set(mut out, "result", thermite.Spec.json(def.result))
+    jv.Json.set(mut out, "secret", jv.b(def.secret))
+    jv.Json.set(mut out, "ephemeral", jv.b(def.ephemeral))
+    out
+}
+
+fn thermite.schema_type(def: thermite.TypeDef) -> jv.Json {
+    match def {
+        thermite.TypeDef.Resource(r) => thermite.schema_resource(r),
+        thermite.TypeDef.Read(r) => thermite.schema_read(r),
+    }
+}
+
+/// What a program can pass as config, by field.
+fn thermite.schema_config(plugin: thermite.Plugin) -> jv.Json {
+    let fields = jv.obj()
+    for e in plugin.manifest.config {
+        let out = jv.obj()
+        jv.Json.set(mut out, "type", jv.s(e.field.ty))
+        jv.Json.set(mut out, "class", jv.s(thermite.Class.name(e.field.class)))
+        if e.field.required { jv.Json.set(mut out, "required", jv.b(true)) }
+        if e.field.secret { jv.Json.set(mut out, "secret", jv.b(true)) }
+        match e.field.env { .Some(env) => jv.Json.set(mut out, "env", jv.s(env)), .None => () }
+        jv.Json.set(mut fields, e.name, out)
+    }
+    fields
+}
+
+priv fn schema_origin(source: str, plugin: thermite.Plugin) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "source", jv.s(source))
+    jv.Json.set(mut out, "hash", jv.s(plugin.hash))
+    out
+}
+
+priv fn schema_names(plugin: thermite.Plugin, reads: bool) -> jv.Json {
+    let out = jv.arr()
+    for t in thermite.Plugin.entries(plugin) { if thermite.TypeDef.is_read(t.def) == reads { jv.Json.push(mut out, jv.s(t.name)) } }
+    out
+}
+
+/// thermite schema. With no name: every pinned plugin with the names of what it has. With a plugin's name: the schema
+/// of each of its types. With a type's or a read's name: its schema. `plugins` are the project's pinned plugins in the
+/// order of their sources, each with its `source` set (`Plugin.with_source`; `Plugins.by_source` is that).
+fn thermite.schema_json(plugins: Vec<thermite.Plugin>, name: Option<str>) -> jv.Json fails { thermite.Diag } {
+    let wanted: str = match name {
+        .Some(n) => n.clone(),
+        .None => {
+            let listed = jv.obj()
+            for plugin in plugins {
+                let entry: jv.Json = schema_origin(plugin.source, plugin)
+                jv.Json.set(mut entry, "config", thermite.schema_config(plugin))
+                jv.Json.set(mut entry, "types", schema_names(plugin, false))
+                jv.Json.set(mut entry, "reads", schema_names(plugin, true))
+                jv.Json.set(mut entry, "components", jv.strs(plugin.component_names))
+                jv.Json.set(mut listed, plugin.name, entry)
+            }
+            let out = jv.obj()
+            jv.Json.set(mut out, "plugins", listed)
+            jv.Json.set(mut out, "reference", jv.s(thermite.SCHEMA_REFERENCE_HINT))
+            return out
+        },
+    }
+    for plugin in plugins {
+        if plugin.name == wanted {
+            let out = jv.obj()
+            jv.Json.set(mut out, "plugin", jv.s(plugin.name))
+            let origin: jv.Json = schema_origin(plugin.source, plugin)
+            for i in 0..origin.keys.len() { jv.Json.set(mut out, origin.keys[i], origin.items[i].clone()) }
+            jv.Json.set(mut out, "config", thermite.schema_config(plugin))
+            let types = jv.obj()
+            for t in thermite.Plugin.entries(plugin) { jv.Json.set(mut types, t.name, thermite.schema_type(t.def)) }
+            jv.Json.set(mut out, "types", types)
+            jv.Json.set(mut out, "components", jv.strs(plugin.component_names))
+            return out
+        }
+        match thermite.Plugin.type_def(plugin, wanted) {
+            .Some(def) => {
+                let out = jv.obj()
+                jv.Json.set(mut out, "type", jv.s(wanted))
+                jv.Json.set(mut out, "plugin", jv.s(plugin.name))
+                let origin: jv.Json = schema_origin(plugin.source, plugin)
+                for i in 0..origin.keys.len() { jv.Json.set(mut out, origin.keys[i], origin.items[i].clone()) }
+                let fields: jv.Json = thermite.schema_type(def)
+                for i in 0..fields.keys.len() { jv.Json.set(mut out, fields.keys[i], fields.items[i].clone()) }
+                return out
+            },
+            .None => (),
+        }
+    }
+    let known: Vec<str> = []
+    for plugin in plugins {
+        known.push(plugin.name.clone())
+        for t in thermite.Plugin.entries(plugin) { known.push(t.name.clone()) }
+    }
+    let near: Vec<str> = thermite.nearest(wanted, known)
+    let fix: str = if near.len() == 0 { "pin a plugin first: write its thermite.plugin call and run thermite lock" } else { "use one of: ${std.text.join(near, ", ")}" }
+    fail thermite.diag("E_UNKNOWN_TYPE", "no plugin the project pins is named $wanted or has a type or a read of that name", fix)
+}
+/// What `thermite schema` fails with outside a project (Rust: `schema::schema`, when `find_project` finds none).
+fn thermite.schema_no_lock(dir: str) -> thermite.Diag {
+    thermite.diag("E_NO_LOCK", "no thermite.lock in $dir or above it", "run thermite lock at the project root")
+}

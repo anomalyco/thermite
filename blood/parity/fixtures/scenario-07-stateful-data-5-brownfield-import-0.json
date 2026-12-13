@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/07-stateful-data/5-brownfield-import as its runner leaves it before before its steps.",
+ "scenario": "07-stateful-data/5-brownfield-import",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

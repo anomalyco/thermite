@@ -1,0 +1,102 @@
+{
+  "id": "09-4",
+  "title": "WorkOS, Auth0: SSO setup as a wait on a third party, secret rotation",
+  "source": "09-saas-app-provisioning.md, scenario 4",
+  "verdict": "passes",
+  "notes": "The customer's side of the SSO setup happens outside any deploy, so the program asks with a read instead of trusting a recorded output. First deploy: the branch is a cut, the connection turns out unlinked, that equals the approved preview and the run converges without the directory user. After the customer finishes, one more deploy creates it; v2 needed two. Rotating the Auth0 client secret is a prop bump, and because the type doesn't call that output stable, the resource that stores it is planned as an update in the same plan. api.scopes is known at plan because it echoes a prop, and its values carry a label that says they came from the API: the grant waits for the API without a dependsOn.",
+  "issues": [
+    "I1",
+    "I11"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "workos-anomaly,auth0-anomaly"
+  },
+  "seed": {
+    "secrets": [
+      {
+        "id": "auth0/admin",
+        "version": "v1",
+        "fields": {
+          "password": "admin-PLANTED-pw-1"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "first plan",
+      "run": "plan",
+      "expect": {
+        "complete": false,
+        "summary": {
+          "create": 7
+        },
+        "cut": {
+          "kind": "boolean",
+          "previews": 2
+        }
+      }
+    },
+    {
+      "name": "first deploy: the connection is unlinked, so no directory user",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 7
+      }
+    },
+    {
+      "name": "days later the customer finishes the setup",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.workos.SsoConnection:acme-saml",
+            "set": {
+              "state": "linked"
+            }
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.workos.DirectoryUser:cto": "create"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 8
+      }
+    },
+    {
+      "name": "rotate the client secret: the store that holds it is in the same plan",
+      "use": "rotate",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.auth0.Client:web": "update",
+          "fake.secretsmanager.Secret:auth0-client": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 2
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

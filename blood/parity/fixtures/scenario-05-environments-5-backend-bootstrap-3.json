@@ -1,0 +1,41 @@
+{
+ "about": "scenarios/05-environments/5-backend-bootstrap as its runner leaves it before step 3 (nothing stops a destroy of the backend).",
+ "scenario": "05-environments/5-backend-bootstrap",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  }
+ ]
+}

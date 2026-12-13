@@ -1,0 +1,109 @@
+{
+  "id": "02-1",
+  "title": "Lambda weighted canary with alarm auto-rollback",
+  "source": "02-rollouts.md, S1",
+  "verdict": "passes",
+  "notes": "The canary is alias props the platform executes (D9). The rollback target is a read pinned at plan. A platform rollback during the bake comes back as the typed error fake.lambda.CanaryRolledBack, the row is not committed and the next plan proposes the same update. Promotion is another deploy whose plan is one update. v2's in-program gate and its fork are gone.",
+  "issues": [
+    "I2"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "first deploy: no alias yet, everything on the new version",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "name": "new code at 10%",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.lambda.Function:api": "update",
+          "fake.cloudwatch.Alarm:canary-errors": "update",
+          "fake.lambda.Alias:live": "update"
+        }
+      }
+    },
+    {
+      "name": "the alarm fires during the bake and the platform rolls back",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.lambda.Alias:live"
+              },
+              "live": {
+                "rollout": "ROLLED_BACK"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.lambda.Alias:live": "fake.lambda.CanaryRolledBack"
+        }
+      }
+    },
+    {
+      "name": "the next plan proposes it again",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.lambda.Alias:live": "update"
+        }
+      }
+    },
+    {
+      "name": "the fix shipped, the bake passes",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.lambda.Alias:live",
+            "set": {
+              "rollout": "SUCCEEDED"
+            }
+          }
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "promote: one constant, one update",
+      "use": "v3",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.lambda.Alias:live": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

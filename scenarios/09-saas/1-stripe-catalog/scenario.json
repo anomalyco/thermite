@@ -1,0 +1,124 @@
+{
+  "id": "09-1",
+  "title": "Stripe: immutable prices, write-only secrets, archive-not-delete",
+  "source": "09-saas-app-provisioning.md, scenario 1",
+  "verdict": "passes",
+  "notes": "All three v2 breaks have an answer. A price bump is a replace, and replace is create-first (D18): the new price exists before the old one is archived, and a kill -9 in between leaves the lookup key held by a live price. The webhook secret is a secret output with a sanctioned sink. A delete means what the type's data says: archive for prices and products, a real delete for the endpoint. Changing the endpoint's events updates it in place and doesn't touch the secret or the resource that stores it, because the type marks the output stable.",
+  "issues": [],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "stripe-anomaly"
+  },
+  "seed": {
+    "secrets": [
+      {
+        "id": "stripe/api",
+        "version": "v1",
+        "fields": {
+          "secretKey": "sk_live_PLANTED_9aZ"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "first deploy; Stripe rate-limits twice",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "type": "fake.stripe.Price"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.Throttled",
+                "message": "429 rate limited",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "retry"
+        ],
+        "live": 5
+      }
+    },
+    {
+      "name": "a price bump is a create-first replace",
+      "use": "bump",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.stripe.Price:billing/pro-monthly": "replace"
+        },
+        "includes": [
+          "create-first"
+        ]
+      }
+    },
+    {
+      "name": "killed after the new price exists, before the old one is archived",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.stripe.Price:billing/pro-monthly"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "live": 6
+      }
+    },
+    {
+      "name": "apply again: the old price is archived, the new one is the price",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "more events: one update, the secret is not touched",
+      "use": "events",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.stripe.WebhookEndpoint:billing/billing": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "destroy: the endpoint is deleted, the prices archived, the product kept",
+      "run": "teardown",
+      "expect": {
+        "live": 1,
+        "rows": 0
+      }
+    }
+  ]
+}

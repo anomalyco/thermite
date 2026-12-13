@@ -1,0 +1,37 @@
+{
+  "dotenv.File": {
+    "props": {
+      "path": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "values": {
+        "type": {
+          "map": "string"
+        },
+        "required": true,
+        "secret": "allowed"
+      }
+    },
+    "outputs": {
+      "path": {
+        "type": "string",
+        "echo": "path"
+      },
+      "keys": {
+        "type": {
+          "list": "string"
+        }
+      }
+    },
+    "errors": [
+      "dotenv.Unreadable"
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "upsert",
+    "plan": true
+  }
+}

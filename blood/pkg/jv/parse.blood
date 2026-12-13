@@ -1,0 +1,347 @@
+namespace jv;
+
+/// A document that isn't JSON: serde_json's message and where, `"<message> at line <l> column <c>"`.
+struct jv.Bad {
+    message: str
+    line: u64
+    column: u64
+}
+
+/// The error as serde_json prints it.
+fn jv.Bad.text(b: jv.Bad) -> str { "${b.message} at line ${b.line} column ${b.column}" }
+
+/// The deepest nesting serde_json reads (its recursion limit).
+const jv.MAX_DEPTH: u64 = 128
+
+/// serde_json's position for index `at`: the line, and the bytes of it before `at`.
+priv fn jv_bad(bytes: [u8], at: u64, message: str) -> jv.Bad {
+    let line: u64 = 1
+    let start: u64 = 0
+    let end: u64 = if at > bytes.len { bytes.len } else { at }
+    for i in 0..end {
+        if bytes[i] == 10u8 {
+            line += 1
+            start = i + 1
+        }
+    }
+    jv.Bad { message: message.clone(), line, column: at - start }
+}
+
+priv fn jv_ws(bytes: [u8], mut at: u64) {
+    while at < bytes.len {
+        let c: u8 = bytes[at]
+        if c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 { at += 1 } else { return }
+    }
+}
+
+/// Reads one JSON document, as serde_json's `from_str::<Value>` does: the same values, the same errors.
+fn jv.parse(text: str) -> jv.Json fails { jv.Bad } {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    let v: jv.Json = jv_value(bytes, mut at, jv.MAX_DEPTH)?
+    jv_ws(bytes, mut at)
+    if at < bytes.len { fail jv_bad(bytes, at + 1, "trailing characters") }
+    v
+}
+
+priv fn jv_value(bytes: [u8], mut at: u64, depth: u64) -> jv.Json fails { jv.Bad } {
+    jv_ws(bytes, mut at)
+    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a value") }
+    let c: u8 = bytes[at]
+    if c == 'n' {
+        at += 1
+        jv_ident(bytes, mut at, "ull")?
+        return jv.null()
+    }
+    if c == 't' {
+        at += 1
+        jv_ident(bytes, mut at, "rue")?
+        return jv.b(true)
+    }
+    if c == 'f' {
+        at += 1
+        jv_ident(bytes, mut at, "alse")?
+        return jv.b(false)
+    }
+    if c == '-' {
+        at += 1
+        return jv_number(bytes, mut at, false)?
+    }
+    if c >= '0' && c <= '9' { return jv_number(bytes, mut at, true)? }
+    if c == '"' {
+        at += 1
+        let s = jv_string(bytes, mut at)?
+        return jv.Json { kind: jv.Kind.Str, b: false, bits: 0, s, items: [], keys: [] }
+    }
+    if c == '[' {
+        if depth <= 1 { fail jv_bad(bytes, at + 1, "recursion limit exceeded") }
+        at += 1
+        return jv_array(bytes, mut at, depth - 1)?
+    }
+    if c == '{' {
+        if depth <= 1 { fail jv_bad(bytes, at + 1, "recursion limit exceeded") }
+        at += 1
+        return jv_object(bytes, mut at, depth - 1)?
+    }
+    fail jv_bad(bytes, at + 1, "expected value")
+}
+
+priv fn jv_ident(bytes: [u8], mut at: u64, rest: str) fails { jv.Bad } {
+    for i in 0..rest.len {
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a value") }
+        let c: u8 = bytes[at]
+        at += 1
+        if c != rest.byte(i) { fail jv_bad(bytes, at, "expected ident") }
+    }
+}
+
+priv fn jv_array(bytes: [u8], mut at: u64, depth: u64) -> jv.Json fails { jv.Bad } {
+    let items: Vec<jv.Json> = []
+    jv_ws(bytes, mut at)
+    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a list") }
+    if bytes[at] == ']' {
+        at += 1
+        return jv.list(items)
+    }
+    loop {
+        items.push(jv_value(bytes, mut at, depth)?)
+        jv_ws(bytes, mut at)
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a list") }
+        let c: u8 = bytes[at]
+        if c == ']' {
+            at += 1
+            return jv.list(items)
+        }
+        if c != ',' { fail jv_bad(bytes, at + 1, "expected `,` or `]`") }
+        at += 1
+        jv_ws(bytes, mut at)
+        if at < bytes.len && bytes[at] == ']' { fail jv_bad(bytes, at + 1, "trailing comma") }
+    }
+}
+
+priv fn jv_object(bytes: [u8], mut at: u64, depth: u64) -> jv.Json fails { jv.Bad } {
+    let out = jv.obj()
+    let positions: Map<str, u64> = Map.new()
+    jv_ws(bytes, mut at)
+    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing an object") }
+    if bytes[at] == '}' {
+        at += 1
+        return out
+    }
+    loop {
+        jv_ws(bytes, mut at)
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing an object") }
+        if bytes[at] != '"' { fail jv_bad(bytes, at + 1, "key must be a string") }
+        at += 1
+        let key: str = jv_string(bytes, mut at)?
+        jv_ws(bytes, mut at)
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing an object") }
+        if bytes[at] != ':' { fail jv_bad(bytes, at + 1, "expected `:`") }
+        at += 1
+        let value: jv.Json = jv_value(bytes, mut at, depth)?
+        jv_ws(bytes, mut at)
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing an object") }
+        let c: u8 = bytes[at]
+        if out.keys.len() == 0 {
+            // Vec.push starts at four slots. Most schema objects have only one or two fields.
+            let cap: u64 = if c == '}' { 1 } else { 2 }
+            out.keys = Vec.with_capacity<str>(cap)
+            out.items = Vec.with_capacity<jv.Json>(cap)
+        }
+        jv_obj_put(mut out, mut positions, key, value)
+        if c == '}' {
+            at += 1
+            return out
+        }
+        if c != ',' { fail jv_bad(bytes, at + 1, "expected `,` or `}`") }
+        at += 1
+        jv_ws(bytes, mut at)
+        if at < bytes.len && bytes[at] == '}' { fail jv_bad(bytes, at + 1, "trailing comma") }
+    }
+}
+
+priv fn jv_hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+/// Four hex digits after `\u`: serde_json reads all four before it looks at them.
+priv fn jv_hex4(bytes: [u8], mut at: u64) -> u64 fails { jv.Bad } {
+    if at + 4 > bytes.len {
+        at = bytes.len
+        fail jv_bad(bytes, at, "EOF while parsing a string")
+    }
+    let n: u64 = 0
+    for i in 0..4 {
+        let d: u64 = jv_hex(bytes[at + i])
+        if d == 16 { fail jv_bad(bytes, at + 4, "invalid escape") }
+        n = n * 16 + d
+    }
+    at += 4
+    n
+}
+
+priv fn jv_push_char(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128 { out.push_byte(cp.to_u8()) }
+    else if cp < 2048 {
+        out.push_byte((192 + (cp >> 6)).to_u8())
+        out.push_byte((128 + (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + (cp >> 12)).to_u8())
+        out.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 + (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 + (cp >> 18)).to_u8())
+        out.push_byte((128 + ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 + (cp & 63)).to_u8())
+    }
+}
+
+/// A string's content after its opening quote, through its closing one.
+priv fn jv_string(bytes: [u8], mut at: u64) -> str fails { jv.Bad } {
+    let out = std.bytes.Bytes.new()
+    let start: u64 = at
+    loop {
+        at = std.json.find_escape(bytes, at)
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
+        let c: u8 = bytes[at]
+        if c == '"' {
+            let end = at
+            at += 1
+            if out.len() == 0 { return std.text.from_utf8_lossy(bytes[start..end]) }
+            if end > start { out.push_bytes(bytes[start..end]) }
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if c < 32u8 {
+            fail jv_bad(bytes, at + 1, "control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        if c == 92u8 {
+            if at > start { out.push_bytes(bytes[start..at]) }
+            at += 1
+            if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
+            let e: u8 = bytes[at]
+            at += 1
+            if e == '"' { out.push_byte('"') }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8u8) }
+            else if e == 'f' { out.push_byte(12u8) }
+            else if e == 'n' { out.push_byte(10u8) }
+            else if e == 'r' { out.push_byte(13u8) }
+            else if e == 't' { out.push_byte(9u8) }
+            else if e == 'u' {
+                let cp: u64 = jv_hex4(bytes, mut at)?
+                if cp >= 56320 && cp <= 57343 { fail jv_bad(bytes, at, "lone leading surrogate in hex escape") }
+                if cp >= 55296 && cp <= 56319 {
+                    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
+                    if bytes[at] != 92u8 {
+                        at += 1
+                        fail jv_bad(bytes, at, "unexpected end of hex escape")
+                    }
+                    at += 1
+                    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
+                    if bytes[at] != 'u' {
+                        at += 1
+                        fail jv_bad(bytes, at, "unexpected end of hex escape")
+                    }
+                    at += 1
+                    let low: u64 = jv_hex4(bytes, mut at)?
+                    if low < 56320 || low > 57343 { fail jv_bad(bytes, at, "lone leading surrogate in hex escape") }
+                    jv_push_char(mut out, 65536 + ((cp - 55296) << 10) + (low - 56320))
+                } else {
+                    jv_push_char(mut out, cp)
+                }
+            }
+            else { fail jv_bad(bytes, at, "invalid escape") }
+            start = at
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// A number after its sign, as serde_json reads one: an integer while it fits, else a float.
+priv fn jv_number(bytes: [u8], mut at: u64, positive: bool) -> jv.Json fails { jv.Bad } {
+    let begin: u64 = if positive { at } else { at - 1 }
+    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a value") }
+    let c: u8 = bytes[at]
+    if c < '0' || c > '9' {
+        at += 1
+        fail jv_bad(bytes, at, "invalid number")
+    }
+    let n: u64 = 0
+    let overflow = false
+    if c == '0' {
+        at += 1
+        if at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { fail jv_bad(bytes, at + 1, "invalid number") }
+    } else {
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' {
+            let d: u64 = (bytes[at] - '0').to_u64()
+            if n > 1844674407370955161u64 || (n == 1844674407370955161u64 && d > 5) { overflow = true }
+            if !overflow { n = n * 10 + d }
+            at += 1
+        }
+    }
+    let float = overflow
+    if at < bytes.len && bytes[at] == '.' {
+        float = true
+        at += 1
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a value") }
+        if bytes[at] < '0' || bytes[at] > '9' {
+            at += 1
+            fail jv_bad(bytes, at, "invalid number")
+        }
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+    }
+    if at < bytes.len && (bytes[at] == 'e' || bytes[at] == 'E') {
+        float = true
+        at += 1
+        if at < bytes.len && (bytes[at] == '+' || bytes[at] == '-') { at += 1 }
+        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a value") }
+        if bytes[at] < '0' || bytes[at] > '9' {
+            at += 1
+            fail jv_bad(bytes, at, "invalid number")
+        }
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+    }
+    if !float {
+        if positive { return jv.u(n) }
+        if n == 0 { return jv.f(-0.0) }
+        if n <= 9223372036854775808u64 {
+            if n == 9223372036854775808u64 { return jv.i(-9223372036854775807 - 1) }
+            return jv.i(0 - n.to_i64())
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(bytes[begin..at])
+    let x: f64 = std.num.parse_f64(text) ?? 0.0
+    if x == 1.0 / 0.0 || x == -1.0 / 0.0 { fail jv_bad(bytes, at, "number out of range") }
+    jv.f(x)
+}
+
+/// Scan small objects inline. For wide ones, index the keys once and use the same insertion
+/// order in the temporary map and the result. Repeated keys only replace their original slot.
+priv fn jv_obj_put(mut out: jv.Json, mut positions: Map<str, u64>, move key: str, move value: jv.Json) {
+    let n = out.keys.len()
+    if n < 32 {
+        for i in 0..n {
+            if out.keys[i] == key {
+                out.items[i] = value
+                return
+            }
+        }
+    } else {
+        if positions.len() == 0 {
+            for i in 0..n { positions.ensure_str(out.keys[i], i) }
+        }
+        let slot = positions.ensure_str(key, n)
+        if slot < n {
+            out.items[slot] = value
+            return
+        }
+    }
+    out.keys.push(key)
+    out.items.push(value)
+}

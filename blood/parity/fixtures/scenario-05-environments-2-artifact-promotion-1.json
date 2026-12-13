@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/05-environments/2-artifact-promotion as its runner leaves it before step 1 (dev builds).",
+ "scenario": "05-environments/2-artifact-promotion",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "dev",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "dev",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

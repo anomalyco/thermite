@@ -1,0 +1,89 @@
+{
+ "about": "scenarios/09-saas/6-slack-app-notify as its runner leaves it before step 6.",
+ "scenario": "09-saas/6-slack-app-notify",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "effect",
+       "key": "fake.http.Request:deploy-notify"
+      },
+      "crash": "before"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/09-saas/6-slack-app-notify/scopes",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  }
+ ]
+}

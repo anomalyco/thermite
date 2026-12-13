@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/10-operations/3-long-creates-throttling as its runner leaves it before step 1 (one plan).",
+ "scenario": "10-operations/3-long-creates-throttling",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

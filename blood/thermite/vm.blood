@@ -1,0 +1,206 @@
+namespace thermite;
+
+// Values crossing between the host and a VM as psychoscript's `HostValue` has them (`rt.Value`): plain JSON in, and
+// out as `HostValue::to_json` (a value that holds a labeled one has no JSON) and `Data::to_json` (a run's result) give it.
+
+/// Plain JSON as a VM value (psychoscript's `HostValue::from_json`).
+fn thermite.vm_of_json(v: jv.Json) -> rt.Value {
+    if v.kind is jv.Kind.Null { return rt.Value.Null }
+    if v.kind is jv.Kind.Bool { return rt.Value.Bool { value: v.b } }
+    if v.kind is jv.Kind.Str { return rt.str(v.s) }
+    if v.kind is jv.Kind.Arr {
+        let items: Vec<rt.Value> = []
+        for item in v.items { items.push(thermite.vm_of_json(item)) }
+        return rt.Value.Array { items }
+    }
+    if v.kind is jv.Kind.Obj {
+        let keys: Vec<str> = v.keys.clone()
+        let values: Vec<rt.Value> = []
+        for item in v.items { values.push(thermite.vm_of_json(item)) }
+        return rt.Value.Object { keys, values }
+    }
+    rt.num(jv.Json.as_f64(v) ?? 0.0)
+}
+
+/// Whether a value is labeled, or holds one that is.
+fn thermite.vm_holds_labels(v: rt.Value) -> bool {
+    match v {
+        rt.Value.Labeled { .. } => true,
+        rt.Value.Array { items } => {
+            for item in items { if thermite.vm_holds_labels(item) { return true } }
+            false
+        },
+        rt.Value.Set { items } => {
+            for item in items { if thermite.vm_holds_labels(item) { return true } }
+            false
+        },
+        rt.Value.Object { values, .. } => {
+            for item in values { if thermite.vm_holds_labels(item) { return true } }
+            false
+        },
+        rt.Value.Map { keys, values } => {
+            for item in keys { if thermite.vm_holds_labels(item) { return true } }
+            for item in values { if thermite.vm_holds_labels(item) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The value as JSON, the way `JSON.stringify` would see it: functions and undefined vanish, and a value that holds a
+/// labeled one has none (psychoscript's `HostValue::to_json`).
+fn thermite.vm_to_json(v: rt.Value) -> Option<jv.Json> {
+    if thermite.vm_holds_labels(v) { return .None }
+    thermite_vm_json_of(v)
+}
+
+priv fn thermite_vm_json_of(v: rt.Value) -> Option<jv.Json> {
+    match v {
+        rt.Value.Array { items } => {
+            let out = jv.arr()
+            for item in items { out.items.push(thermite_vm_json_of(item) ?? jv.null()) }
+            .Some(out)
+        },
+        rt.Value.Set { items } => {
+            let out = jv.arr()
+            for item in items { out.items.push(thermite_vm_json_of(item) ?? jv.null()) }
+            .Some(out)
+        },
+        rt.Value.Object { keys, values } => {
+            let out = jv.obj()
+            for i in 0..keys.len() {
+                match thermite_vm_json_of(values[i]) {
+                    .Some(j) => jv.Json.set(mut out, keys[i], j),
+                    .None => (),
+                }
+            }
+            .Some(out)
+        },
+        rt.Value.Undefined => .None,
+        rt.Value.Function => .None,
+        rt.Value.Labeled { .. } => .None,
+        rt.Value.Hole => .Some(jv.null()),
+        rt.Value.Null => .Some(jv.null()),
+        rt.Value.Bool { value } => .Some(jv.b(value)),
+        rt.Value.Number { value } => .Some(jv.number(value)),
+        rt.Value.Str { value, .. } => .Some(jv.s(value)),
+        rt.Value.Map { .. } => .Some(jv.obj()),
+        rt.Value.Error { name, message, .. } => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "name", jv.s(name))
+            jv.Json.set(mut out, "message", jv.s(message))
+            .Some(out)
+        },
+        rt.Value.Bytes { data } => {
+            let out = jv.obj()
+            for i in 0..data.len() { jv.Json.set(mut out, "$i", jv.u(data[i].to_u64())) }
+            .Some(out)
+        },
+    }
+}
+
+/// A run's result as JSON (psychoscript's `Data::to_json`): what a function leaves out of an object it leaves out, in an
+/// array and as the whole it is null, and a labeled value is its value.
+fn thermite.vm_data(v: rt.Value) -> jv.Json {
+    match v {
+        rt.Value.Array { items } => {
+            let out = jv.arr()
+            for item in items { out.items.push(thermite.vm_data(item)) }
+            out
+        },
+        rt.Value.Set { items } => {
+            let out = jv.arr()
+            for item in items { out.items.push(thermite.vm_data(item)) }
+            out
+        },
+        rt.Value.Object { keys, values } => {
+            let out = jv.obj()
+            for i in 0..keys.len() {
+                let gone: bool = match values[i] { rt.Value.Function => true, rt.Value.Undefined => true, _ => false }
+                if !gone { jv.Json.set(mut out, keys[i], thermite.vm_data(values[i])) }
+            }
+            out
+        },
+        rt.Value.Labeled { value, .. } => thermite.vm_data(value),
+        other => thermite_vm_json_of(other) ?? jv.null(),
+    }
+}
+
+/// The text of a string value, or "" (Rust: `HostValue::as_str().unwrap_or_default()`).
+fn thermite.vm_text(v: rt.Value) -> str {
+    match v {
+        rt.Value.Str { value, .. } => value.clone(),
+        _ => "",
+    }
+}
+
+/// Where `needle` is in `s` at or after `from`.
+fn thermite.find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len == 0 { return if from <= s.len { .Some(from) } else { .None } }
+    if needle.len > s.len { return .None }
+    let i: u64 = from
+    let first: u8 = needle.byte(0)
+    while i + needle.len <= s.len {
+        if s.byte(i) == first {
+            let all: bool = true
+            for k in 1..needle.len { if all && s.byte(i + k) != needle.byte(k) { all = false } }
+            if all { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Where `needle` is last in `s`.
+fn thermite.rfind(s: str, needle: str) -> Option<u64> {
+    if needle.len > s.len { return .None }
+    let i: u64 = s.len - needle.len + 1
+    while i > 0 {
+        i -= 1
+        let all: bool = true
+        for k in 0..needle.len { if all && s.byte(i + k) != needle.byte(k) { all = false } }
+        if all { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `s` holds `needle`.
+fn thermite.has_text(s: str, needle: str) -> bool { thermite.find_from(s, needle, 0).is_some() }
+
+/// A sorted set of strings with what `more` holds added.
+fn thermite.set_extend(mut set: Vec<str>, more: Vec<str>) {
+    for item in more { thermite.set_insert(mut set, item) }
+}
+
+/// Whether a sorted (or any) list of strings holds `item`.
+fn thermite.has_str(list: Vec<str>, item: str) -> bool {
+    for x in list { if x == item { return true } }
+    false
+}
+
+/// A sorted set of strings without `item`.
+fn thermite.set_remove(mut set: Vec<str>, item: str) {
+    let out: Vec<str> = []
+    for x in set { if x != item { out.push(x.clone()) } }
+    set = out
+}
+
+/// The lines of a text, as Rust's `str::lines` cuts them (a "\r" before a "\n" goes with it).
+fn thermite.lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len {
+        if text.byte(i) == '\n' {
+            let end: u64 = i
+            if end > start && text.byte(end - 1) == '\r' { end -= 1 }
+            out.push(text[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len {
+        let end: u64 = text.len
+        if text.byte(end - 1) == '\r' { end -= 1 }
+        out.push(text[start..end].clone())
+    }
+    out
+}

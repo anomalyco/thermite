@@ -1,0 +1,39 @@
+{
+  "id": "05-5",
+  "title": "Bootstrapping the state backend itself",
+  "source": "05-environments-multi-account.md, scenario 5",
+  "verdict": "out-of-v1",
+  "notes": "D49 supports S3 with KMS for new projects. Migrating existing state remains out of v1. The bootstrap stack itself is four resources and applies on local state. Its destroy goes through because its program protects nothing: the guard v1 has is protect on the bucket, as Terraform's prevent_destroy and Pulumi's protect are.",
+  "issues": [
+    "I22"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNT": "999999999999"
+  },
+  "steps": [
+    {
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 4
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "name": "nothing stops a destroy of the backend",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

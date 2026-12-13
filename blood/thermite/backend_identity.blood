@@ -1,0 +1,151 @@
+namespace thermite;
+
+struct thermite.AwsCredentials { access: str, secret: str, token: str, expires: u64 }
+
+// Capture only the inputs used by the AWS chain before forking. Renewal
+// cannot call WorkerEnv: the coordinator may be waiting for it to finish.
+fn thermite.identity_inputs() -> Map<str, str> needs { std.sys.Host } {
+    let env: Map<str, str> = Map.new()
+    for name in ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HOME", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"] {
+        if std.sys.Env.var(name) is .Some(value) { env.insert(name.clone(), value.clone()) }
+    }
+    env
+}
+
+fn thermite.backend_credentials(cfg: thermite.S3) -> thermite.AwsCredentials needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    // The command resolves once before forking. Long runs can outlive a role.
+    if cfg.credentials is .Some(keys) {
+        let now = thermite.now_ms()
+        if keys.expires == 0 || (keys.expires > now && keys.expires - now > 60000) { return keys.clone() }
+    }
+    identity_resolve(cfg)?
+}
+
+priv fn identity_resolve(cfg: thermite.S3) -> thermite.AwsCredentials needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let env = cfg.identity
+    let custom = cfg.endpoint.len > 0 || cfg.kms_endpoint.len > 0
+    if identity_environment(env, custom)? is .Some(keys) { return keys.clone() }
+    let profile = identity_profile(env)?
+    let home = env.lookup_str("HOME") ?? ""
+    let config = identity_file(home, env.lookup_str("AWS_CONFIG_FILE"), "config")?
+    let shared = identity_file(home, env.lookup_str("AWS_SHARED_CREDENTIALS_FILE"), "credentials")?
+    let values = identity_settings(config, shared, profile)?
+    if identity_static(values)? is .Some(keys) { return keys.clone() }
+    let role = identity_role(config, values)?
+    if home.len == 0 { fail thermite.StoreError { text: "set HOME to locate the AWS SSO login cache" } }
+    let login = identity_read("$home/.aws/sso/cache/${role.hash}.json")?
+    let token = identity_login(login, thermite.now_ms())?
+    identity_exchange(role, token)?
+}
+
+priv fn identity_profile(env: Map<str, str>) -> str fails { thermite.StoreError } {
+    let name = env.lookup_str("AWS_PROFILE") ?? (env.lookup_str("AWS_DEFAULT_PROFILE") ?? "default")
+    if name.trim().len == 0 || name != name.trim() {
+        fail thermite.StoreError { text: "set AWS_PROFILE to a nonempty profile name or unset it" }
+    }
+    name
+}
+
+priv fn identity_environment(env: Map<str, str>, custom: bool) -> Option<thermite.AwsCredentials> fails { thermite.StoreError } {
+    if !custom && (env.lookup_str("AWS_PROFILE").is_some() || env.lookup_str("AWS_DEFAULT_PROFILE").is_some()) { return .None }
+    let access = env.lookup_str("AWS_ACCESS_KEY_ID")
+    let secret = env.lookup_str("AWS_SECRET_ACCESS_KEY")
+    let token = env.lookup_str("AWS_SESSION_TOKEN")
+    if !custom && access.is_none() && secret.is_none() && token.is_none() { return .None }
+    let keys = thermite.AwsCredentials { access: (access ?? "").clone(), secret: (secret ?? "").clone(), expires: 0, token: (token ?? "").clone() }
+    if custom && (!keys.access.starts_with("THERMITEFAKE") || !keys.secret.starts_with("synthetic-") || (keys.token.len > 0 && !keys.token.starts_with("synthetic/"))) {
+        fail thermite.StoreError { text: "custom state endpoints require explicit synthetic AWS environment credentials from the backend test fixture" }
+    }
+    if !identity_valid(keys) || (token.is_some() && keys.token.len == 0) {
+        fail thermite.StoreError { text: "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY together, and set AWS_SESSION_TOKEN for temporary credentials" }
+    }
+    .Some(keys)
+}
+
+priv fn identity_visible(value: str) -> bool {
+    if value.len == 0 { return false }
+    for i in 0..value.len {
+        if value.byte(i) < 33u8 || value.byte(i) > 126u8 { return false }
+    }
+    true
+}
+
+priv fn identity_valid(keys: thermite.AwsCredentials) -> bool {
+    if !identity_visible(keys.access) || !identity_visible(keys.secret) { return false }
+    for i in 0..keys.access.len {
+        let c = keys.access.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return false }
+    }
+    if keys.token.len == 0 { return !keys.access.starts_with("ASIA") }
+    identity_visible(keys.token)
+}
+
+priv fn identity_read(path: str) -> str needs { std.sys.Host } fails { thermite.StoreError } {
+    try { thermite.store_read_text(path)? ?? "" } catch {
+        _ => fail thermite.StoreError { text: "check that the AWS config, credentials and SSO cache files are readable UTF-8" },
+    }
+}
+
+priv fn identity_file(home: str, override_path: Option<str>, file: str) -> str needs { std.sys.Host } fails { thermite.StoreError } {
+    if override_path is .Some(path) {
+        if path.len == 0 { fail thermite.StoreError { text: "set AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE to file paths or unset them" } }
+        return identity_read(path)?
+    }
+    if home.len == 0 { return "" }
+    identity_read("$home/.aws/$file")?
+}
+
+priv fn identity_bad_ini() -> thermite.StoreError {
+    thermite.StoreError { text: "repair the selected AWS profile: use one [section] and one key = value per setting" }
+}
+
+/// Select exactly one section. Other profiles can contain service-specific nested settings.
+priv fn identity_section(text: str, wanted: str) -> Map<str, str> fails { thermite.StoreError } {
+    let out: Map<str, str> = Map.new()
+    let active = false
+    let found = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.len == 0 || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { fail identity_bad_ini() }
+            active = line[1..(line.len - 1)].trim() == wanted
+            if active && found { fail identity_bad_ini() }
+            if active { found = true }
+            continue
+        }
+        if !active { continue }
+        let i = line.find("=") ?? line.len
+        if i == line.len || i == 0 { fail identity_bad_ini() }
+        let key = line[0..i].trim().lower()
+        if !key.starts_with("aws_") && !key.starts_with("sso_") && key != "role_arn" && key != "credential_process" { continue }
+        if out.lookup_str(key).is_some() { fail identity_bad_ini() }
+        out.insert(key, line[(i + 1)..line.len].trim().clone())
+    }
+    out
+}
+
+priv fn identity_settings(config: str, shared: str, profile: str) -> Map<str, str> fails { thermite.StoreError } {
+    let section = if profile == "default" { "default" } else { "profile $profile" }
+    let settings = identity_section(config, section)?
+    if settings.lookup_str("role_arn").is_some() || settings.lookup_str("credential_process").is_some() {
+        fail thermite.StoreError { text: "choose an AWS profile with direct credentials or SSO, or unset AWS_PROFILE and export temporary credentials" }
+    }
+    // Never splice a partial key pair from one file into credentials from another.
+    let keys = identity_section(shared, profile)?
+    if keys.len() > 0 { return keys }
+    settings
+}
+
+priv fn identity_static(values: Map<str, str>) -> Option<thermite.AwsCredentials> fails { thermite.StoreError } {
+    let access = values.lookup_str("aws_access_key_id")
+    let secret = values.lookup_str("aws_secret_access_key")
+    let token = values.lookup_str("aws_session_token")
+    let legacy = values.lookup_str("aws_security_token")
+    if access.is_none() && secret.is_none() && token.is_none() && legacy.is_none() { return .None }
+    let keys = thermite.AwsCredentials { access: (access ?? "").clone(), secret: (secret ?? "").clone(), expires: 0, token: (token ?? (legacy ?? "")).clone() }
+    if !identity_valid(keys) || ((token.is_some() || legacy.is_some()) && keys.token.len == 0) {
+        fail thermite.StoreError { text: "repair aws_access_key_id, aws_secret_access_key and any aws_session_token in the selected AWS profile" }
+    }
+    .Some(keys)
+}

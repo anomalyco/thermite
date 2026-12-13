@@ -1,0 +1,238 @@
+namespace thermite;
+
+// Ports of secrets.rs's unit tests, and the proof that the two hosts read each other's files: `testdata/vault/` holds
+// two projects' keys and local secret stores as the Rust binary wrote them (`thermite secret set <name>` on each value
+// of `<project>.values.json`; `fixed` has the key of 32 bytes of 0x01), and every sealed value must open here, and
+// seal here to the same text, since sealing is deterministic.
+
+priv fn thermite_vt_fixture(name: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("thermite/testdata/vault/$name")? } catch { _ => std.sys.Fs.read_text("blood/thermite/testdata/vault/$name") ?? "" }
+}
+
+priv fn thermite_vt_bytes(n: u64, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..n { out.push(b) }
+    out
+}
+
+priv fn thermite_vt_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len { out.push(text.byte(i)) }
+    out
+}
+
+test "a sealed value opens under its key and under no other" {
+    let vault = thermite.Vault.new(thermite_vt_bytes(32, 1))
+    let plain: Vec<u8> = thermite_vt_text("correct horse battery staple")
+    let sealed: str = thermite.Vault.seal(vault, plain)
+    assert sealed.starts_with("sealed:v1:")
+    assert !sealed.contains(thermite.hex(thermite_vt_text("correct horse")))
+    assert thermite.hex(thermite.Vault.open(vault, sealed)?) == thermite.hex(plain)
+    // The same value seals the same way, so state doesn't change when nothing did.
+    assert thermite.Vault.seal(vault, plain) == sealed
+    assert thermite.Vault.seal(vault, thermite_vt_text("correct horse battery stapl3")) != sealed
+    assert thermite.Vault.open(vault, thermite.Vault.seal(vault, []))?.len() == 0
+    // Another key, a changed byte, a cut value and another format are all the same answer.
+    let other = thermite.Vault.new(thermite_vt_bytes(32, 2))
+    assert (try { thermite.Vault.open(other, sealed)?; false } catch { thermite.VaultError.Key => true, thermite.VaultError.Random => false })
+    let last: u8 = sealed.byte(sealed.len - 1)
+    let flipped: str = sealed[0..sealed.len - 1].clone()
+    flipped.push(if last == '0' { "1" } else { "0" })
+    assert thermite_vt_refused(vault, flipped)
+    assert thermite_vt_refused(vault, sealed[0..sealed.len - 2].clone())
+    assert thermite_vt_refused(vault, sealed.replace("sealed:v1:", "sealed:v0:"))
+    assert thermite_vt_refused(vault, "sealed:v1:00:00")
+    assert thermite_vt_refused(vault, "")
+    assert thermite_vt_refused(vault, "sealed:v1:")
+    assert thermite_vt_refused(vault, "sealed:v1:zz:zz")
+    assert thermite_vt_refused(vault, "sealed:v1:000000000000000000000000:")
+}
+
+priv fn thermite_vt_refused(vault: thermite.Vault, sealed: str) -> bool {
+    try { let _opened = thermite.Vault.open(vault, sealed)?; false } catch { thermite.VaultError.Key => true, thermite.VaultError.Random => false }
+}
+
+test "a fingerprint is keyed and says nothing else" {
+    let vault = thermite.Vault.new(thermite_vt_bytes(32, 1))
+    let fingerprint: str = thermite.Vault.fingerprint(vault, thermite_vt_text("hunter2"))
+    assert fingerprint.len == 3 + 12
+    assert fingerprint.starts_with("fp:")
+    assert thermite.Vault.fingerprint(vault, thermite_vt_text("hunter2")) == fingerprint
+    assert thermite.Vault.fingerprint(vault, thermite_vt_text("hunter3")) != fingerprint
+    assert thermite.Vault.fingerprint(thermite.Vault.new(thermite_vt_bytes(32, 2)), thermite_vt_text("hunter2")) != fingerprint
+    provide { std.sys.SystemRandom } {
+        let a: Vec<u8> = thermite.random(16)?
+        let b: Vec<u8> = thermite.random(16)?
+        assert a.len() == 16
+        assert thermite.hex(a) != thermite.hex(b)
+    }
+}
+
+priv fn thermite_vt_key(project: str) -> Vec<u8> needs { std.sys.Fs } {
+    thermite.unhex(thermite_vt_fixture("$project.key").trim()) ?? []
+}
+
+priv fn thermite_vt_check_project(project: str) -> str needs { std.sys.Fs } {
+    let key: Vec<u8> = thermite_vt_key(project)
+    let vault = thermite.Vault.new(key)
+    let secrets: jv.Json = jv.parse(thermite_vt_fixture("$project.secrets.json")) ?? jv.obj()
+    let values: jv.Json = jv.parse(thermite_vt_fixture("$project.values.json")) ?? jv.obj()
+    let failures: u64 = 0
+    let bad: str = ""
+    for i in 0..values.keys.len() {
+        let name: str = values.keys[i].clone()
+        let want: str = jv.Json.get(jv.Json.get(values, name), "value").text()
+        let fingerprint: str = jv.Json.get(jv.Json.get(values, name), "fingerprint").text()
+        let sealed: str = jv.Json.get(secrets, name).text()
+        let plain: Vec<u8> = thermite.unhex(want) ?? []
+        // What the Rust host sealed opens here.
+        let opened: Vec<u8> = thermite.Vault.open(vault, sealed) ?? thermite_vt_text("NOT OPENED")
+        if thermite.hex(opened) != want { failures += 1; bad.push("open $name ") }
+        // The same value seals here to the same text, and fingerprints to the one Rust printed.
+        if thermite.Vault.seal(vault, plain) != sealed { failures += 1; bad.push("seal $name ") }
+        if thermite.Vault.fingerprint(vault, plain) != fingerprint { failures += 1; bad.push("fp $name ") }
+    }
+    if values.keys.len() != 10 { bad.push("count ") }
+    bad
+}
+
+test "values the Rust host sealed open here, and seal here to the same text (a project key made at random)" {
+    provide { std.sys.Host } {
+        assert thermite_vt_check_project("random") == ""
+        assert thermite_vt_key("random").len() == 32
+    }
+}
+
+test "values the Rust host sealed open here, and seal here to the same text (the key of 32 bytes of 0x01)" {
+    provide { std.sys.Host } {
+        assert thermite_vt_check_project("fixed") == ""
+    }
+}
+
+test "a value of one project does not open under another's key" {
+    provide { std.sys.Host } {
+        let fixed = thermite.Vault.new(thermite_vt_key("fixed"))
+        let secrets: jv.Json = jv.parse(thermite_vt_fixture("random.secrets.json")) ?? jv.obj()
+        assert thermite_vt_refused(fixed, jv.Json.get(secrets, "hunter2").text())
+    }
+}
+
+test "a handle is registered with its bytes, declared without them, renamed and pinned" {
+    let vault = thermite.Vault.new(thermite_vt_bytes(32, 7))
+    let pin = jv.obj()
+    jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+    assert !thermite.Vault.knows(vault, "local:key")
+    let fingerprint: str = thermite.Vault.put(mut vault, "local:key", thermite_vt_text("hunter2"), pin)
+    assert fingerprint == thermite.Vault.fingerprint(vault, thermite_vt_text("hunter2"))
+    assert thermite.Vault.knows(vault, "local:key")
+    assert thermite.Vault.has_value(vault, "local:key")
+    assert thermite.hex(thermite.Vault.value(vault, "local:key") ?? []) == thermite.hex(thermite_vt_text("hunter2"))
+    assert (thermite.Vault.fingerprint_of(vault, "local:key") ?? "") == fingerprint
+    assert jv.Json.write(thermite.Vault.pin_of(vault, "local:key") ?? jv.null()) == "{\"by\":\"fingerprint\"}"
+    // Declaring the fingerprint of the bytes the vault holds leaves them; another fingerprint, or none, drops them.
+    thermite.Vault.declare(mut vault, "local:key", .Some(fingerprint.clone()), jv.obj())
+    assert thermite.Vault.has_value(vault, "local:key")
+    thermite.Vault.declare(mut vault, "local:key", .None, jv.obj())
+    assert !thermite.Vault.has_value(vault, "local:key")
+    assert thermite.Vault.fingerprint_of(vault, "local:key").is_none()
+    assert thermite.Vault.value(vault, "nothing").is_none()
+    // sealed:n is a fresh ID each time, and a value renamed keeps its fingerprint and pin.
+    assert thermite.Vault.next_sealed(mut vault) == "sealed:0"
+    assert thermite.Vault.next_sealed(mut vault) == "sealed:1"
+    let _fp = thermite.Vault.put(mut vault, "sealed:0", thermite_vt_text("x"), pin)
+    thermite.Vault.rename(mut vault, "sealed:0", "out:db.password")
+    assert !thermite.Vault.knows(vault, "sealed:0")
+    assert thermite.Vault.has_value(vault, "out:db.password")
+    thermite.Vault.set_pin(mut vault, "out:db.password", jv.obj())
+    assert jv.Json.write(thermite.Vault.pin_of(vault, "out:db.password") ?? jv.null()) == "{}"
+    thermite.Vault.set_pin(mut vault, "nothing", jv.obj())
+    assert !thermite.Vault.knows(vault, "nothing")
+}
+
+test "a key file is 64 hex digits, and the local secret store text is the one Rust writes" {
+    provide { std.sys.Host } {
+        let key: Vec<u8> = thermite.parse_project_key("${thermite_vt_fixture("random.key")}\n") ?? []
+        assert key.len() == 32
+        assert thermite.format_project_key(key) == thermite_vt_fixture("random.key")
+        assert thermite.parse_project_key("00").is_none()
+        assert thermite.parse_project_key("zz").is_none()
+        assert thermite.parse_project_key("").is_none()
+        assert thermite.parse_project_key(thermite_vt_fixture("fixed.key")[0..62].clone()).is_none()
+        // Reading what Rust wrote and writing it again gives the same bytes.
+        for project in ["fixed", "random"] {
+            let text: str = thermite_vt_fixture("$project.secrets.json")
+            assert thermite.local_secrets_parse(text).len() == 10
+            assert thermite.local_secrets_text(thermite.local_secrets_parse(text)) == text
+        }
+        // An empty store, a missing one, and one that isn't an object of strings.
+        assert thermite.local_secrets_text(thermite.local_secrets_parse("")) == "{}"
+        assert thermite.local_secrets_parse("[]").len() == 0
+        assert thermite.local_secrets_parse("{\"a\":1}").len() == 0
+        assert thermite.local_secrets_parse("{\"a\":\"b\",\"c\":null}").len() == 0
+        assert thermite.local_secrets_parse("{\"b\":\"y\",\"a\":\"x\"}").len() == 2
+        assert thermite.local_secrets_text(thermite.local_secrets_parse("{\"b\":\"y\",\"a\":\"x\"}")) == "{\n  \"a\": \"x\",\n  \"b\": \"y\"\n}"
+    }
+}
+
+test "secret set makes the store file and the line the Rust host does" {
+    provide { std.sys.Host } {
+        for project in ["fixed", "random"] {
+            let vault = thermite.Vault.new(thermite_vt_key(project))
+            let values: jv.Json = thermite_ht_parse(thermite_vt_fixture("$project.values.json"))
+            let secrets: Map<str, str> = Map.new()
+            let printed: str = ""
+            // In another order than Rust set them in: the store is sorted by name when it is written.
+            let i: u64 = values.keys.len()
+            while i > 0 {
+                i -= 1
+                let name: str = values.keys[i].clone()
+                let value: Vec<u8> = thermite.unhex(jv.Json.get(jv.Json.get(values, name), "value").text()) ?? []
+                let line: jv.Json = thermite.secret_set(vault, mut secrets, name, value)
+                assert jv.Json.get(line, "secret").text() == name
+                assert jv.Json.get(line, "fingerprint").text() == jv.Json.get(jv.Json.get(values, name), "fingerprint").text()
+                printed = jv.Json.write(line)
+            }
+            assert printed.starts_with("{\"secret\":")
+            assert thermite.local_secrets_text(secrets) == thermite_vt_fixture("$project.secrets.json")
+        }
+    }
+}
+
+/// With THERMITE_VAULT_OUT set to a directory, writes a project's .thermite/key and secrets.json as Blood makes them,
+/// for `blood/scripts/vault-cross-check.mjs`, which has the Rust binary read them.
+test "writes a key and a local secret store for the Rust host to read when asked to" {
+    provide { std.sys.Host } {
+        let out: str = std.sys.Env.var("THERMITE_VAULT_OUT") ?? ""
+        if out.len > 0 {
+            let key: Vec<u8> = thermite.new_project_key()?
+            let vault = thermite.Vault.new(key)
+            let secrets: Map<str, str> = Map.new()
+            let names: Vec<str> = ["hunter2", "empty", "quote", "binary", "long", "utf8"]
+            let values: Vec<Vec<u8>> = [
+                thermite_vt_text("hunter2"),
+                [],
+                thermite_vt_text("pa\"ss\\ with\ttab"),
+                thermite_vt_binary(),
+                thermite_vt_bytes(203, 'z'),
+                thermite_vt_text("pässwörd ✓"),
+            ]
+            let manifest = jv.obj()
+            for i in 0..names.len() {
+                let line: jv.Json = thermite.secret_set(vault, mut secrets, names[i], values[i])
+                jv.Json.set(mut manifest, names[i], jv.obj())
+                jv.Json.set(mut manifest.items[i], "value", jv.s(thermite.hex(values[i])))
+                jv.Json.set(mut manifest.items[i], "fingerprint", jv.Json.get(line, "fingerprint"))
+            }
+            std.sys.Fs.make_dir_all("$out/.thermite")?
+            std.sys.Fs.write("$out/.thermite/key", thermite_vt_text(thermite.format_project_key(key)))?
+            std.sys.Fs.write("$out/.thermite/secrets.json", thermite_vt_text(thermite.local_secrets_text(secrets)))?
+            std.sys.Fs.write("$out/values.json", thermite_vt_text(jv.Json.pretty(manifest)))?
+        }
+    }
+}
+
+priv fn thermite_vt_binary() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 1..256 { out.push(i.to_u8()) }
+    out
+}

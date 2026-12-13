@@ -1,0 +1,135 @@
+{
+  "id": "10-2",
+  "title": "Kill -9 mid-apply, resume elsewhere, partial failures",
+  "source": "10-operations-failure.md, scenario 2",
+  "verdict": "passes",
+  "notes": "The plan is approved, the run is killed with SIGKILL after the load balancer exists in the cloud and before its row is written, and the same command with the same plan ID continues after the dead run's lock expired: the load balancer is found by the physical name in its write-ahead intent, nothing is created twice, and nobody approves anything again. Between the two runs a refresh checks nothing and says so with exit code 3: after an interrupted deploy state doesn't say what exists (D23). The engine lets a plan be resumed after the serial moved when the run that moved it was applying that plan (O21). A catch around a resource call is dead code (D5): the fallback is an edit after reading the typed error. Not covered: rows written by an older plugin version (O9).",
+  "issues": [
+    "I16"
+  ],
+  "stage": "prod",
+  "seed": {
+    "data": {
+      "azs": [
+        {
+          "name": "us-east-1a",
+          "state": "available"
+        },
+        {
+          "name": "us-east-1b",
+          "state": "available"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "plan, approved",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 12
+        }
+      }
+    },
+    {
+      "name": "machine A applies it: a kill -9 right after the load balancer was created",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.ecs.Service:jobs"
+              },
+              "times": -1,
+              "fail": {
+                "tag": "fake.ecs.InsufficientCapacity",
+                "message": "no capacity for 4 tasks"
+              }
+            },
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.elb.LoadBalancer:web/main"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan"
+      ],
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "a refresh between the two checks nothing: the deploy was interrupted",
+      "run": "refresh",
+      "args": [
+        "--check"
+      ],
+      "expect": {
+        "exit": 3,
+        "mutations": 0,
+        "includes": [
+          "interrupted"
+        ]
+      }
+    },
+    {
+      "name": "machine B: the same plan, after the dead run's lock expired; there is no capacity for the jobs",
+      "sleepMs": 1700,
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan"
+      ],
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.ecs.Service:jobs": "fake.ecs.InsufficientCapacity"
+        },
+        "live": 11
+      }
+    },
+    {
+      "name": "a try/catch around the declaration plans exactly what the try block declares",
+      "use": "trycatch",
+      "cloud": [
+        {
+          "chaos": []
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.ecs.Service:jobs": "create"
+        }
+      }
+    },
+    {
+      "name": "the fallback is an edit",
+      "use": "fallback",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 12
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

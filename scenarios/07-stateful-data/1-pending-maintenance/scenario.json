@@ -1,0 +1,131 @@
+{
+  "id": "07-1",
+  "title": "Applied but nothing happened: pending maintenance and drift churn",
+  "source": "07-stateful-data.md, scenario 1",
+  "verdict": "passes",
+  "notes": "The modify call succeeds and the change waits for a maintenance window. The plugin reports the version as deferred, and the row records that (D23): the plan is empty, the stack's own output says the old version is still live, and status and refresh list the field as accepted and not live, apart from drift. When the platform's automatic minor upgrade then moves the database, the next refresh sees the output move: --check exits 2, and written to state it becomes an ordinary change in the plan. Nothing notices until someone runs refresh: a plan doesn't read the cloud.",
+  "issues": [
+    "I1"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 2
+      }
+    },
+    {
+      "name": "bump to 16.4; the platform accepts it and defers it",
+      "use": "v2",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.rds.Cluster:main"
+              },
+              "live": {
+                "engineVersion": "16.2"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "state says done; the output says 16.2 is still live; the plan is empty",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 0,
+          "update": 0,
+          "replace": 0,
+          "delete": 0
+        },
+        "outputs": {
+          "declared": "16.4",
+          "live": "16.2"
+        }
+      }
+    },
+    {
+      "name": "refresh: nothing drifted, and the version is listed as accepted and not live",
+      "run": "refresh",
+      "args": [
+        "--check"
+      ],
+      "expect": {
+        "exit": 0,
+        "drift": {},
+        "deferred": [
+          "fake.rds.Cluster:main"
+        ]
+      }
+    },
+    {
+      "name": "the platform's automatic minor upgrade moves it to 16.5: a plan doesn't notice, refresh does",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.rds.Cluster:main",
+            "set": {
+              "engineVersion": "16.5"
+            }
+          }
+        }
+      ],
+      "run": "refresh",
+      "args": [
+        "--check"
+      ],
+      "expect": {
+        "exit": 2,
+        "drift": {
+          "fake.rds.Cluster:main": "changed"
+        }
+      }
+    },
+    {
+      "name": "written to state",
+      "run": "refresh",
+      "args": [
+        "--write"
+      ],
+      "expect": {
+        "wrote": true,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "it is an ordinary change: what takes the live version runs again",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.http.Request:health-main": "update"
+        },
+        "outputs": {
+          "live": "16.5"
+        }
+      }
+    },
+    {
+      "name": "destroy is refused: protected",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,691 @@
+namespace thermite;
+
+// The checks that hold a plugin to the journal (design.md, sections 3.5 and 4; Rust: plugintest/journal.rs): another
+// stage that adopts what a case made, a change made outside the stack that a refresh has to find, runs killed in the
+// middle of a create, and calls made twice in a row as a run after a crash makes them.
+
+/// How many runs one chain of twice may take: a plugin that never lets a run converge stops there.
+const thermite.PT_MAX_ROUNDS: u64 = 200
+/// How many resources of one type crash and twice look at.
+const thermite.PT_PER_TYPE: u64 = 3
+/// How many problems a check of the journal names.
+const thermite.PT_JOURNAL_SHOWN: u64 = 6
+
+/// The type of a key.
+fn thermite.pt_type_of(key: str) -> str {
+    match thermite.find_from(key, ":", 0) { .Some(i) => key[0..i].clone(), .None => key.clone() }
+}
+
+/// Why an interrupted create of a key's type can't be found again, when tests/test.json says it can't.
+fn thermite.pt_unrecoverable(ctx: thermite.PtCtx, key: str) -> Option<str> {
+    jv.Json.get(ctx.unrecoverable, thermite.pt_type_of(key)).as_str()
+}
+
+/// Why an output of a key's type is one only the run that made the resource knows, when tests/test.json says so.
+fn thermite.pt_history(ctx: thermite.PtCtx, key: str, output: str) -> Option<str> {
+    jv.Json.get(jv.Json.get(ctx.history, thermite.pt_type_of(key)), output).as_str()
+}
+
+/// Where the crash check kills runs: after each write of the first apply of the first resources of each type, by the
+/// write's number and the resource the run was making. A write belongs to the last resource started before it.
+fn thermite.pt_points(starts: Vec<(str, u64)>, writes: u64) -> Vec<(u64, str)> {
+    let types: Vec<str> = []
+    let counts: Vec<u64> = []
+    let kept: Vec<str> = []
+    for s in starts {
+        let t: str = thermite.pt_type_of(s.0)
+        let at: u64 = types.len()
+        for i in 0..types.len() { if types[i] == t { at = i } }
+        if at == types.len() {
+            types.push(t)
+            counts.push(0)
+        }
+        if counts[at] < thermite.PT_PER_TYPE && !thermite.has_str(kept, s.0) {
+            kept.push(s.0.clone())
+            counts[at] += 1
+        }
+    }
+    let out: Vec<(u64, str)> = []
+    let write: u64 = 1
+    while write <= writes {
+        let owner: Option<str> = .None
+        let i: u64 = starts.len()
+        while i > 0 && owner.is_none() {
+            i -= 1
+            if starts[i].1 < write { owner = .Some(starts[i].0.clone()) }
+        }
+        match owner {
+            .Some(key) => if thermite.has_str(kept, key) { out.push((write, key)) },
+            .None => out.push((write, "the plan")),
+        }
+        write += 1
+    }
+    out
+}
+
+/// Whether a row's resource lives outside state: what can be adopted, changed by somebody else, found again after a
+/// crash, and made twice by mistake.
+fn thermite.pt_outside(ctx: thermite.PtCtx, row: thermite.Row) -> bool {
+    if row.plugin.name != ctx.plugin.name || thermite.Row.is_stub(row) || row.physical.len == 0 { return false }
+    match thermite.Plugin.resource(ctx.plugin, row.type_name) {
+        .Some(def) => !def.effect && def.delete.kind != "none",
+        .None => false,
+    }
+}
+
+/// What tells a resource from another: its physical ID, and the outputs its type keeps while it lives.
+fn thermite.pt_identity(ctx: thermite.PtCtx, row: thermite.Row) -> jv.Json {
+    let stable = jv.obj()
+    match thermite.Plugin.resource(ctx.plugin, row.type_name) {
+        .Some(def) => for o in def.outputs {
+            if !o.def.stable || o.def.secret { continue }
+            if thermite.pt_history(ctx, row.key, o.name).is_some() { continue }
+            let value: jv.Json = match jv.Json.field(row.outputs, o.name) { .Some(v) => v, .None => continue }
+            if thermite.as_sealed(value).is_some() { continue }
+            jv.Json.set(mut stable, o.name, value.clone())
+        },
+        .None => (),
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "physical", jv.s(row.physical))
+    jv.Json.set(mut out, "outputs", stable)
+    out
+}
+
+/// The identities of what the stage holds outside state, by key: an object sorted by key.
+fn thermite.pt_identities(ctx: thermite.PtCtx, state: thermite.State) -> jv.Json {
+    let out = jv.obj()
+    for row in state.rows { if thermite.pt_outside(ctx, row) { jv.Json.set(mut out, row.key, thermite.pt_identity(ctx, row)) } }
+    out
+}
+
+/// A world taken out of `thermite.EvalBox` to be put back: what Rust keeps as an engine across other engines.
+fn thermite.pt_keep_world() -> thermite.World needs { thermite.EvalBox } {
+    let w: thermite.World = thermite.EvalBox.take()
+    thermite.EvalBox.put(w.clone())
+    w
+}
+
+// ---- adopt -------------------------------------------------------------------------------------------------------
+
+/// The stack's state as if what "lost" names had been made by somebody else: their rows are gone, and the run before
+/// is forgotten.
+fn thermite.pt_lost(project: thermite.PtProject, state: thermite.State, lost: jv.Json) -> Result<(), Vec<str>> needs { thermite.PtPlugins, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let kept: thermite.State = state.clone()
+    let rows: Vec<thermite.Row> = []
+    for r in kept.rows { if !jv.Json.has(lost, r.key) { rows.push(r.clone()) } }
+    kept.rows = rows
+    kept.run = .None
+    kept.outputs = jv.obj()
+    match thermite.pt_put_state(project, kept) { .Ok(_) => .Ok(()), .Err(why) => .Err([why.clone()]) }
+}
+
+/// Adopt (Rust: `adopt`): what the case made exists, and the same stack with its state lost declares it with adopt
+/// and the physical IDs.
+fn thermite.pt_adopt(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let name: str = "adopt"
+    let fix: str = "make the driver's read take a resource by the physical ID apply returned, and give back its props as the program declares them: read() gets the declared props when it adopts. An adoption that plans an update means the read gives other values than the ones apply made. A read that is given no row and has nothing to read gives null"
+    let state: thermite.State = thermite.pt_state(project)
+    let adopted = jv.obj()
+    let inside = jv.obj()
+    for row in state.rows {
+        if thermite.pt_outside(ctx, row) {
+            jv.Json.set(mut adopted, row.key, jv.s(row.physical))
+        } else if row.plugin.name == ctx.plugin.name && !thermite.Row.is_stub(row) {
+            jv.Json.set(mut inside, row.key, jv.s(row.physical))
+        }
+    }
+    let problems: Vec<str> = []
+    let notes: Vec<str> = []
+    if adopted.keys.len() > 0 {
+        let result: Result<(), Vec<str>> = match thermite.pt_lost(project, state, adopted) {
+            .Ok(_) => thermite.pt_adopt_in(ctx, project, state, adopted),
+            .Err(why) => .Err(why.clone()),
+        }
+        match result {
+            .Ok(_) => notes.push("${adopted.keys.len()} resources adopted by their physical IDs, with nothing to change"),
+            .Err(found) => for p in found { problems.push(p.clone()) },
+        }
+    }
+    if inside.keys.len() > 0 {
+        let listed: str = std.text.join(inside.keys, ", ")
+        let refused: Result<(), Vec<str>> = match thermite.pt_lost(project, state, inside) {
+            .Ok(_) => match (try thermite.pt_plan_any(project, jv.obj(), inside)) {
+                .Ok(plan) => {
+                    let failed: Vec<str> = []
+                    for d in plan.diagnostics {
+                        if d.code == "E_PLUGIN_ERROR" { failed.push("adopting what lives in state alone ($listed) failed in the plugin: ${d.message}") }
+                    }
+                    if failed.len() == 0 { .Ok(()) } else { .Err(failed) }
+                },
+                .Err(d) => .Err([thermite.Diag.text(d)]),
+            },
+            .Err(why) => .Err(why.clone()),
+        }
+        match refused {
+            .Ok(_) => notes.push("adopting $listed that lives in state alone is refused as not found"),
+            .Err(found) => for p in found { problems.push(p.clone()) },
+        }
+    }
+    match thermite.pt_put_state(project, state) {
+        .Err(why) => problems.push("putting the stack's state back failed: $why"),
+        .Ok(_) => (),
+    }
+    let fixes: Vec<str> = [fix]
+    if problems.len() == 0 && adopted.keys.len() > 0 {
+        let found: thermite.PtReplacing = thermite.pt_replacing(ctx, project)
+        notes.push("${found.planned} adoptions that differ in a prop that replaces planned adopt and replace, ${found.applied} of them applied and finished; ${found.untried} types have no prop that replaces whose difference a read shows")
+        for p in found.problems { problems.push(p.clone()) }
+        if found.fixes.len() > 0 { fixes = found.fixes.clone() }
+    }
+    if problems.len() == 0 {
+        if notes.len() == 0 { return thermite.step_passed(name, "not run: the case makes nothing to adopt") }
+        return thermite.step_passed(name, std.text.join(notes, "; "))
+    }
+    thermite.pt_outcome(name, problems, "", std.text.join(fixes, ". "), thermite.PT_JOURNAL_SHOWN)
+}
+
+/// What the adoptions that replace found.
+struct thermite.PtReplacing {
+    planned: u64
+    applied: u64
+    untried: u64
+    problems: Vec<str>
+    /// Sorted, without repeats.
+    fixes: Vec<str>
+}
+
+/// What one adoption that replaces came to: "skipped", "done" or "stuck".
+fn thermite.pt_back(project: thermite.PtProject, now: thermite.State, mut found: thermite.PtReplacing) -> str needs { thermite.PtPlugins, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    match thermite.pt_put_state(project, now.clone()) {
+        .Ok(_) => "done",
+        .Err(why) => {
+            found.problems.push("putting the stack's state back failed: $why")
+            "stuck"
+        },
+    }
+}
+
+/// The names of every resource of the case but one.
+fn thermite.pt_others(state: thermite.State, key: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in state.rows {
+        if row.key == key { continue }
+        if !thermite.has_str(names, row.physical) { names.push(row.physical.clone()) }
+        thermite.pt_strings(row.outputs, mut names)
+    }
+    let out: Vec<str> = []
+    for n in names { if n.len > 3 { out.push(n.clone()) } }
+    out
+}
+
+/// Adopt and replace (Rust: `replacing`).
+fn thermite.pt_replacing(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.PtReplacing needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let found = thermite.PtReplacing { planned: 0, applied: 0, untried: 0, problems: [], fixes: [] }
+    match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
+        .Ok(_) => (),
+        .Err(d) => {
+            found.problems.push(thermite.Diag.text(d))
+            return found
+        },
+    }
+    let engine: thermite.World = thermite.pt_keep_world()
+    let state: thermite.State = thermite.pt_state(project)
+    let depended: Vec<str> = []
+    for row in state.rows { for d in row.deps { depended.push(d.clone()) } }
+    // What nothing depends on comes first, in key order.
+    let chosen_rows: Vec<thermite.Row> = []
+    for row in state.rows { if thermite.pt_outside(ctx, row) && !thermite.has_str(depended, row.key) { chosen_rows.push(row.clone()) } }
+    for row in state.rows { if thermite.pt_outside(ctx, row) && thermite.has_str(depended, row.key) { chosen_rows.push(row.clone()) } }
+    let types: Vec<str> = []
+    let chosen: Vec<str> = []
+    for row in chosen_rows {
+        if !thermite.has_str(types, row.type_name) {
+            types.push(row.type_name.clone())
+            chosen.push(row.key.clone())
+        }
+    }
+    for key in chosen {
+        // The stack as it is now: an adoption before this one replaced what it took over, and put it back.
+        let now: thermite.State = thermite.pt_state(project)
+        let row: thermite.Row = match thermite.State.row_index(now, key) { .Some(i) => now.rows[i].clone(), .None => continue }
+        let def: thermite.ResourceDef = match thermite.Plugin.resource(ctx.plugin, row.type_name) { .Some(d) => d, .None => continue }
+        let names: Vec<str> = thermite.pt_others(now, key)
+        let tried: bool = false
+        for entry in def.props {
+            if !entry.def.replace { continue }
+            let current: jv.Json = match jv.Json.field(row.inputs, entry.name) { .Some(v) => if jv.Json.is_null(v) { continue } else { v }, .None => continue }
+            let held: Vec<str> = []
+            thermite.pt_strings(current, mut held)
+            if thermite.pt_meets(held, names) { continue }
+            let changed: jv.Json = match thermite.pt_vary(entry.def.spec, .Some(current)) { .Some(c) => c, .None => continue }
+            let props: jv.Json = row.inputs.clone()
+            jv.Json.set(mut props, entry.name, changed)
+            let tried_one: str = thermite.pt_adopt_replacing(ctx, project, mut engine, now, row, entry.name, props, mut found)
+            if tried_one == "done" {
+                tried = true
+                break
+            }
+            if tried_one == "stuck" { return found }
+        }
+        if !tried { found.untried += 1 }
+    }
+    found
+}
+
+/// Whether a read of the program gives a resource back: one of the results names it.
+fn thermite.pt_read_by(ctx: thermite.PtCtx, plan: jv.Json, row: thermite.Row) -> bool {
+    let names: Vec<str> = [row.physical.clone()]
+    thermite.pt_strings(jv.Json.get(thermite.pt_identity(ctx, row), "outputs"), mut names)
+    let long: Vec<str> = []
+    for n in names { if n.len > 3 { long.push(n.clone()) } }
+    let read: Vec<str> = []
+    for r in jv.Json.get(plan, "$$reads").items { thermite.pt_strings(jv.Json.get(r, "value"), mut read) }
+    thermite.pt_meets(long, read)
+}
+
+priv fn pt_fix(mut found: thermite.PtReplacing, fix: str) { thermite.set_insert(mut found.fixes, fix) }
+
+/// One adoption of "row" by its physical ID, with "props" declared in its place (Rust: `adopt_replacing`).
+fn thermite.pt_adopt_replacing(ctx: thermite.PtCtx, project: thermite.PtProject, mut engine: thermite.World, now: thermite.State, row: thermite.Row, prop: str, props: jv.Json, mut found: thermite.PtReplacing) -> str needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let key: str = row.key.clone()
+    let what: str = "adopting $key by ${row.physical}, with $prop declared as ${thermite.pt_brief(jv.Json.get(props, prop))} where it is ${thermite.pt_brief(jv.Json.get(row.inputs, prop))}"
+    let lost_one = jv.obj()
+    jv.Json.set(mut lost_one, key, jv.s(row.physical))
+    match thermite.pt_lost(project, now, lost_one) {
+        .Err(why) => {
+            for p in why { found.problems.push(p.clone()) }
+            return "stuck"
+        },
+        .Ok(_) => (),
+    }
+    let over = jv.obj()
+    jv.Json.set(mut over, key, props.clone())
+    let plan: thermite.Plan = match (try thermite.pt_plan_any(project, over, lost_one)) {
+        .Ok(p) => p,
+        .Err(d) => {
+            found.problems.push("$what: the plan failed: ${thermite.Diag.text(d)}")
+            return thermite.pt_back(project, now, mut found)
+        },
+    }
+    if plan.diagnostics.len() > 0 {
+        let d: thermite.Diag = plan.diagnostics[0].clone()
+        // Only this resource is adopted: a diagnostic that names no key is of it.
+        let own: bool = match jv.Json.get(d.extra, "key").as_str() { .Some(k) => k == key, .None => true }
+        let codes: Vec<str> = ["E_PLUGIN_REFUSED", "E_PROTECTED", "E_ADOPT_NOT_FOUND", "E_ADOPT_FAILED", "E_PROP_TYPE"]
+        let skipped: bool = own && thermite.has_str(codes, d.code)
+        if !skipped { found.problems.push("$what: the plan says ${thermite.Diag.text(d)}") }
+        let back: str = thermite.pt_back(project, now, mut found)
+        if back == "stuck" { return "stuck" }
+        return if skipped { "skipped" } else { back }
+    }
+    let actions: Vec<str> = []
+    for c in thermite.pt_changes(plan.json) { if c.0 == key { actions = c.1.clone() } }
+    let adopt_replace: bool = actions.len() == 2 && actions[0] == "adopt" && actions[1] == "replace"
+    if !adopt_replace {
+        if actions.len() == 1 && actions[0] == "adopt" {
+            // The read gives the prop back as the program declares it: what is live can't differ in it.
+            let back: str = thermite.pt_back(project, now, mut found)
+            return if back == "done" { "skipped" } else { back }
+        }
+        let shown: str = if actions.len() == 0 { "nothing" } else { std.text.join(actions, " and ") }
+        found.problems.push("$what plans $shown, and types.json says $prop replaces it: the plan should adopt it and then replace it")
+        pt_fix(mut found, "a prop marked replace in types.json has to plan a replace, also when an adoption finds it differs: don't answer action: \"update\" from plan() for it")
+        return thermite.pt_back(project, now, mut found)
+    }
+    found.planned += 1
+    // What is real is never replaced by a check, nor what plan() wouldn't let go back, nor what the program reads.
+    thermite.EvalBox.put(engine.clone())
+    let reversible: bool = thermite.pt_reversible(row, props)
+    if ctx.mode == "live" || !reversible || thermite.pt_read_by(ctx, plan.json, row) {
+        return thermite.pt_back(project, now, mut found)
+    }
+    let result: Result<jv.Json, str> = thermite.pt_apply(project, over, lost_one)
+    // The API refused the value the check made up, with an error of its own: nothing to learn of the apply.
+    let refused: bool = match result {
+        .Ok(r) => jv.Json.get(r, "outcome").as_str() == .Some("failed") && match jv.Json.get(jv.Json.at(jv.Json.get(r, "failed"), 0), "tag").as_str() {
+            .Some(tag) => !tag.starts_with("E_"),
+            .None => false,
+        },
+        .Err(_) => false,
+    }
+    match thermite.pt_converged(result) {
+        .Err(why) => if !refused {
+            found.problems.push("$what: the apply that adopts and replaces it failed: $why")
+            pt_fix(mut found, "the apply of an adoption that replaces makes the new resource and then deletes the one it took over, with the row read() gave of it: the fake has to tell the two apart, and read() has to give back every output destroy() needs")
+        },
+        .Ok(_) => {
+            found.applied += 1
+            match thermite.pt_plan(project, over, lost_one) {
+                .Ok(p) => {
+                    let left: Vec<(str, Vec<str>)> = thermite.pt_changes(p)
+                    if left.len() > 0 { found.problems.push("after $what, the next plan still shows ${thermite.pt_shown(left)}") }
+                },
+                .Err(why) => found.problems.push("after $what, the next plan failed: $why"),
+            }
+            let taken: thermite.State = thermite.pt_state(project)
+            let replaced_by: Option<str> = match thermite.State.row_index(taken, key) { .Some(i) => .Some(taken.rows[i].physical.clone()), .None => .None }
+            let deletes: bool = match thermite.Plugin.resource(ctx.plugin, row.type_name) { .Some(d) => d.delete.kind == "delete", .None => false }
+            let moved: bool = match replaced_by { .Some(p) => p != row.physical, .None => false }
+            if deletes && moved {
+                thermite.EvalBox.put(engine.clone())
+                let verified: Vec<thermite.Verified> = []
+                let live: Result<jv.Json, (str, str)> = thermite.pt_read_live(taken, row, mut verified)
+                engine = thermite.pt_keep_world()
+                match live {
+                    .Ok(l) => if !jv.Json.is_null(l) {
+                        found.problems.push("after $what, the replace made ${replaced_by ?? ""} and ${row.physical} is still there: the destroy of what was adopted deleted nothing")
+                        pt_fix(mut found, "destroy() deletes what an adoption took over with the row read() gave of it: read() gives back every output destroy() needs")
+                    },
+                    .Err(failed) => found.problems.push("after $what, reading what was adopted failed: ${failed.0} ${failed.1}"),
+                }
+            }
+            match thermite.pt_clean(project) {
+                .Err(why) => found.problems.push("after $what, a refresh found that $why"),
+                .Ok(_) => (),
+            }
+        },
+    }
+    // What the apply didn't take over is the stack's as it was.
+    if thermite.State.row_index(thermite.pt_state(project), key).is_none() { return thermite.pt_back(project, now, mut found) }
+    // The program as it is puts the stack back: the resource is replaced again.
+    let put: Result<(), str> = match thermite.pt_converged(thermite.pt_apply_plain(project)) {
+        .Ok(_) => thermite.pt_unit(thermite.pt_planned(project, false)),
+        .Err(why) => .Err(why.clone()),
+    }
+    match put {
+        .Ok(_) => "done",
+        .Err(why) => {
+            found.problems.push("putting $key back after it was adopted and replaced failed: $why")
+            "stuck"
+        },
+    }
+}
+
+/// The adoption in the stack with its state lost (Rust: `adopt_in`).
+fn thermite.pt_adopt_in(ctx: thermite.PtCtx, other: thermite.PtProject, state: thermite.State, adopted: jv.Json) -> Result<(), Vec<str>> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let plan: jv.Json = match thermite.pt_plan(other, jv.obj(), adopted) {
+        .Ok(p) => p,
+        .Err(why) => return .Err(["the plan that adopts failed: $why"]),
+    }
+    let problems: Vec<str> = []
+    let found: Vec<(str, Vec<str>)> = thermite.pt_changes(plan)
+    // The adoptions that set their secrets again: an update, after which an output the type doesn't keep across one
+    // may be another.
+    let updated: Vec<str> = []
+    for f in found {
+        let key: str = f.0.clone()
+        let actions: Vec<str> = f.1.clone()
+        let change: jv.Json = jv.null()
+        for c in jv.Json.get(plan, "changes").items { if jv.Json.get(c, "key").as_str() == .Some(key.clone()) && jv.Json.is_null(change) { change = c.clone() } }
+        let declared: Option<jv.Json> = match thermite.State.row_index(state, key) { .Some(i) => .Some(state.rows[i].inputs.clone()), .None => .None }
+        let diff: jv.Json = jv.Json.get(change, "diff")
+        let secrets_only: bool = jv.Json.is_obj(diff)
+        if secrets_only {
+            for path in diff.keys {
+                let holds: bool = match declared { .Some(d) => thermite.refs_of(jv.Json.get(d, thermite.top_level(path))).secrets.len() > 0, .None => false }
+                if !holds { secrets_only = false }
+            }
+        }
+        let shown: str = std.text.join(actions, " and ")
+        match jv.Json.get(adopted, key).as_str() {
+            .Some(physical) => {
+                let only_adopt: bool = actions.len() == 1 && actions[0] == "adopt"
+                let adopt_update: bool = actions.len() == 2 && actions[0] == "adopt" && actions[1] == "update"
+                if only_adopt { () }
+                else if adopt_update && secrets_only { thermite.set_insert(mut updated, key) }
+                else { problems.push("adopting $key by $physical plans $shown: ${thermite.pt_brief(diff)}") }
+            },
+            .None => problems.push("adopting plans $shown for $key, which was there already"),
+        }
+    }
+    for key in adopted.keys {
+        let seen: bool = false
+        for f in found { if f.0 == key { seen = true } }
+        if !seen { problems.push("$key is not adopted: the plan shows nothing for it") }
+    }
+    if problems.len() > 0 { return .Err(problems) }
+    match thermite.pt_converged(thermite.pt_apply(other, jv.obj(), adopted)) {
+        .Err(why) => return .Err(["the apply that adopts failed: $why"]),
+        .Ok(_) => (),
+    }
+    let taken: thermite.State = thermite.pt_state(other)
+    for i in 0..adopted.keys.len() {
+        let key: str = adopted.keys[i]
+        let physical: str = adopted.items[i].text()
+        let before: thermite.Row = match thermite.State.row_index(state, key) { .Some(k) => state.rows[k].clone(), .None => { problems.push("$key has no row after it was adopted"); continue } }
+        let after: thermite.Row = match thermite.State.row_index(taken, key) { .Some(k) => taken.rows[k].clone(), .None => { problems.push("$key has no row after it was adopted"); continue } }
+        if after.physical != physical { problems.push("$key was adopted by $physical, and its row says ${after.physical}") }
+        let def: Option<thermite.ResourceDef> = thermite.Plugin.resource(ctx.plugin, after.type_name)
+        if !jv.Json.is_obj(before.outputs) { continue }
+        for j in 0..before.outputs.keys.len() {
+            let output: str = before.outputs.keys[j]
+            let value: jv.Json = before.outputs.items[j]
+            let now: jv.Json = jv.Json.get(after.outputs, output)
+            let kept: bool = match def { .Some(d) => match thermite.outputs_find(d.outputs, output) { .Some(o) => o.stable, .None => false }, .None => false }
+            // What only the run that made the resource knows, an adoption records as it is live.
+            if thermite.pt_history(ctx, key, output).is_some() || (thermite.has_str(updated, key) && !kept) { continue }
+            if thermite.as_sealed(value).is_none() && !jv.Json.eq(value, now) {
+                problems.push("the output $output of $key is ${thermite.pt_brief(value)} after it was made, and ${thermite.pt_brief(now)} after it was adopted")
+            }
+        }
+    }
+    match thermite.pt_planned(other, false) { .Err(why) => problems.push("after adopting, $why"), .Ok(_) => () }
+    match thermite.pt_clean(other) { .Err(why) => problems.push("after adopting, a refresh found that $why"), .Ok(_) => () }
+    if problems.len() == 0 { .Ok(()) } else { .Err(problems) }
+}
+
+// ---- drift -------------------------------------------------------------------------------------------------------
+
+/// Whether what a row's driver reads is what the row declares: every prop it declares, given back as it declares it.
+fn thermite.pt_satisfies(state: thermite.State, row: thermite.Row) -> Result<bool, str> needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let verified: Vec<thermite.Verified> = []
+    let live: jv.Json = match thermite.pt_read_live(state, row, mut verified) {
+        .Ok(l) => l,
+        .Err(failed) => return .Err("${failed.0} ${failed.1}"),
+    }
+    let props: jv.Json = jv.Json.get(live, "props")
+    if !jv.Json.is_obj(row.inputs) { return .Ok(true) }
+    for i in 0..row.inputs.keys.len() {
+        let declared: jv.Json = row.inputs.items[i]
+        if thermite.refs_of(declared).secrets.len() > 0 { continue }
+        match jv.Json.field(props, row.inputs.keys[i]) {
+            .Some(v) => if !jv.Json.eq(v, declared) { return .Ok(false) },
+            .None => return .Ok(false),
+        }
+    }
+    .Ok(true)
+}
+
+/// The props a refresh can compare: the top-level ones a diff names that the stack declares, and that hold no secret.
+fn thermite.pt_visible(row: thermite.Row, props: jv.Json, diff: Vec<thermite.DiffEntry>) -> Vec<str> {
+    let names: Vec<str> = []
+    for d in diff {
+        let name: str = thermite.top_level(d.path)
+        if name.starts_with("$$") { continue }
+        let declared: jv.Json = match jv.Json.field(row.inputs, name) { .Some(v) => v, .None => continue }
+        if jv.Json.is_null(declared) { continue }
+        if thermite.refs_of(declared).secrets.len() > 0 || thermite.refs_of(jv.Json.get(props, name)).secrets.len() > 0 { continue }
+        // Rust's `dedup`: a name the one before it already is.
+        if names.len() > 0 && names[names.len() - 1] == name { continue }
+        names.push(name)
+    }
+    names
+}
+
+/// Drift (Rust: `drift`): what the case's update changes in place is changed from another stage, outside this one.
+fn thermite.pt_drift(ctx: thermite.PtCtx, project: thermite.PtProject, program: str, update: Option<str>) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let name: str = "drift"
+    let fix: str = "make the driver's read give back every prop it can see, as the program spells it: a change made outside the stack is found by comparing what read() gives with the row"
+    let up: str = match update {
+        .Some(u) => u,
+        .None => return thermite.step_passed(name, "not run: the case has no update, whose changes in place are what is changed outside the stack"),
+    }
+    let state: thermite.State = thermite.pt_state(project)
+    let changed_by: Option<thermite.State> = .None
+    let problems: Vec<str> = match thermite.pt_drift_in(ctx, project, state, program, up, mut changed_by) {
+        .Ok(found) => return match found {
+            .Some(note) => thermite.step_passed(name, note),
+            .None => thermite.step_passed(name, "not run: the update changes nothing in place that a read could see"),
+        },
+        .Err(p) => p.clone(),
+    }
+    // What was changed outside the stack goes back: the state of the stack that changed it knows what it changed.
+    match changed_by {
+        .Some(changed) => {
+            let back: Result<(), str> = match thermite.pt_put_state(project, changed.clone()) {
+                .Ok(_) => thermite.pt_unit(thermite.pt_converged(thermite.pt_apply_plain(project))),
+                .Err(why) => .Err(why.clone()),
+            }
+            match back { .Err(why) => problems.push("putting back what was changed failed: $why"), .Ok(_) => () }
+        },
+        .None => (),
+    }
+    thermite.pt_outcome(name, problems, "", fix, thermite.PT_JOURNAL_SHOWN)
+}
+
+fn thermite.pt_drift_in(ctx: thermite.PtCtx, project: thermite.PtProject, state: thermite.State, program: str, update: str, mut changed_by: Option<thermite.State>) -> Result<Option<str>, Vec<str>> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    // What the update changes in place, as the stack plans it.
+    match thermite.pt_program(project, update) { .Err(why) => return .Err([why.clone()]), .Ok(_) => () }
+    let reads: Vec<thermite.ReadEntry> = []
+    let evaluated: Result<(thermite.PassOutput, Vec<thermite.Row>), str> = match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
+        .Ok(o) => thermite.pt_evaluate(o, mut reads),
+        .Err(d) => .Err(thermite.Diag.text(d)),
+    }
+    match thermite.pt_program(project, program) { .Err(why) => return .Err([why.clone()]), .Ok(_) => () }
+    let pass: thermite.PassOutput = match evaluated { .Ok(e) => e.0.clone(), .Err(why) => return .Err([why.clone()]) }
+    match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
+        .Ok(_) => (),
+        .Err(d) => return .Err([thermite.Diag.text(d)]),
+    }
+    let engine: thermite.World = thermite.pt_keep_world()
+    let changed = jv.obj()
+    let what: Vec<(str, Vec<str>)> = []
+    for decl in pass.decls {
+        let planned: thermite.Planned = match thermite.planned_get(pass.planned, decl.key) { .Some(p) => p, .None => continue }
+        let row: thermite.Row = match thermite.State.row_index(state, decl.key) { .Some(i) => state.rows[i].clone(), .None => continue }
+        let only_update: bool = planned.actions.len() == 1 && planned.actions[0] is thermite.Action.Update
+        if !only_update || thermite.refs_of(decl.props).pending.len() > 0 || !thermite.pt_outside(ctx, row) { continue }
+        let names: Vec<str> = thermite.pt_visible(row, decl.props, planned.diff)
+        if names.len() == 0 { continue }
+        // The stack's props with what the update changes of them: nothing the stack doesn't manage is touched.
+        let props: jv.Json = row.inputs.clone()
+        if jv.Json.is_obj(props) {
+            for n in names {
+                match jv.Json.field(decl.props, n) {
+                    .Some(v) => jv.Json.set(mut props, n, v.clone()),
+                    .None => { let _ = jv.Json.remove(mut props, n) },
+                }
+            }
+        }
+        // A change the plugin wouldn't take back is no drift a plan can correct.
+        if !thermite.pt_reversible(row, props) { continue }
+        jv.Json.set(mut changed, decl.key, props)
+        what.push((decl.key.clone(), names.clone()))
+    }
+    if changed.keys.len() == 0 { return .Ok(.None) }
+    changed = thermite.pt_sorted_top(changed)
+    what.sort_by(|a: (str, Vec<str>), b: (str, Vec<str>)| -> Ordering { thermite.cmp_str(a.0, b.0) })
+    // Somebody else changes them: the same program with the update's props, whose state the stack never sees.
+    let made: Result<jv.Json, str> = thermite.pt_converged(thermite.pt_apply(project, changed, jv.obj()))
+    changed_by = .Some(thermite.pt_state(project))
+    match thermite.pt_put_state(project, state.clone()) { .Err(why) => return .Err([why.clone()]), .Ok(_) => () }
+    match made {
+        .Err(why) => return .Err(["changing ${std.text.join(changed.keys, ", ")} outside the stack failed: $why"]),
+        .Ok(_) => (),
+    }
+    let problems: Vec<str> = []
+    // A refresh sees it.
+    let refreshed: thermite.Refreshed = match thermite.pt_refresh(project, false) { .Ok(r) => r, .Err(why) => return .Err([why.clone()]) }
+    let drifted: Vec<str> = []
+    for entry in jv.Json.get(refreshed.json, "drift").items {
+        match jv.Json.get(entry, "key").as_str() { .Some(k) => thermite.set_insert(mut drifted, k), .None => () }
+    }
+    let other: thermite.State = match changed_by { .Some(s) => s.clone(), .None => state.clone() }
+    let unseen: Vec<str> = []
+    for w in what {
+        let key: str = w.0.clone()
+        if thermite.has_str(drifted, key) { continue }
+        // What is live may be what both programs declare: a read that gives each program back its own props can't
+        // tell the change. A read that gives the changing program anything else missed it.
+        let seen: Option<Result<bool, str>> = match thermite.State.row_index(other, key) {
+            .Some(i) => {
+                thermite.EvalBox.put(engine.clone())
+                .Some(thermite.pt_satisfies(other, other.rows[i]))
+            },
+            .None => .None,
+        }
+        match seen {
+            .Some(r) => match r {
+                .Ok(true) => unseen.push(key),
+                .Ok(false) => problems.push("${std.text.join(w.1, " and ")} of $key changed outside the stack, and a refresh found nothing: a read doesn't give back what the program that changed it declares either, so the change didn't land or the read leaves it out"),
+                .Err(why) => problems.push("the read of $key failed: $why"),
+            },
+            .None => problems.push("${std.text.join(w.1, " and ")} of $key changed outside the stack, and a refresh found nothing: a read doesn't give back what the program that changed it declares either, so the change didn't land or the read leaves it out"),
+        }
+    }
+    for key in unseen { let _ = jv.Json.remove(mut changed, key) }
+    for key in drifted {
+        if !jv.Json.has(changed, key) {
+            problems.push("a refresh reports $key changed, and nothing changed it: ${thermite.pt_brief(jv.Json.get(refreshed.json, "drift"))}")
+        }
+    }
+    for failed in jv.Json.get(refreshed.json, "failed").items { problems.push("a read failed: ${thermite.pt_brief(failed)}") }
+    // The next plan puts it back.
+    match thermite.pt_refresh(project, true) {
+        .Err(why) => {
+            problems.push("refresh --write failed: $why")
+            return .Err(problems)
+        },
+        .Ok(_) => (),
+    }
+    let absorbed: bool = false
+    match thermite.pt_plan(project, jv.obj(), jv.obj()) {
+        .Ok(plan) => {
+            let found: Vec<(str, Vec<str>)> = thermite.pt_changes(plan)
+            if found.len() == 0 && drifted.len() > 0 {
+                // A program that declares what a read of the API gives declares the change too.
+                absorbed = true
+                match thermite.pt_clean(project) {
+                    .Err(why) => problems.push("after refresh --write the plan shows nothing to put back, and $why"),
+                    .Ok(_) => (),
+                }
+            } else {
+                let right: bool = true
+                for f in found { if !thermite.has_str(drifted, f.0) || !(f.1.len() == 1 && f.1[0] == "update") { right = false } }
+                for key in drifted {
+                    let there: bool = false
+                    for f in found { if f.0 == key { there = true } }
+                    if !there { right = false }
+                }
+                if !right { problems.push("after refresh --write the plan shows ${thermite.pt_shown(found)}, and it should update ${std.text.join(drifted, ", ")}") }
+                match thermite.pt_converged(thermite.pt_apply_plain(project)) {
+                    .Err(why) => problems.push("the apply that puts it back failed: $why"),
+                    .Ok(_) => {
+                        let after: Result<(), str> = match thermite.pt_planned(project, false) {
+                            .Ok(_) => thermite.pt_clean(project),
+                            .Err(why) => .Err(why.clone()),
+                        }
+                        match after { .Err(why) => problems.push("after the apply that puts it back, $why"), .Ok(_) => () }
+                    },
+                }
+            }
+        },
+        .Err(why) => problems.push("after refresh --write, the plan failed: $why"),
+    }
+    let keys: str = std.text.join(changed.keys, ", ")
+    let note: str = if changed.keys.len() == 0 { "nothing a read can tell changed" }
+        else if absorbed { "$keys changed outside the stack: refresh found each, and the program, which declares what a read gives, took the change" }
+        else { "$keys changed outside the stack: refresh found each, and the next apply put it back" }
+    if unseen.len() > 0 { note.push("; ${std.text.join(unseen, ", ")} changed to what is live already, which a read can't tell apart") }
+    if problems.len() == 0 { .Ok(.Some(note)) } else { .Err(problems) }
+}
+
+/// An object with its keys in Rust's `str` order, at its top level only (a `BTreeMap<String, Json>`).
+fn thermite.pt_sorted_top(v: jv.Json) -> jv.Json {
+    let keys: Vec<str> = v.keys.clone()
+    keys.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+    let out = jv.obj()
+    for k in keys { jv.Json.set(mut out, k, jv.Json.get(v, k)) }
+    out
+}

@@ -1,0 +1,179 @@
+namespace thermite;
+
+// What one declaration means against its row: the pure part of planning (Rust: resource.rs).
+
+/// The handle ID of a secret output.
+fn thermite.output_handle(key: str, name: str) -> str { "out:$key.$name" }
+
+/// A row's outputs as a program sees them: a sealed value is a handle.
+fn thermite.outputs_from_row(def: thermite.ResourceDef, key: str, row: thermite.Row) -> jv.Json {
+    let out = jv.obj()
+    for o in def.outputs {
+        let value: jv.Json = jv.Json.get(row.outputs, o.name)
+        if thermite.as_sealed(value).is_some() {
+            jv.Json.set(mut out, o.name, thermite.secret_marker(thermite.output_handle(key, o.name)))
+        } else {
+            jv.Json.set(mut out, o.name, value)
+        }
+    }
+    out
+}
+
+priv fn thermite_fresh_output(def: thermite.OutputDef, key: str, name: str, props: jv.Json) -> jv.Json {
+    if def.secret { return thermite.secret_marker(thermite.output_handle(key, name)) }
+    match def.echo {
+        .Some(prop) => match jv.Json.field(props, prop) {
+            .Some(v) => v,
+            .None => jv.null(),
+        },
+        .None => thermite.pending_marker("$key.$name"),
+    }
+}
+
+/// Why a change happens, when the diff alone says it: a rotated secret.
+priv fn thermite_cause_of(changes: Vec<thermite.Change>) -> Option<str> {
+    let rotated: Vec<str> = []
+    for c in changes {
+        let before: Option<str> = thermite.as_secret(c.from)
+        let after: Option<str> = thermite.as_secret(c.to)
+        let same: bool = match before { .Some(b) => match after { .Some(a) => a == b, .None => false }, .None => false }
+        if !same { return .None }
+        let a: str = after ?? ""
+        if !thermite.has_str(rotated, a) { rotated.push(a) }
+    }
+    if rotated.len() == 0 { return .None }
+    .Some("secret ${std.text.join(rotated, ", ")} rotated")
+}
+
+priv fn thermite_resource_fresh(def: thermite.ResourceDef, key: str, props: jv.Json, mut planned: thermite.Planned) {
+    for o in def.outputs { jv.Json.set(mut planned.outputs, o.name, thermite_fresh_output(o.def, key, o.name, props)) }
+}
+
+/// Plans one declaration (Rust: `plan_resource`). "hook" is what the plugin's plan() said.
+fn thermite.plan_resource(def: thermite.ResourceDef, key: str, props: jv.Json, row: Option<thermite.Row>, ctx: str, instance_pending: bool, hook: jv.Json) -> thermite.Planned {
+    let planned = thermite.planned_none()
+    let order: str = jv.Json.get(hook, "order").as_str() ?? ""
+    planned.replace_order = if order == "destroy-first" { thermite.ReplaceOrder.DestroyFirst } else if order == "create-first" { thermite.ReplaceOrder.CreateFirst } else { def.replace }
+    let hook_outputs: jv.Json = jv.Json.get(hook, "outputs")
+    let r: thermite.Row = match row {
+        .Some(r) => r,
+        .None => {
+            planned.actions = [thermite.Action.Create]
+            thermite_resource_fresh(def, key, props, mut planned)
+            thermite_resource_overlay(mut planned.outputs, hook_outputs, key)
+            return planned
+        },
+    }
+    let changes: Vec<thermite.Change> = thermite.diff(r.inputs, props)
+    let moved: bool = !instance_pending && r.ctx != ctx
+    // What a refresh recorded as changed outside thermite, of the outputs a deploy puts back.
+    let drifted: Vec<thermite.Change> = []
+    for i in 0..r.drift.keys.len() {
+        let name: str = r.drift.keys[i]
+        let restores: bool = match thermite.outputs_find(def.outputs, name) { .Some(o) => o.restore, .None => false }
+        if restores {
+            drifted.push(thermite.Change { path: "$$outputs.$name", from: r.drift.items[i].clone(), to: jv.Json.get(r.outputs, name) })
+        }
+    }
+    if changes.len() == 0 && !moved && drifted.len() == 0 {
+        planned.outputs = thermite.outputs_from_row(def, key, r)
+        return planned
+    }
+    let forced: Vec<str> = []
+    for n in jv.Json.get(hook, "replace").items { match n.as_str() { .Some(s) => forced.push(s), .None => () } }
+    let certain: Vec<str> = []
+    let possible: Vec<str> = []
+    for c in changes {
+        let prop: str = thermite.top_level(c.path)
+        let by_def: bool = match thermite.props_find(def.props, prop) { .Some(p) => p.replace, .None => false }
+        let replaces: bool = thermite.has_str(forced, prop) || by_def
+        if !replaces { continue }
+        if thermite.Refs.is_pending(thermite.refs_of(c.to)) {
+            if !thermite.has_str(possible, prop) { possible.push(prop) }
+        } else {
+            if !thermite.has_str(certain, prop) { certain.push(prop) }
+        }
+    }
+    let action: str = jv.Json.get(hook, "action").as_str() ?? ""
+    if action == "replace" { planned.actions = [thermite.Action.Replace] }
+    else if action == "update" { planned.actions = [thermite.Action.Update] }
+    else if moved || certain.len() > 0 { planned.actions = [thermite.Action.Replace] }
+    // The deciding input is pending: the plan shows the worst case.
+    else if possible.len() > 0 { planned.actions = [thermite.Action.Update, thermite.Action.Replace] }
+    else { planned.actions = [thermite.Action.Update] }
+    if moved {
+        planned.cause = .Some("the target changed from ${r.ctx} to $ctx")
+    } else if changes.len() == 0 {
+        planned.cause = .Some("${std.text.join(r.drift.keys, ", ")} changed outside thermite, and a deploy puts it back")
+    } else {
+        planned.cause = thermite_cause_of(changes)
+    }
+    let because: Vec<str> = certain.clone()
+    for p in possible { because.push(p.clone()) }
+    planned.replace_because = because
+    if thermite.actions_have(planned.actions, thermite.Action.Replace) {
+        thermite_resource_fresh(def, key, props, mut planned)
+    } else {
+        // An in-place update: an output is known when it echoes a prop or the type says it is stable (O24).
+        for o in def.outputs {
+            let value: jv.Json = jv.null()
+            if o.def.secret {
+                value = thermite.secret_marker(thermite.output_handle(key, o.name))
+            } else if o.def.echo.is_some() {
+                value = thermite_fresh_output(o.def, key, o.name, props)
+            } else if o.def.stable && jv.Json.has(r.outputs, o.name) {
+                value = jv.Json.get(r.outputs, o.name)
+            } else {
+                value = thermite.pending_marker("$key.${o.name}")
+            }
+            jv.Json.set(mut planned.outputs, o.name, value)
+        }
+    }
+    thermite_resource_overlay(mut planned.outputs, hook_outputs, key)
+    for c in changes { planned.diff.push(thermite.DiffEntry { path: c.path.clone(), from: c.from.clone(), to: c.to.clone() }) }
+    for c in drifted { planned.diff.push(thermite.DiffEntry { path: c.path.clone(), from: c.from.clone(), to: c.to.clone() }) }
+    planned
+}
+
+/// What plan() says of the outputs goes over what the data says.
+priv fn thermite_resource_overlay(mut outputs: jv.Json, known: jv.Json, key: str) {
+    if !jv.Json.is_obj(known) { return }
+    for i in 0..known.keys.len() {
+        let name: str = known.keys[i]
+        let value: jv.Json = known.items[i]
+        if jv.Json.has(outputs, name) && thermite.as_secret(jv.Json.get(outputs, name)).is_none() {
+            if thermite.Refs.is_pending(thermite.refs_of(value)) {
+                jv.Json.set(mut outputs, name, thermite.pending_marker("$key.$name"))
+            } else {
+                jv.Json.set(mut outputs, name, value.clone())
+            }
+        }
+    }
+}
+
+/// What is wrong with a declaration's props, at every depth (D30).
+fn thermite.check_props(fields: thermite.Spec, type_name: str, props: jv.Json, refs: thermite.Refs) -> Vec<thermite.Problem> {
+    let problems: Vec<thermite.Problem> = []
+    // A short-lived credential is for plugin config only: nothing of a resource can hold it.
+    let checked = jv.null()
+    if refs.secrets.len() > 0 || refs.joined {
+        for i in 0..props.keys.len() {
+            let name: str = props.keys[i]
+            let value: jv.Json = props.items[i]
+            let mint: bool = false
+            for id in thermite.refs_of(value).secrets { if id.starts_with("mint:") { mint = true } }
+            if mint {
+                problems.push(thermite.problem("E_SECRET_EPHEMERAL", "prop $name of $type_name holds a short-lived credential", "use it only as plugin config. A resource prop needs a secret that lasts"))
+                if jv.Json.is_null(checked) { checked = props.clone() }
+                checked.items[i] = thermite.pending_marker(name)
+            }
+        }
+    }
+    let c = thermite.Checked { what: "prop", of: type_name.clone() }
+    if jv.Json.is_null(checked) {
+        thermite.Checked.fields(c, fields.names, fields.fields, props, "", thermite.SecretRule.No, .None, mut problems)
+    } else {
+        thermite.Checked.fields(c, fields.names, fields.fields, checked, "", thermite.SecretRule.No, .None, mut problems)
+    }
+    problems
+}

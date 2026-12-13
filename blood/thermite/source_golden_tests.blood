@@ -1,0 +1,166 @@
+namespace thermite;
+
+// thermite.prepare, thermite.sites_of and thermite.erase_types against the Rust host's, on every .js and .ts file of
+// the repository's examples, scenarios and plugins and on the inline cases of testdata/prepare-inline.json:
+// testdata/prepare-golden.json is what the Rust engine's own functions make of them (written by a program outside
+// the repository, blood/workers/source.md says which). A file that differs is written to out/prepare-diff.txt.
+
+/// What the golden file says of one file's code: the lines of the source it changed and the lines after the
+/// source's last, or the whole of it; and its digest.
+priv fn thermite_golden_code(source: str, g: jv.Json) -> str {
+    let full: jv.Json = jv.Json.get(g, "full")
+    if jv.Json.is_str(full) { return full.s.clone() }
+    let lines: Vec<str> = source.split("\n")
+    for item in jv.Json.get(g, "lines").items {
+        let n: u64 = jv.Json.as_u64(item.items[0]) ?? 0
+        if n >= 1 && n <= lines.len() { lines[n - 1] = item.items[1].s.clone() }
+    }
+    for t in jv.Json.get(g, "tail").items { lines.push(t.s.clone()) }
+    std.text.join(lines, "\n")
+}
+
+/// The first line where two texts differ, both sides.
+priv fn thermite_golden_first_diff(a: str, b: str) -> str {
+    let x: Vec<str> = a.split("\n")
+    let y: Vec<str> = b.split("\n")
+    let n: u64 = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] != y[i] { return "line ${i + 1}:\n  rust:  ${x[i]}\n  blood: ${y[i]}" }
+    }
+    "lines ${x.len()} and ${y.len()}"
+}
+
+priv fn thermite_golden_strs(v: Vec<str>) -> jv.Json { jv.strs(v) }
+
+priv fn thermite_golden_diags(d: Vec<thermite.Diag>) -> jv.Json {
+    let out = jv.arr()
+    for x in d {
+        let o = jv.obj()
+        jv.Json.set(mut o, "code", jv.s(x.code))
+        jv.Json.set(mut o, "at", match x.at { .Some(a) => jv.s(a), .None => jv.null() })
+        jv.Json.set(mut o, "message", jv.s(x.message))
+        jv.Json.set(mut o, "fix", jv.s(x.fix))
+        jv.Json.push(mut out, o)
+    }
+    out
+}
+
+priv fn thermite_golden_sites(code: str) -> jv.Json {
+    let s = thermite.sites_of(code)
+    let at = jv.arr()
+    for i in 0..s.lines.len() {
+        let site: thermite.Site = s.sites[i]
+        let construct: str = match site.construct { .Branch => "Branch", .Loop => "Loop", .Switch => "Switch", .Logical => "Logical" }
+        let question: str = match site.question { .Type => "Type", .Null => "Null", .Compare => "Compare", .Text => "Text", .Plain => "Plain" }
+        jv.Json.push(mut at, jv.list([jv.u(s.lines[i]), jv.u(s.columns[i]), jv.s(construct), jv.s(question)]))
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "at", at)
+    jv.Json.set(mut out, "returns", match s.returns { .Some(r) => jv.u(r), .None => jv.null() })
+    out
+}
+
+/// One file against its golden entry: what differs, or nothing.
+fn thermite.source_golden_check(name: str, source: str, g: jv.Json) -> str {
+    let kind: thermite.FileKind = if jv.Json.get(g, "kind").text() == "Entry" { thermite.FileKind.Entry } else { thermite.FileKind.Module }
+    let p = thermite.prepare(source, name, kind)
+    let out: str = ""
+    let gcode: jv.Json = jv.Json.get(g, "code")
+    if thermite.sha256_hex(p.code) != jv.Json.get(gcode, "sha256").text() {
+        out.push("code: ${thermite_golden_first_diff(thermite_golden_code(source, gcode), p.code)}\n")
+    }
+    let fields: Vec<str> = ["plugin_sources", "output_paths", "imports", "exports"]
+    let mine: Vec<jv.Json> = [jv.strs(p.plugin_sources), jv.strs(p.output_paths), jv.strs(p.imports), jv.strs(p.exports)]
+    for i in 0..fields.len() {
+        if !jv.Json.eq(jv.Json.get(g, fields[i]), mine[i]) {
+            out.push("${fields[i]}: rust ${jv.Json.write(jv.Json.get(g, fields[i]))} blood ${jv.Json.write(mine[i])}\n")
+        }
+    }
+    let d: jv.Json = thermite_golden_diags(p.diagnostics)
+    if !jv.Json.eq(jv.Json.get(g, "diagnostics"), d) {
+        out.push("diagnostics: rust ${jv.Json.write(jv.Json.get(g, "diagnostics"))}\n  blood ${jv.Json.write(d)}\n")
+    }
+    let s: jv.Json = thermite_golden_sites(p.code)
+    if !jv.Json.eq(jv.Json.get(g, "sites"), s) {
+        out.push("sites: rust ${jv.Json.write(jv.Json.get(g, "sites"))}\n  blood ${jv.Json.write(s)}\n")
+    }
+    let as_ts: jv.Json = jv.Json.get(g, "as_ts")
+    if jv.Json.is_obj(as_ts) {
+        // The file read as TypeScript: its types (none) erased.
+        let ts: str = "$name.ts"
+        try {
+            let erased: str = thermite.erase_types(source, ts)?
+            if thermite.sha256_hex(erased) != jv.Json.get(as_ts, "sha256").text() {
+                out.push("as .ts: ${jv.Json.write(as_ts)}\n  blood: ${thermite_golden_first_diff(source, erased)}\n")
+            }
+        } catch {
+            e => {
+                let ed: jv.Json = thermite_golden_diags(e.diagnostics)
+                if !jv.Json.eq(jv.Json.get(as_ts, "diagnostics"), ed) {
+                    out.push("as .ts: rust ${jv.Json.write(as_ts)}\n  blood ${jv.Json.write(ed)}\n")
+                }
+            }
+        }
+    }
+    if thermite.is_typescript(name) {
+        let ge: jv.Json = jv.Json.get(g, "erased")
+        try {
+            let erased: str = thermite.erase_types(source, name)?
+            let gc: jv.Json = jv.Json.get(ge, "code")
+            if jv.Json.is_null(gc) {
+                out.push("erased: rust refused ${jv.Json.write(jv.Json.get(ge, "diagnostics"))}\n")
+            } else {
+                if thermite.sha256_hex(erased) != jv.Json.get(gc, "sha256").text() {
+                    out.push("erased: ${thermite_golden_first_diff(thermite_golden_code(source, gc), erased)}\n")
+                }
+            }
+        } catch {
+            e => {
+                let ed: jv.Json = thermite_golden_diags(e.diagnostics)
+                if !jv.Json.eq(jv.Json.get(ge, "diagnostics"), ed) {
+                    out.push("erased: rust ${jv.Json.write(ge)}\n  blood ${jv.Json.write(ed)}\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+test "prepare, its sites and erase_types agree with the Rust host's on the repository's files" {
+  provide { std.sys.Host } {
+    let golden: jv.Json = jv.parse(std.sys.Fs.read_text("thermite/testdata/prepare-golden.json")?)?
+    let files: jv.Json = jv.Json.get(golden, "files")
+    let report: str = ""
+    let bad: u64 = 0
+    let stale: u64 = 0
+    for i in 0..files.keys.len() {
+        let path: str = files.keys[i]
+        let source: str = std.sys.Fs.read_text("../$path")?
+        // A file changed since the Rust host's readings were recorded is no evidence either way: other sessions edit
+        // the plugins and examples all the time. It is counted, and the goldens are recorded again to cover it.
+        if thermite.sha256_hex(source) != jv.Json.get(files.items[i], "input").text() {
+            stale += 1
+            continue
+        }
+        let d: str = thermite.source_golden_check(path, source, files.items[i])
+        if d.len > 0 {
+            bad += 1
+            report.push("== $path\n$d")
+        }
+    }
+    let index: u64 = 0
+    for case in jv.Json.get(golden, "inline").items {
+        index += 1
+        let name: str = jv.Json.get(case, "name").text()
+        let d: str = thermite.source_golden_check(name, jv.Json.get(case, "source").text(), case)
+        if d.len > 0 {
+            bad += 1
+            report.push("== inline #$index $name\n$d")
+        }
+    }
+    std.sys.Fs.make_dir_all("out")?
+    std.sys.Fs.write("out/prepare-diff.txt", std.bytes.of_str("$bad of ${files.keys.len()} files ($stale changed since they were recorded) and ${jv.Json.get(golden, "inline").items.len()} inline cases differ\n$report"))?
+    assert bad == 0
+    assert files.keys.len() - stale > 1000
+  }
+}

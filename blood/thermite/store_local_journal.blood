@@ -1,0 +1,105 @@
+namespace thermite;
+
+// A local stage starts as a single JSON file. After promotion, the stage
+// and its .bak are heads naming immutable journal objects.
+priv fn thermite_local_head(path: str, content: str) -> RemoteHead fails { thermite.StoreError } {
+    let v = try { jv.parse(content)? } catch {
+        jv.Bad { message, line, column } => {
+            let reason = jv.Bad.text(jv.Bad { message, line, column })
+            fail thermite.StoreError { text: "$path is not a state file this version reads: $reason" }
+        },
+    }
+    if jv.Json.has(v, "journal") {
+        let project = jv.Json.get(v, "projectId").text()
+        let stack = jv.Json.get(v, "stack").text()
+        let stage = jv.Json.get(v, "stage").text()
+        let obj = thermite.S3Object { content: content.clone(), etag: "" }
+        let head = try { thermite_remote_decode(project, thermite_remote_path(stack, stage), obj)? } catch {
+            thermite.StoreError { .. } => fail thermite.StoreError { text: "$path: invalid journal head; restore a valid state file" },
+        }
+        if head.stage.state.generation != thermite.local_generation(project, stack, stage) {
+            fail thermite.StoreError { text: "$path: journal generation does not match this stage; restore a valid state file" }
+        }
+        head.stage.path = path.clone()
+        return head
+    }
+    let d = thermite.SerdeDoc.scan(content)
+    let state = try { thermite.State.from_doc(d, [], v)? } catch {
+        thermite.SerdeBad { message, at } => {
+            let reason = thermite.SerdeDoc.say(d, thermite.SerdeBad { message, at })
+            fail thermite.StoreError { text: "$path is not a state file this version reads: $reason" }
+        },
+    }
+    let stage = thermite.RemoteStage { path: path.clone(), etag: "", state, lock: .None, abort: false }
+    RemoteHead { stage, snapshot: "", deltas: [], active: jv.null() }
+}
+
+fn thermite.local_state(store: thermite.Store, path: str, content: str) -> thermite.State needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let head = thermite_local_head(path, content)?
+    if head.snapshot == "" { return head.stage.state }
+    let objects = thermite.local_objects(store, head.stage.state.project, head.stage.state.stack, head.stage.state.stage)
+    let stage = thermite.journal_replay(objects, move head)?
+    stage.state.generation = ""
+    stage.state
+}
+
+// Compare the canonical snapshot header without reading legacy rows, even
+// on the first promotion. Journal comparisons decode only the head.
+priv fn thermite_local_current(path: str, state: thermite.State) -> RemoteHead needs { std.sys.Host } fails { thermite.StoreError } {
+    if state.serial != 0 {
+        let expected = "{\n  \"project\": ${jv.quote(state.project)},\n  \"stack\": ${jv.quote(state.stack)},\n  \"stage\": ${jv.quote(state.stage)},\n  \"serial\": ${state.serial},"
+        let buf = std.bytes.Bytes.new()
+        try {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.close_quiet(move fd)
+            let _ = std.sys.Fs.read_at(fd, 0, expected.len, mut buf)?
+        } catch { e => fail thermite_store_io(path, e) }
+        if std.text.from_utf8_lossy(buf.view_of()) != expected {
+            let old = thermite_local_head(path, thermite.store_read_text(path)? ?? "")?
+            if old.stage.state.serial != state.serial || old.stage.state.project != state.project ||
+                old.stage.state.stack != state.stack || old.stage.state.stage != state.stage {
+                fail thermite.StoreError { text: "$path: stale state serial ${state.serial}" }
+            }
+            return old
+        }
+    }
+    let stage = thermite.RemoteStage { path: path.clone(), etag: "", state: thermite_remote_metadata(state), lock: .None, abort: false }
+    RemoteHead { stage, snapshot: "", deltas: [], active: jv.null() }
+}
+
+priv fn thermite_local_publish(path: str, serial: u64, content: [u8], guard: std.os.Fd) needs { std.sys.Host } fails { thermite.StoreError } {
+    if serial == 0 {
+        if !thermite_store_publish(path, content)? { fail thermite.StoreError { text: "$path: stage already exists" } }
+    } else {
+        thermite_store_commit(path, content, guard)?
+    }
+}
+
+// Store.save_owned holds the directory guard and advances the serial only
+// after publication. Keep the packed base in step with that same commit.
+fn thermite.local_checkpoint(store: thermite.Store, path: str, mut state: thermite.State, guard: std.os.Fd) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let head = thermite_local_current(path, state)?
+    if state.journal_id != "" && state.journal_id != thermite_journal_identity(head) {
+        fail thermite.StoreError { text: "$path: journal changed before publication" }
+    }
+    if head.snapshot == "" {
+        let content = thermite_store_bytes(state, state.serial + 1)
+        if content.view_of().len < 65536 {
+            thermite_local_publish(path, state.serial, content.view_of(), guard)?
+            state.remote_base = jv.null()
+            state.generation = ""
+            return
+        }
+    }
+    let objects = thermite.local_objects(store, state.project, state.stack, state.stage)
+    head.stage.state = thermite_remote_metadata(state)
+    head.stage.state.generation = thermite.local_generation(state.project, state.stack, state.stage)
+    head.stage.state.serial += 1
+    let packed = thermite.journal_pack(objects, mut state, head.stage.state.generation)?
+    thermite.journal_checkpoint(objects, mut head, state.remote_base, packed)?
+    let content = thermite_remote_document(head, thermite_remote_id()?)
+    thermite_local_publish(path, state.serial, std.bytes.of_str(content), guard)?
+    state.journal_id = thermite_journal_identity(head)
+    if jv.Json.is_null(head.active) { state.remote_base = packed }
+    state.generation = ""
+}

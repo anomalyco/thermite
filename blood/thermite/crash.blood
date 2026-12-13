@@ -1,0 +1,122 @@
+namespace thermite;
+
+// A crash on purpose: a run stopped the way kill -9 stops one, at a moment a test chooses (Rust: crash.rs). Only
+// `thermite plugin test` makes one; every other command runs with `thermite.NoCrash`. A run checks the switch before
+// every write and every call it starts, and asks it after a call returned, before its row is written.
+
+/// What a run died after: the call's resource, its operation, and what the call returned.
+struct thermite.Died {
+    key: str
+    /// "create", "update", "replace" or "delete".
+    op: str
+    /// { physical, outputs }: what the row would have held. Null for a delete.
+    result: jv.Json
+}
+
+/// The calls a run that is armed passes over: (key, operation) of calls a run was killed after before, and (type,
+/// operation) of types a test has seen enough of, each written "<key or type>|<operation>".
+struct thermite.Past {
+    calls: Vec<str>
+    types: Vec<str>
+}
+
+fn thermite.Past.passes(p: thermite.Past, key: str, op: str) -> bool {
+    let type_name: str = match thermite.find_from(key, ":", 0) { .Some(i) => key[0..i].clone(), .None => key.clone() }
+    thermite.has_str(p.calls, "$key|$op") || thermite.has_str(p.types, "$type_name|$op")
+}
+
+/// The switch (Rust: `Crash`).
+struct thermite.CrashState {
+    dead: bool
+    /// When set, the run dies right after the next call that returns, unless the call is one it passes over.
+    armed: Option<thermite.Past>
+    died: Option<thermite.Died>
+}
+
+fn thermite.crash_new() -> thermite.CrashState { thermite.CrashState { dead: false, armed: .None, died: .None } }
+
+/// Called after a plugin call returned and before its row is written: whether the run dies here.
+fn thermite.CrashState.after(mut c: thermite.CrashState, key: str, op: str, result: jv.Json) -> bool {
+    if c.dead { return true }
+    let fires: bool = match c.armed { .Some(past) => !thermite.Past.passes(past, key, op), .None => false }
+    if fires {
+        c.armed = .None
+        c.died = .Some(thermite.Died { key: key.clone(), op: op.clone(), result: result.clone() })
+        c.dead = true
+    }
+    fires
+}
+
+/// The switch as a run reaches it.
+service thermite.Crash {
+    fn dead() -> bool;
+    fn after(key: str, op: str, result: jv.Json) -> bool;
+    fn arm(past: thermite.Past);
+    fn kill();
+    fn died() -> Option<thermite.Died>;
+    fn revive();
+}
+
+/// No switch: what every command but plugin test runs with.
+layer thermite.NoCrash: thermite.Crash {
+    fn dead() -> bool { false }
+    fn after(key: str, op: str, result: jv.Json) -> bool { false }
+    fn arm(past: thermite.Past) { () }
+    fn kill() { () }
+    fn died() -> Option<thermite.Died> { .None }
+    fn revive() { () }
+}
+
+/// The switch plugin test kills its runs with.
+layer thermite.CrashSwitch: thermite.Crash {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.CrashState>> = std.sync.Shared.new_mutex<thermite.CrashState>(thermite.crash_new())
+    fn dead() -> bool {
+        std.sync.Shared.with_mutex<thermite.CrashState, bool>(state, |mut c: thermite.CrashState| -> bool { c.dead })
+    }
+    fn after(key: str, op: str, result: jv.Json) -> bool {
+        std.sync.Shared.with_mutex<thermite.CrashState, bool>(state, |mut c: thermite.CrashState| -> bool { thermite.CrashState.after(mut c, key, op, result) })
+    }
+    fn arm(past: thermite.Past) {
+        std.sync.Shared.with_mutex<thermite.CrashState, ()>(state, |mut c: thermite.CrashState| { c.armed = .Some(past.clone()) })
+    }
+    fn kill() {
+        std.sync.Shared.with_mutex<thermite.CrashState, ()>(state, |mut c: thermite.CrashState| { c.dead = true })
+    }
+    fn died() -> Option<thermite.Died> {
+        std.sync.Shared.with_mutex<thermite.CrashState, Option<thermite.Died>>(state, |mut c: thermite.CrashState| -> Option<thermite.Died> { c.died.clone() })
+    }
+    fn revive() {
+        std.sync.Shared.with_mutex<thermite.CrashState, ()>(state, |mut c: thermite.CrashState| {
+            c.dead = false
+            c.armed = .None
+            c.died = .None
+        })
+    }
+}
+
+test "an armed switch fires once after a call it was not told to pass over" {
+    let c = thermite.crash_new()
+    assert !thermite.CrashState.after(mut c, "a", "create", jv.null())
+    c.armed = .Some(thermite.Past { calls: ["t:a|create"], types: ["u|create"] })
+    assert !thermite.CrashState.after(mut c, "t:a", "create", jv.null())
+    assert !thermite.CrashState.after(mut c, "u:c", "create", jv.null())
+    let left = jv.obj()
+    jv.Json.set(mut left, "physical", jv.s("b-1"))
+    assert thermite.CrashState.after(mut c, "t:b", "create", left)
+    assert c.dead
+    assert c.died.clone().get()?.key == "t:b"
+    // Dead is dead: every call after it is too late.
+    assert thermite.CrashState.after(mut c, "t:a", "create", jv.null())
+}
+
+test "a switch a run reaches revives with nothing armed" {
+    provide { thermite.CrashSwitch } {
+        thermite.Crash.arm(thermite.Past { calls: [], types: [] })
+        assert thermite.Crash.after("k:a", "update", jv.null())
+        assert thermite.Crash.dead()
+        assert thermite.Crash.died().is_some()
+        thermite.Crash.revive()
+        assert !thermite.Crash.dead()
+        assert !thermite.Crash.after("k:b", "update", jv.null())
+    }
+}

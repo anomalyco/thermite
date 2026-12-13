@@ -1,0 +1,8 @@
+{
+  "code": 0,
+  "stdout": "{\"plugin\":\"http\",\"address\":\"<address>\",\"base\":\"HTTP_PROXY\",\"token\":null,\"env\":{}}\n",
+  "stderr": "",
+  "files": {
+    "responses": "--- 1\nHTTP/1.1 200 Fake\r\ncontent-type: application/json\r\ncontent-length: 13\r\nconnection: close\r\n\r\n{\"pong\":true}\n--- 2\nHTTP/1.1 200 Fake\r\ncontent-type: application/json\r\ncontent-length: 55\r\nconnection: close\r\n\r\n{\"name\":\"a b\",\"url\":\"https://x.test\",\"events\":[\"push\"]}\n--- 3\nHTTP/1.1 200 Fake\r\ncontent-type: application/json\r\ncontent-length: 55\r\nconnection: close\r\n\r\n{\"name\":\"a b\",\"url\":\"https://x.test\",\"events\":[\"push\"]}\n--- 4\nHTTP/1.1 200 Fake\r\ncontent-type: application/json\r\ncontent-length: 73\r\nconnection: close\r\n\r\n{\"hooks\":{\"a b\":{\"name\":\"a b\",\"url\":\"https://x.test\",\"events\":[\"push\"]}}}\n--- 5\nHTTP/1.1 204 Fake\r\ncontent-type: application/json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n\n--- 6\nHTTP/1.1 404 Fake\r\ncontent-type: application/json\r\ncontent-length: 25\r\nconnection: close\r\n\r\n{\"message\":\"no hook a b\"}\n--- 7\nHTTP/1.1 405 Fake\r\ncontent-type: application/json\r\ncontent-length: 39\r\nconnection: close\r\n\r\n{\"message\":\"PATCH is not allowed here\"}\n--- 8\nHTTP/1.1 200 Fake\r\ncontent-type: application/json\r\ncontent-length: 133\r\nconnection: close\r\n\r\n[\"GET /ping 200\",\"PUT /hooks/a%20b 200\",\"GET /hooks/a%20b 200\",\"DELETE /hooks/a%20b 204\",\"GET /hooks/a%20b 404\",\"PATCH /hooks/x 405\"]"
+  }
+}

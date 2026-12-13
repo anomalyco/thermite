@@ -1,0 +1,175 @@
+[
+ {
+  "area": "vault",
+  "name": "secret set",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "name"
+  ],
+  "stdin": "hunter2",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set json",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "name",
+   "--json"
+  ],
+  "stdin": "hunter2",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set strips trailing newlines",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "name"
+  ],
+  "stdin": "hunter2\r\n\n",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set keeps inner newlines",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "name",
+   "--json"
+  ],
+  "stdin": "line one\nline two\n",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set empty value",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "name",
+   "--json"
+  ],
+  "stdin": "",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set non-ascii and quotes",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "stripe/key",
+   "--json"
+  ],
+  "stdin": "pässwörd \"✓\" \\ \t",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set a long value",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set",
+   "long"
+  ],
+  "stdin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set adds to a store",
+  "fixture": "vault-store",
+  "args": [
+   "secret",
+   "set",
+   "a-new-one",
+   "--json"
+  ],
+  "stdin": "correct horse battery staple",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set replaces a value",
+  "fixture": "vault-store",
+  "args": [
+   "secret",
+   "set",
+   "hunter2",
+   "--json"
+  ],
+  "stdin": "changed",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set the same value again",
+  "fixture": "vault-store",
+  "args": [
+   "secret",
+   "set",
+   "hunter2",
+   "--json"
+  ],
+  "stdin": "hunter2",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set outside a project",
+  "args": [
+   "secret",
+   "set",
+   "name"
+  ],
+  "stdin": "hunter2",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ },
+ {
+  "area": "vault",
+  "name": "secret set without a name",
+  "fixture": "vault",
+  "args": [
+   "secret",
+   "set"
+  ],
+  "stdin": "hunter2",
+  "files": [
+   ".thermite/secrets.json"
+  ]
+ }
+]

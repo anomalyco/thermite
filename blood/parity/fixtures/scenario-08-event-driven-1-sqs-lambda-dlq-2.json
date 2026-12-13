@@ -1,0 +1,54 @@
+{
+ "about": "scenarios/08-event-driven/1-sqs-lambda-dlq as its runner leaves it before step 2 (the mapping fails while IAM propagates, past its retries).",
+ "scenario": "08-event-driven/1-sqs-lambda-dlq",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.lambda.EventSourceMapping:payments-esm"
+      },
+      "times": 6,
+      "fail": {
+       "tag": "fake.lambda.RoleNotAssumable",
+       "message": "the role can't be assumed yet",
+       "transient": true
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

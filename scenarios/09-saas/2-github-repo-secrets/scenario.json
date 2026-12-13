@@ -1,0 +1,131 @@
+{
+  "id": "09-2",
+  "title": "GitHub: unreadable secrets, creates without idempotency, rename",
+  "source": "09-saas-app-provisioning.md, scenario 2",
+  "verdict": "passes",
+  "notes": "A repository create has no idempotency key, and a kill -9 after it is still recovered: the physical name is in the write-ahead intent, so the next run looks before it creates. A secret rotated in the store shows as one update on the resource that takes it, by fingerprint, and GitHub is never asked for the value. A rename is an in-place update because the type's data says the name doesn't force a replace. Destroy stops at the protected repository.",
+  "issues": [],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "gh-anomalyco"
+  },
+  "seed": {
+    "secrets": [
+      {
+        "id": "gh/pat",
+        "version": "v3",
+        "fields": {
+          "token": "ghp_PLANTED_pat_v3"
+        }
+      },
+      {
+        "id": "stripe/test",
+        "version": "v7",
+        "fields": {
+          "secretKey": "sk_test_PLANTED_v7"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "killed right after the repository was created",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.github.Repository:gh/shop"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "live": 1
+      }
+    },
+    {
+      "name": "apply again: no second repository, no 422",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "the Stripe key rotates in the store",
+      "cloud": [
+        {
+          "secret": {
+            "id": "stripe/test",
+            "version": "v8",
+            "fields": {
+              "secretKey": "sk_test_PLANTED_v8"
+            }
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.github.EnvironmentSecret:gh/staging-stripe-key": "update"
+        },
+        "includes": [
+          "rotated"
+        ]
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "a rename is an update in place",
+      "use": "rename",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.github.Repository:gh/shop": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "a reviewer is added",
+      "use": "reviewers",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 2
+      }
+    },
+    {
+      "name": "destroy stops at the protected repository",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ],
+        "live": 5
+      }
+    }
+  ]
+}

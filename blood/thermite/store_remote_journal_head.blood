@@ -1,0 +1,141 @@
+namespace thermite;
+
+// The original stage path is the ONLY mutable commit point. An empty snapshot
+// denotes the old full envelope; in that case stage.state already has the rows.
+priv struct RemoteHead {
+    stage: thermite.RemoteStage
+    snapshot: str
+    deltas: Vec<str>
+    active: jv.Json
+}
+
+priv const JOURNAL_ACTIVE_LIMIT: u64 = 16384
+priv const JOURNAL_PIECE_LIMIT: u64 = 131072
+priv fn thermite_remote_limit() -> u64 { 7 }
+
+priv fn thermite_remote_document(head: RemoteHead, revision: str) -> str {
+    let v = jv.obj()
+    jv.Json.set(mut v, "journal", jv.u(1))
+    // Older readers require "project". They must never interpret a head as
+    // an empty stage and overwrite it, even when they hold the current ETag.
+    jv.Json.set(mut v, "projectId", jv.s(head.stage.state.project))
+    jv.Json.set(mut v, "stack", jv.s(head.stage.state.stack))
+    jv.Json.set(mut v, "stage", jv.s(head.stage.state.stage))
+    jv.Json.set(mut v, "generation", jv.s(head.stage.state.generation))
+    jv.Json.set(mut v, "serial", jv.u(head.stage.state.serial))
+    jv.Json.set(mut v, "uses", thermite.store_sorted_keys(head.stage.state.uses))
+    jv.Json.set(mut v, "useGenerations", thermite.store_sorted_keys(head.stage.state.use_generations))
+    jv.Json.set(mut v, "snapshot", jv.s(head.snapshot))
+    jv.Json.set(mut v, "deltas", jv.strs(head.deltas))
+    jv.Json.set(mut v, "active", head.active.clone())
+    jv.Json.set(mut v, "lock", match head.stage.lock { .Some(h) => thermite.LockRecord.json(h), .None => jv.null() })
+    jv.Json.set(mut v, "abort", jv.b(head.stage.abort))
+    jv.Json.set(mut v, "revision", jv.s(revision))
+    jv.Json.write(v)
+}
+
+priv fn thermite_remote_hex(value: str, size: u64) -> bool {
+    value.len == size && thermite.unhex(value).is_some()
+}
+
+priv fn thermite_remote_fields(d: thermite.SerdeDoc, path: Vec<str>, known: Vec<str>, deny: bool) fails { thermite.SerdeBad } {
+    let seen: Vec<str> = []
+    for member in thermite.SerdeDoc.members(d, path) {
+        let _ = thermite.serde_take(member, known, deny, mut seen)?
+    }
+}
+
+priv fn thermite_remote_decode(project: str, path: str, obj: thermite.S3Object) -> RemoteHead fails { thermite.StoreError } {
+    let bad = thermite.StoreError { text: "$path: invalid S3 stage or lease; restore a valid object version" }
+    let v = try { jv.parse(obj.content)? } catch { jv.Bad { .. } => fail bad.clone() }
+    let d = thermite.SerdeDoc.scan(obj.content)
+    let modern = jv.Json.has(v, "journal")
+    let snapshot = ""
+    let deltas: Vec<str> = []
+    let active = jv.null()
+    let state = if modern {
+        let fields: Vec<str> = ["journal", "projectId", "stack", "stage", "generation", "serial", "uses", "useGenerations", "snapshot", "deltas", "active", "lock", "abort", "revision"]
+        try { thermite_remote_fields(d, [], fields, true)? } catch { thermite.SerdeBad { .. } => fail bad.clone() }
+        if v.keys.len() != fields.len() || (jv.Json.get(v, "journal").as_u64() ?? 0) != 1 { fail bad.clone() }
+        if !thermite_remote_hex(jv.Json.get(v, "revision").text(), 32) { fail bad.clone() }
+        let stack = jv.Json.get(v, "stack").as_str() ?? { fail bad.clone() }
+        let stage = jv.Json.get(v, "stage").as_str() ?? { fail bad.clone() }
+        let meta = thermite.State.new(jv.Json.get(v, "projectId").text(), stack, stage)
+        meta.serial = jv.Json.get(v, "serial").as_u64() ?? 0
+        snapshot = jv.Json.get(v, "snapshot").text()
+        if !thermite_remote_hex(snapshot, 64) { fail bad.clone() }
+        let refs = jv.Json.get(v, "deltas")
+        if !jv.Json.is_arr(refs) || refs.items.len() >= meta.serial || refs.items.len() > thermite_remote_limit() { fail bad.clone() }
+        for item in refs.items {
+            let digest = item.text()
+            if !thermite_remote_hex(digest, 64) { fail bad.clone() }
+            deltas.push(digest)
+        }
+        active = jv.Json.get(v, "active")
+        if !jv.Json.is_null(active) {
+            if !jv.Json.is_obj(active) || jv.Json.write(active).len > JOURNAL_ACTIVE_LIMIT ||
+                jv.Json.dig(active, ["delta", "set", "serial"]).as_u64() != .Some(meta.serial) { fail bad.clone() }
+        }
+        let uses = jv.Json.get(v, "uses")
+        if !jv.Json.is_obj(uses) { fail bad.clone() }
+        try { thermite_remote_fields(d, ["uses"], uses.keys, true)? } catch { thermite.SerdeBad { .. } => fail bad.clone() }
+        for names in uses.items {
+            if !jv.Json.is_arr(names) { fail bad.clone() }
+            for name in names.items { if !jv.Json.is_str(name) { fail bad.clone() } }
+        }
+        meta.uses = thermite.store_sorted_keys(uses)
+        meta
+    } else {
+        // A damaged head must not be mistaken for a legacy envelope.
+        if jv.Json.has(v, "snapshot") || jv.Json.has(v, "deltas") || jv.Json.has(v, "projectId") { fail bad.clone() }
+        try {
+            thermite_remote_fields(d, [], ["generation", "useGenerations", "lock", "abort"], false)?
+            thermite.State.from_doc(d, [], v)?
+        } catch {
+            thermite.SerdeBad { message, at } => fail thermite.StoreError { text: "$path: $message" },
+        }
+    }
+    if state.project != project || state.serial == 0 || thermite_remote_path(state.stack, state.stage) != path { fail bad.clone() }
+    state.generation = jv.Json.get(v, "generation").text()
+    if !thermite_remote_hex(state.generation, 32) { fail bad.clone() }
+    // Older envelopes have no incarnation evidence. Reapply binds their edges.
+    if jv.Json.field(v, "useGenerations") is .Some(generations) {
+        if !jv.Json.is_obj(generations) { fail bad.clone() }
+        try { thermite_remote_fields(d, ["useGenerations"], state.uses.keys, true)? } catch { thermite.SerdeBad { .. } => fail bad.clone() }
+        for generation in generations.items {
+            if !thermite_remote_hex(generation.text(), 32) { fail bad.clone() }
+        }
+        state.use_generations = thermite.store_sorted_keys(generations)
+    }
+    let abort = jv.Json.get(v, "abort").as_bool() ?? { fail bad.clone() }
+    if !jv.Json.has(v, "lock") { fail bad.clone() }
+    let raw = jv.Json.get(v, "lock")
+    let lock: Option<thermite.LockRecord> = .None
+    if !jv.Json.is_null(raw) {
+        try { thermite_remote_fields(d, ["lock"], ["holder", "pid", "expires"], true)? } catch { thermite.SerdeBad { .. } => fail bad.clone() }
+        lock = thermite.LockRecord.parse(jv.Json.write(raw))
+        if lock.is_none() { fail bad.clone() }
+    } else if abort { fail bad.clone() }
+    let stage = thermite.RemoteStage { path: path.clone(), etag: obj.etag.clone(), state, lock, abort }
+    RemoteHead { stage, snapshot, deltas, active }
+}
+
+priv fn thermite_remote_fetch(cfg: thermite.S3, path: str) -> Option<RemoteHead> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let obj = thermite.s3_get(cfg, path)? ?? { return .None }
+    .Some(thermite_remote_decode(cfg.project, path, obj)?)
+}
+
+priv fn thermite_remote_require(cfg: thermite.S3, stack: str, stage: str) -> RemoteHead needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    thermite_remote_fetch(cfg, thermite_remote_path(stack, stage))? ?? {
+        fail thermite.StoreError { text: "$stack@$stage: stage no longer exists" }
+    }
+}
+
+priv fn thermite_remote_head(cfg: thermite.S3, path: str) -> Option<thermite.RemoteStage> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let head = thermite_remote_fetch(cfg, path)? ?? { return .None }
+    .Some(head.stage)
+}
+
+priv fn thermite_remote_meta(cfg: thermite.S3, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    thermite_remote_require(cfg, stack, stage)?.stage
+}

@@ -1,0 +1,106 @@
+{
+  "id": "09-6",
+  "title": "Slack app and a post-deploy notification",
+  "source": "09-saas-app-provisioning.md, scenario 6",
+  "verdict": "passes",
+  "notes": "The worker's URL is pending and sits deep inside the app's manifest: it flows through, and only those leaves are known after apply. The signing secret is a secret output that goes back to the worker through a secret-binding resource, which is how the cycle is broken. The notification is an effect whose dependsOn names what it follows; there is no after-apply trigger. When a kill -9 hits just before it fires, the next apply sends it (D28). An interrupted effect always runs again, so a crash that came just after the send would post the message twice. A scope change is a plain update, and the reinstall it needs from a human is nothing the plan can show.",
+  "issues": [
+    "I6",
+    "I7"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly,slack-anomaly"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-anomaly",
+          "name": "anoma.ly"
+        }
+      ]
+    },
+    "secrets": [
+      {
+        "id": "slack/config",
+        "version": "v1",
+        "fields": {
+          "token": "xoxe-PLANTED-config-token",
+          "webhook": "PLANTED-webhook-credential"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 6
+        },
+        "effects": 0,
+        "includes": [
+          "$join"
+        ]
+      }
+    },
+    {
+      "name": "killed just before the notification is sent",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.http.Request:deploy-notify"
+              },
+              "crash": "before"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "effects": 1
+      }
+    },
+    {
+      "name": "apply again: the notification is sent, once",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1,
+        "live": 6
+      }
+    },
+    {
+      "name": "a new scope: the app is updated; the worker's secret is not",
+      "use": "scopes",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.slack.App:contact": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

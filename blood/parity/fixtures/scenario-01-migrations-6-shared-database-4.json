@@ -1,0 +1,69 @@
+{
+ "about": "scenarios/01-migrations/6-shared-database as its runner leaves it before step 4 (billing).",
+ "scenario": "01-migrations/6-shared-database",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "checkout",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "checkout",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "core",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "checkout",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "billing",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

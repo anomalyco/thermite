@@ -1,0 +1,137 @@
+{
+ "about": "scenarios/07-stateful-data/3-destructive-replace as its runner leaves it before step 11.",
+ "scenario": "07-stateful-data/3-destructive-replace",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/3-destructive-replace/commit1",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/3-destructive-replace/commit2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/3-destructive-replace/unprotect",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/3-destructive-replace/commit2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/3-destructive-replace/accident",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/3-destructive-replace/renamed",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  }
+ ]
+}

@@ -1,0 +1,111 @@
+namespace thermite;
+
+// One delta replaces only the changed envelope members and changed rows. Missing
+// and null are distinct. Row keys are completely opaque, including "rows".
+priv fn thermite_delta_index(v: jv.Json) -> Map<str, u64> {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..v.keys.len() { let _ = index.put(v.keys[i].clone(), i) }
+    index
+}
+
+priv fn thermite_delta_diff(mut delta: jv.Json, before: jv.Json, after: jv.Json, rows: bool) {
+    let changed = jv.obj()
+    let removed = jv.arr()
+    let old = thermite_delta_index(before)
+    let current = thermite_delta_index(after)
+    for i in 0..after.keys.len() {
+        let key = after.keys[i]
+        if !rows && key == "rows" { continue }
+        if old.lookup_str(key) is .Some(at) {
+            if jv.Json.eq(before.items[at], after.items[i]) { continue }
+        }
+        changed.keys.push(key.clone())
+        changed.items.push(after.items[i].clone())
+    }
+    for key in before.keys {
+        if (rows || key != "rows") && current.lookup_str(key).is_none() { removed.items.push(jv.s(key)) }
+    }
+    jv.Json.set(mut delta, if rows { "rows" } else { "set" }, changed)
+    jv.Json.set(mut delta, if rows { "deleteRows" } else { "remove" }, removed)
+}
+
+fn thermite.state_delta(before: jv.Json, after: jv.Json) -> jv.Json {
+    let delta = jv.obj()
+    thermite_delta_diff(mut delta, before, after, false)
+    let empty = jv.obj()
+    match jv.Json.field_view(after, "rows") {
+        .Some(rows) => match jv.Json.field_view(before, "rows") {
+            .Some(previous) => thermite_delta_diff(mut delta, previous, rows, true),
+            .None => thermite_delta_diff(mut delta, empty, rows, true),
+        },
+        .None => thermite_delta_diff(mut delta, empty, empty, true),
+    }
+    delta
+}
+
+priv fn thermite_delta_bad() -> thermite.StoreError {
+    thermite.StoreError { text: "invalid state delta; restore a valid journal version" }
+}
+
+// Validate both sets of edits before mutating the baseline. Only the final
+// materialized state needs schema decoding or blob fetches.
+priv fn thermite_delta_check(base: jv.Json, changed: jv.Json, removed: jv.Json, rows: bool) -> Map<str, bool> fails { thermite.StoreError } {
+    if !jv.Json.is_obj(changed) || !jv.Json.is_arr(removed) { fail thermite_delta_bad() }
+    let allowed: Vec<str> = ["project", "stack", "stage", "serial", "run", "targets", "outputs", "uses", "recipes", "useGenerations"]
+    let edits = thermite_delta_index(changed)
+    if edits.len() != changed.keys.len() { fail thermite_delta_bad() }
+    for i in 0..changed.keys.len() {
+        let key = changed.keys[i]
+        if rows {
+            if jv.Json.get(changed.items[i], "key").as_str() != .Some(key.clone()) { fail thermite_delta_bad() }
+        } else if !thermite.serde_has_name(allowed, key) { fail thermite_delta_bad() }
+    }
+    let deleted: Map<str, bool> = Map.new()
+    if removed.items.len() == 0 { return deleted }
+    let existing = thermite_delta_index(base)
+    for item in removed.items {
+        let key = item.as_str() ?? { fail thermite_delta_bad() }
+        if (!rows && key != "recipes") || existing.lookup_str(key).is_none() || edits.lookup_str(key).is_some() || deleted.lookup_str(key).is_some() {
+            fail thermite_delta_bad()
+        }
+        let _ = deleted.put(key.clone(), true)
+    }
+    deleted
+}
+
+priv fn thermite_delta_apply(mut base: jv.Json, changed: jv.Json, deleted: Map<str, bool>) {
+    if deleted.len() > 0 {
+        // Compact in one pass even when an entire stack was removed.
+        let kept = jv.obj()
+        for i in 0..base.keys.len() {
+            if deleted.lookup_str(base.keys[i]).is_some() { continue }
+            kept.keys.push(base.keys[i].clone())
+            kept.items.push(base.items[i].clone())
+        }
+        base = kept
+    }
+    if changed.keys.len() == 0 { return }
+    let index = thermite_delta_index(base)
+    for i in 0..changed.keys.len() {
+        let key = changed.keys[i]
+        match index.lookup_str(key) {
+            .Some(at) => base.items[at] = changed.items[i].clone(),
+            .None => {
+                base.keys.push(key.clone())
+                base.items.push(changed.items[i].clone())
+            },
+        }
+    }
+}
+
+fn thermite.replay_delta(mut packed: jv.Json, delta: jv.Json) fails { thermite.StoreError } {
+    if delta.keys.len() != 4 { fail thermite_delta_bad() }
+    let fields = jv.Json.get(delta, "set")
+    let rows = jv.Json.get(delta, "rows")
+    let at = jv.Json.index(packed, "rows") ?? { fail thermite_delta_bad() }
+    if !jv.Json.is_obj(packed.items[at]) { fail thermite_delta_bad() }
+    let deleted = thermite_delta_check(packed, fields, jv.Json.get(delta, "remove"), false)?
+    let dropped = thermite_delta_check(packed.items[at], rows, jv.Json.get(delta, "deleteRows"), true)?
+    thermite_delta_apply(mut packed.items[at], rows, dropped)
+    thermite_delta_apply(mut packed, fields, deleted)
+}

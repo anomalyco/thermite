@@ -1,0 +1,25 @@
+namespace thermite;
+
+test "a sealed backup prevents silent replacement in its own stack only" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = thermite.Store.new(root)
+        let scope = thermite.KeyScope { store: store.clone(), stack: "sibling", stage: "prod" }
+        let local = thermite.local_vault_store(store, scope.stack, scope.stage)
+        let vault = thermite.Vault.new(thermite.project_key(scope)?)
+        let value = thermite_vt_text("synthetic-value")
+        let state = thermite.State.new("prj_1", "sibling", "prod")
+        jv.Json.set(mut state.outputs, "hidden", thermite.sealed(thermite.Vault.seal(vault, value), thermite.Vault.fingerprint(vault, value)))
+        thermite.Store.save(store, mut state)?
+        state.outputs = jv.obj()
+        thermite.Store.save(store, mut state)?
+        thermite.store_remove_file("${local.root}/key")?
+        let code = try { let _ = thermite.project_key(scope)?; "" } catch { d => d.code.clone() }
+        assert code == "E_STATE_KEY"
+        assert !thermite.store_exists("${local.root}/key")
+        let other = thermite.KeyScope { store: store.clone(), stack: "sibling", stage: "dev" }
+        assert thermite.project_key(other)?.len() == 32
+        assert !thermite.store_exists("${local.root}/key")
+    }
+}

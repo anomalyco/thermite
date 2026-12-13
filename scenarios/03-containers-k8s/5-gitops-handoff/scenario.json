@@ -1,0 +1,79 @@
+{
+  "id": "03-5",
+  "title": "GitOps handoff, approval gates and operator-aware destroy",
+  "source": "03-containers-k8s.md, S5",
+  "verdict": "passes",
+  "notes": "The handoff is two deploys: set retain on what Argo will own, then remove the declarations. The plan of the second shows deletes that leave the resources alone, and nothing is deleted. Destroy waits out the Application's finalizer inside the plugin's delete waiter. What v3 doesn't have: approval gates (D7), a stewardship marker for one-step handoff, and any view of what Argo writes afterwards (drift is open, O25).",
+  "issues": [
+    "I1",
+    "I6"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "bootstrap",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 3
+      }
+    },
+    {
+      "name": "handoff, step 1: retain what Argo will own",
+      "use": "v2",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "handoff, step 2: the plan drops the row and leaves the resource",
+      "use": "v3",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.k8s.Deployment:api": "delete"
+        },
+        "includes": [
+          "\"retain\": true"
+        ]
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0,
+        "live": 3,
+        "rows": 2
+      }
+    },
+    {
+      "name": "destroy waits for the finalizer",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "delete",
+                "key": "fake.argo.Application:root"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.argo.FinalizerPending",
+                "message": "resources-finalizer.argocd.argoproj.io",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "teardown",
+      "expect": {
+        "live": 1
+      }
+    }
+  ]
+}

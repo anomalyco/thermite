@@ -1,0 +1,65 @@
+{
+ "about": "scenarios/08-event-driven/3-symmetric-url-cycle as its runner leaves it before step 4.",
+ "scenario": "08-event-driven/3-symmetric-url-cycle",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/08-event-driven/3-symmetric-url-cycle/naive",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/08-event-driven/3-symmetric-url-cycle/fixed",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  }
+ ]
+}

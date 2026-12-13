@@ -1,0 +1,968 @@
+namespace thermite;
+
+// thermite.lock and the commands that write it: init, lock, rename and backend set (design.md, section 10). Rust:
+// project.rs. The file holds the project-level values: the project's ID and name, the plugin pins, the thermite
+// version the project requires and the backend. It is committed, managed only by these commands and never edited
+// by hand (D15).
+
+/// The lockfile's name. It sits at the project root, which is how a command run in a stack finds the project.
+const thermite.LOCK_FILE: str = "thermite.lock"
+/// The default backend for a new project.
+const thermite.LOCAL_BACKEND: str = "local"
+/// The stage thermite init makes.
+const thermite.STARTER_STAGE: str = "dev"
+/// Where a program's author, agent or person, reads what a program can say (D43).
+const thermite.REFERENCE_HINT: str = "thermite reference prints what a program can say, on one page: read it before writing one"
+
+/// The program thermite init writes: one that runs as it is, on plugins the binary ships.
+const thermite.STARTER: str = "// A thermite program: plain JavaScript that declares what should exist. Running it changes nothing.\n//\n//   thermite plan --stage dev       what an apply would do\n//   thermite apply --stage dev      do it\n//   thermite status --stage dev     the stack's state and its outputs\n//   thermite schema                 the plugins this project pins, and what each has\n//   thermite destroy --stage dev    delete what the stage made\n//   thermite stage new prod         another stage: init made dev\n//   thermite reference              what a program can say, on one page\n//\n// thermite.lock pins the plugins named below: run \"thermite lock\" again when a source changes.\n// State is local, in .thermite/ at the project's root. Keep that folder out of version control.\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\n// A value that doesn't exist until apply flows into what takes it.\nconst id = random.Id(\"id\", { byteLength: 4 })\n\nconst hello = file.File(\"hello\", {\n  path: `out/$${thermite.stage}/hello.txt`,\n  content: `hello from $${thermite.stage}, $${id.hex}\\n`,\n})\n\n// The entry file's top-level return is the stack's outputs.\nreturn { path: hello.path, id: id.hex }\n"
+
+/// The same program as TypeScript: what thermite init --ts writes.
+const thermite.STARTER_TS: str = "// A thermite program: TypeScript that declares what should exist. Its types are taken off before it runs, and\n// nothing is compiled: an enum, a namespace and a constructor parameter that is a field are errors. Running it\n// changes nothing.\n//\n//   thermite plan --stage dev       what an apply would do\n//   thermite apply --stage dev      do it\n//   thermite status --stage dev     the stack's state and its outputs\n//   thermite schema                 the plugins this project pins, and what each has\n//   thermite destroy --stage dev    delete what the stage made\n//   thermite stage new prod         another stage: init made dev\n//   thermite reference              what a program can say, on one page\n//\n// thermite.lock pins the plugins named below: run \"thermite lock\" again when a source changes.\n// State is local, in .thermite/ at the project's root. Keep that folder out of version control.\n\n// The one global a program has.\ndeclare const thermite: any\n\ninterface Greeting {\n  path: string\n  content: string\n}\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\n// A value that doesn't exist until apply flows into what takes it.\nconst id = random.Id(\"id\", { byteLength: 4 })\n\nconst greeting: Greeting = {\n  path: `out/$${thermite.stage}/hello.txt`,\n  content: `hello from $${thermite.stage}, $${id.hex}\\n`,\n}\nconst hello = file.File(\"hello\", greeting)\n\n// The entry file's top-level return is the stack's outputs.\nreturn { path: hello.path as string, id: id.hex as string }\n"
+
+/// The entry files of a stack: one of these.
+fn thermite.project_entries() -> Vec<str> { ["thermite.js", "thermite.ts"] }
+
+/// One pin of thermite.lock.
+struct thermite.Pin {
+    name: str
+    /// The plugin's version, when it has one. A plugin that ships with the binary has the binary's.
+    version: Option<str>
+    /// The content hash: what plan and apply load the plugin by.
+    hash: str
+    /// The commit the content is at, for a source that is a repository.
+    commit: Option<str>
+}
+
+/// A pin by its source (thermite.lock's plugins are a BTreeMap of them).
+struct thermite.PinEntry {
+    source: str
+    pin: thermite.Pin
+}
+
+/// thermite.lock.
+struct thermite.Lock {
+    /// Generated. The project's real identity.
+    id: str
+    /// From the directory on the first lock, then thermite rename. The prefix of physical names.
+    name: str
+    /// The thermite version the project requires.
+    thermite: str
+    /// Where state lives. Local by default, set by thermite backend set.
+    backend: str
+    /// For each literal source: the plugin's name, its version and its content hash, sorted by source.
+    plugins: Vec<thermite.PinEntry>
+}
+
+fn thermite.Pin.eq(a: thermite.Pin, b: thermite.Pin) -> bool {
+    a.name == b.name && a.version == b.version && a.hash == b.hash && a.commit == b.commit
+}
+
+fn thermite.Pin.json(p: thermite.Pin) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "name", jv.s(p.name))
+    match p.version { .Some(v) => jv.Json.set(mut out, "version", jv.s(v)), .None => () }
+    jv.Json.set(mut out, "hash", jv.s(p.hash))
+    match p.commit { .Some(c) => jv.Json.set(mut out, "commit", jv.s(c)), .None => () }
+    out
+}
+
+/// Pins as a BTreeMap writes them: an object sorted by source.
+fn thermite.pins_json(pins: Vec<thermite.PinEntry>) -> jv.Json {
+    let sorted: Vec<thermite.PinEntry> = pins.clone()
+    sorted.sort_by(|a: thermite.PinEntry, b: thermite.PinEntry| -> Ordering { thermite.cmp_str(a.source, b.source) })
+    let out = jv.obj()
+    for e in sorted { jv.Json.set(mut out, e.source, thermite.Pin.json(e.pin)) }
+    out
+}
+
+fn thermite.Lock.json(l: thermite.Lock) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "id", jv.s(l.id))
+    jv.Json.set(mut out, "name", jv.s(l.name))
+    jv.Json.set(mut out, "thermite", jv.s(l.thermite))
+    jv.Json.set(mut out, "backend", jv.s(l.backend))
+    jv.Json.set(mut out, "plugins", thermite.pins_json(l.plugins))
+    out
+}
+
+/// The pin of a source, if the lock has one.
+fn thermite.Lock.pin(l: thermite.Lock, source: str) -> Option<thermite.Pin> {
+    for e in l.plugins { if e.source == source { return .Some(e.pin.clone()) } }
+    .None
+}
+
+fn thermite.Pin.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Pin fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["name", "version", "hash", "commit"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Pin") }
+    let out = thermite.Pin { name: "", version: .None, hash: "", commit: .None }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, true, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "name" { out.name = thermite.serde_str(d, p, x)? }
+        else if m.key == "version" { out.version = thermite.serde_opt_str(d, p, x)? }
+        else if m.key == "hash" { out.hash = thermite.serde_str(d, p, x)? }
+        else { out.commit = thermite.serde_opt_str(d, p, x)? }
+    }
+    thermite.serde_require(d, path, seen, ["name", "hash"])?
+    out
+}
+
+/// A lock from its file's text, as serde reads it (deny_unknown_fields), with serde's errors.
+fn thermite.Lock.parse(text: str) -> thermite.Lock fails { thermite.StoreBad } {
+    let v: jv.Json = try { jv.parse(text)? } catch { jv.Bad { message, line, column } => fail thermite.StoreBad { message: jv.Bad.text(jv.Bad { message, line, column }) } }
+    let d = thermite.SerdeDoc.scan(text)
+    try { thermite.Lock.from_doc(d, [], v)? } catch { thermite.SerdeBad { message, at } => fail thermite.StoreBad { message: thermite.SerdeDoc.say(d, thermite.SerdeBad { message, at }) } }
+}
+
+fn thermite.Lock.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Lock fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["id", "name", "thermite", "backend", "plugins"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Lock") }
+    let out = thermite.Lock { id: "", name: "", thermite: "", backend: "", plugins: [] }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, true, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "id" { out.id = thermite.serde_str(d, p, x)? }
+        else if m.key == "name" { out.name = thermite.serde_str(d, p, x)? }
+        else if m.key == "thermite" { out.thermite = thermite.serde_str(d, p, x)? }
+        else if m.key == "backend" { out.backend = thermite.serde_str(d, p, x)? }
+        else {
+            thermite.sdoc_map(d, p, x)?
+            let pins: Vec<thermite.PinEntry> = []
+            for e in thermite.SerdeDoc.members(d, p) {
+                let pin = thermite.Pin.from_doc(d, thermite.serde_path_with(p, e.key), jv.Json.get(x, e.key))?
+                // A source written twice is the last one, as a BTreeMap keeps it.
+                let kept: Vec<thermite.PinEntry> = []
+                for old in pins { if old.source != e.key { kept.push(old.clone()) } }
+                kept.push(thermite.PinEntry { source: e.key.clone(), pin })
+                pins = kept
+            }
+            pins.sort_by(|a: thermite.PinEntry, b: thermite.PinEntry| -> Ordering { thermite.cmp_str(a.source, b.source) })
+            out.plugins = pins
+        }
+    }
+    thermite.serde_require(d, path, seen, known)?
+    out
+}
+/// The project root above a directory: the nearest one with a thermite.lock.
+fn thermite.find_project(dir: str) -> Option<str> needs { std.sys.Host } {
+    let at: str = dir.clone()
+    loop {
+        if thermite.store_is_file(thermite.join(at, thermite.LOCK_FILE)) { return .Some(at) }
+        if at.len == 0 { return .None }
+        let up: str = thermite.parent(at)
+        if up == at { return .None }
+        // A relative path's last ancestor is the empty path: the working directory, as Rust's ancestors end.
+        if up.len == 0 && at.starts_with("/") { return .None }
+        at = up
+    }
+}
+
+/// The project a command that changes thermite.lock works on.
+priv fn thermite_project_of(dir: str) -> str needs { std.sys.Host } fails { thermite.Diag } {
+    match thermite.find_project(dir) {
+        .Some(root) => root.clone(),
+        .None => fail thermite.diag("E_NO_LOCK", "no ${thermite.LOCK_FILE} in $dir or above it", "run thermite lock at the project root"),
+    }
+}
+
+/// Reads a project's thermite.lock. None when the project has none yet.
+fn thermite.read_lock_if_any(root: str) -> Option<thermite.Lock> needs { std.sys.Host } fails { thermite.Diag } {
+    let found = thermite_project_read_raw(root)?
+    if found is .Some(lock) { let _ = thermite.backend_of(lock)? }
+    found
+}
+
+priv fn thermite_project_read_raw(root: str) -> Option<thermite.Lock> needs { std.sys.Host } fails { thermite.Diag } {
+    let path: str = thermite.join(root, thermite.LOCK_FILE)
+    let read: Option<str> = try { thermite.store_read_text(path)? } catch {
+        thermite.StoreError { text } => fail thermite.diag("E_NO_LOCK", text, "make the file readable"),
+    }
+    let content: str = match read { .Some(c) => c.clone(), .None => return .None }
+    let lock = try { thermite.Lock.parse(content)? } catch {
+        thermite.StoreBad { message } => fail thermite.diag("E_LOCK_FORMAT", "$path is not a lockfile this version reads: $message", "restore the file from version control. It is managed by commands and never edited by hand"),
+    }
+    .Some(lock)
+}
+
+fn thermite.read_lock(root: str) -> thermite.Lock needs { std.sys.Host } fails { thermite.Diag } {
+    match thermite.read_lock_if_any(root)? {
+        .Some(l) => l.clone(),
+        .None => fail thermite.diag("E_NO_LOCK", "$root has no ${thermite.LOCK_FILE}", "run thermite lock"),
+    }
+}
+
+/// Writes thermite.lock through a temporary file, so a command that reads the lock never sees half of it.
+priv fn thermite_project_write_lock(root: str, lock: thermite.Lock) needs { std.sys.Host } fails { thermite.Diag } {
+    let content: str = jv.Json.pretty(thermite.Lock.json(lock))
+    content.push("\n")
+    let temp: str = thermite.join(root, "${thermite.LOCK_FILE}.tmp${thermite.store_pid()}")
+    try {
+        std.sys.Fs.write(temp, std.bytes.of_str(content))?
+        std.sys.Fs.rename(temp, thermite.join(root, thermite.LOCK_FILE))?
+    } catch {
+        std.sys.IoError { kind, path } => fail thermite.diag("E_LOCK_WRITE", thermite.store_io_text(std.sys.IoError { kind, path }), "make the project directory writable"),
+    }
+}
+
+/// The project of "dir", when a command can work on it: the lockfile names a supported backend (D15) and this
+/// version of thermite (Rust: engine.rs `usable_project`).
+fn thermite.usable_project(dir: str) -> thermite.Project needs { std.sys.Host } fails { thermite.Diag } {
+    let root: str = match thermite.find_project(dir) {
+        .Some(r) => r.clone(),
+        .None => fail thermite.diag("E_NO_LOCK", "no ${thermite.LOCK_FILE} in $dir or above it", "run thermite lock at the project root"),
+    }
+    let lock = thermite.read_lock(root)?
+    if lock.thermite != thermite.VERSION {
+        fail thermite.diag("E_THERMITE_VERSION", "the project requires thermite ${lock.thermite}, and this is ${thermite.VERSION}", "use the version the project requires, or run thermite lock with this one")
+    }
+    thermite.Project { root, lock }
+}
+
+/// A project a command can work on: its root and its lock.
+struct thermite.Project {
+    root: str
+    lock: thermite.Lock
+}
+
+/// Whether a file name is TypeScript a program may be written in (Rust: `typescript::is_typescript`).
+fn thermite.project_is_typescript(file: str) -> bool { file.ends_with(".ts") || file.ends_with(".mts") }
+
+/// The program files of a project: every .js and .ts file, outside the folders tools keep their own files in and
+/// outside plugin folders.
+priv fn thermite_project_program_files(folder: str, mut out: Vec<str>) needs { std.sys.Host } {
+    for name in thermite.store_list_names(folder) {
+        if name.starts_with(".") || name == "node_modules" || name == "target" { continue }
+        let path: str = thermite.join(folder, name)
+        if thermite.store_is_dir(path) {
+            if thermite.store_is_file(thermite.join(path, "manifest.json")) { continue }
+            thermite_project_program_files(path, mut out)
+        } else if name.ends_with(".js") || (thermite.project_is_typescript(name) && !name.ends_with(".d.ts")) {
+            out.push(path)
+        }
+    }
+}
+
+/// Paths in the order Rust's `Path` sorts them: by their components.
+fn thermite.project_cmp_path(a: str, b: str) -> Ordering {
+    let x: Vec<str> = []
+    for part in a.split("/") { if part.len > 0 && part != "." { x.push(part.clone()) } }
+    let y: Vec<str> = []
+    for part in b.split("/") { if part.len > 0 && part != "." { y.push(part.clone()) } }
+    let n: u64 = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        let o: Ordering = thermite.cmp_str(x[i], y[i])
+        if !(o is Ordering.Equal) { return o }
+    }
+    if x.len() < y.len() { return Ordering.Less }
+    if x.len() > y.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+/// The content hash of a set of files, by their paths in a folder (Rust: `plugin::hash_files`): "sha256:" and the
+/// digest of each file's path, a 0 byte, its length as 8 big-endian bytes and its bytes, the files sorted by path.
+fn thermite.project_hash_files(paths: Vec<str>, contents: Vec<Vec<u8>>) -> str {
+    let order: Vec<u64> = []
+    for i in 0..paths.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { thermite.cmp_str(paths[a], paths[b]) })
+    let bytes = std.bytes.Bytes.new()
+    for i in order {
+        bytes.push_str(paths[i])
+        bytes.push_byte(0u8)
+        let n: u64 = contents[i].len()
+        for k in 0..8 {
+            let shift: u64 = (7 - k) * 8
+            bytes.push_byte(((n >> shift) & 255).to_u8())
+        }
+        bytes.push_bytes(contents[i])
+    }
+    "sha256:${thermite.sha256_hex(bytes.view_of())}"
+}
+
+/// The content hash of a plugin the binary ships: the same as for a folder with its files.
+fn thermite.project_embedded_hash(p: thermite.EmbeddedPlugin) -> str {
+    let paths: Vec<str> = []
+    let contents: Vec<Vec<u8>> = []
+    for f in p.files {
+        paths.push(f.path.clone())
+        contents.push(std.bytes.of_str(f.content))
+    }
+    thermite.project_hash_files(paths, contents)
+}
+
+/// The files of a folder, by their paths in it (Rust: `collect_files`), for a copy into the pack store.
+priv fn thermite_project_collect(folder: str, under: str, mut paths: Vec<str>, mut contents: Vec<Vec<u8>>) needs { std.sys.Host } fails { thermite.Diag } {
+    let dir: str = if under.len == 0 { folder.clone() } else { thermite.join(folder, under) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, path } => fail thermite_project_load_failed("$dir: ${thermite.store_io_text(std.sys.IoError { kind, path })}"),
+    }
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let relative: str = if under.len == 0 { e.name.clone() } else { "$under/${e.name}" }
+        let full: str = thermite.join(folder, relative)
+        if thermite.store_is_dir(full) {
+            thermite_project_collect(folder, relative, mut paths, mut contents)?
+        } else {
+            let bytes: Vec<u8> = try { std.sys.Fs.read(full)? } catch {
+                std.sys.IoError { kind, path } => fail thermite_project_load_failed("$dir: ${thermite.store_io_text(std.sys.IoError { kind, path })}"),
+            }
+            paths.push(relative)
+            contents.push(bytes)
+        }
+    }
+}
+
+priv fn thermite_project_load_failed(message: str) -> thermite.Diag { thermite.diag("E_PLUGIN_LOAD", message, "fix the plugin folder") }
+
+/// Writes files into a folder (Rust: `write_files`). A failure is the PluginError's text.
+priv fn thermite_project_write_files(to: str, paths: Vec<str>, contents: Vec<Vec<u8>>) needs { std.sys.Host } fails { thermite.StoreError } {
+    for i in 0..paths.len() {
+        let target: str = thermite.join(to, paths[i])
+        try {
+            let parent: str = thermite.parent(target)
+            if parent.len > 0 { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.write(target, contents[i].clone())?
+        } catch {
+            std.sys.IoError { kind, path } => fail thermite.StoreError { text: "$target: ${thermite.store_io_text(std.sys.IoError { kind, path })}" },
+        }
+    }
+}
+
+/// Puts a plugin's files into the pack store under its hash. The files are written beside the pack and moved into
+/// place, so a pack that exists is whole. A failure is the PluginError's text.
+fn thermite.store_pack(store: thermite.Store, hash: str, paths: Vec<str>, contents: Vec<Vec<u8>>) needs { std.sys.Host } fails { thermite.StoreError } {
+    let pack: str = thermite.Store.pack_dir(store, hash)
+    if thermite.store_exists(pack) {
+        // A pack is its hash. One that isn't any more is written again.
+        let found: str = thermite.hash_folder(pack) ?? ""
+        if found == hash { return }
+        thermite_project_remove_tree(pack)?
+    }
+    let temp: str = "$pack.tmp${thermite.store_pid()}"
+    // What an earlier run that stopped half-way left behind.
+    if thermite.store_exists(temp) { thermite_project_remove_tree(temp)? }
+    thermite_project_write_files(temp, paths, contents)?
+    let moved: bool = try { std.sys.Fs.rename(temp, pack)?; true } catch { std.sys.IoError { .. } => false }
+    if moved { return }
+    // Another command stored the same pack in the meantime: the same hash is the same files.
+    if thermite.store_exists(pack) {
+        thermite_project_remove_tree(temp)?
+        return
+    }
+    try { std.sys.Fs.rename(temp, pack)? } catch {
+        std.sys.IoError { kind, path } => fail thermite.StoreError { text: "$pack: ${thermite.store_io_text(std.sys.IoError { kind, path })}" },
+    }
+}
+
+priv fn thermite_project_remove_tree(path: str) needs { std.sys.Host } fails { thermite.StoreError } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail thermite.StoreError { text: "$path: ${thermite.store_io_text(std.sys.IoError { kind, path: p })}" },
+    }
+}
+
+/// The files of a plugin the binary ships, as bytes.
+priv fn thermite_project_embedded_files(p: thermite.EmbeddedPlugin, mut paths: Vec<str>, mut contents: Vec<Vec<u8>>) {
+    for f in p.files {
+        paths.push(f.path.clone())
+        contents.push(std.bytes.of_str(f.content))
+    }
+}
+
+/// A plugin the pinned_plugins of a lock loaded: the source that pins it, or None for a pack no pin names.
+struct thermite.LoadedPlugin {
+    source: Option<str>
+    plugin: thermite.Plugin
+}
+
+/// The plugins a lockfile pins, loaded by hash from the pack store (D14). Nothing is fetched here. A plugin the
+/// binary ships has its pack written again when the store doesn't hold it, as on a fresh checkout.
+fn thermite.pinned_plugins(store: thermite.Store, lock: thermite.Lock) -> Vec<thermite.LoadedPlugin> needs { std.sys.Host } fails { thermite.Diag } {
+    let out: Vec<thermite.LoadedPlugin> = []
+    let shipped: Vec<thermite.EmbeddedPlugin> = thermite.embedded_plugins()
+    let hashes: Vec<str> = []
+    for p in shipped { hashes.push(thermite.project_embedded_hash(p)) }
+    for e in lock.plugins {
+        let source: str = e.source
+        let hash: str = e.pin.hash
+        for i in 0..shipped.len() {
+            if hashes[i] == hash {
+                let paths: Vec<str> = []
+                let contents: Vec<Vec<u8>> = []
+                thermite_project_embedded_files(shipped[i], mut paths, mut contents)
+                try { thermite.store_pack(store, hash, paths, contents)? } catch {
+                    thermite.StoreError { text } => fail thermite_project_unlocked(source, text),
+                }
+                break
+            }
+        }
+        // A plugin is loaded by its hash, so what is loaded has to have it.
+        let pack: str = thermite.Store.pack_dir(store, hash)
+        if thermite.store_is_dir(pack) {
+            let found: str = try { thermite.hash_folder(pack)? } catch {
+                thermite.Diag { message, .. } => fail thermite_project_unlocked(source, message),
+            }
+            if found != hash {
+                fail thermite.diag("E_PROVIDER_UNLOCKED", "the pack of plugin source $source in the store is not the content $hash that thermite.lock pins", "run thermite lock")
+            }
+        }
+        let plugin = try { thermite.plugin_load(pack, hash)? } catch {
+            thermite.Diag { message, .. } => fail thermite_project_unlocked(source, message),
+        }
+        out.push(thermite.LoadedPlugin { source: .Some(source.clone()), plugin })
+    }
+    out
+}
+
+priv fn thermite_project_unlocked(source: str, why: str) -> thermite.Diag {
+    thermite.diag("E_PROVIDER_UNLOCKED", "the pack of plugin source $source can't be loaded: $why", "run thermite lock")
+}
+
+/// What a source string is (Rust: `fetch::parse`, here until fetch.blood is ported): "folder", "registry", "git",
+/// "url", or "" for none of the forms.
+struct thermite.ProjectSource {
+    kind: str
+    /// A registry source's plugin name.
+    name: str
+    version: Option<str>
+    repository: str
+    subdir: str
+    reference: Option<str>
+    url: str
+}
+
+priv fn thermite_project_name_like(text: str) -> bool {
+    if text.len == 0 { return false }
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn thermite_project_form(kind: str) -> thermite.ProjectSource {
+    thermite.ProjectSource { kind: kind.clone(), name: "", version: .None, repository: "", subdir: "", reference: .None, url: "" }
+}
+
+/// Where `sep` last is in `s`.
+priv fn thermite_project_rfind(s: str, sep: str) -> Option<u64> {
+    if sep.len > s.len { return .None }
+    let i: u64 = s.len - sep.len + 1
+    while i > 0 {
+        i -= 1
+        if s[i..(i + sep.len)] == sep { return .Some(i) }
+    }
+    .None
+}
+
+/// Where `sep` first is in `s`.
+priv fn thermite_project_find(s: str, sep: str) -> Option<u64> {
+    if sep.len > s.len { return .None }
+    for i in 0..(s.len - sep.len + 1) {
+        if s[i..(i + sep.len)] == sep { return .Some(i) }
+    }
+    .None
+}
+
+fn thermite.project_parse_source(source: str) -> thermite.ProjectSource {
+    if source.starts_with("./") || source.starts_with("../") || source.starts_with("/") { return thermite_project_form("folder") }
+    if source.starts_with("thermite:") {
+        let rest: str = source[9..source.len].clone()
+        let form = thermite_project_form("registry")
+        match thermite_project_find(rest, "@") {
+            .Some(i) => {
+                form.name = rest[0..i].clone()
+                form.version = .Some(rest[(i + 1)..rest.len].clone())
+            },
+            .None => form.name = rest.clone(),
+        }
+        let fine: bool = thermite_project_name_like(form.name) && match form.version { .Some(v) => thermite_project_name_like(v), .None => true }
+        return if fine { form } else { thermite_project_form("") }
+    }
+    if source.starts_with("github:") {
+        let rest: str = source[7..source.len].clone()
+        let reference: Option<str> = .None
+        match thermite_project_rfind(rest, "@") {
+            .Some(i) => {
+                reference = .Some(rest[(i + 1)..rest.len].clone())
+                rest = rest[0..i].clone()
+            },
+            .None => (),
+        }
+        let repository: str = rest.clone()
+        let subdir: str = ""
+        match thermite_project_find(rest, "//") {
+            .Some(i) => {
+                repository = rest[0..i].clone()
+                subdir = rest[(i + 2)..rest.len].clone()
+            },
+            .None => (),
+        }
+        let slash: u64 = match thermite_project_find(repository, "/") { .Some(i) => i, .None => return thermite_project_form("") }
+        let owner: str = repository[0..slash].clone()
+        let name: str = repository[(slash + 1)..repository.len].clone()
+        let fine_ref: bool = match reference {
+            .Some(r) => {
+                let ok: bool = r.len > 0
+                for i in 0..r.len {
+                    let c: u8 = r.byte(i)
+                    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/') { ok = false }
+                }
+                ok
+            },
+            .None => true,
+        }
+        if !(thermite_project_name_like(owner) && thermite_project_name_like(name) && fine_ref) { return thermite_project_form("") }
+        let form = thermite_project_form("git")
+        form.repository = repository
+        form.subdir = subdir
+        form.reference = reference
+        return form
+    }
+    for scheme in ["https://", "http://"] {
+        if source.starts_with(scheme) {
+            let rest: str = source[scheme.len..source.len].clone()
+            let address: str = rest.clone()
+            let subdir: str = ""
+            match thermite_project_rfind(rest, "//") {
+                .Some(i) => {
+                    address = rest[0..i].clone()
+                    subdir = rest[(i + 2)..rest.len].clone()
+                },
+                .None => (),
+            }
+            if address.len == 0 { return thermite_project_form("") }
+            let form = thermite_project_form("url")
+            form.url = "$scheme$address"
+            form.subdir = subdir
+            return form
+        }
+    }
+    thermite_project_form("")
+}
+
+/// The key thermite.lock pins a plugin source under (O5, D32). A local source is a path from the directory of the
+/// file that names it, and its key is the folder's path from the project root. "dir" is that file's directory, from
+/// the root. Any other source is its own key.
+fn thermite.source_key(dir: str, source: str) -> str {
+    if source.starts_with("/") || thermite.project_parse_source(source).kind != "folder" { return source.clone() }
+    thermite_project_from_root(thermite.tidy(thermite.join(dir, source)))
+}
+
+/// A path from the project root, as a key writes it: "./plugins/x" inside the project, "../x" outside it.
+priv fn thermite_project_from_root(path: str) -> str {
+    if path == "." || path == ".." || path.starts_with("../") { return path.clone() }
+    "./$path"
+}
+
+/// What a file in the folder "from" writes to name the folder "to", both paths from the project root.
+fn thermite.project_relative_path(from: str, to: str) -> str {
+    let a: Vec<str> = []
+    for part in thermite.tidy(from).split("/") { if part != "." && part.len > 0 { a.push(part.clone()) } }
+    let b: Vec<str> = []
+    for part in thermite.tidy(to).split("/") { if part != "." && part.len > 0 { b.push(part.clone()) } }
+    let common: u64 = 0
+    while common < a.len() && common < b.len() && a[common] == b[common] { common += 1 }
+    let out: Vec<str> = []
+    for _i in common..a.len() { out.push("..") }
+    for i in common..b.len() { out.push(b[i].clone()) }
+    if out.len() > 0 && out[0] == ".." { return std.text.join(out, "/") }
+    "./${std.text.join(out, "/")}"
+}
+
+/// A local source that isn't a folder: the fix is the path from the file's directory to the plugin folder the
+/// source most likely means (Rust: `missing_folder`).
+priv fn thermite_project_missing_folder(root: str, written: str, key: str, file: str) -> thermite.Diag needs { std.sys.Host } {
+    let dir: str = thermite.parent(file)
+    let steps: Vec<str> = []
+    let skipping: bool = true
+    for part in written.split("/") {
+        if skipping && (part == "." || part == ".." || part.len == 0) { continue }
+        skipping = false
+        steps.push(part.clone())
+    }
+    let trailing: str = std.text.join(steps, "/")
+    let candidates: Vec<str> = [thermite.tidy(written), thermite.tidy(trailing), thermite.tidy(thermite.join(dir, trailing))]
+    for folder in candidates {
+        let fits: bool = trailing.len > 0 && folder != "." && !folder.starts_with("..") && thermite.store_is_file(thermite.join(thermite.join(root, folder), "manifest.json"))
+        if !fits { continue }
+        let path: str = thermite.project_relative_path(dir, folder)
+        if path != written {
+            return thermite.Diag.at(thermite.diag("E_PLUGIN_LOAD", "the plugin source $written in $file names no plugin folder from that file's directory: a local source is a path from the directory of the file that names it, as an import is", "write \"$path\": the folder $folder from $file's directory"), file)
+        }
+        break
+    }
+    thermite.Diag.at(thermite.diag("E_PLUGIN_LOAD", "the plugin source $written in $file is not a folder: ${thermite.join(root, key)} doesn't exist", "a local source is a path from the directory of the file that names it to a plugin's folder, as in \"./plugins/name\" or \"../plugins/name\""), file)
+}
+
+/// Whether the store holds a pin's pack, whole.
+priv fn thermite_project_held(store: thermite.Store, pin: thermite.Pin) -> bool needs { std.sys.Host } {
+    let found: str = thermite.hash_folder(thermite.Store.pack_dir(store, pin.hash)) ?? ""
+    found == pin.hash
+}
+
+/// Resolves one source to its pin and puts its pack in the store (Rust: `resolve`). A folder of the project and a
+/// plugin the binary ships are resolved again every time; a source that is fetched keeps the pin it has while the
+/// store holds its pack, and is fetched again otherwise (fetch.blood).
+priv fn thermite_project_resolve(root: str, store: thermite.Store, source: str, written: str, named_in: str, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let shipped_plugins: Vec<thermite.EmbeddedPlugin> = thermite.embedded_plugins()
+    let shipped: Vec<str> = []
+    for p in shipped_plugins { shipped.push("thermite:${p.name}") }
+    let form = thermite.project_parse_source(source)
+    if form.kind == "" {
+        // A bare name or a path without "./" that names a plugin folder of the project: the fix is that folder's
+        // path from the file's directory.
+        let dir: str = thermite.parent(named_in)
+        let folder: str = source.clone()
+        while folder.starts_with("/") { folder = folder[1..folder.len].clone() }
+        let candidates: Vec<str> = [thermite.join(dir, folder), thermite.join(thermite.join(dir, "plugins"), folder), folder.clone(), thermite.join("plugins", folder)]
+        let fix: str = "use a folder of the project (./plugins/name), a plugin that ships with the binary (${std.text.join(shipped, ", ")}), a registry name with a version (thermite:name@version), a repository (github:org/repo//folder@ref) or the URL of a .tar.gz"
+        for path in candidates {
+            if source.len > 0 && !source.contains(":") && thermite.store_is_file(thermite.join(thermite.join(root, path), "manifest.json")) {
+                fix = "write \"${thermite.project_relative_path(dir, path)}\": a local source is a path from the directory of the file that names it, and starts with ./ or ../"
+                break
+            }
+        }
+        fail thermite.Diag.at(thermite.diag("E_PLUGIN_SOURCE", "$source in $named_in is not a plugin source", fix), named_in)
+    }
+    if form.kind == "folder" {
+        let folder: str = thermite.join(root, source)
+        if !thermite.store_is_dir(folder) { fail thermite_project_missing_folder(root, written, source, named_in) }
+        let hash: str = try { thermite.hash_folder(folder)? } catch { thermite.Diag { message, .. } => fail thermite_project_load_failed(message) }
+        // Loading it is the check that it is a plugin: a manifest, full schemas, files that compile.
+        let plugin = try { thermite.plugin_load(folder, hash)? } catch { thermite.Diag { message, .. } => fail thermite_project_load_failed(message) }
+        // Lock only keeps the name. Plugin test locks many temporary projects in the same process.
+        defer std.hot.box_drop<thermite.TypeData>(plugin.data)
+        let paths: Vec<str> = []
+        let contents: Vec<Vec<u8>> = []
+        thermite_project_collect(folder, "", mut paths, mut contents)?
+        try { thermite.store_pack(store, hash, paths, contents)? } catch { thermite.StoreError { text } => fail thermite_project_load_failed(text) }
+        return thermite.Pin { name: plugin.name.clone(), version: .None, hash, commit: .None }
+    }
+    if form.kind == "registry" {
+        for p in shipped_plugins {
+            if p.name != form.name { continue }
+            // A plugin the binary ships is in the binary, at the binary's version.
+            match form.version {
+                .Some(v) => if v != thermite.VERSION {
+                    fail thermite.diag("E_LOCK_FETCH", "$source asks for version $v, and ${form.name} ships with the binary: it has the binary's version, ${thermite.VERSION}", "write the source as thermite:${form.name}")
+                },
+                .None => (),
+            }
+            let hash: str = thermite.project_embedded_hash(p)
+            let paths: Vec<str> = []
+            let contents: Vec<Vec<u8>> = []
+            thermite_project_embedded_files(p, mut paths, mut contents)
+            try { thermite.store_pack(store, hash, paths, contents)? } catch { thermite.StoreError { text } => fail thermite_project_load_failed(text) }
+            return thermite.Pin { name: p.name.clone(), version: .Some(thermite.VERSION), hash, commit: .None }
+        }
+        if form.version.is_none() {
+            fail thermite.diag("E_PLUGIN_SOURCE", "$source names no version, and ${form.name} doesn't ship with the binary (${std.text.join(shipped, ", ")} do): it is fetched from the registry at a version", "write thermite:${form.name}@<version>, or keep the plugin in the project and name its folder")
+        }
+    }
+    thermite.project_fetched(store, source, form, previous, update)?
+}
+
+/// One plugin source a lock found: its key, how the first file that names it writes it, and that file.
+struct thermite.FoundSource {
+    key: str
+    written: str
+    file: str
+}
+
+/// thermite lock: pins every plugin the project uses (api.md, section 5.3). It runs no program: it scans every file
+/// for thermite.plugin("...") literals. On its first run it generates the project ID and takes the name from the
+/// directory. With "update", a source that is fetched is resolved again where it would keep its pin.
+fn thermite.cmd_lock(dir: str, m: thermite.Machine, update: bool) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let root: str = thermite.find_project(dir) ?? dir.clone()
+    // A lockfile that can't be read stops the command: writing a new one would give the project a new identity.
+    let previous: Option<thermite.Lock> = thermite.read_lock_if_any(root)?
+    let store = thermite.Store.new(root)
+    let files: Vec<str> = []
+    thermite_project_program_files(root, mut files)
+    files.sort_by(|a: str, b: str| -> Ordering { thermite.project_cmp_path(a, b) })
+    let sources: Vec<thermite.FoundSource> = []
+    for file in files {
+        let text: Option<str> = thermite.store_read_text(file) ?? .None
+        let source: str = match text { .Some(t) => t.clone(), .None => continue }
+        // A file that loads no plugin has nothing to pin, and is not held to being a program either.
+        if !source.contains("thermite.plugin") { continue }
+        let name: str = thermite.strip_prefix(file, root) ?? file.clone()
+        let found = thermite.prepare(source, name, thermite.FileKind.Entry)
+        for d in found.diagnostics {
+            if d.code == "E_SYNTAX" || d.code == "E_PLUGIN_SOURCE" { fail d.clone() }
+        }
+        let file_dir: str = thermite.parent(name)
+        for written in found.plugin_sources {
+            let key: str = thermite.source_key(file_dir, written)
+            let have: bool = false
+            for s in sources { if s.key == key { have = true } }
+            if !have { sources.push(thermite.FoundSource { key, written: written.clone(), file: name.clone() }) }
+        }
+    }
+    sources.sort_by(|a: thermite.FoundSource, b: thermite.FoundSource| -> Ordering { thermite.cmp_str(a.key, b.key) })
+    let pins: Vec<thermite.PinEntry> = []
+    for s in sources {
+        let pinned: Option<thermite.Pin> = match previous { .Some(l) => thermite.Lock.pin(l, s.key), .None => .None }
+        let pin = thermite_project_resolve(root, store, s.key, s.written, s.file, pinned, update)?
+        pins.push(thermite.PinEntry { source: s.key.clone(), pin })
+    }
+    let lock = thermite.Lock { id: "", name: "", thermite: thermite.VERSION, backend: thermite.LOCAL_BACKEND, plugins: pins.clone() }
+    let before: Vec<thermite.PinEntry> = []
+    match previous {
+        .Some(l) => {
+            lock.id = l.id.clone()
+            lock.name = l.name.clone()
+            lock.backend = l.backend.clone()
+            before = l.plugins.clone()
+        },
+        .None => {
+            lock.id = thermite_project_new_id(root)
+            let base: str = thermite.file_name(root)
+            lock.name = if base.len == 0 || base == "/" { "project" } else { base }
+        },
+    }
+    let added: Vec<str> = []
+    for e in pins {
+        let same: bool = false
+        for b in before { if b.source == e.source && thermite.Pin.eq(b.pin, e.pin) { same = true } }
+        if !same { added.push(e.source.clone()) }
+    }
+    let removed: Vec<str> = []
+    for b in before {
+        let kept: bool = false
+        for e in pins { if e.source == b.source { kept = true } }
+        if !kept { removed.push(b.source.clone()) }
+    }
+    thermite_project_write_lock(root, lock)?
+    let out = jv.obj()
+    jv.Json.set(mut out, "project", thermite_project_identity(lock))
+    jv.Json.set(mut out, "thermite", jv.s(lock.thermite))
+    jv.Json.set(mut out, "backend", jv.s(lock.backend))
+    jv.Json.set(mut out, "plugins", thermite.pins_json(pins))
+    jv.Json.set(mut out, "added", jv.strs(added))
+    jv.Json.set(mut out, "removed", jv.strs(removed))
+    out
+}
+
+/// A new project's ID: "prj_" and eight random hex digits. Without randomness, the digest of the clock, the process
+/// and the root, as Rust makes it.
+priv fn thermite_project_new_id(root: str) -> str needs { std.sys.Host } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(4) ?? []
+    if bytes.len() == 4 { return "prj_${thermite.hex(bytes)}" }
+    let seed: str = "${thermite.now_ms()}|${thermite.store_pid()}|$root"
+    "prj_${thermite.sha256_hex(seed)[0..8]}"
+}
+
+/// `{ "id", "name" }` of a project.
+priv fn thermite_project_identity(lock: thermite.Lock) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "id", jv.s(lock.id))
+    jv.Json.set(mut out, "name", jv.s(lock.name))
+    out
+}
+
+/// thermite init: sets a directory up as a project with local state (api.md, section 5.2). It writes an entry file
+/// that runs as it is, pins its plugins in thermite.lock, which gives the project its ID and its name, and keeps the
+/// state folder out of version control. In a directory under a project it adds a stack to that project. It never
+/// overwrites a program. With "ts" the entry file is thermite.ts.
+fn thermite.cmd_init(dir: str, m: thermite.Machine, ts: bool) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    for entry in thermite.project_entries() {
+        if thermite.store_exists(thermite.join(dir, entry)) {
+            fail thermite.diag("E_INIT_EXISTS", "$dir already has a $entry", "run thermite plan --stage dev: the directory is a stack already")
+        }
+    }
+    let project: Option<str> = thermite.find_project(dir)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, path } => fail thermite_project_init_failed(dir, std.sys.IoError { kind, path }),
+    }
+    let name: str = if ts { "thermite.ts" } else { "thermite.js" }
+    let program: str = if ts { thermite.STARTER_TS } else { thermite.STARTER }
+    let entry: str = thermite.join(dir, name)
+    try { std.sys.Fs.write(entry, std.bytes.of_str(program))? } catch {
+        std.sys.IoError { kind, path } => fail thermite_project_init_failed(entry, std.sys.IoError { kind, path }),
+    }
+    let wrote: Vec<str> = [name]
+    // The lock is the project: its ID, its name from the directory, and the pins of what the program loads.
+    let root: str = project.clone() ?? dir.clone()
+    let locked: jv.Json = try { thermite.cmd_lock(dir, m, false)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => {
+            // Nothing half-made stays behind.
+            let _ = try std.sys.Fs.remove(entry)
+            fail thermite.Diag { code, at, message, fix, extra }
+        },
+    }
+    if project.is_none() { wrote.push(thermite.LOCK_FILE.clone()) }
+    // A stack starts with one stage, as pulumi new starts a project with a stack (D41).
+    try { let _ = thermite.cmd_stage_new(dir, thermite.STARTER_STAGE, "")? } catch {
+        thermite.Diag { code, at, message, fix, extra } => {
+            let _ = try std.sys.Fs.remove(entry)
+            fail thermite.Diag { code, at, message, fix, extra }
+        },
+    }
+    // The state folder holds the project key, and is this machine's.
+    let ignore: str = thermite.join(root, ".gitignore")
+    let read: Option<str> = thermite.store_read_text(ignore) ?? .None
+    let before: str = read ?? ""
+    let missing: Vec<str> = []
+    for line in [".thermite/", "*.thermite-build.json"] {
+        let there: bool = false
+        for existing in thermite_project_lines(before) { if existing.trim() == line { there = true } }
+        if !there { missing.push(line.clone()) }
+    }
+    if missing.len() > 0 {
+        let content: str = before.clone()
+        if content.len > 0 && !content.ends_with("\n") { content.push("\n") }
+        for line in missing {
+            content.push(line)
+            content.push("\n")
+        }
+        try { std.sys.Fs.write(ignore, std.bytes.of_str(content))? } catch {
+            std.sys.IoError { kind, path } => fail thermite_project_init_failed(ignore, std.sys.IoError { kind, path }),
+        }
+        wrote.push(".gitignore")
+    }
+    let stack: str = match thermite.strip_prefix(dir, root) {
+        .Some(rel) => if rel.len > 0 { rel.clone() } else { "." },
+        .None => ".",
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "project", jv.Json.get(locked, "project"))
+    jv.Json.set(mut out, "stack", jv.s(stack))
+    jv.Json.set(mut out, "backend", jv.Json.get(locked, "backend"))
+    jv.Json.set(mut out, "plugins", jv.Json.get(locked, "plugins"))
+    jv.Json.set(mut out, "wrote", jv.strs(wrote))
+    jv.Json.set(mut out, "stages", jv.strs([thermite.STARTER_STAGE]))
+    jv.Json.set(mut out, "next", jv.strs(["thermite plan --stage dev", "thermite apply --stage dev"]))
+    jv.Json.set(mut out, "reference", jv.s(thermite.REFERENCE_HINT))
+    out
+}
+
+priv fn thermite_project_init_failed(path: str, e: std.sys.IoError) -> thermite.Diag {
+    thermite.diag("E_INIT_WRITE", "$path: ${thermite.store_io_text(e)}", "make the directory writable")
+}
+
+/// Text's lines as Rust's `str::lines` gives them: split at "\n", a "\r" before it dropped, no last empty line.
+priv fn thermite_project_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len == 0 { return out }
+    let parts: Vec<str> = text.split("\n")
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() && parts[i].len == 0 { break }
+        let line: str = parts[i].clone()
+        if line.ends_with("\r") { line = line[0..(line.len - 1)].clone() }
+        out.push(line)
+    }
+    out
+}
+
+/// A name as Rust's `{:?}` writes a string: quoted, with its escapes.
+fn thermite.project_debug_str(s: str) -> str {
+    let out: str = "\""
+    for c in thermite_chars(s) {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == 0u32 { out.push("\\0") }
+        else if c < 32u32 || c == 127u32 { out.push("\\u{${thermite_project_hex32(c)}}") }
+        else { out.push(thermite_project_char(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn thermite_project_hex32(c: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let started: bool = false
+    for k in 0..8 {
+        let shift: u32 = (7u32 - k.to_u32()) * 4u32
+        let d: u64 = ((c >> shift) & 15u32).to_u64()
+        if d != 0 || started || k == 7 {
+            started = true
+            out.push(digits[d..(d + 1)])
+        }
+    }
+    out
+}
+
+priv fn thermite_project_char(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if c < 128u32 { b.push_byte(c.to_u8()) }
+    else if c < 2048u32 {
+        b.push_byte((192u32 | (c >> 6)).to_u8())
+        b.push_byte((128u32 | (c & 63u32)).to_u8())
+    } else if c < 65536u32 {
+        b.push_byte((224u32 | (c >> 12)).to_u8())
+        b.push_byte((128u32 | ((c >> 6) & 63u32)).to_u8())
+        b.push_byte((128u32 | (c & 63u32)).to_u8())
+    } else {
+        b.push_byte((240u32 | (c >> 18)).to_u8())
+        b.push_byte((128u32 | ((c >> 12) & 63u32)).to_u8())
+        b.push_byte((128u32 | ((c >> 6) & 63u32)).to_u8())
+        b.push_byte((128u32 | (c & 63u32)).to_u8())
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// thermite rename: changes the project's name (api.md, section 5.8). Nothing is recreated: a resource's physical
+/// name is recorded in its row and never computed again, so the new name is the prefix of new resources only.
+fn thermite.cmd_rename(dir: str, name: str) -> jv.Json needs { std.sys.Host } fails { thermite.Diag } {
+    let root: str = thermite_project_of(dir)?
+    let lock = thermite.read_lock(root)?
+    let valid: bool = name.len > 0 && name.len <= 64
+    for i in 0..name.len {
+        let c: u8 = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { valid = false }
+    }
+    if !valid {
+        fail thermite.diag("E_PROJECT_NAME", "${thermite.project_debug_str(name)} is not a project name", "use up to 64 letters, digits, - and _")
+    }
+    let was: str = lock.name.clone()
+    lock.name = name.clone()
+    thermite_project_write_lock(root, lock)?
+    let out = jv.obj()
+    jv.Json.set(mut out, "project", thermite_project_identity(lock))
+    jv.Json.set(mut out, "was", jv.s(was))
+    out
+}
+
+/// Select storage offline. No remote can be proven empty by an offline command.
+fn thermite.cmd_backend_set(dir: str, backend: str) -> jv.Json needs { std.sys.Host } fails { thermite.Diag } {
+    let root = thermite_project_of(dir)?
+    let guard = try { thermite_store_guard(thermite.join(root, thermite.LOCK_FILE))? } catch {
+        thermite.StoreError { text } => fail thermite.diag("E_BACKEND", text, "make the project accessible and retry")
+    }
+    defer std.sys.close_quiet(move guard)
+    let lock = thermite_project_read_raw(root)? ?? { fail thermite.diag("E_NO_LOCK", "missing thermite.lock", "restore thermite.lock from version control") }
+    let was = lock.backend.clone()
+    lock.backend = backend.clone()
+    let target = thermite.backend_of(lock)?
+    if was != backend {
+        // A legacy marker with no configuration could never hold native S3
+        // state. Preserve the ability to reset that marker to local.
+        let legacy = was == "s3" || (was.starts_with("s3://") && thermite_backend_bucket(was[5..was.len]))
+        if was == thermite.LOCAL_BACKEND || (legacy && target.is_none()) {
+            thermite_backend_check_local(root, lock.id)?
+        } else if thermite_backend_parse(was, lock.id)? is .Some(current) {
+            let same = match target { .Some(next) => thermite_backend_same(current, next), .None => false }
+            if !same {
+                fail thermite.diag("E_BACKEND", "changing the pinned S3 backend requires state and secret migration", "keep the existing backend or initialize a separate project")
+            }
+        }
+        thermite_project_write_lock(root, lock)?
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "backend", jv.s(lock.backend))
+    jv.Json.set(mut out, "was", jv.s(was))
+    if was == thermite.LOCAL_BACKEND && target.is_some() {
+        jv.Json.set(mut out, "next", jv.strs(["thermite stage new dev"]))
+    }
+    out
+}

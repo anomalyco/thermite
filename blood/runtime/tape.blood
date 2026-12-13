@@ -1,0 +1,497 @@
+namespace rt;
+
+// The scripted fake: a tape recorded from the Rust engine (crates/thermite-engine/src/tape.rs), replayed into the
+// Blood host. Each run of a tape is what one VM asked of the Rust host, in order, with its answers and how the run
+// ended; a replay makes every one of those asks again into the Blood host (rt.Host, rt.Secrets) and compares each
+// answer with the Rust host's. The same answers end the run as it ended then; the first different one ends it with
+// the kind TapeDiverged, a message that names the event, and a note on rt.Engine.divergences.
+//
+// A run is found by its key, the purpose and the script's name, and for plan() and a driver the file and the
+// function (`Driver driver.js#apply`), and by its bindings with what is random by nature masked (rt.tape_mask): the
+// tag of the run's secret tokens and a create's nonce. Of the runs with both, the first one not replayed yet: the
+// passes of a plan in their order, an apply's driver calls whatever order they come in.
+
+/// A piece of what a recorded split gave: text, or a secret as the digest of its bytes (the tape never holds those).
+enum rt.TapePiece {
+    Text { bytes: Vec<u8> },
+    Secret { digest: str, length: u64, json: u64 },
+}
+
+/// One thing the VM asked of the host during a recorded run, with the host's answer then.
+enum rt.Event {
+    Call { name: str, args: Vec<rt.Value>, ret: rt.Return },
+    Decide { decision: rt.Decision, verdict: rt.Verdict },
+    Derive { derivation: rt.Derivation, derived: rt.Derived },
+    Resolve { ns: str, path: Vec<str>, resolved: rt.Resolved },
+    Module { name: str, source: rt.ModuleSource },
+    Split { data: Vec<u8>, pieces: Option<Vec<rt.TapePiece>> },
+    Seal { bytes: Vec<u8>, token: str },
+}
+
+/// A run the Rust engine made, as a tape keeps it: what it was given, what it asked of the host, in order, and how it
+/// ended. `want` is what it is found by besides its key (rt.tape_want).
+struct rt.TapeRun {
+    key: str
+    script: rt.Script
+    spec: rt.RunSpec
+    events: Vec<rt.Event>
+    outcome: rt.Outcome
+    want: str
+}
+
+/// The key a run is recorded under: `<purpose> <file>#<function>` for a run with the bindings `__file` and `__name`,
+/// else `<purpose> <script name>`.
+fn rt.tape_key(spec: rt.RunSpec, script: rt.Script) -> str {
+    let file: str = ""
+    let function: str = ""
+    for b in spec.bindings {
+        match b {
+            rt.Global.Value { name, value } => {
+                if name == "__file" { file = rt.Value.text(value) ?? "" }
+                if name == "__name" { function = rt.Value.text(value) ?? "" }
+            },
+            _ => (),
+        }
+    }
+    let purpose: str = rt.Purpose.name(spec.purpose)
+    if file.len > 0 && function.len > 0 { return "$purpose $file#$function" }
+    "$purpose ${script.name}"
+}
+
+/// What a run is found by besides its key: its bindings, masked.
+fn rt.tape_want(spec: rt.RunSpec) -> str {
+    let out = jv.arr()
+    for b in spec.bindings { out.items.push(rt.tape_global(rt.tape_mask_global(b))) }
+    rt.tape_renumber(jv.Json.write(out))
+}
+
+/// The tokens of a run's bindings, in the order they first appear.
+priv fn rt_tape_spec_tokens(spec: rt.RunSpec) -> Vec<str> {
+    let out = jv.arr()
+    for b in spec.bindings { out.items.push(rt.tape_global(b)) }
+    rt.tape_tokens(jv.Json.write(out))
+}
+
+priv fn rt_tape_is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+/// Where a token's tag starts in `s` at or after `from`: "__s", 12 lowercase hex digits, "_" (handles.rs).
+priv fn rt_tape_tag_at(s: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 16 <= s.len {
+        if s.byte(i) == '_' && s.byte(i + 1) == '_' && s.byte(i + 2) == 's' && s.byte(i + 15) == '_' {
+            let all: bool = true
+            for k in 3..15 { if !rt_tape_is_hex(s.byte(i + k)) { all = false } }
+            if all { return .Some(i + 3) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The tag of the first token in `s`, or "".
+fn rt.tape_tag(s: str) -> str {
+    match rt_tape_tag_at(s, 0) {
+        .Some(at) => s[at..at + 12].clone(),
+        .None => "",
+    }
+}
+
+/// `s` with the tag of every token replaced by `to` (12 characters, or a mask).
+fn rt.tape_retag(s: str, to: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        match rt_tape_tag_at(s, at) {
+            .Some(found) => {
+                out.push_str(s[at..found].clone())
+                out.push_str(to)
+                at = found + 12
+            },
+            .None => break,
+        }
+    }
+    out.push_str(s[at..s.len].clone())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Text with every token's tag masked: what differs between two runs by nature.
+fn rt.tape_mask_text(s: str) -> str { rt.tape_retag(s, "<tag>") }
+
+priv fn rt_tape_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Where the token at `at` (where rt_tape_tag_at found its tag's start, minus 3) ends: after its number and "__".
+priv fn rt_tape_token_end(s: str, start: u64) -> Option<u64> {
+    let j: u64 = start + 16
+    while j < s.len && rt_tape_is_digit(s.byte(j)) { j += 1 }
+    if j == start + 16 || j + 2 > s.len || s.byte(j) != '_' || s.byte(j + 1) != '_' { return .None }
+    .Some(j + 2)
+}
+
+/// The tokens in `s`, each once, in the order they first appear.
+fn rt.tape_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let tag: u64 = match rt_tape_tag_at(s, at) { .Some(t) => t, .None => break }
+        let start: u64 = tag - 3
+        match rt_tape_token_end(s, start) {
+            .Some(end) => {
+                let token: str = s[start..end].clone()
+                let seen: bool = false
+                for x in out { if x == token { seen = true } }
+                if !seen { out.push(token) }
+                at = end
+            },
+            .None => { at = tag },
+        }
+    }
+    out
+}
+
+/// `s` with every token in `from` replaced by the one at its place in `to`, and the tag of any other set to
+/// `fallback` (when there is one).
+fn rt.tape_swap(s: str, from: Vec<str>, to: Vec<str>, fallback: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let tag: u64 = match rt_tape_tag_at(s, at) { .Some(t) => t, .None => break }
+        let start: u64 = tag - 3
+        match rt_tape_token_end(s, start) {
+            .Some(end) => {
+                let token: str = s[start..end].clone()
+                let mapped: str = ""
+                for i in 0..from.len() { if mapped.len == 0 && from[i] == token && i < to.len() { mapped = to[i].clone() } }
+                out.push_str(s[at..start].clone())
+                if mapped.len > 0 { out.push_str(mapped) } else if fallback.len > 0 { out.push_str(rt.tape_retag(token, fallback)) } else { out.push_str(token) }
+                at = end
+            },
+            .None => {
+                out.push_str(s[at..(tag + 12)].clone())
+                at = tag + 12
+            },
+        }
+    }
+    out.push_str(s[at..s.len].clone())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Text whose tokens' tags are masked (rt.tape_mask_text), with each token's number replaced by the order in which it
+/// first appears: the numbers a run's handles get depend on the order the runs of a command made their calls in, which
+/// is by nature not the same twice when they run at once.
+fn rt.tape_renumber(s: str) -> str {
+    let marker: str = "__s<tag>_"
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    let i: u64 = 0
+    while i + marker.len <= s.len {
+        let hit: bool = true
+        for k in 0..marker.len { if hit && s.byte(i + k) != marker.byte(k) { hit = false } }
+        if !hit {
+            i += 1
+            continue
+        }
+        let j: u64 = i + marker.len
+        while j < s.len && rt_tape_is_digit(s.byte(j)) { j += 1 }
+        if j == i + marker.len || j + 2 > s.len || s.byte(j) != '_' || s.byte(j + 1) != '_' {
+            i += 1
+            continue
+        }
+        let number: str = s[(i + marker.len)..j].clone()
+        let k: u64 = 0
+        for n in 0..seen.len() { if k == 0 && seen[n] == number { k = n + 1 } }
+        if k == 0 {
+            seen.push(number)
+            k = seen.len()
+        }
+        out.push_str(s[at..i].clone())
+        out.push_str("${marker}${k}__")
+        at = j + 2
+        i = at
+    }
+    out.push_str(s[at..s.len].clone())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_tape_map(v: rt.Value, to: str, nonce: bool) -> rt.Value {
+    match v {
+        rt.Value.Str { value, utf16 } => rt.Value.Str { value: rt.tape_retag(value, to), utf16: utf16.clone() },
+        rt.Value.Array { items } => {
+            let out: Vec<rt.Value> = []
+            for item in items { out.push(rt_tape_map(item, to, nonce)) }
+            rt.Value.Array { items: out }
+        },
+        rt.Value.Object { keys, values } => {
+            let out: Vec<rt.Value> = []
+            for i in 0..keys.len() {
+                let masked: bool = nonce && keys[i] == "nonce" && rt.Value.text(values[i]).is_some()
+                if masked { out.push(rt.str("<nonce>")) } else { out.push(rt_tape_map(values[i], to, nonce)) }
+            }
+            rt.Value.Object { keys: keys.clone(), values: out }
+        },
+        rt.Value.Map { keys, values } => {
+            let ks: Vec<rt.Value> = []
+            let vs: Vec<rt.Value> = []
+            for i in 0..keys.len() {
+                ks.push(rt_tape_map(keys[i], to, nonce))
+                vs.push(rt_tape_map(values[i], to, nonce))
+            }
+            rt.Value.Map { keys: ks, values: vs }
+        },
+        rt.Value.Set { items } => {
+            let out: Vec<rt.Value> = []
+            for item in items { out.push(rt_tape_map(item, to, nonce)) }
+            rt.Value.Set { items: out }
+        },
+        rt.Value.Labeled { value, labels, parts } => rt.Value.Labeled { value: rt_tape_map(value, to, nonce), labels: labels.clone(), parts: parts.clone() },
+        other => other.clone(),
+    }
+}
+
+/// A value with each Rust token swapped for the Blood run's (rt.tape_swap).
+priv fn rt_tape_swap_value(v: rt.Value, from: Vec<str>, to: Vec<str>, fallback: str) -> rt.Value {
+    match v {
+        rt.Value.Str { value, utf16 } => rt.Value.Str { value: rt.tape_swap(value, from, to, fallback), utf16: utf16.clone() },
+        rt.Value.Array { items } => {
+            let out: Vec<rt.Value> = []
+            for item in items { out.push(rt_tape_swap_value(item, from, to, fallback)) }
+            rt.Value.Array { items: out }
+        },
+        rt.Value.Object { keys, values } => {
+            let out: Vec<rt.Value> = []
+            for item in values { out.push(rt_tape_swap_value(item, from, to, fallback)) }
+            rt.Value.Object { keys: keys.clone(), values: out }
+        },
+        rt.Value.Labeled { value, labels, parts } => rt.Value.Labeled { value: rt_tape_swap_value(value, from, to, fallback), labels: labels.clone(), parts: parts.clone() },
+        other => rt_tape_map(other, fallback, false),
+    }
+}
+
+/// A value with what is random by nature masked: the tag of every secret token, and a string under the key `nonce`
+/// (a create's, D45).
+fn rt.tape_mask(v: rt.Value) -> rt.Value { rt_tape_map(v, "<tag>", true) }
+
+fn rt.tape_mask_global(g: rt.Global) -> rt.Global {
+    match g {
+        rt.Global.Value { name, value } => rt.Global.Value { name: name.clone(), value: rt.tape_mask(value) },
+        other => other.clone(),
+    }
+}
+
+priv fn rt_tape_spec_tag(spec: rt.RunSpec) -> str {
+    let out = jv.arr()
+    for b in spec.bindings { out.items.push(rt.tape_global(b)) }
+    rt.tape_tag(jv.Json.write(out))
+}
+
+/// At most `n` bytes of `s`, cut at a character.
+priv fn rt_tape_clip(s: str, n: u64) -> str {
+    if s.len <= n { return s.clone() }
+    let k: u64 = n
+    while k > 0 && (s.byte(k) & 192u8) == 128u8 { k -= 1 }
+    "${s[0..k].clone()}…"
+}
+
+priv fn rt_tape_failed(kind: str, message: str) -> rt.Outcome {
+    rt.Outcome {
+        result: rt.RunResult.Failed { error: rt.RunError { kind: kind.clone(), message: message.clone(), line: 0u32, column: 0u32, located: false, suggestions: [] } },
+        logs: [],
+    }
+}
+
+/// How long an answer a divergence shows may be.
+const rt.TAPE_SHOWN: u64 = 2000
+
+/// What a recorded event is, for a divergence's message.
+priv fn rt_tape_what(e: rt.Event) -> str {
+    match e {
+        rt.Event.Call { name, .. } => "the call of $name",
+        rt.Event.Decide { decision, .. } => "the decision (${rt.DecisionKind.name(decision.kind)}) at ${rt.Place.describe(decision.at)}",
+        rt.Event.Derive { derivation, .. } => "the derivation ${derivation.op} at ${rt.Place.describe(derivation.at)}",
+        rt.Event.Resolve { ns, path, .. } => "the resolution of $ns.${std.text.join(path, ".")}",
+        rt.Event.Module { name, .. } => "the module $name",
+        rt.Event.Split { .. } => "a split of what a driver sends",
+        rt.Event.Seal { .. } => "a seal",
+    }
+}
+
+/// Replays the recorded run `spec` and `script` name into the host: every host call, hook, namespace path, module and
+/// secret the VM asked for then is asked again, and the host has to answer it as the Rust engine did.
+fn rt.replay(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend } {
+    let key: str = rt.tape_key(spec, script)
+    let want: str = rt.tape_want(spec)
+    let found: Option<rt.TapeRun> = rt.Engine.take(key, want)
+    let run: rt.TapeRun = match found {
+        .Some(r) => r,
+        .None => {
+            let message: str = "the tape has no run $key with the bindings ${rt_tape_clip(want, rt.TAPE_SHOWN)}"
+            rt.Engine.diverged(message)
+            return rt_tape_failed("TapeDiverged", message)
+        },
+    }
+    let given: str = rt.tape_renumber(jv.Json.write(rt.tape_spec(spec, true)))
+    let recorded: str = rt.tape_renumber(jv.Json.write(rt.tape_spec(run.spec, true)))
+    if given != recorded {
+        let message: str = "run $key was given otherwise than the recording: Blood ${rt_tape_clip(given, rt.TAPE_SHOWN)}, Rust ${rt_tape_clip(recorded, rt.TAPE_SHOWN)}"
+        rt.Engine.diverged(message)
+        return rt_tape_failed("TapeDiverged", message)
+    }
+    // What a driver holds for a secret has a tag of its run: the Rust run's, as the tape has it, and the Blood one's,
+    // as the bindings and the seals give it. What goes back into the host is retagged.
+    let rust_tag: str = rt_tape_spec_tag(run.spec)
+    let blood_tag: str = rt_tape_spec_tag(spec)
+    // Each of the Rust run's tokens is the Blood run's at the same place: in the bindings, and as each seal answers.
+    let rust_tokens: Vec<str> = rt_tape_spec_tokens(run.spec)
+    let blood_tokens: Vec<str> = rt_tape_spec_tokens(spec)
+    for i in 0..run.events.len() {
+        let got: jv.Json = jv.null()
+        let wanted: jv.Json = jv.null()
+        match run.events[i] {
+            rt.Event.Call { name, args, ret } => {
+                got = rt.tape_return(rt.Host.call(name, args))
+                wanted = rt.tape_return(ret)
+            },
+            rt.Event.Decide { decision, verdict } => {
+                got = rt.tape_verdict(rt.Host.decide(decision))
+                wanted = rt.tape_verdict(verdict)
+            },
+            rt.Event.Derive { derivation, derived } => {
+                got = rt.tape_derived(rt.Host.derive(derivation))
+                wanted = rt.tape_derived(derived)
+            },
+            rt.Event.Resolve { ns, path, resolved } => {
+                got = rt.tape_resolved(rt.Host.resolve(ns, path))
+                wanted = rt.tape_resolved(resolved)
+            },
+            rt.Event.Module { name, source } => {
+                got = rt.tape_module(rt.Host.module(name))
+                wanted = rt.tape_module(source)
+            },
+            rt.Event.Split { data, pieces } => {
+                let sent: Vec<u8> = data.clone()
+                if rust_tag.len > 0 && blood_tag.len > 0 {
+                    sent = std.bytes.of_str(rt.tape_swap(std.text.from_utf8_lossy(data.view_of()), rust_tokens, blood_tokens, blood_tag))
+                }
+                got = rt.tape_pieces(rt.Secrets.split(sent))
+                wanted = rt.tape_recorded_pieces(pieces)
+            },
+            rt.Event.Seal { bytes, token } => {
+                let answered: str = rt.Secrets.seal(bytes)
+                if rust_tag.len == 0 { rust_tag = rt.tape_tag(token) }
+                if blood_tag.len == 0 { blood_tag = rt.tape_tag(answered) }
+                rust_tokens.push(token.clone())
+                blood_tokens.push(answered.clone())
+                got = jv.s(answered)
+                wanted = jv.s(token)
+            },
+        }
+        let a: str = rt.tape_renumber(rt.tape_mask_text(jv.Json.write(got)))
+        let b: str = rt.tape_renumber(rt.tape_mask_text(jv.Json.write(wanted)))
+        if a != b {
+            let message: str = "the host answered event $i of run $key, ${rt_tape_what(run.events[i])}, otherwise than the recording: Blood ${rt_tape_clip(a, rt.TAPE_SHOWN)}, Rust ${rt_tape_clip(b, rt.TAPE_SHOWN)}"
+            rt.Engine.diverged(message)
+            return rt_tape_failed("TapeDiverged", message)
+        }
+    }
+    let outcome: rt.Outcome = run.outcome.clone()
+    if rust_tag.len > 0 && blood_tag.len > 0 {
+        match run.outcome.result {
+            rt.RunResult.Done { value } => {
+                outcome = rt.Outcome { result: rt.RunResult.Done { value: rt_tape_swap_value(value, rust_tokens, blood_tokens, blood_tag) }, logs: run.outcome.logs.clone() }
+            },
+            _ => (),
+        }
+    }
+    outcome
+}
+
+/// What the tape backend holds: the runs, which of them were replayed, and what diverged.
+struct rt.TapeState {
+    loaded: bool
+    runs: Vec<rt.TapeRun>
+    used: Vec<bool>
+    diverged: Vec<str>
+}
+
+/// The root chooses the backend once, before the CLI runs. Using one layer avoids a second
+/// specialization of the whole CLI and VM for replay. Loading even an empty tape selects replay.
+service rt.Transport {
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse;
+}
+
+layer rt.Https: rt.Transport needs { std.sys.Host, http.HostLookup, tls.Aes } {
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse { rt.ps_fetch(req) }
+}
+
+layer rt.CommandBackend: rt.Engine needs { rt.Transport } {
+    let state: std.sync.Shared<std.sync.Mutex<rt.TapeState>> =
+        std.sync.Shared.new_mutex<rt.TapeState>(rt.TapeState { loaded: false, runs: [], used: [], diverged: [] })
+    fn kind() -> rt.BackendKind {
+        std.sync.Shared.with_mutex<rt.TapeState, rt.BackendKind>(state, |mut st: rt.TapeState| -> rt.BackendKind {
+            if st.loaded { rt.BackendKind.Tape } else { rt.BackendKind.Psychoscript }
+        })
+    }
+    fn load(runs: Vec<rt.TapeRun>) {
+        std.sync.Shared.with_mutex<rt.TapeState, ()>(state, |mut st: rt.TapeState| {
+            st.loaded = true
+            for r in runs {
+                st.runs.push(r.clone())
+                st.used.push(false)
+            }
+        })
+    }
+    fn take(key: str, want: str) -> Option<rt.TapeRun> {
+        let found: Option<rt.TapeRun> = .None
+        std.sync.Shared.with_mutex<rt.TapeState, ()>(state, |mut st: rt.TapeState| {
+            let i: u64 = 0
+            while i < st.runs.len() {
+                if !st.used[i] && st.runs[i].key == key && st.runs[i].want == want {
+                    st.used[i] = true
+                    found = .Some(st.runs[i].clone())
+                    i = st.runs.len()
+                } else {
+                    i += 1
+                }
+            }
+        })
+        found
+    }
+    fn waiting() -> Option<rt.TapeRun> {
+        std.sync.Shared.with_mutex<rt.TapeState, Option<rt.TapeRun>>(state, |mut st: rt.TapeState| -> Option<rt.TapeRun> {
+            let last: u64 = st.runs.len()
+            for i in 0..st.runs.len() { if st.used[i] { last = i } }
+            if last == st.runs.len() { return .None }
+            for i in 0..last { if !st.used[i] { return .Some(st.runs[i].clone()) } }
+            .None
+        })
+    }
+    fn diverged(what: str) {
+        std.sync.Shared.with_mutex<rt.TapeState, ()>(state, |mut st: rt.TapeState| { st.diverged.push(what.clone()) })
+    }
+    fn divergences() -> Vec<str> {
+        std.sync.Shared.with_mutex<rt.TapeState, Vec<str>>(state, |mut st: rt.TapeState| -> Vec<str> { st.diverged.clone() })
+    }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        let replay = std.sync.Shared.with_mutex<rt.TapeState, bool>(state, |mut st: rt.TapeState| -> bool { st.loaded })
+        if replay { return ps.FetchResponse.Unhandled }
+        rt.Transport.fetch(req)
+    }
+}
+
+/// Loads a tape's text into the backend, a run per line. A line that isn't a run is a divergence: the runs it held
+/// are missing.
+fn rt.tape_load(text: str) needs { rt.Backend } {
+    let runs: Vec<rt.TapeRun> = []
+    let lines: Vec<str> = std.text.lines(text)
+    for n in 0..lines.len() {
+        // A note (`{ "note": .. }`) is no run: what a command's threads happened to do, which the host reads itself.
+        if lines[n].len > 0 && !lines[n].starts_with("{\"note\"") {
+            try {
+                runs.push(rt.tape_parse(lines[n])?)
+            } catch {
+                rt.TapeBad { message } => rt.Engine.diverged("line ${n + 1} of the tape is not a run: $message"),
+            }
+        }
+    }
+    rt.Engine.load(runs)
+}

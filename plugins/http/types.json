@@ -1,0 +1,174 @@
+{
+  "http.Request": {
+    "props": {
+      "url": {
+        "type": "string",
+        "required": true,
+        "secret": "allowed"
+      },
+      "method": {
+        "type": {
+          "enum": [
+            "GET",
+            "HEAD",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ]
+        }
+      },
+      "headers": {
+        "type": {
+          "map": "string"
+        },
+        "secret": "allowed"
+      },
+      "body": {
+        "type": "string",
+        "secret": "allowed"
+      },
+      "json": {
+        "type": "any",
+        "secret": "allowed"
+      },
+      "expect": {
+        "type": {
+          "object": {
+            "status": {
+              "union": {
+                "one": "number",
+                "several": {
+                  "list": "number"
+                }
+              }
+            }
+          }
+        }
+      },
+      "timeoutMs": {
+        "type": "number"
+      },
+      "triggers": {
+        "type": "any"
+      },
+      "destroy": {
+        "type": {
+          "object": {
+            "url": {
+              "type": "string",
+              "required": true
+            },
+            "method": {
+              "enum": [
+                "GET",
+                "HEAD",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE"
+              ]
+            },
+            "headers": {
+              "map": "string"
+            },
+            "body": "string",
+            "json": "any",
+            "expect": {
+              "object": {
+                "status": {
+                  "union": {
+                    "one": "number",
+                    "several": {
+                      "list": "number"
+                    }
+                  }
+                }
+              }
+            },
+            "timeoutMs": "number"
+          }
+        },
+        "secret": "allowed"
+      }
+    },
+    "outputs": {
+      "status": {
+        "type": "number"
+      },
+      "headers": {
+        "type": {
+          "map": "string"
+        }
+      },
+      "body": {
+        "type": "string"
+      }
+    },
+    "effect": true,
+    "errors": [
+      "http.Failed",
+      {
+        "tag": "http.Unreachable",
+        "transient": true
+      },
+      {
+        "tag": "http.TimedOut",
+        "transient": true
+      }
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "upsert",
+    "plan": true
+  },
+  "http.get": {
+    "kind": "read",
+    "args": {
+      "url": {
+        "type": "string",
+        "required": true
+      },
+      "headers": {
+        "type": {
+          "map": "string"
+        }
+      }
+    },
+    "result": {
+      "object": {
+        "status": "number",
+        "headers": {
+          "map": "string"
+        },
+        "body": "string",
+        "json": "any"
+      }
+    }
+  },
+  "http.find": {
+    "kind": "read",
+    "args": {
+      "url": {
+        "type": "string",
+        "required": true
+      },
+      "headers": {
+        "type": {
+          "map": "string"
+        }
+      }
+    },
+    "result": {
+      "object": {
+        "status": "number",
+        "headers": {
+          "map": "string"
+        },
+        "body": "string",
+        "json": "any"
+      }
+    }
+  }
+}

@@ -1,0 +1,124 @@
+{
+ "about": "scenarios/10-operations/5-destroy-dependencies as its runner leaves it before step 6 (destroy again: everything but the bucket).",
+ "scenario": "10-operations/5-destroy-dependencies",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "live": {
+     "key": "fake.s3.Bucket:site/assets",
+     "set": {
+      "objectCount": 1200
+     }
+    }
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "destroy",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/10-operations/5-destroy-dependencies/unlocked",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "delete",
+       "key": "fake.ec2.SecurityGroup:site/lambda"
+      },
+      "times": 3,
+      "fail": {
+       "tag": "fake.ec2.DependencyViolation",
+       "message": "resource sg has a dependent object",
+       "transient": true
+      }
+     },
+     {
+      "match": {
+       "kind": "delete",
+       "key": "fake.cloudfront.Distribution:site/cdn"
+      },
+      "crash": "after"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "destroy",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  }
+ ]
+}

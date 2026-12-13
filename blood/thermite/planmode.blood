@@ -1,0 +1,23 @@
+namespace thermite;
+
+// Plan mode: the clock and the random numbers of a run whose code has to give the same answer every time it runs
+// (Rust: planmode.rs). A program and plan() run in it; a driver doesn't. What each refused read throws is part of the
+// seam (rt.Mode.Plan).
+
+/// What a read of the clock throws.
+const thermite.NO_CLOCK: str = "there is no clock here: this code runs many times per plan, and it has to give the same answer every time"
+/// What a call for a random number throws.
+const thermite.NO_RANDOM: str = "there are no random numbers here: this code runs many times per plan, and it has to give the same answer every time"
+
+/// What code asked plan mode for, as an error says it, when "error" is what the refused call threw.
+fn thermite.planmode_refused(error: str) -> Option<str> {
+    if thermite.has_text(error, thermite.NO_CLOCK) { return .Some("the time (Date.now(), new Date() or console.time())") }
+    if thermite.has_text(error, thermite.NO_RANDOM) { return .Some("a random number (Math.random() or crypto)") }
+    .None
+}
+
+test "plan mode says what it refused" {
+    assert thermite.planmode_refused("Error: ${thermite.NO_CLOCK}\n    at <program>:2:8") == .Some("the time (Date.now(), new Date() or console.time())")
+    assert thermite.planmode_refused(thermite.NO_RANDOM) == .Some("a random number (Math.random() or crypto)")
+    assert thermite.planmode_refused("no clock").is_none()
+}

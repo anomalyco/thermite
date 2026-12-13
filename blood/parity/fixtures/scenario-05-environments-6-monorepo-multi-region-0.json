@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/05-environments/6-monorepo-multi-region as its runner leaves it before before its steps.",
+ "scenario": "05-environments/6-monorepo-multi-region",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "web-us",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "web-us",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

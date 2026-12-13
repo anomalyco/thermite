@@ -1,0 +1,125 @@
+{
+ "about": "scenarios/07-stateful-data/1-pending-maintenance as its runner leaves it before step 7 (it is an ordinary change: what takes the live version runs again).",
+ "scenario": "07-stateful-data/1-pending-maintenance",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/1-pending-maintenance/v2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "update",
+       "key": "fake.rds.Cluster:main"
+      },
+      "live": {
+       "engineVersion": "16.2"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "refresh",
+    "--stage",
+    "prod",
+    "--json",
+    "--check"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "live": {
+     "key": "fake.rds.Cluster:main",
+     "set": {
+      "engineVersion": "16.5"
+     }
+    }
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "refresh",
+    "--stage",
+    "prod",
+    "--json",
+    "--check"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "refresh",
+    "--stage",
+    "prod",
+    "--json",
+    "--write"
+   ],
+   "env": {},
+   "ok": false
+  }
+ ]
+}

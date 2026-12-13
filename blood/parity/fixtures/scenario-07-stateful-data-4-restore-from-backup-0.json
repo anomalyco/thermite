@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/07-stateful-data/4-restore-from-backup as its runner leaves it before before its steps.",
+ "scenario": "07-stateful-data/4-restore-from-backup",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

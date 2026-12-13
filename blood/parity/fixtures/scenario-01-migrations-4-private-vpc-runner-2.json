@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/01-migrations/4-private-vpc-runner as its runner leaves it before step 2 (deploy).",
+ "scenario": "01-migrations/4-private-vpc-runner",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

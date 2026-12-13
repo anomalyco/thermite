@@ -1,0 +1,576 @@
+namespace thermite;
+
+// The types the store keeps (Rust: store.rs), and their JSON in exactly serde's shape: the fields in declaration
+// order, `skip_serializing_if` as it is, a BTreeMap sorted by key. Reading follows serde's derive: an unknown field
+// is ignored (but in Timeouts, which denies them), a missing one is an error unless it has a default, and the
+// error says where, as serde_json's does (store_doc.blood).
+
+/// A document that isn't what the store keeps: serde's message, with where it says it.
+struct thermite.StoreBad { message: str }
+
+/// The plugin a row was written with: enough to load the exact code and rebuild the instance for a destroy.
+struct thermite.PluginRef {
+    name: str
+    hash: str
+    /// The instance's config as the program gave it. A secret is a reference, never a value.
+    config: jv.Json
+    /// The resolved target: the config's target fields plus what was pinned from credentials.
+    target: jv.Json
+}
+
+/// How a secret that came from a plugin's read can be had again: the read and the instance it ran under.
+struct thermite.Recipe {
+    /// The read ("type" in JSON).
+    type_name: str
+    args: jv.Json
+    /// The instance the read ran under.
+    instance: str
+    plugin: thermite.PluginRef
+}
+
+/// A recipe by the ID of the handle it gives (State.recipes is a BTreeMap of them).
+struct thermite.RecipeEntry {
+    id: str
+    recipe: thermite.Recipe
+}
+
+/// What the engine is about to do to a row, written before the plugin call (write-ahead).
+struct thermite.Intent {
+    /// "create", "update", "replace" or "delete".
+    op: str
+    plan: str
+    run: str
+    physical: str
+    inputs: jv.Json
+    /// A create's nonce (D45). None for an update and a delete.
+    nonce: Option<str>
+}
+
+/// The old physical resource of a create-first replace, kept until its dependents have moved.
+struct thermite.Replaced {
+    physical: str
+    plugin: thermite.PluginRef
+    inputs: jv.Json
+    outputs: jv.Json
+}
+
+/// The program's option timeouts of a row (Rust: timeouts.rs's Timeouts, as the store keeps it). Named for the
+/// store so it doesn't collide with timeouts.blood's; the merge may make them one.
+struct thermite.StoreTimeouts {
+    create: Option<str>
+    update: Option<str>
+    delete: Option<str>
+}
+
+/// One row of the journal: a resource, keyed by component path, type and logical ID (design.md, section 4.3).
+struct thermite.Row {
+    key: str
+    /// "type" in JSON.
+    type_name: str
+    plugin: thermite.PluginRef
+    instance: str
+    ctx: str
+    physical: str
+    generation: u64
+    inputs: jv.Json
+    /// A secret output is a sealed value (thermite.sealed).
+    outputs: jv.Json
+    deps: Vec<str>
+    protect: bool
+    retain: bool
+    timeouts: thermite.StoreTimeouts
+    pending: Option<thermite.Intent>
+    deferred: Vec<str>
+    /// An object: output names to the value that is live (a serde_json Map, in its order).
+    drift: jv.Json
+    replaced: Vec<thermite.Replaced>
+}
+
+/// What the last run of a stage did, so the next one can continue it.
+struct thermite.RunRecord {
+    id: str
+    plan: str
+    base: u64
+    /// "running", "converged", "incomplete" or "failed".
+    outcome: str
+}
+
+/// A stage's state.
+struct thermite.State {
+    project: str
+    stack: str
+    stage: str
+    /// S3 incarnation, carried by the remote envelope only. Empty locally.
+    generation: str
+    /// Sealed journal baseline, excluding the coalesced active patch. Never exported as part of state.
+    remote_base: jv.Json
+    journal_id: str
+    /// Goes up on every write (D16).
+    serial: u64
+    run: Option<thermite.RunRecord>
+    /// The targets pinned for the stage, by instance ID (D12): an object, sorted by key when written.
+    targets: jv.Json
+    /// The rows, sorted by key (a BTreeMap by row key: the key of a row is its "key").
+    rows: Vec<thermite.Row>
+    /// The stack's outputs at its last apply, for other stacks to read: an object, in its order.
+    outputs: jv.Json
+    /// What this stack reads from others: "<stack>@<stage>" to output names, an object sorted when written.
+    uses: jv.Json
+    /// Producer incarnations for committed uses, in the S3 envelope only.
+    use_generations: jv.Json
+    /// The recipes of the handles in the rows' plugin configs that came from reads, sorted by handle ID.
+    recipes: Vec<thermite.RecipeEntry>
+}
+
+fn thermite.State.new(project: str, stack: str, stage: str) -> thermite.State {
+    thermite.State { project: project.clone(), stack: stack.clone(), stage: stage.clone(), generation: "", remote_base: jv.null(), journal_id: "", serial: 0, run: .None, targets: jv.obj(), rows: [], outputs: jv.obj(), uses: jv.obj(), use_generations: jv.obj(), recipes: [] }
+}
+
+fn thermite.StoreTimeouts.empty() -> thermite.StoreTimeouts { thermite.StoreTimeouts { create: .None, update: .None, delete: .None } }
+
+fn thermite.StoreTimeouts.is_empty(t: thermite.StoreTimeouts) -> bool { t.create.is_none() && t.update.is_none() && t.delete.is_none() }
+
+/// A row that only holds the intent of a create: the resource may or may not exist yet.
+fn thermite.Row.is_stub(r: thermite.Row) -> bool {
+    if !jv.Json.is_null(r.outputs) { return false }
+    match r.pending {
+        .Some(intent) => intent.op == "create",
+        .None => false,
+    }
+}
+
+/// Where a row of a key is among the state's rows.
+fn thermite.State.row_index(s: thermite.State, key: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Puts a row in, by its key, keeping the rows sorted: one of the same key is replaced.
+fn thermite.State.put_row(mut s: thermite.State, move row: thermite.Row) {
+    let at: u64 = 0
+    while at < s.rows.len() {
+        let o: Ordering = thermite.cmp_str(s.rows[at].key, row.key)
+        if o is Ordering.Equal {
+            s.rows[at] = row
+            return
+        }
+        if o is Ordering.Greater { break }
+        at += 1
+    }
+    let _ = try s.rows.insert(at, row)
+}
+
+/// Takes the row of a key out.
+fn thermite.State.remove_row(mut s: thermite.State, key: str) -> Option<thermite.Row> {
+    match thermite.State.row_index(s, key) {
+        .Some(i) => .Some(s.rows.remove(i) ?? thermite_store_no_row()),
+        .None => .None,
+    }
+}
+
+priv fn thermite_store_no_row() -> thermite.Row {
+    thermite.Row { key: "", type_name: "", plugin: thermite.PluginRef { name: "", hash: "", config: jv.null(), target: jv.null() }, instance: "", ctx: "", physical: "", generation: 0, inputs: jv.null(), outputs: jv.null(), deps: [], protect: false, retain: false, timeouts: thermite.StoreTimeouts.empty(), pending: .None, deferred: [], drift: jv.obj(), replaced: [] }
+}
+
+/// Drops the recipes no row needs any more: a handle no config holds, directly or through another recipe.
+fn thermite.State.prune_recipes(mut s: thermite.State) {
+    let kept: Vec<thermite.RecipeEntry> = []
+    for row in s.rows {
+        // A row's config is what its driver is called with, and its inputs are what a driver sends on again.
+        thermite.recipes_for(row.plugin.config, s.recipes, mut kept)
+        thermite.recipes_for(row.inputs, s.recipes, mut kept)
+        for old in row.replaced {
+            thermite.recipes_for(old.plugin.config, s.recipes, mut kept)
+            thermite.recipes_for(old.inputs, s.recipes, mut kept)
+        }
+    }
+    kept.sort_by(|a: thermite.RecipeEntry, b: thermite.RecipeEntry| -> Ordering { thermite.cmp_str(a.id, b.id) })
+    s.recipes = kept
+}
+
+/// The recipes a config needs: one for each handle in it that has one, and what those need in turn.
+fn thermite.recipes_for(config: jv.Json, all: Vec<thermite.RecipeEntry>, mut out: Vec<thermite.RecipeEntry>) {
+    let ids: Vec<str> = []
+    thermite_store_secrets(config, mut ids)
+    thermite.store_sort_strs(mut ids)
+    for id in ids {
+        let have: bool = false
+        for e in out { if e.id == id { have = true } }
+        if have { continue }
+        for e in all {
+            if e.id == id {
+                out.push(e.clone())
+                thermite.recipes_for(e.recipe.plugin.config, all, mut out)
+                break
+            }
+        }
+    }
+}
+
+/// The handle IDs in a plan-form value (value.rs's refs_of, its secrets): secret markers, inside joins too.
+priv fn thermite_store_secrets(v: jv.Json, mut out: Vec<str>) {
+    if jv.Json.is_arr(v) {
+        for item in v.items { thermite_store_secrets(item, mut out) }
+        return
+    }
+    if !jv.Json.is_obj(v) { return }
+    thermite_store_note(v, mut out)
+    let join = jv.Json.get(v, "$$join")
+    if jv.Json.is_arr(join) {
+        for part in join.items { thermite_store_note(part, mut out) }
+        return
+    }
+    for item in v.items { thermite_store_secrets(item, mut out) }
+}
+
+priv fn thermite_store_note(v: jv.Json, mut out: Vec<str>) {
+    match jv.Json.get(v, "$$secret").as_str() {
+        .Some(id) => {
+            for have in out { if have == id { return } }
+            out.push(id.clone())
+        },
+        .None => (),
+    }
+}
+
+// Writing.
+
+fn thermite.PluginRef.json(p: thermite.PluginRef) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "name", jv.s(p.name))
+    jv.Json.set(mut out, "hash", jv.s(p.hash))
+    jv.Json.set(mut out, "config", p.config.clone())
+    jv.Json.set(mut out, "target", p.target.clone())
+    out
+}
+
+fn thermite.Recipe.json(r: thermite.Recipe) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "type", jv.s(r.type_name))
+    jv.Json.set(mut out, "args", r.args.clone())
+    jv.Json.set(mut out, "instance", jv.s(r.instance))
+    jv.Json.set(mut out, "plugin", thermite.PluginRef.json(r.plugin))
+    out
+}
+
+fn thermite.Intent.json(i: thermite.Intent) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "op", jv.s(i.op))
+    jv.Json.set(mut out, "plan", jv.s(i.plan))
+    jv.Json.set(mut out, "run", jv.s(i.run))
+    jv.Json.set(mut out, "physical", jv.s(i.physical))
+    jv.Json.set(mut out, "inputs", i.inputs.clone())
+    match i.nonce {
+        .Some(n) => jv.Json.set(mut out, "nonce", jv.s(n)),
+        .None => (),
+    }
+    out
+}
+
+fn thermite.Replaced.json(r: thermite.Replaced) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "physical", jv.s(r.physical))
+    jv.Json.set(mut out, "plugin", thermite.PluginRef.json(r.plugin))
+    jv.Json.set(mut out, "inputs", r.inputs.clone())
+    jv.Json.set(mut out, "outputs", r.outputs.clone())
+    out
+}
+
+fn thermite.StoreTimeouts.json(t: thermite.StoreTimeouts) -> jv.Json {
+    let out = jv.obj()
+    match t.create { .Some(x) => jv.Json.set(mut out, "create", jv.s(x)), .None => () }
+    match t.update { .Some(x) => jv.Json.set(mut out, "update", jv.s(x)), .None => () }
+    match t.delete { .Some(x) => jv.Json.set(mut out, "delete", jv.s(x)), .None => () }
+    out
+}
+
+fn thermite.Row.json(r: thermite.Row) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "key", jv.s(r.key))
+    jv.Json.set(mut out, "type", jv.s(r.type_name))
+    jv.Json.set(mut out, "plugin", thermite.PluginRef.json(r.plugin))
+    jv.Json.set(mut out, "instance", jv.s(r.instance))
+    jv.Json.set(mut out, "ctx", jv.s(r.ctx))
+    jv.Json.set(mut out, "physical", jv.s(r.physical))
+    jv.Json.set(mut out, "generation", jv.u(r.generation))
+    jv.Json.set(mut out, "inputs", r.inputs.clone())
+    jv.Json.set(mut out, "outputs", r.outputs.clone())
+    jv.Json.set(mut out, "deps", jv.strs(r.deps))
+    jv.Json.set(mut out, "protect", jv.b(r.protect))
+    jv.Json.set(mut out, "retain", jv.b(r.retain))
+    if !thermite.StoreTimeouts.is_empty(r.timeouts) { jv.Json.set(mut out, "timeouts", thermite.StoreTimeouts.json(r.timeouts)) }
+    match r.pending {
+        .Some(i) => jv.Json.set(mut out, "pending", thermite.Intent.json(i)),
+        .None => jv.Json.set(mut out, "pending", jv.null()),
+    }
+    if r.deferred.len() > 0 { jv.Json.set(mut out, "deferred", jv.strs(r.deferred)) }
+    if r.drift.keys.len() > 0 { jv.Json.set(mut out, "drift", r.drift.clone()) }
+    if r.replaced.len() > 0 {
+        let list = jv.arr()
+        for old in r.replaced { list.items.push(thermite.Replaced.json(old)) }
+        jv.Json.set(mut out, "replaced", list)
+    }
+    out
+}
+
+fn thermite.RunRecord.json(r: thermite.RunRecord) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "id", jv.s(r.id))
+    jv.Json.set(mut out, "plan", jv.s(r.plan))
+    jv.Json.set(mut out, "base", jv.u(r.base))
+    jv.Json.set(mut out, "outcome", jv.s(r.outcome))
+    out
+}
+
+/// The state as serde writes it.
+fn thermite.State.json(s: thermite.State) -> jv.Json {
+    let out = thermite_store_envelope(s, s.serial)
+    let rows = jv.obj()
+    for r in s.rows {
+        rows.keys.push(r.key.clone())
+        rows.items.push(thermite.Row.json(r))
+    }
+    jv.Json.set(mut out, "rows", rows)
+    out
+}
+
+priv fn thermite_store_envelope(s: thermite.State, serial: u64) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "project", jv.s(s.project))
+    jv.Json.set(mut out, "stack", jv.s(s.stack))
+    jv.Json.set(mut out, "stage", jv.s(s.stage))
+    jv.Json.set(mut out, "serial", jv.u(serial))
+    match s.run {
+        .Some(r) => jv.Json.set(mut out, "run", thermite.RunRecord.json(r)),
+        .None => jv.Json.set(mut out, "run", jv.null()),
+    }
+    jv.Json.set(mut out, "targets", thermite.store_sorted_keys(s.targets))
+    jv.Json.set(mut out, "rows", jv.obj())
+    jv.Json.set(mut out, "outputs", s.outputs.clone())
+    jv.Json.set(mut out, "uses", thermite.store_sorted_keys(s.uses))
+    if s.recipes.len() > 0 {
+        // The reader, state_add_recipes and prune_recipes keep these sorted too.
+        let m = jv.obj()
+        for e in s.recipes {
+            m.keys.push(e.id.clone())
+            m.items.push(thermite.Recipe.json(e.recipe))
+        }
+        jv.Json.set(mut out, "recipes", m)
+    }
+    out
+}
+
+// Reading, as serde's derive reads: the members in the document's order, each value read where it is met, so the
+// first that doesn't fit is the one reported, with where (store_doc.blood); then the missing fields in declaration
+// order. Unknown fields are ignored (but in Timeouts, which denies them).
+
+fn thermite.PluginRef.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.PluginRef fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["name", "hash", "config", "target"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct PluginRef") }
+    let out = thermite.PluginRef { name: "", hash: "", config: jv.null(), target: jv.null() }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "name" { out.name = thermite.serde_str(d, p, x)? }
+        else if m.key == "hash" { out.hash = thermite.serde_str(d, p, x)? }
+        else if m.key == "config" { out.config = x }
+        else { out.target = x }
+    }
+    thermite.serde_require(d, path, seen, known)?
+    out
+}
+
+fn thermite.Recipe.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Recipe fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["type", "args", "instance", "plugin"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Recipe") }
+    let out = thermite.Recipe { type_name: "", args: jv.null(), instance: "", plugin: thermite.PluginRef { name: "", hash: "", config: jv.null(), target: jv.null() } }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "type" { out.type_name = thermite.serde_str(d, p, x)? }
+        else if m.key == "args" { out.args = x }
+        else if m.key == "instance" { out.instance = thermite.serde_str(d, p, x)? }
+        else { out.plugin = thermite.PluginRef.from_doc(d, p, x)? }
+    }
+    thermite.serde_require(d, path, seen, known)?
+    out
+}
+
+fn thermite.Intent.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Intent fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["op", "plan", "run", "physical", "inputs", "nonce"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Intent") }
+    let out = thermite.Intent { op: "", plan: "", run: "", physical: "", inputs: jv.null(), nonce: .None }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "op" { out.op = thermite.serde_str(d, p, x)? }
+        else if m.key == "plan" { out.plan = thermite.serde_str(d, p, x)? }
+        else if m.key == "run" { out.run = thermite.serde_str(d, p, x)? }
+        else if m.key == "physical" { out.physical = thermite.serde_str(d, p, x)? }
+        else if m.key == "inputs" { out.inputs = x }
+        else { out.nonce = thermite.serde_opt_str(d, p, x)? }
+    }
+    thermite.serde_require(d, path, seen, ["op", "plan", "run", "physical", "inputs"])?
+    out
+}
+
+fn thermite.Replaced.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Replaced fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["physical", "plugin", "inputs", "outputs"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Replaced") }
+    let out = thermite.Replaced { physical: "", plugin: thermite.PluginRef { name: "", hash: "", config: jv.null(), target: jv.null() }, inputs: jv.null(), outputs: jv.null() }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "physical" { out.physical = thermite.serde_str(d, p, x)? }
+        else if m.key == "plugin" { out.plugin = thermite.PluginRef.from_doc(d, p, x)? }
+        else if m.key == "inputs" { out.inputs = x }
+        else { out.outputs = x }
+    }
+    thermite.serde_require(d, path, seen, known)?
+    out
+}
+
+fn thermite.StoreTimeouts.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.StoreTimeouts fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["create", "update", "delete"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Timeouts") }
+    let out = thermite.StoreTimeouts.empty()
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, true, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "create" { out.create = thermite.serde_opt_str(d, p, x)? }
+        else if m.key == "update" { out.update = thermite.serde_opt_str(d, p, x)? }
+        else { out.delete = thermite.serde_opt_str(d, p, x)? }
+    }
+    out
+}
+
+fn thermite.Row.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Row fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["key", "type", "plugin", "instance", "ctx", "physical", "generation", "inputs", "outputs", "deps", "protect", "retain", "timeouts", "pending", "deferred", "drift", "replaced"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Row") }
+    let out = thermite_store_no_row()
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let k: str = m.key
+        let p: Vec<str> = thermite.serde_path_with(path, k)
+        let x: jv.Json = jv.Json.get(v, k)
+        if k == "key" { out.key = thermite.serde_str(d, p, x)? }
+        else if k == "type" { out.type_name = thermite.serde_str(d, p, x)? }
+        else if k == "plugin" { out.plugin = thermite.PluginRef.from_doc(d, p, x)? }
+        else if k == "instance" { out.instance = thermite.serde_str(d, p, x)? }
+        else if k == "ctx" { out.ctx = thermite.serde_str(d, p, x)? }
+        else if k == "physical" { out.physical = thermite.serde_str(d, p, x)? }
+        else if k == "generation" { out.generation = thermite.serde_u64(d, p, x)? }
+        else if k == "inputs" { out.inputs = x }
+        else if k == "outputs" { out.outputs = x }
+        else if k == "deps" { out.deps = thermite.serde_strs(d, p, x)? }
+        else if k == "protect" { out.protect = thermite.sdoc_bool(d, p, x)? }
+        else if k == "retain" { out.retain = thermite.sdoc_bool(d, p, x)? }
+        else if k == "timeouts" { out.timeouts = thermite.StoreTimeouts.from_doc(d, p, x)? }
+        else if k == "pending" { out.pending = if jv.Json.is_null(x) { .None } else { .Some(thermite.Intent.from_doc(d, p, x)?) } }
+        else if k == "deferred" { out.deferred = thermite.serde_strs(d, p, x)? }
+        else if k == "drift" {
+            thermite.sdoc_map(d, p, x)?
+            out.drift = x
+        } else {
+            if !jv.Json.is_arr(x) { fail thermite.serde_bad_type(d, p, x, "a sequence") }
+            let list: Vec<thermite.Replaced> = []
+            for i in 0..x.items.len() { list.push(thermite.Replaced.from_doc(d, thermite.serde_path_with(p, "$i"), x.items[i])?) }
+            out.replaced = list
+        }
+    }
+    thermite.serde_require(d, path, seen, ["key", "type", "plugin", "instance", "ctx", "physical", "generation", "inputs", "outputs", "deps"])?
+    out
+}
+
+fn thermite.RunRecord.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.RunRecord fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["id", "plan", "base", "outcome"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct RunRecord") }
+    let out = thermite.RunRecord { id: "", plan: "", base: 0, outcome: "" }
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let p: Vec<str> = thermite.serde_path_with(path, m.key)
+        let x: jv.Json = jv.Json.get(v, m.key)
+        if m.key == "id" { out.id = thermite.serde_str(d, p, x)? }
+        else if m.key == "plan" { out.plan = thermite.serde_str(d, p, x)? }
+        else if m.key == "base" { out.base = thermite.serde_u64(d, p, x)? }
+        else { out.outcome = thermite.serde_str(d, p, x)? }
+    }
+    thermite.serde_require(d, path, seen, known)?
+    out
+}
+
+/// A state from its file's text.
+fn thermite.State.parse(text: str) -> thermite.State fails { thermite.StoreBad } {
+    let v: jv.Json = try { jv.parse(text)? } catch { jv.Bad { message, line, column } => fail thermite.StoreBad { message: jv.Bad.text(jv.Bad { message, line, column }) } }
+    let d = thermite.SerdeDoc.scan(text)
+    try { thermite.State.from_doc(d, [], v)? } catch { thermite.SerdeBad { message, at } => fail thermite.StoreBad { message: thermite.SerdeDoc.say(d, thermite.SerdeBad { message, at }) } }
+}
+
+fn thermite.State.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.State fails { thermite.SerdeBad } {
+    let known: Vec<str> = ["project", "stack", "stage", "serial", "run", "targets", "rows", "outputs", "uses", "recipes"]
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct State") }
+    let out = thermite.State.new("", "", "")
+    let seen: Vec<str> = []
+    for m in thermite.SerdeDoc.members(d, path) {
+        if !thermite.serde_take(m, known, false, mut seen)? { continue }
+        let k: str = m.key
+        let p: Vec<str> = thermite.serde_path_with(path, k)
+        if k == "rows" {
+            // Borrow the map and its members, not a deep copy of every row.
+            if jv.Json.index(v, k) is .Some(at) {
+                out.rows = thermite_store_rows(d, p, v.items[at])?
+            }
+            continue
+        }
+        let x: jv.Json = jv.Json.get(v, k)
+        if k == "project" { out.project = thermite.serde_str(d, p, x)? }
+        else if k == "stack" { out.stack = thermite.serde_str(d, p, x)? }
+        else if k == "stage" { out.stage = thermite.serde_str(d, p, x)? }
+        else if k == "serial" { out.serial = thermite.serde_u64(d, p, x)? }
+        else if k == "run" { out.run = if jv.Json.is_null(x) { .None } else { .Some(thermite.RunRecord.from_doc(d, p, x)?) } }
+        else if k == "targets" {
+            thermite.sdoc_map(d, p, x)?
+            out.targets = thermite.store_sorted_keys(x)
+        } else if k == "outputs" {
+            thermite.sdoc_map(d, p, x)?
+            out.outputs = x
+        } else if k == "uses" {
+            thermite.sdoc_map(d, p, x)?
+            for e in thermite.SerdeDoc.members(d, p) { let _ = thermite.serde_strs(d, thermite.serde_path_with(p, e.key), jv.Json.get(x, e.key))? }
+            out.uses = thermite.store_sorted_keys(x)
+        } else {
+            thermite.sdoc_map(d, p, x)?
+            let recipes: Vec<thermite.RecipeEntry> = []
+            for e in thermite.SerdeDoc.members(d, p) {
+                let recipe = thermite.Recipe.from_doc(d, thermite.serde_path_with(p, e.key), jv.Json.get(x, e.key))?
+                recipes.push(thermite.RecipeEntry { id: e.key.clone(), recipe })
+            }
+            recipes.sort_by(|a: thermite.RecipeEntry, b: thermite.RecipeEntry| -> Ordering { thermite.cmp_str(a.id, b.id) })
+            out.recipes = recipes
+        }
+    }
+    thermite.serde_require(d, path, seen, ["project", "stack", "stage", "serial"])?
+    out
+}
+
+priv fn thermite_store_rows(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> Vec<thermite.Row> fails { thermite.SerdeBad } {
+    thermite.sdoc_map(d, path, v)?
+    let rows: Vec<thermite.Row> = []
+    for i in 0..v.keys.len() {
+        rows.push(thermite.Row.from_doc(d, thermite.serde_path_with(path, v.keys[i]), v.items[i])?)
+    }
+    rows.sort_by(|a: thermite.Row, b: thermite.Row| -> Ordering { thermite.cmp_str(a.key, b.key) })
+    rows
+}

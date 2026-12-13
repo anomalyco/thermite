@@ -1,0 +1,35 @@
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        for label in ["random", "paths", "deferred"] {
+            let s = thermite.PassState { planned: [], deferred: [] }
+            let refs: Vec<str> = []
+            let expected: Vec<Vec<str>> = []
+            let text = std.sys.Fs.read_text("$label.tsv") ?? ""
+            for row in text.split("\n") {
+                if row.len == 0 { continue }
+                let fields = row.split("\t")
+                if fields[0] == "p" {
+                    s.planned.push(thermite.PlannedEntry { key: fields[1].clone(), planned: thermite.planned_none() })
+                    continue
+                }
+                let names: Vec<str> = []
+                for i in 2..fields.len() { names.push(fields[i].clone()) }
+                if fields[0] == "d" {
+                    s.deferred.push(thermite.NamesEntry { id: fields[1].clone(), names })
+                } else {
+                    refs.push(fields[1].clone())
+                    expected.push(names)
+                }
+            }
+            let hits: u64 = 0
+            let start = std.time.wall_ns()
+            for i in 0..refs.len() {
+                let result = thermite.PassState.producers(s, refs[i])
+                if result == expected[i] { hits += 1 }
+            }
+            let ns = std.time.wall_ns() - start
+            std.sys.Stdio.eprintln("$label $ns $hits")
+        }
+    }
+    0u8
+}

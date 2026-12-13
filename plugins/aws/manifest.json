@@ -1,0 +1,47 @@
+{
+  "name": "aws",
+  "contract": 1,
+  "config": {
+    "account": {
+      "type": "string",
+      "class": "target",
+      "verify": "account"
+    },
+    "region": {
+      "type": "string",
+      "class": "target",
+      "required": true
+    },
+    "role": {
+      "type": "string",
+      "class": "access"
+    },
+    "externalId": {
+      "type": "string",
+      "class": "access"
+    },
+    "accessKeyId": {
+      "type": "string",
+      "class": "access"
+    },
+    "secretAccessKey": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    },
+    "sessionToken": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    },
+    "profile": {
+      "type": "string",
+      "class": "machine",
+      "env": "AWS_PROFILE"
+    }
+  },
+  "ctx": "aws:{account}/{region}",
+  "auth": {
+    "whoami": "callerIdentity"
+  }
+}

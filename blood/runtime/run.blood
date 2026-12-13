@@ -1,0 +1,177 @@
+namespace rt;
+
+/// What a run is for. A tape keys its runs by it, and a backend may treat them differently: a `Program`, a plugin's
+/// `Plan` and a `Fake` run in plan mode; a `Driver` talks to the world; `Check` only compiles.
+copy enum rt.Purpose { Program, Plan, Driver, Fake, Check }
+
+/// How the run reaches the clock and random numbers.
+enum rt.Mode {
+    /// Plan mode: no clock and no random numbers (psychoscript's `DisabledClock` and `DisabledRandom`): a read of
+    /// either throws an `Error` with this message where it is made. Local time is UTC on every machine.
+    Plan { no_clock: str, no_random: str },
+    /// The machine's clock (`Date.now()` and psychoscript-std's `time.now()` read the same one) and random numbers.
+    World,
+}
+
+/// A global the run's code gets.
+enum rt.Global {
+    /// A host function: a call goes to `rt.Host.call(name, args)`.
+    HostFn { name: str },
+    /// A plain value.
+    Value { name: str, value: rt.Value },
+    /// A host namespace: calling `name.a.b(...)` resolves `["a", "b"]` through `rt.Host.resolve(name, path)`.
+    Namespace { name: str },
+}
+
+/// The limits a run has (psychoscript's `Limits`). None is psychoscript's default.
+struct rt.Limits {
+    timeout_ms: Option<u64>
+    /// The longest the run may compute without awaiting the host.
+    slice_ms: Option<u64>
+    /// The longest array the run may make (a driver: 2^30).
+    max_array_length: Option<u64>
+    /// The most bytes of source one compile takes (a plugin's file: 8 MiB).
+    max_source_bytes: Option<u64>
+    max_value_depth: Option<u64>
+}
+
+/// psychoscript-std, for a driver: `fetch`, `crypto`, `env`, `fs`, `process`, `time`, compression and zip,
+/// over the whole machine (no fs or http scope), with secrets through `rt.Secrets`. `env.get` reads `std.sys.Env`
+/// and the clock is `std.sys.Clock`/`std.sys.Time`, as the host provides them where it calls `rt.run`.
+struct rt.Std {
+    /// The directory relative paths are read from: the stack's.
+    cwd: str
+    user_agent: str
+}
+
+/// Everything a run is given besides its script.
+struct rt.RunSpec {
+    purpose: rt.Purpose
+    mode: rt.Mode
+    /// Labels on (psychoscript's `Runtime::labels`): the VM asks `rt.Host.decide`.
+    labels: bool
+    /// The labels whose derivations ask `rt.Host.derive` (psychoscript's `Runtime::derivations` pick), by prefix.
+    derive_prefixes: Vec<str>
+    globals: Vec<rt.Global>
+    /// Named values as globals for this run (psychoscript's `ProgramOptions::bindings`).
+    bindings: Vec<rt.Global>
+    limits: rt.Limits
+    std: Option<rt.Std>
+}
+
+/// The code a run starts with. `name` is `<program>` for a script, or the module name its errors say.
+struct rt.Script {
+    name: str
+    code: str
+}
+
+/// How a run ended: psychoscript's `Diagnostic`. `kind` is psychoscript's name for it (`ExecutionFailure`,
+/// `TimeoutExceeded`, `ParseError`) or a failure's kind; `message` is the error and its stack.
+struct rt.RunError {
+    kind: str
+    message: str
+    line: u32
+    column: u32
+    located: bool
+    suggestions: Vec<str>
+}
+
+enum rt.RunResult {
+    Done { value: rt.Value },
+    Failed { error: rt.RunError },
+}
+
+/// psychoscript's `Outcome`: the result and what `console` wrote.
+struct rt.Outcome {
+    result: rt.RunResult
+    logs: Vec<str>
+}
+
+/// Which runtime runs scripts.
+copy enum rt.BackendKind {
+    /// None yet: every run fails with `RuntimeMissing`.
+    Missing,
+    /// A tape recorded from the Rust engine, replayed into the host (tape.blood).
+    Tape,
+    /// psychoscript's Blood runtime, in this process.
+    Psychoscript,
+}
+
+/// The backend a process runs scripts on, provided once at its root. It holds what outlives one run: a tape and its
+/// cursor, or psychoscript's compiled-code caches. It never calls the host: `rt.run` does.
+service rt.Engine {
+    fn kind() -> rt.BackendKind;
+    /// Gives the tape backend the runs of a tape (rt.tape_load reads one).
+    fn load(runs: Vec<rt.TapeRun>);
+    /// The first recorded run not replayed yet with this key and these masked bindings (rt.tape_key, rt.tape_want),
+    /// for the tape backend.
+    fn take(key: str, want: str) -> Option<rt.TapeRun>;
+    /// The first run of the tape, in its order, not replayed yet though a run after it was: what plugin test's fake
+    /// answers next on a tape (a fake's runs are made where a driver's requests reach it, which a replay of the driver
+    /// doesn't, and each is on the tape before the driver run that made it).
+    fn waiting() -> Option<rt.TapeRun>;
+    /// Records that a replay found the host answering otherwise than the recording.
+    fn diverged(what: str);
+    /// What diverged so far.
+    fn divergences() -> Vec<str>;
+    /// A request a driver's fetch makes over https, for the psychoscript backend (rt.ps_fetch); `Unhandled` leaves it
+    /// to the runtime.
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse;
+}
+
+/// The services a run needs from the root. The real backend supplies a command-wide store;
+/// tape and missing backends need no compiled code.
+layer rt.Backend = { rt.NoBackend, ps.NoCodeStore, std.sys.ProcSys }
+
+/// The backend of a binary with no runtime yet.
+layer rt.NoBackend: rt.Engine {
+    fn kind() -> rt.BackendKind { rt.BackendKind.Missing }
+    fn load(runs: Vec<rt.TapeRun>) { () }
+    fn take(key: str, want: str) -> Option<rt.TapeRun> { .None }
+    fn waiting() -> Option<rt.TapeRun> { .None }
+    fn diverged(what: str) { () }
+    fn divergences() -> Vec<str> { [] }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+fn rt.missing_runtime() -> rt.Outcome {
+    rt.Outcome {
+        result: rt.RunResult.Failed { error: rt.RunError {
+            kind: "RuntimeMissing",
+            message: "this thermite has no JavaScript runtime yet: psychoscript's Blood runtime doesn't have labels and hooks",
+            line: 0u32, column: 0u32, located: false, suggestions: ["use the Rust thermite until the Blood one reaches parity"],
+        } },
+        logs: [],
+    }
+}
+
+/// Programs and fakes have no standard library. Keeping their runtime entry point separate
+/// avoids specializing the entire std-enabled VM for each of these hosts.
+fn rt.run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Clock, std.sys.Time } {
+    if spec.std.is_some() {
+        return rt.Outcome {
+            result: rt.RunResult.Failed { error: rt.RunError {
+                kind: "InvalidSpec", message: "a pure run cannot install psychoscript-std",
+                line: 0u32, column: 0u32, located: false, suggestions: [],
+            } },
+            logs: [],
+        }
+    }
+    match rt.Engine.kind() {
+        rt.BackendKind.Tape => rt.replay(spec, script),
+        rt.BackendKind.Psychoscript => rt_ps_run_pure(spec, script),
+        _ => rt.missing_runtime(),
+    }
+}
+
+/// Runs `script` under `spec` on the process's backend, with `rt.Host` answering for it.
+/// psychoscript-std, for a driver, reaches the machine through `std.sys` (the files, the environment, processes, the
+/// network, the clock), as the host provides them where it calls `rt.run`.
+fn rt.run(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    if spec.std.is_none() { return rt.run_pure(spec, script) }
+    match rt.Engine.kind() {
+        rt.BackendKind.Tape => rt.replay(spec, script),
+        rt.BackendKind.Psychoscript => rt_ps_run_driver(spec, script),
+        _ => rt.missing_runtime(),
+    }
+}

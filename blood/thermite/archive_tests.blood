@@ -1,0 +1,109 @@
+namespace thermite;
+
+priv fn archive_t_files(list: Vec<str>) -> Vec<thermite.PackFile> {
+    let out: Vec<thermite.PackFile> = []
+    let i: u64 = 0
+    while i + 1 < list.len() {
+        out.push(thermite.PackFile { path: list[i].clone(), content: std.bytes.of_str(list[i + 1]) })
+        i += 2
+    }
+    out
+}
+
+priv fn archive_t_same(a: Vec<thermite.PackFile>, b: Vec<thermite.PackFile>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].content != b[i].content { return false }
+    }
+    true
+}
+
+test "an archive unpacks to the files that went in" {
+    let long: str = "repo-abc/${std.text.join(["folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder", "folder"], "/")}/deep/file.js"
+    let packed: Vec<u8> = thermite.archive_pack(archive_t_files(["repo-abc/plugins/x/manifest.json", "{}", "repo-abc/plugins/x/lib/a.js", "export const a = 1\n", "repo-abc/README.md", "readme", long.clone(), "deep"]), .Some("0123456789abcdef0123456789abcdef01234567"))
+    let archive = thermite.unpack(packed)?
+    assert archive.comment == .Some("0123456789abcdef0123456789abcdef01234567")
+    assert archive.files.len() == 4
+    assert archive.files[3].path == long
+    assert thermite.archive_folder(archive, 0, "")[3].content == std.bytes.of_str("deep")
+    // The files of one folder, without the folder a git host wraps everything in.
+    assert archive_t_same(thermite.archive_folder(archive, 1, "plugins/x"), archive_t_files(["manifest.json", "{}", "lib/a.js", "export const a = 1\n"]))
+    assert thermite.archive_folder(archive, 1, "").len() == 4
+    assert thermite.archive_wrapped(archive) == 1
+    let bare = thermite.unpack(thermite.archive_pack(archive_t_files(["manifest.json", "{}", "driver.js", ""]), .None))?
+    assert thermite.archive_wrapped(bare) == 0
+    assert bare.comment.is_none()
+}
+
+test "what is not an archive or leaves it is refused" {
+    let none: Vec<u8> = std.bytes.of_str("not gzip")
+    let refused: bool = try { let _ = thermite.unpack(none)?; false } catch { thermite.ArchiveError { .. } => true }
+    assert refused
+    let escaping: Vec<u8> = thermite.archive_pack(archive_t_files(["../outside", "x"]), .None)
+    let text: str = try { let _ = thermite.unpack(escaping)?; "" } catch { thermite.ArchiveError { text } => text.clone() }
+    assert text == "the path ../outside leaves the archive"
+    let absolute: Vec<u8> = thermite.archive_pack(archive_t_files(["/etc/passwd", "x"]), .None)
+    let text2: str = try { let _ = thermite.unpack(absolute)?; "" } catch { thermite.ArchiveError { text } => text.clone() }
+    assert text2 == "the path /etc/passwd leaves the archive"
+    // An archive cut short is not a shorter archive.
+    let whole: Vec<u8> = std.compress.gzip.decompress(thermite.archive_pack(archive_t_files(["a", std.text.repeat("x", 2000)]), .None), 1000000)?
+    let cut: str = try { let _ = thermite.read_tar(whole.view_of()[0..1024].to_vec())?; "" } catch { thermite.ArchiveError { text } => text.clone() }
+    assert cut == "the archive ends in the middle of an entry"
+}
+
+priv fn archive_t_entry(mut tar: Vec<u8>, name: str, data: str, kind: u8) {
+    let block: [u8; 512] = [0u8; 512]
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    for i in 0..nb.len() { block[i] = nb[i] }
+    let size: Vec<u8> = std.bytes.of_str("${archive_octal_text(data.len, 11)}\0")
+    for i in 0..size.len() { block[124 + i] = size[i] }
+    block[156] = kind
+    tar.push_bytes(block)
+    tar.push_bytes(std.bytes.of_str(data))
+    while tar.len() % 512 != 0 { tar.push(0u8) }
+}
+
+test "pax and gnu long names are read" {
+    let tar: Vec<u8> = []
+    archive_t_entry(mut tar, "PaxHeader", "20 path=pax/long.js\n", 'x')
+    archive_t_entry(mut tar, "short", "one", '0')
+    archive_t_entry(mut tar, "././@LongLink", "gnu/long.js\0", 'L')
+    archive_t_entry(mut tar, "short", "two", '0')
+    archive_t_entry(mut tar, "dir/", "", '5')
+    archive_t_entry(mut tar, "plain.js", "three", 0u8)
+    let archive = thermite.read_tar(tar)?
+    assert archive_t_same(thermite.archive_folder(archive, 0, ""), archive_t_files(["pax/long.js", "one", "gnu/long.js", "two", "plain.js", "three"]))
+}
+
+test "an octal field reads as usize::from_str_radix does" {
+    assert archive_octal(std.bytes.of_str("00000000017\0")) == .Some(15)
+    assert archive_octal(std.bytes.of_str("   17   ")) == .Some(15)
+    assert archive_octal(std.bytes.of_str("+17")) == .Some(15)
+    assert archive_octal(std.bytes.of_str("-17")) == .None
+    assert archive_octal(std.bytes.of_str("19")) == .None
+    assert archive_octal(std.bytes.of_str("")) == .Some(0)
+}
+
+test "an archive with a partial gzip trailer is distinct from cut deflate data" {
+    // Cross the decoder's input boundary; a trailer can be split at any byte.
+    let packed = thermite.archive_pack(archive_t_files(["file", std.text.repeat("x", 131072)]), .None)
+    for missing in 1..10 {
+        let cut = packed.view_of()[0..(packed.len() - missing)].to_vec()
+        let reason: str = try { let _ = thermite.unpack(cut)?; "" } catch { thermite.ArchiveError { text } => text.clone() }
+        if missing <= 8 {
+            assert reason == "it is not a gzipped archive: unexpected end of file"
+        } else {
+            assert reason == "it is not a gzipped archive: incomplete deflate stream"
+        }
+    }
+}
+
+test "archive selection respects path boundaries and still validates skipped files" {
+    let packed = thermite.archive_pack(archive_t_files(["repo/a//./empty", "", "repo/ab/file", "no", "repository/a/file", "other"]), .None)
+    let archive = thermite.unpack(packed)?
+    assert thermite.archive_wrapped(archive) == 0
+    assert archive_t_same(thermite.archive_folder(archive, 0, "repo/a"), archive_t_files(["empty", ""]))
+    let bad = thermite.archive_pack(archive_t_files(["repo/a/file", "yes", "repo/b/../bad", "no"]), .None)
+    let reason: str = try { let _ = thermite.unpack(bad)?; "" } catch { thermite.ArchiveError { text } => text.clone() }
+    assert reason == "the path repo/b/../bad leaves the archive"
+}

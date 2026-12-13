@@ -1,0 +1,66 @@
+{
+ "about": "scenarios/09-saas/3-vercel-cloudflare-domain as its runner leaves it before step 3 (later: apply again).",
+ "scenario": "09-saas/3-vercel-cloudflare-domain",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.vercel.ProjectRedirect:www"
+      },
+      "times": 5,
+      "fail": {
+       "tag": "fake.vercel.DomainNotVerified",
+       "message": "domain anoma.ly is not verified yet",
+       "transient": true
+      }
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  }
+ ]
+}

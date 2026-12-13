@@ -1,0 +1,155 @@
+{
+  "id": "03-1",
+  "title": "Build, ECR, Fargate with digest pinning and a smoke test",
+  "source": "03-containers-k8s.md, S1",
+  "verdict": "passes",
+  "notes": "The build is a resource that runs in apply; the digest flows through a template into the task definition as a pending value. The smoke test is an http resource with the retry option and the task revision as its trigger. An unstable rollout fails the service with a typed error and the smoke test is blocked. There is no plan --build in v3: a plan never runs a build (D6), so a first plan can't show the digest.",
+  "issues": [
+    "I14"
+  ],
+  "stage": "prod",
+  "seed": {
+    "secrets": [
+      {
+        "id": "app/db",
+        "version": "v1",
+        "fields": {
+          "password": "db-password-PLANTED-77"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "plan runs no build",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 8
+        },
+        "mutations": 0,
+        "effects": 0,
+        "outputs": {
+          "image": "$pending"
+        }
+      }
+    },
+    {
+      "name": "deploy; the health check answers on the third try",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.http.Request:smoke"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.http.UnexpectedStatus",
+                "message": "503",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "events": [
+          "retry"
+        ],
+        "live": 8
+      }
+    },
+    {
+      "name": "a code change",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.build.Build:api": "update",
+          "fake.ecr.Image:api": "update",
+          "fake.ecs.TaskDefinition:api": "update",
+          "fake.ecs.Service:api": "update",
+          "fake.http.Request:smoke": "update"
+        }
+      }
+    },
+    {
+      "name": "the rollout isn't stable",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.ecs.Service:api"
+              },
+              "live": {
+                "status": "UNSTABLE"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.ecs.Service:api": "fake.ecs.NotStable"
+        },
+        "blocked": [
+          "fake.http.Request:smoke"
+        ]
+      }
+    },
+    {
+      "name": "a fixed build; killed after the push",
+      "use": "v3",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.ecs.Service:api",
+            "set": {
+              "status": "COMPLETED"
+            }
+          }
+        },
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.ecr.Image:api"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "apply again",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 8
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

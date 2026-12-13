@@ -1,0 +1,123 @@
+{
+  "id": "05-2",
+  "title": "Promoting one artifact through dev, staging and prod",
+  "source": "05-environments-multi-account.md, scenario 2",
+  "verdict": "passes",
+  "notes": "thermite.outputs can read another stage of the same stack, which gives promotion with no new concept: only dev builds, staging and prod deploy the artifact the earlier stage recorded, and the plan pins it. A prod plan made before staging moved is E_PLAN_STALE. What is left of the v2 gap: with no build cache (O33) a rollback is a rebuild in dev, and nothing checks the artifact's bytes beyond the hash the build reports.",
+  "issues": [
+    "I14"
+  ],
+  "steps": [
+    {
+      "name": "dev builds",
+      "stage": "dev",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2
+      }
+    },
+    {
+      "name": "staging promotes: no build",
+      "stage": "staging",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "prod promotes: no build",
+      "stage": "prod",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "dev ships v2",
+      "stage": "dev",
+      "use": "v2",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2
+      }
+    },
+    {
+      "name": "staging's plan is one hash moving",
+      "stage": "staging",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.s3.Sync:upload": "update",
+          "fake.command.Command:purge-cdn": "update"
+        }
+      }
+    },
+    {
+      "name": "a prod plan against staging as it is now",
+      "stage": "prod",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "update": 0
+        }
+      }
+    },
+    {
+      "name": "staging promotes v2",
+      "stage": "staging",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "the old prod plan is stale: what it pinned moved",
+      "stage": "prod",
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan"
+      ],
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLAN_STALE"
+        ]
+      }
+    },
+    {
+      "name": "dev can't be destroyed while staging promotes from it",
+      "stage": "dev",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "stage": "prod",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "stage": "staging",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "stage": "dev",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

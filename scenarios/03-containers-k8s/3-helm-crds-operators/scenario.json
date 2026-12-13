@@ -1,0 +1,78 @@
+{
+  "id": "03-3",
+  "title": "Helm charts, CRDs and operators",
+  "source": "03-containers-k8s.md, S3",
+  "verdict": "out-of-v1",
+  "notes": "Out of v1 by decision (D18): there are no Helm or Kubernetes rules, so a chart is one opaque resource, as a Helm release is in Terraform's and Pulumi's providers. Upgrading 1.16 to 1.17 plans as a one-line update: the plan can't show the webhooks and RBAC the chart renders, nor that Helm leaves the CRDs at 1.16. What works: ingress.hostnames[0].hostname is a literal index into a pending list whose shape the type declares, so the DNS record is planned in the first plan with no cut (v2 cut here on every ingress).",
+  "issues": [
+    "I10",
+    "I21"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-anomaly",
+          "name": "anoma.ly"
+        }
+      ]
+    },
+    "secrets": [
+      {
+        "id": "cloudflare/api",
+        "version": "v1",
+        "fields": {
+          "token": "cf-token-PLANTED-3c1"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "no cut: the hostname is data",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 5
+        },
+        "cut": null
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "a chart upgrade is one opaque update",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.helm.Release:cert-manager": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

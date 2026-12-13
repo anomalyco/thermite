@@ -1,0 +1,240 @@
+namespace rt;
+
+// thermite's seam values as psychoscript's native interface has them (pkg/psychoscript/src/api.blood): the same shapes
+// field for field, so each conversion is one to one.
+
+fn rt.ps_labels_in(l: rt.Labels) -> ps.Labels { ps.Labels { items: l.items.clone() } }
+fn rt.ps_labels_out(l: ps.Labels) -> rt.Labels { rt.Labels { items: l.items.clone() } }
+
+fn rt.ps_value_in(v: rt.Value) -> ps.Value {
+    match v {
+        rt.Value.Undefined => ps.Value.Undefined,
+        rt.Value.Null => ps.Value.Null,
+        rt.Value.Bool { value } => ps.Value.Bool { value },
+        rt.Value.Number { value } => ps.Value.Number { value },
+        rt.Value.Str { value, utf16 } => ps.Value.Str { value: value.clone(), utf16: utf16.clone() },
+        rt.Value.Array { items } => {
+            let out: Vec<ps.Value> = []
+            for it in items { out.push(rt.ps_value_in(it)) }
+            ps.Value.Array { items: out }
+        },
+        rt.Value.Hole => ps.Value.Hole,
+        rt.Value.Object { keys, values } => {
+            let out: Vec<ps.Value> = []
+            for it in values { out.push(rt.ps_value_in(it)) }
+            ps.Value.Object { keys: keys.clone(), values: out }
+        },
+        rt.Value.Map { keys, values } => {
+            let ks: Vec<ps.Value> = []
+            for it in keys { ks.push(rt.ps_value_in(it)) }
+            let vs: Vec<ps.Value> = []
+            for it in values { vs.push(rt.ps_value_in(it)) }
+            ps.Value.Map { keys: ks, values: vs }
+        },
+        rt.Value.Set { items } => {
+            let out: Vec<ps.Value> = []
+            for it in items { out.push(rt.ps_value_in(it)) }
+            ps.Value.Set { items: out }
+        },
+        rt.Value.Labeled { value, labels, parts } => {
+            let ps2: Vec<ps.Part> = []
+            for p in parts { ps2.push(ps.Part { start: p.start, end: p.end, labels: rt.ps_labels_in(p.labels) }) }
+            ps.Value.Labeled { value: rt.ps_value_in(value), labels: rt.ps_labels_in(labels), parts: ps2 }
+        },
+        rt.Value.Function => ps.Value.Function,
+        rt.Value.Error { name, message, stack } => ps.Value.Error { name: name.clone(), message: message.clone(), stack: stack.clone() },
+        rt.Value.Bytes { data } => ps.Value.Bytes { data: data.clone() },
+    }
+}
+
+fn rt.ps_value_out(v: ps.Value) -> rt.Value {
+    match v {
+        ps.Value.Undefined => rt.Value.Undefined,
+        ps.Value.Null => rt.Value.Null,
+        ps.Value.Bool { value } => rt.Value.Bool { value },
+        ps.Value.Number { value } => rt.Value.Number { value },
+        ps.Value.Str { value, utf16 } => rt.Value.Str { value: value.clone(), utf16: utf16.clone() },
+        ps.Value.Array { items } => {
+            let out: Vec<rt.Value> = []
+            for it in items { out.push(rt.ps_value_out(it)) }
+            rt.Value.Array { items: out }
+        },
+        ps.Value.Hole => rt.Value.Hole,
+        ps.Value.Object { keys, values } => {
+            let out: Vec<rt.Value> = []
+            for it in values { out.push(rt.ps_value_out(it)) }
+            rt.Value.Object { keys: keys.clone(), values: out }
+        },
+        ps.Value.Map { keys, values } => {
+            let ks: Vec<rt.Value> = []
+            for it in keys { ks.push(rt.ps_value_out(it)) }
+            let vs: Vec<rt.Value> = []
+            for it in values { vs.push(rt.ps_value_out(it)) }
+            rt.Value.Map { keys: ks, values: vs }
+        },
+        ps.Value.Set { items } => {
+            let out: Vec<rt.Value> = []
+            for it in items { out.push(rt.ps_value_out(it)) }
+            rt.Value.Set { items: out }
+        },
+        ps.Value.Labeled { value, labels, parts } => {
+            let ps2: Vec<rt.Part> = []
+            for p in parts { ps2.push(rt.Part { start: p.start, end: p.end, labels: rt.ps_labels_out(p.labels) }) }
+            rt.Value.Labeled { value: rt.ps_value_out(value), labels: rt.ps_labels_out(labels), parts: ps2 }
+        },
+        ps.Value.Function => rt.Value.Function,
+        ps.Value.Error { name, message, stack } => rt.Value.Error { name: name.clone(), message: message.clone(), stack: stack.clone() },
+        ps.Value.Bytes { data } => rt.Value.Bytes { data: data.clone() },
+    }
+}
+
+fn rt.ps_values_in(vs: Vec<rt.Value>) -> Vec<ps.Value> {
+    let out: Vec<ps.Value> = []
+    for v in vs { out.push(rt.ps_value_in(v)) }
+    out
+}
+
+fn rt.ps_values_out(vs: Vec<ps.Value>) -> Vec<rt.Value> {
+    let out: Vec<rt.Value> = []
+    for v in vs { out.push(rt.ps_value_out(v)) }
+    out
+}
+
+fn rt.ps_failure_in(f: rt.Failure) -> ps.Failure { ps.Failure { kind: f.kind.clone(), message: f.message.clone(), suggestions: f.suggestions.clone() } }
+
+fn rt.ps_place_out(p: ps.Place) -> rt.Place { rt.Place { module: p.module.clone(), line: p.line, column: p.column, known: p.known } }
+
+fn rt.ps_kind_out(k: ps.DecisionKind) -> rt.DecisionKind {
+    match k {
+        ps.DecisionKind.Branch => rt.DecisionKind.Branch,
+        ps.DecisionKind.Logical => rt.DecisionKind.Logical,
+        ps.DecisionKind.Nullish => rt.DecisionKind.Nullish,
+        ps.DecisionKind.Iterate => rt.DecisionKind.Iterate,
+        ps.DecisionKind.Key => rt.DecisionKind.Key,
+        ps.DecisionKind.MapKey => rt.DecisionKind.MapKey,
+        ps.DecisionKind.Callee => rt.DecisionKind.Callee,
+        ps.DecisionKind.Throw => rt.DecisionKind.Throw,
+        ps.DecisionKind.Sort => rt.DecisionKind.Sort,
+        ps.DecisionKind.Builtin => rt.DecisionKind.Builtin,
+        ps.DecisionKind.Result => rt.DecisionKind.Result,
+    }
+}
+
+fn rt.ps_decision_out(d: ps.Decision) -> rt.Decision {
+    let value: Option<rt.Value> = match d.value { .Some(v) => .Some(rt.ps_value_out(v)), .None => .None }
+    let origin: Option<rt.Origin> = match d.origin { .Some(o) => .Some(rt.Origin { op: o.op.clone(), inputs: rt.ps_values_out(o.inputs) }), .None => .None }
+    rt.Decision {
+        kind: rt.ps_kind_out(d.kind), labels: rt.ps_labels_out(d.labels), at: rt.ps_place_out(d.at),
+        detail: d.detail.clone(), value, origin,
+    }
+}
+
+fn rt.ps_derivation_out(d: ps.Derivation) -> rt.Derivation {
+    rt.Derivation {
+        op: d.op.clone(), labels: rt.ps_labels_out(d.labels), inputs: rt.ps_values_out(d.inputs),
+        result: rt.ps_value_out(d.result), at: rt.ps_place_out(d.at),
+    }
+}
+
+fn rt.ps_verdict_in(v: rt.Verdict) -> ps.Verdict {
+    match v {
+        rt.Verdict.Allow => ps.Verdict.Allow,
+        rt.Verdict.Take { answer } => ps.Verdict.Take { answer },
+        rt.Verdict.Abort { failure } => ps.Verdict.Abort { failure: rt.ps_failure_in(failure) },
+        rt.Verdict.Throw { failure } => ps.Verdict.Throw { failure: rt.ps_failure_in(failure) },
+    }
+}
+
+fn rt.ps_derived_in(d: rt.Derived) -> ps.Derived {
+    match d {
+        rt.Derived.Allow => ps.Derived.Allow,
+        rt.Derived.Give { value } => ps.Derived.Give { value: rt.ps_value_in(value) },
+        rt.Derived.Abort { failure } => ps.Derived.Abort { failure: rt.ps_failure_in(failure) },
+        rt.Derived.Throw { failure } => ps.Derived.Throw { failure: rt.ps_failure_in(failure) },
+    }
+}
+
+fn rt.ps_return_in(r: rt.Return) -> ps.Return {
+    match r {
+        rt.Return.Value { value } => ps.Return.Value { value: rt.ps_value_in(value) },
+        rt.Return.Throw { value } => ps.Return.Throw { value: rt.ps_value_in(value) },
+        rt.Return.Fail { failure } => ps.Return.Fail { failure: rt.ps_failure_in(failure) },
+        rt.Return.Interrupt => ps.Return.Interrupt,
+    }
+}
+
+fn rt.ps_resolved_in(r: rt.Resolved) -> ps.Resolved {
+    match r {
+        rt.Resolved.Bind { global, member, leading } => ps.Resolved.Bind { global: global.clone(), member: member.clone(), leading: rt.ps_values_in(leading) },
+        rt.Resolved.Missing { failure } => ps.Resolved.Missing { failure: rt.ps_failure_in(failure) },
+    }
+}
+
+fn rt.ps_module_in(move m: rt.ModuleSource) -> ps.ModuleSource {
+    match move m {
+        rt.ModuleSource.Code { name, code } => ps.ModuleSource.Code { name, code },
+        rt.ModuleSource.Missing { failure } => ps.ModuleSource.Missing { failure: rt.ps_failure_in(failure) },
+    }
+}
+
+fn rt.ps_pieces_in(pieces: Vec<rt.Piece>) -> Vec<ps.Piece> {
+    let out: Vec<ps.Piece> = []
+    for p in pieces {
+        match p {
+            rt.Piece.Text { bytes } => out.push(ps.Piece.Text { bytes: bytes.clone() }),
+            rt.Piece.Secret { bytes, json } => out.push(ps.Piece.Secret { bytes: bytes.clone(), json }),
+        }
+    }
+    out
+}
+
+fn rt.ps_global_in(g: rt.Global) -> ps.Global {
+    match g {
+        rt.Global.HostFn { name } => ps.Global.HostFn { name: name.clone() },
+        rt.Global.Value { name, value } => ps.Global.Value { name: name.clone(), value: rt.ps_value_in(value) },
+        rt.Global.Namespace { name } => ps.Global.Namespace { name: name.clone() },
+    }
+}
+
+fn rt.ps_spec_in(s: rt.RunSpec) -> ps.RunSpec {
+    let globals: Vec<ps.Global> = []
+    for g in s.globals { globals.push(rt.ps_global_in(g)) }
+    let bindings: Vec<ps.Global> = []
+    for g in s.bindings { bindings.push(rt.ps_global_in(g)) }
+    ps.RunSpec {
+        purpose: match s.purpose {
+            rt.Purpose.Program => ps.Purpose.Program,
+            rt.Purpose.Plan => ps.Purpose.Plan,
+            rt.Purpose.Driver => ps.Purpose.Driver,
+            rt.Purpose.Fake => ps.Purpose.Fake,
+            rt.Purpose.Check => ps.Purpose.Check,
+        },
+        mode: match s.mode {
+            rt.Mode.Plan { no_clock, no_random } => ps.Mode.Plan { no_clock: no_clock.clone(), no_random: no_random.clone() },
+            rt.Mode.World => ps.Mode.World,
+        },
+        labels: s.labels,
+        derive_prefixes: s.derive_prefixes.clone(),
+        globals,
+        bindings,
+        limits: ps.Limits {
+            timeout_ms: s.limits.timeout_ms, slice_ms: s.limits.slice_ms, max_array_length: s.limits.max_array_length,
+            max_source_bytes: s.limits.max_source_bytes, max_value_depth: s.limits.max_value_depth,
+        },
+        std: match s.std {
+            .Some(st) => .Some(ps.Std { cwd: st.cwd.clone(), user_agent: st.user_agent.clone() }),
+            .None => .None,
+        },
+    }
+}
+
+fn rt.ps_outcome_out(o: ps.Outcome) -> rt.Outcome {
+    let result: rt.RunResult = match o.result {
+        ps.RunResult.Done { value } => rt.RunResult.Done { value: rt.ps_value_out(value) },
+        ps.RunResult.Failed { error } => rt.RunResult.Failed { error: rt.RunError {
+            kind: error.kind.clone(), message: error.message.clone(), line: error.line, column: error.column,
+            located: error.located, suggestions: error.suggestions.clone(),
+        } },
+    }
+    rt.Outcome { result, logs: o.logs.clone() }
+}

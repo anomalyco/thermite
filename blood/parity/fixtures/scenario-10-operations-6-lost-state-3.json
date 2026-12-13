@@ -1,0 +1,56 @@
+{
+ "about": "scenarios/10-operations/6-lost-state as its runner leaves it before step 3 (the state is lost, and the stage with it, as a Pulumi stack goes with its checkpoint: a command for it says how to make it again).",
+ "scenario": "10-operations/6-lost-state",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "props": {
+     "key": "fake.rds.Instance:main",
+     "set": {
+      "instanceClass": "db.t4g.xlarge"
+     }
+    }
+   }
+  },
+  {
+   "do": "rm",
+   "path": ".thermite/state/_root/prod.json"
+  }
+ ]
+}

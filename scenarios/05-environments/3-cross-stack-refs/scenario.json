@@ -1,0 +1,154 @@
+{
+  "id": "05-3",
+  "title": "Cross-stack references between independently deployed stacks",
+  "source": "05-environments-multi-account.md, scenario 3",
+  "verdict": "passes",
+  "notes": "thermite.outputs gives what v2 lacked: stack outputs recorded in state, per-output pins, E_PLAN_STALE for a consumer plan made before the producer moved, E_HAS_CONSUMERS when the producer drops an output in use or is destroyed, E_STACK_GONE for a producer that isn't deployed, and E_OUTPUT_MISSING at the consumer's own plan for an output the producer doesn't return (D25). What stays the consumer's to find out: when core replaces its VPC the outputs change value, and core's plan says nothing about the consumer that is about to be stranded. The consumer sees it at its next plan: coordinating stacks is CI's job (D25).",
+  "issues": [
+    "I3"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "core",
+      "dir": "core",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "name": "apps",
+      "dir": "apps",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 7
+      }
+    },
+    {
+      "name": "an apps plan, saved",
+      "dir": "apps",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 0,
+          "update": 0
+        }
+      }
+    },
+    {
+      "name": "core replaces its VPC: its plan doesn't mention the consumer",
+      "dir": "core",
+      "use": "core-v2",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "diagnostics": [],
+        "changesInclude": {
+          "fake.ec2.Vpc:main": "replace"
+        }
+      }
+    },
+    {
+      "dir": "core",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "the saved apps plan is stale",
+      "dir": "apps",
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan:an apps plan, saved"
+      ],
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLAN_STALE"
+        ]
+      }
+    },
+    {
+      "name": "a new apps plan shows the move",
+      "dir": "apps",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.ec2.SecurityGroup:fn": "replace",
+          "fake.lambda.Function:fn": "update"
+        }
+      }
+    },
+    {
+      "dir": "apps",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "apps reads an output core doesn't return",
+      "dir": "apps",
+      "use": "apps-typo",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_OUTPUT_MISSING"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "core drops an output apps uses",
+      "dir": "core",
+      "use": "core-v3",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "name": "core can't be destroyed first",
+      "dir": "core",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "dir": "apps",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "name": "with no consumer left, core may drop the output",
+      "dir": "core",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "dir": "core",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

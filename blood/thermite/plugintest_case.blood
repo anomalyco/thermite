@@ -1,0 +1,350 @@
+namespace thermite;
+
+// One case of a plugin's tests: a program run through a resource's whole life in a project of its own, and what a
+// project gives the checks beside that life: another stage of it, a lock that names things the same way, an engine
+// that puts props or an adopt in the program's place (Rust: plugintest/case.rs).
+
+/// A project of plugin test's: a folder named thermite-test with the plugin at ./plugins/<name>, at one stage.
+struct thermite.PtProject {
+    dir: str
+    stage: str
+    machine: thermite.Machine
+}
+
+/// The first diagnostic of a list, as text: "<code> <message>".
+fn thermite.pt_first(diagnostics: jv.Json) -> str {
+    if !jv.Json.is_arr(diagnostics) || diagnostics.items.len() == 0 { return "" }
+    let d: jv.Json = diagnostics.items[0]
+    "${jv.Json.get(d, "code").text()} ${jv.Json.get(d, "message").text()}"
+}
+
+/// Every change of a plan: its key and its actions.
+fn thermite.pt_changes(plan: jv.Json) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for c in jv.Json.get(plan, "changes").items {
+        let actions: Vec<str> = []
+        for a in jv.Json.get(c, "actions").items { match a.as_str() { .Some(s) => actions.push(s), .None => () } }
+        out.push((jv.Json.get(c, "key").text(), actions))
+    }
+    out
+}
+
+/// The changes of a plan as text: "update github.Label:x, create github.File:y".
+fn thermite.pt_shown(changes: Vec<(str, Vec<str>)>) -> str {
+    let parts: Vec<str> = []
+    for c in changes { parts.push("${std.text.join(c.1, "+")} ${c.0}") }
+    std.text.join(parts, ", ")
+}
+
+/// A JSON value for a message: short (160 characters, then "...").
+fn thermite.pt_brief(v: jv.Json) -> str {
+    let text: str = jv.Json.write(v)
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        if (text.byte(i) & 192u8) != 128u8 {
+            if chars == 160 { return "${text[0..i].clone()}..." }
+            chars += 1
+        }
+        i += 1
+    }
+    text
+}
+
+/// Whether an apply or a destroy converged, and if not, why (Rust: `converged`).
+fn thermite.pt_converged(result: Result<jv.Json, str>) -> Result<jv.Json, str> {
+    let r: jv.Json = match result { .Ok(r) => r.clone(), .Err(why) => return .Err(why.clone()) }
+    if jv.Json.get(r, "outcome").as_str() == .Some("converged") { return .Ok(r) }
+    let failed: jv.Json = jv.Json.at(jv.Json.get(r, "failed"), 0)
+    if jv.Json.is_obj(failed) {
+        return .Err("${jv.Json.get(failed, "key").text()}: ${jv.Json.get(failed, "tag").text()} ${jv.Json.get(failed, "message").text()}")
+    }
+    let first: str = thermite.pt_first(jv.Json.get(r, "diagnostics"))
+    if first.len > 0 { return .Err(first) }
+    let outcome: str = jv.Json.write(jv.Json.get(r, "outcome"))
+    let next: jv.Json = jv.Json.get(r, "next")
+    match jv.Json.get(next, "why").as_str() {
+        .Some(why) => {
+            let left: Vec<str> = []
+            for name in ["waiting", "summary"] {
+                let v: jv.Json = jv.Json.get(next, name)
+                if !jv.Json.is_null(v) { left.push(jv.Json.write(v)) }
+            }
+            if left.len() == 0 { .Err("the run ended $outcome: $why") } else { .Err("the run ended $outcome: $why (${std.text.join(left, ", ")})") }
+        },
+        .None => .Err("the run ended $outcome"),
+    }
+}
+
+/// The project a case runs in: scratch/<what>/thermite-test.
+fn thermite.pt_dir_of(scratch: str, what: str) -> str { thermite.join(thermite.join(scratch, what), thermite.PT_PROJECT) }
+
+/// The update of a case's program: tests/<case>.update.js, when there is one.
+fn thermite.pt_update_of(program: str) -> Option<str> needs { std.sys.Host } {
+    let update: str = thermite.join(thermite.parent(program), "${thermite.file_stem(program)}.update.js")
+    if thermite.store_is_file(update) { .Some(update) } else { .None }
+}
+
+priv fn pt_copy_file(from: str, to: str) -> Result<(), str> needs { std.sys.Host } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(from)? } catch { std.sys.IoError { kind, path } => return .Err(thermite.io_text(std.sys.IoError { kind, path })) }
+    try { std.sys.Fs.write(to, bytes)? } catch { std.sys.IoError { kind, path } => return .Err(thermite.io_text(std.sys.IoError { kind, path })) }
+    .Ok(())
+}
+
+/// A project in "dir", which ends in thermite-test, with the plugin's folder at ./plugins/<name> and "program" as its
+/// entry file, locked. With "like", the lock is that project's: the same identity, so the same names.
+fn thermite.pt_make(dir: str, ctx: thermite.PtCtx, program: str, like: Option<thermite.PtProject>) -> Result<thermite.PtProject, str> needs { thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, path } => return .Err(thermite.io_text(std.sys.IoError { kind, path })) }
+    let copied: Option<str> = try {
+        let files: Vec<thermite.PackFile> = thermite.plugin_files(ctx.folder)?
+        thermite.plugin_write_files(thermite.join(thermite.join(dir, "plugins"), ctx.plugin.name), files)?
+        .None
+    } catch {
+        thermite.PluginError { kind, path, name, message } => .Some(thermite.PluginError.text(thermite.PluginError { kind, path, name, message })),
+    }
+    match copied { .Some(why) => return .Err(why), .None => () }
+    match pt_copy_file(program, thermite.join(dir, "thermite.js")) { .Err(why) => return .Err(why), .Ok(_) => () }
+    match like {
+        .Some(l) => match pt_copy_file(thermite.join(l.dir, thermite.LOCK_FILE), thermite.join(dir, thermite.LOCK_FILE)) {
+            .Err(why) => return .Err(why),
+            .Ok(_) => (),
+        },
+        .None => (),
+    }
+    let made: Option<str> = try {
+        let _ = thermite.cmd_lock(dir, ctx.machine, false)?
+        let _ = thermite.cmd_stage_new(dir, thermite.PT_STAGE, "")?
+        .None
+    } catch {
+        d => .Some(thermite.Diag.text(d)),
+    }
+    match made { .Some(why) => return .Err(why), .None => () }
+    .Ok(thermite.PtProject { dir: dir.clone(), stage: thermite.PT_STAGE, machine: ctx.machine.clone() })
+}
+
+/// Opens the project's stack for its stage (Rust: `Engine::open`, thermite.open_stack), with the plugins it pins loaded
+/// once for the whole of plugin test (thermite.PtPlugins).
+fn thermite.pt_open(p: thermite.PtProject) -> thermite.Opened needs { thermite.PtPlugins, std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    let project = thermite.usable_project(p.dir)?
+    let name: str = thermite.checked_stage(.Some(p.stage.clone()))?
+    let stack: str = thermite.stack_of(p.dir, project.root)
+    let store = thermite.Store.new(project.root)
+    if !thermite_stage_exists(store, stack, name)? { fail thermite.stage_unknown(store, stack, name)? }
+    let plugins: Vec<thermite.LoadedPlugin> = []
+    let missing: bool = false
+    for e in project.lock.plugins {
+        match thermite.PtPlugins.find(e.pin.hash) {
+            .Some(plugin) => plugins.push(thermite.LoadedPlugin { source: .Some(e.source.clone()), plugin }),
+            .None => missing = true,
+        }
+    }
+    if missing {
+        plugins = thermite.pinned_plugins(store, project.lock)?
+        for lp in plugins { if thermite.PtPlugins.find(lp.plugin.hash).is_none() { thermite.PtPlugins.keep(lp.plugin.clone()) } }
+    }
+    // Packs of plugins the lock no longer names are still needed: rows record the hash they were written with.
+    let packs: str = thermite.join(store.root, "packs")
+    for entry in thermite.store_list_names(packs) {
+        let hash: str = entry.clone()
+        for i in 0..entry.len {
+            if entry.byte(i) == '-' {
+                hash = "${entry[0..i]}:${entry[(i + 1)..entry.len]}"
+                break
+            }
+        }
+        let known: bool = false
+        for lp in plugins { if lp.plugin.hash == hash { known = true } }
+        if known { continue }
+        let loaded: Option<thermite.Plugin> = match thermite.PtPlugins.find(hash) {
+            .Some(found) => .Some(found),
+            .None => try { .Some(thermite.plugin_load(thermite.join(packs, entry), hash)?) } catch { thermite.Diag { .. } => .None },
+        }
+        match loaded {
+            .Some(plugin) => {
+                if thermite.PtPlugins.find(hash).is_none() { thermite.PtPlugins.keep(plugin.clone()) }
+                plugins.push(thermite.LoadedPlugin { source: .None, plugin: plugin.clone() })
+            },
+            .None => (),
+        }
+    }
+    let stack_dir: str = if stack == "." { project.root.clone() } else { thermite.join(project.root, stack) }
+    thermite.Opened { root: project.root.clone(), lock: project.lock.clone(), stack, stage: name, stack_dir, store, plugins }
+}
+
+/// Opens the project's stack for its stage, with "props" and "adopt" in the program's place (Rust: `engine` with
+/// `Overrides`): its world goes into `thermite.EvalBox`, its handles start again.
+fn thermite.pt_engine(p: thermite.PtProject, props: jv.Json, adopt: jv.Json) -> thermite.Opened needs { thermite.EvalBox, thermite.HandleStore, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let o: thermite.Opened = thermite.pt_open(p)?
+    let seed: Vec<u8> = thermite.handle_seed()?
+    thermite.HandleStore.start(thermite.project_key(thermite.key_scope(o))?, seed)
+    let w: thermite.World = thermite.eval_world(o)
+    w.ctx.override_props = props.clone()
+    w.ctx.override_adopt = adopt.clone()
+    thermite.EvalBox.put(w)
+    o
+}
+
+/// The stage's state: empty when it has none.
+fn thermite.pt_state(p: thermite.PtProject) -> thermite.State needs { thermite.PtPlugins, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let found: Option<thermite.State> = try {
+        let o: thermite.Opened = thermite.pt_open(p)?
+        .Some(thermite.Opened.state(o)?)
+    } catch { _ => .None }
+    match found { .Some(s) => s, .None => thermite.State.new("", ".", p.stage) }
+}
+
+/// Writes a state as this stage's.
+fn thermite.pt_put_state(p: thermite.PtProject, move state: thermite.State) -> Result<(), str> needs { thermite.PtPlugins, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    state.stage = p.stage.clone()
+    let o: thermite.Opened = try { thermite.pt_open(p)? } catch { d => return .Err(thermite.Diag.text(d)) }
+    // A test deliberately restores an earlier snapshot in its private stage. Publish it as a new
+    // revision against the current sealed base, not the snapshot's old predecessor.
+    let current = try { thermite.Opened.state(o)? } catch { d => return .Err(thermite.Diag.text(d)) }
+    state.serial = current.serial
+    state.journal_id = current.journal_id.clone()
+    state.remote_base = current.remote_base.clone()
+    try { thermite.Store.save(o.store, mut state)? } catch { thermite.StoreError { text } => return .Err(text.clone()) }
+    .Ok(())
+}
+
+/// Makes "program" the project's entry file.
+fn thermite.pt_program(p: thermite.PtProject, program: str) -> Result<(), str> needs { std.sys.Host } {
+    pt_copy_file(program, thermite.join(p.dir, "thermite.js"))
+}
+
+/// A plan, which has to be without diagnostics: the plan's JSON (with its kept reads).
+fn thermite.pt_plan(p: thermite.PtProject, props: jv.Json, adopt: jv.Json) -> Result<jv.Json, str> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let plan: thermite.Plan = try {
+        let o: thermite.Opened = thermite.pt_engine(p, props, adopt)?
+        thermite.plan_stack(o)?
+    } catch { d => return .Err(thermite.Diag.text(d)) }
+    if plan.diagnostics.len() > 0 { return .Err(thermite.pt_first(jv.Json.get(plan.json, "diagnostics"))) }
+    .Ok(plan.json)
+}
+
+/// A plan as the engine makes it, diagnostics and all.
+fn thermite.pt_plan_any(p: thermite.PtProject, props: jv.Json, adopt: jv.Json) -> thermite.Plan needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let o: thermite.Opened = thermite.pt_engine(p, props, adopt)?
+    thermite.plan_stack(o)?
+}
+
+/// One evaluation of the program against the stage's state, as a plan makes it, with the rows it was compared with.
+/// The engine is the one `pt_engine` last opened; "reads" are fetched once for many evaluations.
+fn thermite.pt_evaluate(o: thermite.Opened, mut reads: Vec<thermite.ReadEntry>) -> Result<(thermite.PassOutput, Vec<thermite.Row>), str> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let state: thermite.State = try { thermite.Opened.state(o)? } catch { d => return .Err(thermite.Diag.text(d)) }
+    let rows: Vec<thermite.Row> = thermite.rows_for_eval(state)
+    let pass: thermite.PassOutput = thermite.evaluate(rows, state.targets, mut reads, [])
+    .Ok((pass, rows))
+}
+
+/// An apply, its events to `thermite.Events`.
+fn thermite.pt_apply(p: thermite.PtProject, props: jv.Json, adopt: jv.Json) -> Result<jv.Json, str> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    try {
+        let o: thermite.Opened = thermite.pt_engine(p, props, adopt)?
+        .Ok(thermite.engine_apply(o, p.machine, .None)?)
+    } catch { d => .Err(thermite.Diag.text(d)) }
+}
+
+/// An apply of the program as it is.
+fn thermite.pt_apply_plain(p: thermite.PtProject) -> Result<jv.Json, str> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    thermite.pt_apply(p, jv.obj(), jv.obj())
+}
+
+/// A destroy, its events to `thermite.Events`.
+fn thermite.pt_destroy(p: thermite.PtProject) -> Result<jv.Json, str> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    try {
+        let o: thermite.Opened = thermite.pt_engine(p, jv.obj(), jv.obj())?
+        .Ok(thermite.engine_destroy(o, p.machine)?)
+    } catch { d => .Err(thermite.Diag.text(d)) }
+}
+
+/// A refresh (Rust: `Engine::refresh`, as thermite.cmd_refresh makes it), its handles new and its plugins the loaded ones.
+fn thermite.pt_refresh(p: thermite.PtProject, write: bool) -> Result<thermite.Refreshed, str> needs { thermite.PtPlugins, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    try {
+        let opened: thermite.Opened = thermite.pt_open(p)?
+        let seed: Vec<u8> = thermite.handle_seed()?
+        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        let ctx: thermite.EvalCtx = thermite.eval_world(opened).ctx
+        if !write {
+            let state: thermite.State = thermite.Opened.state(opened)?
+            return .Ok(thermite.refresh_state(opened, mut ctx, state, false, "")?)
+        }
+        let run_id: str = "run-${thermite.store_pid()}-${thermite.now_ms()}"
+        thermite.take_lock(opened, run_id, thermite.now_ms(), p.machine.lock_lease_ms)?
+        let result: Result<thermite.Refreshed, str> = try {
+            let state: thermite.State = thermite.Opened.state(opened)?
+            .Ok(thermite.refresh_state(opened, mut ctx, state, true, run_id)?)
+        } catch { d => .Err(thermite.Diag.text(d)) }
+        let _ = try thermite.Store.unlock(opened.store, opened.stack, opened.stage, run_id)
+        result
+    } catch { d => .Err(thermite.Diag.text(d)) }
+}
+
+/// Everything the runs wrote into the store of the project in "dir", as text: what the planted credential is looked
+/// for in. The packs are the plugin's own files.
+fn thermite.pt_written(dir: str) -> str needs { std.sys.Host } {
+    let out: str = ""
+    pt_collect(thermite.join(dir, ".thermite"), mut out)
+    out
+}
+
+priv fn pt_collect(folder: str, mut out: str) needs { std.sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(folder)? } catch { _ => [] }
+    for e in entries {
+        let path: str = thermite.join(folder, e.name)
+        if thermite.store_is_dir(path) {
+            if e.name != "packs" { pt_collect(path, mut out) }
+        } else {
+            match (thermite.store_read_text(path) ?? .None) { .Some(t) => out.push(t), .None => () }
+        }
+    }
+}
+
+/// A plan that has to change something, or nothing.
+fn thermite.pt_planned(p: thermite.PtProject, wanted: bool) -> Result<jv.Json, str> needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let plan: jv.Json = match thermite.pt_plan(p, jv.obj(), jv.obj()) { .Ok(j) => j, .Err(why) => return .Err(why) }
+    let found: Vec<(str, Vec<str>)> = thermite.pt_changes(plan)
+    if wanted && found.len() == 0 { return .Err("the plan changes nothing") }
+    if !wanted && found.len() > 0 { return .Err("nothing should be left to do, and the plan shows: ${thermite.pt_shown(found)}") }
+    .Ok(plan)
+}
+
+/// A refresh, which has to find what is live to be what was applied.
+fn thermite.pt_clean(p: thermite.PtProject) -> Result<(), str> needs { thermite.PtPlugins, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let refreshed: thermite.Refreshed = match thermite.pt_refresh(p, false) { .Ok(r) => r, .Err(why) => return .Err(why) }
+    if refreshed.verdict == "clean" { return .Ok(()) }
+    if refreshed.verdict == "drift" { return .Err("what is live differs from what was applied: ${jv.Json.write(jv.Json.get(refreshed.json, "drift"))}") }
+    if refreshed.verdict == "failed" { return .Err("a read failed: ${jv.Json.write(jv.Json.get(refreshed.json, "failed"))}") }
+    .Err("the apply before it did not finish")
+}
+
+/// The steps of one case, as they are taken: whether this one held.
+fn thermite.pt_take(mut steps: Vec<thermite.Step>, name: str, outcome: Result<(), str>) -> bool {
+    let ok: bool = outcome.is_ok()
+    steps.push(thermite.step_of(name, outcome))
+    ok
+}
+
+fn thermite.pt_push(mut steps: Vec<thermite.Step>, step: thermite.Step) -> bool {
+    let ok: bool = step.ok
+    steps.push(step.clone())
+    ok
+}
+
+/// What a result says, for a message: its JSON, short, or what failed.
+fn thermite.pt_shown_result(result: Result<jv.Json, str>) -> str {
+    match result { .Ok(j) => thermite.pt_brief(j), .Err(why) => why.clone() }
+}
+
+/// Of a result: nothing, or why.
+fn thermite.pt_unit(r: Result<jv.Json, str>) -> Result<(), str> {
+    match r { .Ok(_) => .Ok(()), .Err(why) => .Err(why.clone()) }
+}
+
+test "a plan's changes are its keys and actions" {
+    let plan: jv.Json = jv.parse("{\"changes\":[{\"key\":\"a\",\"actions\":[\"update\"]},{\"key\":\"b\",\"actions\":[\"create\"]}]}")?
+    assert thermite.pt_shown(thermite.pt_changes(plan)) == "update a, create b"
+    let long: str = ""
+    for i in 0..200 { long.push("x") }
+    assert thermite.pt_brief(jv.s(long)).len == 163
+}

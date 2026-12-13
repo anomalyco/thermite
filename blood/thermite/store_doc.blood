@@ -1,0 +1,295 @@
+namespace thermite;
+
+// Where serde_json says a document's shape is wrong. serde reads a struct from the text and stops at the first
+// member that doesn't fit, with the line and column it had read up to; the store and the lock read a jv.Json, so
+// this scans the text once more for where each member is. The text is known to be JSON (jv.parse read it).
+
+/// One member of an object, or one item of an array (its index as the key): where its key ends and its value
+/// starts and ends, as byte offsets.
+struct thermite.SerdeMember {
+    key: str
+    key_end: u64
+    value_start: u64
+    value_end: u64
+}
+
+/// An object or array of a document, by its path from the root (keys, and indexes as text).
+struct thermite.SerdeSpan {
+    path: Vec<str>
+    is_obj: bool
+    /// Just past its closing bracket.
+    close_end: u64
+    members: Vec<thermite.SerdeMember>
+}
+
+/// A document and where its parts are.
+struct thermite.SerdeDoc {
+    text: str
+    spans: Vec<thermite.SerdeSpan>
+    by_path: Map<str, u64>
+    root_start: u64
+    root_end: u64
+}
+
+/// What reading a document found wrong: serde's message, and the offset it says it at.
+struct thermite.SerdeBad {
+    message: str
+    at: u64
+}
+
+/// The text "<message> at line <l> column <c>", as serde_json says it.
+fn thermite.SerdeDoc.say(d: thermite.SerdeDoc, bad: thermite.SerdeBad) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    let end: u64 = if bad.at > d.text.len { d.text.len } else { bad.at }
+    for i in 0..end {
+        if d.text.byte(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    "${bad.message} at line $line column ${end - start}"
+}
+
+/// Scans a document jv.parse has read.
+fn thermite.SerdeDoc.scan(text: str) -> thermite.SerdeDoc {
+    let d = thermite.SerdeDoc { text: text.clone(), spans: [], by_path: Map.new(), root_start: 0, root_end: 0 }
+    let at: u64 = thermite_doc_ws(text, 0)
+    d.root_start = at
+    d.root_end = thermite_doc_value(text, at, [], mut d.spans)
+    for i in 0..d.spans.len() {
+        let key = thermite_doc_key(d.spans[i].path)
+        if d.by_path.lookup(key).is_none() { d.by_path.insert(key, i) }
+    }
+    d
+}
+
+priv fn thermite_doc_ws(text: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < text.len {
+        let c: u8 = text.byte(at)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { at += 1 } else { return at }
+    }
+    at
+}
+
+/// Just past a string that starts at `at`.
+priv fn thermite_doc_string_end(text: str, at: u64) -> u64 {
+    let i: u64 = at + 1
+    while i < text.len {
+        let c: u8 = text.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '"' { return i + 1 }
+        i += 1
+    }
+    text.len
+}
+
+/// Scans the value at `at` and returns where it ends; objects and arrays go into `spans`.
+priv fn thermite_doc_value(text: str, at: u64, path: Vec<str>, mut spans: Vec<thermite.SerdeSpan>) -> u64 {
+    if at >= text.len { return at }
+    let c: u8 = text.byte(at)
+    if c == '"' { return thermite_doc_string_end(text, at) }
+    if c != '{' && c != '[' {
+        let i: u64 = at
+        while i < text.len {
+            let x: u8 = text.byte(i)
+            if x == ',' || x == ']' || x == '}' || x == ' ' || x == '\n' || x == '\t' || x == '\r' { break }
+            i += 1
+        }
+        return i
+    }
+    let is_obj: bool = c == '{'
+    let close: u8 = if is_obj { '}' } else { ']' }
+    let members: Vec<thermite.SerdeMember> = []
+    let i: u64 = thermite_doc_ws(text, at + 1)
+    let index: u64 = 0
+    while i < text.len && text.byte(i) != close {
+        let key: str = "$index"
+        let key_end: u64 = i
+        if is_obj {
+            key_end = thermite_doc_string_end(text, i)
+            // The document has already parsed. Only escaped keys need decoding.
+            if text[i..key_end].contains("\\") {
+                key = match (try { jv.parse(text[i..key_end])? } catch { jv.Bad { .. } => jv.null() }).as_str() { .Some(k) => k.clone(), .None => "" }
+            } else {
+                key = text[(i + 1)..(key_end - 1)].clone()
+            }
+            i = thermite_doc_ws(text, key_end)
+            // The colon.
+            i = thermite_doc_ws(text, i + 1)
+        }
+        let inner: Vec<str> = path.clone()
+        inner.push(key.clone())
+        let end: u64 = thermite_doc_value(text, i, inner, mut spans)
+        members.push(thermite.SerdeMember { key, key_end, value_start: i, value_end: end })
+        index += 1
+        i = thermite_doc_ws(text, end)
+        if i < text.len && text.byte(i) == ',' { i = thermite_doc_ws(text, i + 1) }
+    }
+    let close_end: u64 = if i < text.len { i + 1 } else { i }
+    spans.push(thermite.SerdeSpan { path: path.clone(), is_obj, close_end, members })
+    close_end
+}
+
+// Length prefixes keep arbitrary JSON keys distinct, including empty keys and separators.
+priv fn thermite_doc_key(path: Vec<str>) -> str {
+    let key: str = ""
+    for part in path { key.push("${part.len}:$part") }
+    key
+}
+
+fn thermite.SerdeDoc.span(d: thermite.SerdeDoc, path: Vec<str>) -> Option<thermite.SerdeSpan> {
+    match d.by_path.lookup(thermite_doc_key(path)) {
+        .Some(i) => .Some(d.spans[i].clone()),
+        .None => .None,
+    }
+}
+
+/// Where serde says a value at a path doesn't fit: past a scalar, at the start of an object or an array.
+fn thermite.SerdeDoc.value_at(d: thermite.SerdeDoc, path: Vec<str>) -> u64 {
+    if path.len() == 0 {
+        let first: u8 = if d.root_start < d.text.len { d.text.byte(d.root_start) } else { 0u8 }
+        return if first == '{' || first == '[' { d.root_start } else { d.root_end }
+    }
+    let parent: Vec<str> = []
+    for i in 0..(path.len() - 1) { parent.push(path[i].clone()) }
+    let key: str = path[path.len() - 1]
+    match thermite.SerdeDoc.span(d, parent) {
+        .Some(s) => {
+            for m in s.members {
+                if m.key == key {
+                    let first: u8 = if m.value_start < d.text.len { d.text.byte(m.value_start) } else { 0u8 }
+                    return if first == '{' || first == '[' { m.value_start } else { m.value_end }
+                }
+            }
+            0
+        },
+        .None => 0,
+    }
+}
+
+/// A path with one more step.
+fn thermite.serde_path_with(path: Vec<str>, step: str) -> Vec<str> {
+    let out: Vec<str> = path.clone()
+    out.push(step.clone())
+    out
+}
+
+/// The members of the object at a path, in the document's order.
+fn thermite.SerdeDoc.members(d: thermite.SerdeDoc, path: Vec<str>) -> Vec<thermite.SerdeMember> {
+    match d.by_path.lookup(thermite_doc_key(path)) {
+        .Some(i) => d.spans[i].members.clone(),
+        .None => [],
+    }
+}
+
+/// Just past the closing bracket of the object at a path: where serde says a field is missing.
+fn thermite.SerdeDoc.close_at(d: thermite.SerdeDoc, path: Vec<str>) -> u64 {
+    match d.by_path.lookup(thermite_doc_key(path)) {
+        .Some(i) => d.spans[i].close_end,
+        .None => 0,
+    }
+}
+
+// What serde says, and where.
+
+/// What serde calls a value it didn't expect (serde's `Unexpected`).
+fn thermite.sdoc_unexpected(v: jv.Json) -> str {
+    if jv.Json.is_null(v) { return "null" }
+    if jv.Json.is_bool(v) { return if v.b { "boolean ${thermite.serde_ticked("true")}" } else { "boolean ${thermite.serde_ticked("false")}" } }
+    if v.kind is jv.Kind.Float { return "floating point ${thermite.serde_ticked(jv.Json.write(v))}" }
+    if jv.Json.is_num(v) { return "integer ${thermite.serde_ticked(jv.Json.write(v))}" }
+    if jv.Json.is_str(v) { return "string ${jv.quote(v.s)}" }
+    if jv.Json.is_arr(v) { return "sequence" }
+    "map"
+}
+
+/// A name as serde's messages quote it: in backticks.
+fn thermite.serde_ticked(name: str) -> str {
+    let out: str = "`"
+    out.push(name)
+    out.push("`")
+    out
+}
+
+fn thermite.serde_bad_type(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json, expected: str) -> thermite.SerdeBad {
+    thermite.SerdeBad { message: "invalid type: ${thermite.sdoc_unexpected(v)}, expected $expected", at: thermite.SerdeDoc.value_at(d, path) }
+}
+
+fn thermite.serde_missing(d: thermite.SerdeDoc, path: Vec<str>, field: str) -> thermite.SerdeBad {
+    thermite.SerdeBad { message: "missing field ${thermite.serde_ticked(field)}", at: thermite.SerdeDoc.close_at(d, path) }
+}
+
+fn thermite.serde_duplicate(m: thermite.SerdeMember) -> thermite.SerdeBad {
+    thermite.SerdeBad { message: "duplicate field ${thermite.serde_ticked(m.key)}", at: m.key_end }
+}
+
+/// A field a struct that denies unknown fields doesn't have.
+fn thermite.serde_unknown(m: thermite.SerdeMember, known: Vec<str>) -> thermite.SerdeBad {
+    let listed: Vec<str> = []
+    for name in known { listed.push(thermite.serde_ticked(name)) }
+    let expected: str = if known.len() == 0 { "there are no fields" } else if known.len() == 1 { "expected ${listed[0]}" } else { "expected one of ${std.text.join(listed, ", ")}" }
+    thermite.SerdeBad { message: "unknown field ${thermite.serde_ticked(m.key)}, $expected", at: m.key_end }
+}
+
+fn thermite.serde_str(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> str fails { thermite.SerdeBad } {
+    if !jv.Json.is_str(v) { fail thermite.serde_bad_type(d, path, v, "a string") }
+    v.s.clone()
+}
+
+fn thermite.serde_opt_str(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> Option<str> fails { thermite.SerdeBad } {
+    if jv.Json.is_null(v) { return .None }
+    .Some(thermite.serde_str(d, path, v)?)
+}
+
+fn thermite.serde_u64(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> u64 fails { thermite.SerdeBad } {
+    if v.kind is jv.Kind.Int || v.kind is jv.Kind.UInt {
+        match jv.Json.as_u64(v) {
+            .Some(n) => return n,
+            .None => fail thermite.SerdeBad { message: "invalid value: integer ${thermite.serde_ticked(jv.Json.write(v))}, expected u64", at: thermite.SerdeDoc.value_at(d, path) },
+        }
+    }
+    fail thermite.serde_bad_type(d, path, v, "u64")
+}
+
+fn thermite.sdoc_bool(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> bool fails { thermite.SerdeBad } {
+    if !jv.Json.is_bool(v) { fail thermite.serde_bad_type(d, path, v, "a boolean") }
+    v.b
+}
+
+fn thermite.serde_strs(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> Vec<str> fails { thermite.SerdeBad } {
+    if !jv.Json.is_arr(v) { fail thermite.serde_bad_type(d, path, v, "a sequence") }
+    let out: Vec<str> = []
+    for i in 0..v.items.len() { out.push(thermite.serde_str(d, thermite.serde_path_with(path, "$i"), v.items[i])?) }
+    out
+}
+
+/// A map's value, checked to be an object.
+fn thermite.sdoc_map(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) fails { thermite.SerdeBad } {
+    if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "a map") }
+}
+
+/// Whether a list of field names has one.
+fn thermite.serde_has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+/// Whether a member of a struct is read: a known field met once. A duplicate of a known field fails, and so does an
+/// unknown field when the struct denies them; another unknown field is skipped.
+fn thermite.serde_take(m: thermite.SerdeMember, known: Vec<str>, deny: bool, mut seen: Vec<str>) -> bool fails { thermite.SerdeBad } {
+    if !thermite.serde_has_name(known, m.key) {
+        if deny { fail thermite.serde_unknown(m, known) }
+        return false
+    }
+    if thermite.serde_has_name(seen, m.key) { fail thermite.serde_duplicate(m) }
+    seen.push(m.key.clone())
+    true
+}
+
+/// The first of the required fields a struct didn't have, in declaration order, as missing.
+fn thermite.serde_require(d: thermite.SerdeDoc, path: Vec<str>, seen: Vec<str>, required: Vec<str>) fails { thermite.SerdeBad } {
+    for name in required {
+        if !thermite.serde_has_name(seen, name) { fail thermite.serde_missing(d, path, name) }
+    }
+}

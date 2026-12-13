@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/09-saas/3-vercel-cloudflare-domain as its runner leaves it before step 1 (one complete plan across four instances).",
+ "scenario": "09-saas/3-vercel-cloudflare-domain",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

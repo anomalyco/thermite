@@ -1,0 +1,172 @@
+namespace thermite;
+
+/// The one shape every error an agent acts on takes (design.md, section 12): `{ code, at, message, fix }`, plus the
+/// fields some codes add (`key`, `instance`, `tried`, `left`). There are no warnings. Rust: `diag.rs`.
+struct thermite.Diag {
+    code: str
+    /// A file and line in the program, when the error has one.
+    at: Option<str>
+    message: str
+    /// A concrete change an agent can make. Empty, and then left out, only for a plugin's refusal that came without
+    /// one (D29).
+    fix: str
+    /// More fields, in the order they were added: an object.
+    extra: jv.Json
+}
+
+fn thermite.diag(code: str, message: str, fix: str) -> thermite.Diag {
+    thermite.Diag { code: code.clone(), at: .None, message: message.clone(), fix: fix.clone(), extra: jv.obj() }
+}
+
+/// The diagnostic at a place.
+fn thermite.Diag.at(move d: thermite.Diag, at: str) -> thermite.Diag {
+    let out: thermite.Diag = d
+    out.at = .Some(at.clone())
+    out
+}
+
+fn thermite.Diag.at_opt(move d: thermite.Diag, at: Option<str>) -> thermite.Diag {
+    let out: thermite.Diag = d
+    out.at = at.clone()
+    out
+}
+
+/// The diagnostic with one more field.
+fn thermite.Diag.with(move d: thermite.Diag, key: str, move value: jv.Json) -> thermite.Diag {
+    let out: thermite.Diag = d
+    jv.Json.set(mut out.extra, key, value)
+    out
+}
+
+/// As `--json` prints it: `code`, `at` when there is one, `message`, `fix` when there is one, then the extra fields
+/// (serde's field order, with `#[serde(flatten)]` last).
+fn thermite.Diag.json(d: thermite.Diag) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "code", jv.s(d.code))
+    match d.at {
+        .Some(at) => jv.Json.set(mut out, "at", jv.s(at)),
+        .None => (),
+    }
+    jv.Json.set(mut out, "message", jv.s(d.message))
+    if d.fix.len > 0 { jv.Json.set(mut out, "fix", jv.s(d.fix)) }
+    for i in 0..d.extra.keys.len() {
+        jv.Json.set(mut out, d.extra.keys[i], d.extra.items[i].clone())
+    }
+    out
+}
+
+/// A diagnostic from what `json` wrote.
+fn thermite.Diag.from_json(v: jv.Json) -> thermite.Diag {
+    let d = thermite.diag(jv.Json.get(v, "code").text(), jv.Json.get(v, "message").text(), jv.Json.get(v, "fix").text())
+    d.at = jv.Json.get(v, "at").as_str()
+    for i in 0..v.keys.len() {
+        let k: str = v.keys[i]
+        if k != "code" && k != "at" && k != "message" && k != "fix" { jv.Json.set(mut d.extra, k, v.items[i].clone()) }
+    }
+    d
+}
+
+/// The line a terminal shows: `<code> at <at>: <message> Fix: <fix>` (Rust's `Display`).
+fn thermite.Diag.text(d: thermite.Diag) -> str {
+    let out: str = match d.at {
+        .Some(at) => "${d.code} at $at: ${d.message}",
+        .None => "${d.code}: ${d.message}",
+    }
+    if d.fix.len > 0 { out.push(" Fix: ${d.fix}") }
+    out
+}
+
+/// The names nearest to `wanted` among `known`, at most five, for errors that list what would have worked. A name
+/// that holds the other, either way round, is nearest of all (Rust: `diag::nearest`).
+fn thermite.nearest(wanted: str, known: Vec<str>) -> Vec<str> {
+    let lower: str = thermite.lower(wanted)
+    let scored: Vec<thermite.Scored> = []
+    for name in known {
+        let low: str = thermite.lower(name)
+        let within: bool = lower.len > 0 && low.len > 0 && (low.contains(lower) || lower.contains(low))
+        let far: u64 = if within { 0 } else { thermite_edit_distance(wanted, name) }
+        scored.push(thermite.Scored { far, name: name.clone() })
+    }
+    scored.sort_by(|a: thermite.Scored, b: thermite.Scored| -> Ordering {
+        if a.far != b.far { if a.far < b.far { Ordering.Less } else { Ordering.Greater } }
+        else { thermite.cmp_str(a.name, b.name) }
+    })
+    let out: Vec<str> = []
+    for s in scored {
+        if out.len() < 5 { out.push(s.name.clone()) }
+    }
+    out
+}
+
+struct thermite.Scored {
+    far: u64
+    name: str
+}
+
+/// Byte order of two strings, as Rust's `str` orders them.
+fn thermite.cmp_str(a: str, b: str) -> Ordering {
+    std.text.cmp(a, b)
+}
+
+/// ASCII lowercase (Rust's `to_lowercase` agrees on ASCII, which is what names are).
+fn thermite.lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Levenshtein distance by characters, ASCII letters compared without case (Rust: `edit_distance`).
+priv fn thermite_edit_distance(a: str, b: str) -> u64 {
+    let ac: Vec<u32> = thermite_chars(a)
+    let bc: Vec<u32> = thermite_chars(b)
+    let row: Vec<u64> = []
+    for j in 0..(bc.len() + 1) { row.push(j) }
+    for i in 0..ac.len() {
+        let previous: u64 = row[0]
+        row[0] = i + 1
+        for j in 0..bc.len() {
+            let cost: u64 = if thermite_fold(ac[i]) == thermite_fold(bc[j]) { 0 } else { 1 }
+            let next: u64 = previous + cost
+            if row[j] + 1 < next { next = row[j] + 1 }
+            if row[j + 1] + 1 < next { next = row[j + 1] + 1 }
+            previous = row[j + 1]
+            row[j + 1] = next
+        }
+    }
+    row[bc.len()]
+}
+
+priv fn thermite_fold(c: u32) -> u32 { if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c } }
+
+/// The Unicode scalar values of UTF-8 text.
+fn thermite_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if c < 128u8 { out.push(c.to_u32()); i += 1 }
+        else if c < 224u8 && i + 1 < s.len { out.push(((c & 31u8).to_u32() << 6) | (s.byte(i + 1) & 63u8).to_u32()); i += 2 }
+        else if c < 240u8 && i + 2 < s.len { out.push(((c & 15u8).to_u32() << 12) | ((s.byte(i + 1) & 63u8).to_u32() << 6) | (s.byte(i + 2) & 63u8).to_u32()); i += 3 }
+        else if i + 3 < s.len { out.push(((c & 7u8).to_u32() << 18) | ((s.byte(i + 1) & 63u8).to_u32() << 12) | ((s.byte(i + 2) & 63u8).to_u32() << 6) | (s.byte(i + 3) & 63u8).to_u32()); i += 4 }
+        else { out.push(65533u32); i += 1 }
+    }
+    out
+}
+
+test "a diagnostic prints and crosses as Rust's does" {
+    let d = thermite.Diag.with(thermite.Diag.at(thermite.diag("E_X", "it broke", "fix it"), "thermite.js:3"), "key", jv.s("a:b"))
+    assert thermite.Diag.text(d) == "E_X at thermite.js:3: it broke Fix: fix it"
+    assert jv.Json.write(thermite.Diag.json(d)) == "{\"code\":\"E_X\",\"at\":\"thermite.js:3\",\"message\":\"it broke\",\"fix\":\"fix it\",\"key\":\"a:b\"}"
+    let bare = thermite.diag("E_Y", "no fix", "")
+    assert thermite.Diag.text(bare) == "E_Y: no fix"
+    assert jv.Json.write(thermite.Diag.json(bare)) == "{\"code\":\"E_Y\",\"message\":\"no fix\"}"
+}
+
+test "nearest names come first" {
+    let got = thermite.nearest("kv", ["k2", "kv_namespace", "zone", "record"])
+    assert got[0] == "kv_namespace"
+    assert got[1] == "k2"
+}

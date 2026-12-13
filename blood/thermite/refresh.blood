@@ -1,0 +1,424 @@
+namespace thermite;
+
+// thermite refresh: how drift is found (Rust: refresh.rs; design.md, section 3.8). It reads every resource in a stage's
+// state through its plugin's read and reports what differs. By default it changes nothing; told to write, it records
+// what it found in state, and only there.
+
+/// An output whose live value differs from the row's.
+struct thermite.OutputDrift {
+    name: str
+    state: jv.Json
+    live: jv.Json
+    /// The type says a deploy puts it back.
+    restore: bool
+}
+
+/// What reading one row showed: "same", "gone", "changed" or "failed".
+struct thermite.RowRead {
+    key: str
+    seen: str
+    /// Declared props whose live value differs: the path, the row's value and the live one.
+    props: Vec<thermite.Change>
+    /// The props that changed, live: an object.
+    live_props: jv.Json
+    outputs: Vec<thermite.OutputDrift>
+    code: str
+    message: str
+    /// The declared props the platform accepted and hasn't applied yet.
+    deferred: Vec<str>
+}
+
+priv fn thermite_refresh_read(key: str, seen: str, deferred: Vec<str>) -> thermite.RowRead {
+    thermite.RowRead { key: key.clone(), seen: seen.clone(), props: [], live_props: jv.obj(), outputs: [], code: "", message: "", deferred: deferred.clone() }
+}
+
+priv fn thermite_has_marker(v: jv.Json) -> bool {
+    for k in v.keys { if k.starts_with("$$") { return true } }
+    false
+}
+
+/// What is live, with what the program declared kept wherever that holds a secret.
+fn thermite.beside_secrets(declared: jv.Json, live: jv.Json) -> jv.Json {
+    if thermite.refs_of(declared).secrets.len() == 0 { return live.clone() }
+    if jv.Json.is_obj(declared) && thermite_has_marker(declared) { return declared.clone() }
+    if jv.Json.is_obj(declared) && jv.Json.is_obj(live) {
+        let out = jv.obj()
+        for i in 0..live.keys.len() {
+            let name: str = live.keys[i]
+            let value: jv.Json = match jv.Json.field(declared, name) {
+                .Some(d) => thermite.beside_secrets(d, live.items[i]),
+                .None => live.items[i].clone(),
+            }
+            jv.Json.set(mut out, name, value)
+        }
+        return out
+    }
+    if jv.Json.is_arr(declared) && jv.Json.is_arr(live) {
+        let out = jv.arr()
+        for i in 0..live.items.len() {
+            if i < declared.items.len() { out.items.push(thermite.beside_secrets(declared.items[i], live.items[i])) } else { out.items.push(live.items[i].clone()) }
+        }
+        return out
+    }
+    // The shapes differ, so nothing lines up, and the secret is somewhere in what is live.
+    declared.clone()
+}
+
+/// What a target check found for one plugin and config, kept for the rest of the refresh.
+struct thermite.Verified {
+    key: str
+    refused: Option<thermite.Diag>
+}
+
+/// What a row's driver says is live, or null when the resource is gone; a failure is (code, message) in a RowRead.
+priv fn thermite_read_live(mut ctx: thermite.EvalCtx, all: thermite.State, row: thermite.Row, mut verified: Vec<thermite.Verified>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.RowRead } {
+    let failed = thermite_refresh_read(row.key, "failed", row.deferred)
+    let pi: u64 = match thermite.ctx_plugin_by_hash(ctx, row.plugin.hash) {
+        .Some(i) => i,
+        .None => {
+            failed.code = "E_PLUGIN_MISSING"
+            failed.message = "the pack of plugin ${row.plugin.name} (${row.plugin.hash}) is not in the store"
+            fail failed
+        },
+    }
+    let plugin: thermite.Plugin = thermite.ctx_plugin(ctx, pi)
+    // No program gives the config here: its handles are resolved again, as credentials are.
+    let config: jv.Json = thermite.row_config(mut ctx, all.rows, all.recipes, row.plugin)
+    let target_key: str = "${row.plugin.hash}|${jv.Json.write(config)}"
+    let refused: Option<thermite.Diag> = .None
+    let known: bool = false
+    for v in verified {
+        if v.key == target_key {
+            known = true
+            refused = v.refused.clone()
+        }
+    }
+    if !known {
+        refused = try { thermite.ctx_verify_target(mut ctx, plugin, config, row.plugin.target, row.ctx)?; .None } catch { d => .Some(d.clone()) }
+        verified.push(thermite.Verified { key: target_key, refused: refused.clone() })
+    }
+    match refused {
+        .Some(d) => {
+            failed.code = d.code.clone()
+            failed.message = "${d.message}${thermite.credential_note(ctx, all.recipes, row.plugin)}"
+            fail failed
+        },
+        .None => (),
+    }
+    // The row as the driver gets it. A sealed output is its handle, with its bytes from the row.
+    let outputs = jv.obj()
+    if jv.Json.is_obj(row.outputs) {
+        for i in 0..row.outputs.keys.len() {
+            let name: str = row.outputs.keys[i]
+            let value: jv.Json = row.outputs.items[i]
+            match thermite.as_sealed(value) {
+                .Some(sealed) => {
+                    let handle: str = thermite.output_handle(row.key, name)
+                    if !thermite.HandleStore.has_value(handle) {
+                        let bytes: Option<Vec<u8>> = try { .Some(thermite.HandleStore.open(sealed.cipher)?) } catch { _ => .None }
+                        match bytes {
+                            .Some(b) => {
+                                let pin = jv.obj()
+                                jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+                                let _ = thermite.HandleStore.put(handle, b, pin)
+                            },
+                            .None => (),
+                        }
+                    }
+                    jv.Json.set(mut outputs, name, thermite.secret_marker(handle))
+                },
+                .None => jv.Json.set(mut outputs, name, value.clone()),
+            }
+        }
+    }
+    let shown_row = jv.obj()
+    jv.Json.set(mut shown_row, "inputs", row.inputs.clone())
+    jv.Json.set(mut shown_row, "outputs", outputs)
+    let input = jv.obj()
+    jv.Json.set(mut input, "type", jv.s(row.type_name))
+    jv.Json.set(mut input, "def", thermite.Plugin.raw_type(plugin, row.type_name))
+    jv.Json.set(mut input, "defaults", plugin.raw_defaults.clone())
+    jv.Json.set(mut input, "key", jv.s(row.key))
+    jv.Json.set(mut input, "physical", jv.s(row.physical))
+    jv.Json.set(mut input, "row", shown_row)
+    jv.Json.set(mut input, "config", config)
+    try { thermite.call_driver(plugin, ctx.stack_dir, "read", .None, input)? } catch {
+        e => match e {
+            thermite.DriverError.Coded { code, message, .. } => {
+                if code == "E_RESOURCE_GONE" { return jv.null() }
+                failed.code = code.clone()
+                failed.message = message.clone()
+                fail failed
+            },
+            thermite.DriverError.Typed { tag, message, .. } => {
+                failed.code = tag.clone()
+                failed.message = "$message${thermite.credential_note(ctx, all.recipes, row.plugin)}"
+                fail failed
+            },
+            thermite.DriverError.Bug { message } => {
+                failed.code = "E_PLUGIN_ERROR"
+                failed.message = message.clone()
+                fail failed
+            },
+        },
+    }
+}
+
+/// What one row's read showed, against the row.
+priv fn thermite_compared(row: thermite.Row, def: thermite.ResourceDef, live: jv.Json) -> thermite.RowRead {
+    if jv.Json.is_null(live) { return thermite_refresh_read(row.key, "gone", []) }
+    // What the driver says is deferred. A driver that says nothing leaves what apply recorded.
+    let deferred: Vec<str> = row.deferred.clone()
+    let said: jv.Json = jv.Json.get(live, "deferred")
+    if jv.Json.is_arr(said) {
+        deferred = []
+        for n in said.items { match n.as_str() { .Some(s) => deferred.push(s), .None => () } }
+    }
+    let out = thermite_refresh_read(row.key, "same", deferred)
+    let live_props: jv.Json = jv.Json.get(live, "props")
+    if jv.Json.is_obj(row.inputs) && jv.Json.is_obj(live_props) {
+        for i in 0..row.inputs.keys.len() {
+            let name: str = row.inputs.keys[i]
+            let declared: jv.Json = row.inputs.items[i]
+            let secret_prop: bool = match thermite.props_find(def.props, name) { .Some(p) => p.secret is thermite.SecretRule.Required, .None => false }
+            let now: jv.Json = match jv.Json.field(live_props, name) { .Some(n) => n, .None => continue }
+            if secret_prop || thermite.has_str(deferred, name) { continue }
+            let shown: jv.Json = thermite.beside_secrets(declared, now)
+            let changes: Vec<thermite.Change> = thermite.diff(declared, shown)
+            if changes.len() == 0 { continue }
+            jv.Json.set(mut out.live_props, name, shown.clone())
+            for c in changes {
+                let path: str = if c.path.len == 0 { name.clone() } else if c.path.starts_with("[") { "$name${c.path}" } else { "$name.${c.path}" }
+                out.props.push(thermite.Change { path, from: c.from.clone(), to: c.to.clone() })
+            }
+        }
+    }
+    let live_outputs: jv.Json = jv.Json.get(live, "outputs")
+    for o in def.outputs {
+        if o.def.secret { continue }
+        let before: jv.Json = match jv.Json.field(row.outputs, o.name) { .Some(b) => b, .None => continue }
+        let now: jv.Json = match jv.Json.field(live_outputs, o.name) { .Some(n) => n, .None => continue }
+        if !jv.Json.eq(before, now) {
+            out.outputs.push(thermite.OutputDrift { name: o.name.clone(), state: before.clone(), live: now.clone(), restore: o.def.restore })
+        }
+    }
+    if out.props.len() > 0 || out.outputs.len() > 0 { out.seen = "changed" }
+    out
+}
+
+/// Records what one read showed in state. Returns whether state changed.
+priv fn thermite_record(mut state: thermite.State, read: thermite.RowRead) -> bool {
+    if read.seen == "gone" { return thermite.State.remove_row(mut state, read.key).is_some() }
+    if read.seen == "failed" { return false }
+    let i: u64 = match thermite.State.row_index(state, read.key) { .Some(i) => i, .None => return false }
+    let changed: bool = state.rows[i].deferred != read.deferred
+    state.rows[i].deferred = read.deferred.clone()
+    let drift = jv.obj()
+    for name in read.live_props.keys {
+        jv.Json.set(mut state.rows[i].inputs, name, jv.Json.get(read.live_props, name))
+        changed = true
+    }
+    for o in read.outputs {
+        if o.restore {
+            jv.Json.set(mut drift, o.name, o.live.clone())
+        } else {
+            jv.Json.set(mut state.rows[i].outputs, o.name, o.live.clone())
+            changed = true
+        }
+    }
+    if !jv.Json.eq(state.rows[i].drift, drift) { changed = true }
+    state.rows[i].drift = drift
+    changed
+}
+
+priv fn thermite_refresh_head(o: thermite.Opened, state: thermite.State) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "stack", jv.s(o.stack))
+    jv.Json.set(mut out, "stage", jv.s(o.stage))
+    jv.Json.set(mut out, "serial", jv.u(state.serial))
+    out
+}
+
+/// A refresh of a stage's state (Rust: `Engine::refresh_state`).
+fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move state: thermite.State, write: bool, holder: str) -> thermite.Refreshed needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    // A run that never recorded how it ended was stopped mid-apply, and a delete's intent only survives a stopped
+    // destroy: calls were in flight, and nobody knows what exists until the command is run again.
+    let stopped: bool = match state.run { .Some(r) => r.outcome == "running", .None => false }
+    let interrupted: Vec<str> = []
+    for row in state.rows {
+        match row.pending {
+            .Some(intent) => if stopped || intent.op == "delete" { interrupted.push(row.key.clone()) },
+            .None => (),
+        }
+    }
+    if stopped || interrupted.len() > 0 {
+        let out = thermite_refresh_head(o, state)
+        jv.Json.set(mut out, "checked", jv.u(0))
+        jv.Json.set(mut out, "drift", jv.arr())
+        jv.Json.set(mut out, "failed", jv.arr())
+        jv.Json.set(mut out, "deferred", jv.arr())
+        jv.Json.set(mut out, "interrupted", jv.strs(interrupted))
+        jv.Json.set(mut out, "wrote", jv.b(false))
+        jv.Json.set(mut out, "fix", jv.s("a deploy was interrupted: run the same command again, then refresh"))
+        return thermite.Refreshed { json: out, verdict: "interrupted" }
+    }
+    // A row that only holds the intent of a create that failed is no resource yet: there is nothing to read.
+    let reads: Vec<thermite.RowRead> = []
+    let verified: Vec<thermite.Verified> = []
+    for row in state.rows {
+        if write && o.store.remote.is_some() {
+            if !thermite_owns_lock(o, holder) { fail thermite_lost_lock(holder) }
+            if thermite_aborted(o)? { fail thermite.diag("E_ABORTED", "refresh aborted", "run refresh again to record drift") }
+        }
+        if thermite.Row.is_stub(row) { continue }
+        let read: thermite.RowRead = try {
+            let live: jv.Json = thermite_read_live(mut ctx, state, row, mut verified)?
+            match thermite.ctx_plugin_by_hash(ctx, row.plugin.hash) {
+                .Some(pi) => match thermite.Plugin.resource(ctx.plugins[pi].plugin, row.type_name) {
+                    .Some(def) => thermite_compared(row, def, live),
+                    .None => {
+                        let f = thermite_refresh_read(row.key, "failed", row.deferred)
+                        f.code = "E_UNKNOWN_TYPE"
+                        f.message = "plugin ${row.plugin.name} has no type ${row.type_name}"
+                        f
+                    },
+                },
+                .None => {
+                    let f = thermite_refresh_read(row.key, "failed", row.deferred)
+                    f.code = "E_UNKNOWN_TYPE"
+                    f.message = "plugin ${row.plugin.name} has no type ${row.type_name}"
+                    f
+                },
+            }
+        } catch {
+            f => f.clone(),
+        }
+        reads.push(read)
+    }
+    let drift = jv.arr()
+    let failed = jv.arr()
+    let deferred = jv.arr()
+    let diagnostics = jv.arr()
+    for read in reads {
+        if read.deferred.len() > 0 {
+            let d = jv.obj()
+            jv.Json.set(mut d, "key", jv.s(read.key))
+            jv.Json.set(mut d, "fields", jv.strs(read.deferred))
+            deferred.items.push(d)
+        }
+        if read.seen == "gone" {
+            let g = jv.obj()
+            jv.Json.set(mut g, "key", jv.s(read.key))
+            jv.Json.set(mut g, "status", jv.s("gone"))
+            drift.items.push(g)
+        } else if read.seen == "changed" {
+            let entry = jv.obj()
+            jv.Json.set(mut entry, "key", jv.s(read.key))
+            jv.Json.set(mut entry, "status", jv.s("changed"))
+            let pairs = jv.obj()
+            for c in read.props {
+                let p = jv.obj()
+                jv.Json.set(mut p, "state", c.from.clone())
+                jv.Json.set(mut p, "live", c.to.clone())
+                jv.Json.set(mut pairs, c.path, p)
+            }
+            jv.Json.set(mut entry, "diff", pairs)
+            if read.outputs.len() > 0 {
+                let shown = jv.obj()
+                for out in read.outputs {
+                    let p = jv.obj()
+                    jv.Json.set(mut p, "state", out.state.clone())
+                    jv.Json.set(mut p, "live", out.live.clone())
+                    jv.Json.set(mut p, "restore", jv.b(out.restore))
+                    jv.Json.set(mut shown, out.name, p)
+                }
+                jv.Json.set(mut entry, "outputs", shown)
+            }
+            // An output no deploy puts back is not a change a plan will show: it is said here.
+            for out in read.outputs {
+                if out.restore { continue }
+                let fix: str = if write { "nothing to deploy: the live value is recorded as the output. Change it back where it was changed if it matters" } else { "run thermite refresh --write to record the live value as the output, or change it back where it was changed" }
+                let d = thermite.diag("E_DRIFT_UNMANAGED", "the output ${out.name} of ${read.key} changed outside thermite, from ${jv.Json.write(out.state)} to ${jv.Json.write(out.live)}, and no deploy puts it back: nothing the program declares decides it", fix)
+                diagnostics.items.push(thermite.Diag.json(thermite.Diag.with(d, "key", jv.s(read.key))))
+            }
+            drift.items.push(entry)
+        } else if read.seen == "failed" {
+            let f = jv.obj()
+            jv.Json.set(mut f, "key", jv.s(read.key))
+            jv.Json.set(mut f, "code", jv.s(read.code))
+            jv.Json.set(mut f, "message", jv.s(read.message))
+            failed.items.push(f)
+        }
+    }
+    let verdict: str = if failed.items.len() > 0 { "failed" } else if drift.items.len() > 0 { "drift" } else { "clean" }
+    // Writing records what was read, in state only. A row whose read failed stays as it was.
+    let wrote: bool = false
+    if write {
+        let changed: bool = false
+        for read in reads { if thermite_record(mut state, read) { changed = true } }
+        if changed {
+            try { thermite.Store.save_owned(o.store, mut state, holder)? } catch {
+                e => fail thermite.store_failed(e),
+            }
+        }
+        wrote = true
+    }
+    let out = thermite_refresh_head(o, state)
+    jv.Json.set(mut out, "checked", jv.u(reads.len()))
+    jv.Json.set(mut out, "drift", drift)
+    jv.Json.set(mut out, "failed", failed)
+    jv.Json.set(mut out, "deferred", deferred)
+    if diagnostics.items.len() > 0 { jv.Json.set(mut out, "diagnostics", diagnostics) }
+    jv.Json.set(mut out, "wrote", jv.b(wrote))
+    thermite.Refreshed { json: out, verdict }
+}
+
+/// thermite refresh --stage <stage> [--write].
+fn thermite.cmd_refresh(dir: str, stage: Option<str>, m: thermite.Machine, write: bool, dir_flag: str) -> thermite.Refreshed needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
+    let opened = try { thermite.open_stack(dir, stage)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
+    }
+    let seed: Vec<u8> = thermite.handle_seed()?
+    provide { thermite.HandleStoreMem, thermite.PluginBoxMem } {
+        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        let ctx: thermite.EvalCtx = thermite.eval_world(opened).ctx
+        if !write {
+            let state: thermite.State = thermite.Opened.state(opened)?
+            return thermite.refresh_state(opened, mut ctx, state, false, "")?
+        }
+        let run_id = thermite_run_id(opened.store)?
+        let lease = m.lock_lease_ms
+        thermite.take_lock(opened, run_id, thermite.now_ms(), lease)?
+        let store = opened.store.clone()
+        let stack = opened.stack.clone()
+        let name = opened.stage.clone()
+        let stop = std.sync.WaitFlag.new()
+        let result: Result<thermite.Refreshed, thermite.Diag> = provide { std.tasks.Tasks = std.tasks.BlockingTasks } {
+            scope {
+                let renewer = provide { thermite.LeaseEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals } {
+                    fork { thermite_renew(store, stack, name, lease, run_id, stop) }
+                }
+                let read: Result<thermite.Refreshed, thermite.Diag> = try {
+                    let state = thermite.Opened.state(opened)?
+                    .Ok(thermite.refresh_state(opened, mut ctx, state, true, run_id)?)
+                } catch { e => .Err(e.clone()) }
+                stop.notify_all()
+                match std.tasks.Task.join(move renewer) {
+                    .Ok(ok) => if ok { read } else { .Err(thermite_lost_lock(run_id)) },
+                    .Err(_) => .Err(thermite_lost_lock(run_id)),
+                }
+            }
+        }
+        stop.close()
+        match result {
+            .Ok(r) => {
+                thermite_end_command(opened, run_id)?
+                r.clone()
+            },
+            .Err(e) => {
+                let _ = try thermite_end_command(opened, run_id)
+                fail e.clone()
+            },
+        }
+    }
+}

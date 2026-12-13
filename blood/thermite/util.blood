@@ -1,0 +1,229 @@
+namespace thermite;
+
+/// Lowercase hex of bytes (Rust: `util::hex`).
+fn thermite.hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        out.push_byte(thermite_hexd(b >> 4))
+        out.push_byte(thermite_hexd(b & 15u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn thermite_hexd(n: u8) -> u8 { if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) } }
+
+/// The bytes of lowercase or uppercase hex, or None (Rust: `util::unhex`).
+fn thermite.unhex(text: str) -> Option<Vec<u8>> {
+    if text.len % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len {
+        let hi: u8 = thermite_unhexd(text.byte(i))
+        let lo: u8 = thermite_unhexd(text.byte(i + 1))
+        if hi > 15u8 || lo > 15u8 { return .None }
+        out.push(hi * 16u8 + lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn thermite_unhexd(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    255u8
+}
+
+fn thermite.sha256(bytes: [u8]) -> Vec<u8> {
+    let d: [u8; 32] = std.crypto.sha256(bytes)
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push(d[i]) }
+    out
+}
+
+fn thermite.sha256_hex(bytes: [u8]) -> str { thermite.hex(thermite.sha256(bytes)) }
+
+/// HMAC-SHA256 (RFC 2104), as Rust's `util::hmac`.
+fn thermite.hmac(key: [u8], message: [u8]) -> Vec<u8> {
+    let block: Vec<u8> = []
+    for _i in 0..64 { block.push(0u8) }
+    if key.len > 64 {
+        let h = thermite.sha256(key)
+        for i in 0..32 { block[i] = h[i] }
+    } else {
+        for i in 0..key.len { block[i] = key[i] }
+    }
+    let inner = std.bytes.Bytes.new()
+    for i in 0..64 { inner.push_byte(block[i] ^ 54u8) }
+    inner.push_bytes(message)
+    let ih = thermite.sha256(inner.view_of())
+    let outer = std.bytes.Bytes.new()
+    for i in 0..64 { outer.push_byte(block[i] ^ 92u8) }
+    outer.push_bytes(ih)
+    thermite.sha256(outer.view_of())
+}
+
+/// "sha256:" and the digest of a value's canonical form (Rust: `util::digest`).
+fn thermite.digest(v: jv.Json) -> str {
+    let c: str = jv.Json.canonical(v)
+    "sha256:${thermite.sha256_hex(c)}"
+}
+
+/// The first characters of a digest, without its "sha256:" prefix (Rust: `util::short`).
+fn thermite.short(hash: str, len: u64) -> str {
+    let body: str = if hash.starts_with("sha256:") { hash[7..hash.len].clone() } else { hash.clone() }
+    if body.len <= len { return body }
+    body[0..len].clone()
+}
+
+/// One leaf that differs between two values: its path, and what it was and is (Rust: `util::diff`).
+struct thermite.Change {
+    path: str
+    from: jv.Json
+    to: jv.Json
+}
+
+/// The differing leaf paths of two values. Objects that aren't markers (no key starting with "$") are compared key by
+/// key, in sorted order; arrays of the same length item by item; anything else differs as a whole.
+fn thermite.diff(from: jv.Json, to: jv.Json) -> Vec<thermite.Change> {
+    let out: Vec<thermite.Change> = []
+    thermite_diff_at("", from, to, mut out)
+    out
+}
+
+priv fn thermite_is_marker(v: jv.Json) -> bool {
+    for k in v.keys { if k.starts_with("$$") { return true } }
+    false
+}
+
+priv fn thermite_diff_at(path: str, from: jv.Json, to: jv.Json, mut out: Vec<thermite.Change>) {
+    if jv.Json.eq(from, to) { return }
+    if jv.Json.is_obj(from) && jv.Json.is_obj(to) && !thermite_is_marker(from) && !thermite_is_marker(to) {
+        let keys: Vec<str> = from.keys.clone()
+        for k in to.keys { keys.push(k.clone()) }
+        keys.sort()
+        let last: str = ""
+        let first = true
+        for key in keys {
+            if !first && key == last { continue }
+            first = false
+            last = key.clone()
+            let next: str = if path.len == 0 { key.clone() } else { "$path.$key" }
+            thermite_diff_at(next, jv.Json.get(from, key), jv.Json.get(to, key), mut out)
+        }
+        return
+    }
+    if jv.Json.is_arr(from) && jv.Json.is_arr(to) && from.items.len() == to.items.len() {
+        for i in 0..from.items.len() {
+            thermite_diff_at("$path[$i]", from.items[i], to.items[i], mut out)
+        }
+        return
+    }
+    out.push(thermite.Change { path: path.clone(), from: from.clone(), to: to.clone() })
+}
+
+/// The first segment of a diff path: the prop it is under (Rust: `util::top_level`).
+fn thermite.top_level(path: str) -> str {
+    for i in 0..path.len {
+        let c: u8 = path.byte(i)
+        if c == '.' || c == '[' { return path[0..i].clone() }
+    }
+    path.clone()
+}
+
+/// A path with its "." and ".." steps resolved, without touching the file system; one that climbs above where it
+/// starts keeps its leading ".." (Rust: `util::tidy`). "/" separates steps; an absolute path keeps its root.
+fn thermite.tidy(path: str) -> str {
+    let out: Vec<str> = []
+    let absolute: bool = path.starts_with("/")
+    for step in path.split("/") {
+        if step.len == 0 || step == "." { continue }
+        if step == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." { let _ = out.pop() ?? "" } else if !absolute { out.push("..") }
+            continue
+        }
+        out.push(step.clone())
+    }
+    if absolute { return "/${std.text.join(out, "/")}" }
+    if out.len() == 0 { return "." }
+    std.text.join(out, "/")
+}
+
+/// `a` joined with `b` as Rust's `Path::join` joins them: an absolute `b` replaces `a`.
+fn thermite.join(a: str, b: str) -> str {
+    if b.starts_with("/") || a.len == 0 { return b.clone() }
+    if b.len == 0 { return if a.ends_with("/") { a.clone() } else { "$a/" } }
+    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+}
+
+/// The directory a path is in ("" for a bare name), as Rust's `Path::parent`.
+fn thermite.parent(path: str) -> str {
+    let end: u64 = path.len
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// The last step of a path.
+fn thermite.file_name(path: str) -> str {
+    let end: u64 = path.len
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[(i + 1)..end].clone() }
+    }
+    path[0..end].clone()
+}
+
+/// `path` relative to `base` when it is under it: the steps after `base`, or None.
+fn thermite.strip_prefix(path: str, base: str) -> Option<str> {
+    if path == base { return .Some("") }
+    // Rust's Path::strip_prefix of an empty path strips nothing.
+    if base.len == 0 { return .Some(path.clone()) }
+    let b: str = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if path.starts_with(b) { return .Some(path[b.len..path.len].clone()) }
+    .None
+}
+
+test "hashes and hex are Rust's" {
+    assert thermite.sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert thermite.hex(thermite.hmac("key", "The quick brown fox jumps over the lazy dog")) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert thermite.unhex("0aFF").is_some()
+    assert thermite.unhex("0g").is_none()
+    assert thermite.digest(jv.parse("{\"b\":1,\"a\":[true]}")?) == "sha256:${thermite.sha256_hex("{\"a\":[true],\"b\":1}")}"
+    assert thermite.short("sha256:abcdef", 3) == "abc"
+}
+
+test "paths tidy as Rust's do" {
+    assert thermite.tidy("a/./b/../c") == "a/c"
+    assert thermite.tidy("../x") == "../x"
+    assert thermite.tidy("a/../..") == ".."
+    assert thermite.tidy("./") == "."
+    assert thermite.tidy("core/../plugins/fake") == "plugins/fake"
+    assert thermite.parent("a/b/c.js") == "a/b"
+    assert thermite.parent("c.js") == ""
+    assert thermite.file_name("/x/y/") == "y"
+    assert thermite.join("/root", "a") == "/root/a"
+    assert thermite.strip_prefix("/r/a/b", "/r") == .Some("a/b")
+}
+
+test "a diff names the leaves that differ" {
+    let a = jv.parse("{\"x\":1,\"y\":{\"z\":[1,2]},\"m\":{\"$$pending\":\"k\"}}")?
+    let b = jv.parse("{\"x\":2,\"y\":{\"z\":[1,3]},\"m\":\"v\",\"n\":true}")?
+    let d = thermite.diff(a, b)
+    assert d.len() == 4
+    assert d[0].path == "m"
+    assert d[1].path == "n"
+    assert d[2].path == "x"
+    assert d[3].path == "y.z[1]"
+    assert thermite.top_level("y.z[1]") == "y"
+}

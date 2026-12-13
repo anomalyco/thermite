@@ -1,0 +1,72 @@
+{
+  "id": "06-5",
+  "title": "KMS keys, grants, windowed deletion",
+  "source": "06-secrets-certs-dns.md, scenario 5",
+  "verdict": "passes",
+  "notes": "The four dependents fan out once the key exists. The grant token is a secret output: a handle in the program, ciphertext in state and in the stack's outputs. Changing the grant's operations is a create-first replace. Destroy is refused while the key is protected. One hole: the key's delete is a scheduled deletion, and once the plugin has scheduled it the row is gone, so nothing tracks a key that sits in pending deletion for 30 days or can cancel it.",
+  "issues": [
+    "I4",
+    "I9"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "an operation is added to the grant",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.kms.Grant:cw-logs": "replace"
+        },
+        "includes": [
+          "create-first"
+        ],
+        "outputs": {
+          "grantToken": "$secret"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "destroy is refused: the key is protected",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    },
+    {
+      "name": "unprotect: a deploy of its own that calls no plugin",
+      "use": "v3",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "destroy: the key is scheduled for deletion and the row is gone",
+      "run": "teardown",
+      "expect": {
+        "live": 0,
+        "rows": 0
+      }
+    }
+  ]
+}

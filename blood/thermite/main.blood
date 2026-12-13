@@ -1,0 +1,29 @@
+namespace thermite;
+
+/// The binary. The runtime backend is the tape THERMITE_RUNTIME_TAPE names, or psychoscript's Blood runtime (blood/PLAN.md).
+fn main() -> u8 {
+    let code: u8 = 0u8
+    provide { std.sys.Host, http.DnsLookup, tls.NativeAes, thermite.JournalMemory } {
+        let raw: Vec<str> = thermite.raw_args()
+        let tape: str = thermite.env("THERMITE_RUNTIME_TAPE") ?? ""
+        provide { std.sys.ProcSys, rt.Https, rt.CommandBackend, ps.CodeStoreMem } {
+            if tape.len > 0 { thermite_main_load(tape) }
+            code = thermite.cli(raw)
+        }
+    }
+    code
+}
+
+/// Loads the tape at `path` into the tape backend. One that can't be read is a divergence, as a bad line is: the runs
+/// it would have held are missing, and every run says so. Nothing is printed, so what doesn't run JavaScript prints
+/// what it prints without a tape.
+priv fn thermite_main_load(path: str) needs { std.sys.Fs, rt.Backend } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    match text {
+        .Some(t) => rt.tape_load(t),
+        .None => {
+            rt.Engine.load([])
+            rt.Engine.diverged("the tape $path can't be read")
+        },
+    }
+}

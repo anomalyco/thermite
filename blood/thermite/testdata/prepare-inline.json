@@ -1,0 +1,2439 @@
+[
+ {
+  "name": "thermite.ts",
+  "source": "const a: number = 1"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let b!: string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a: string, b?: number, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function g(this: Window, a: number) { return a }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const h = <T,>(x: T): T => x"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const i = async <T>(x: T): Promise<T> => x"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const j = value as unknown as string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const k = { a: 1 } satisfies Shape"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const l = maybe!.field!"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const m = <string>value"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const n = make<Config>({ a: 1 })"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const o = new Map<string, number>()"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const p = pick<string>"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "try { run() } catch (error: unknown) { fail(error) }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "for (const [key, value] of Object.entries(map) as [string, number][]) use(key, value)"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface Service { name: string; port: number }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Stage = \"dev\" | \"prod\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Service { name: string }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type Stage = \"dev\" | \"prod\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare const injected: string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare function helper(a: number): string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module \"x\" { export const y: number }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { interface Window { thermite: unknown } }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare enum Color { Red }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function overload(a: string): string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type { Service } from \"./types.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type { Service } from \"./types.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type * from \"./types.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export default interface Shape { a: number }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type Service, make, type Stage } from \"./lib.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { make, type Stage } from \"./lib.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export { make, type Stage }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: number\n}\nconst value: A = { a: 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Base<T> extends Parent<T> implements Named, Sized {\n  private readonly name: string = \"x\"\n  public static count?: number\n  declare injected: string\n  protected override size!: number\n  [key: string]: unknown\n  abstract area(): number\n  get(key: string): T\n  get(key: string): T { return this.items[key] as T }\n  private async *walk?(depth: number): AsyncGenerator<T> {}\n  constructor(name: string) { super(); this.name = name }\n}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = 1\nenum Size { Small, Large }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "namespace Shop { export const a = 1 }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class A { constructor(private name: string) {} }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import fs = require(\"fs\")"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export = { a: 1 }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a: = 1"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type Service, describe, services } from \"./lib/services.ts\"\nimport { stamp } from \"./lib/plain.js\"\n\ndeclare const thermite: any\n\ninterface Written {\n  path: string\n  port: number\n}\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\nfunction write<T extends Service>(service: T, suffix?: string): Written {\n  const id = random.Id(service.name, { byteLength: 4 })\n  const made = file.File(service.name, {\n    path: `out/${service.name}${suffix ?? \"\"}.txt`,\n    content: `${describe(service)} ${id.hex as string} ${stamp}\\n`,\n  })\n  return { path: made.path as string, port: service.port! }\n}\n\nconst written: Written[] = services.map((service) => write<Service>(service))\nreturn { paths: written.map((one: Written): string => one.path), ports: written.map((one) => one.port) }\n"
+ },
+ {
+  "name": "lib/services.ts",
+  "source": "export interface Service {\n  name: string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"worker\", port: 8081 },\n]\n\nexport const describe: Describe = (service) => `${service.name} on ${service.port}`\n"
+ },
+ {
+  "name": "lib/services.ts",
+  "source": "export interface Service {\n  name: string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"worker\", port: 8081 },\n]\n\nexport const describe: Describe = (service) => `${service.name} on ${service.port}`\n\nexport enum Size { Small, Large }\n"
+ },
+ {
+  "name": "lib/plain.js",
+  "source": "export const stamp = \"v1\"\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const file = thermite.plugin(\"thermite:file\", {})\nconst port: number = 8080\nreturn { port }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const source = \"./plugins/aws\"\nexport const remote = thermite.stage === \"prod\" ? \"thermite:aws@2026.12\" : source\nconst aws = thermite.plugin(source, {})\nconst other = thermite.plugin(remote, {})\nconst core = \"../core\"\nconst outputs = thermite.outputs(core, { stage: thermite.stage })\n"
+ },
+ {
+  "name": "site.js",
+  "source": "import {\n  aws,\n} from \"./plugins.js\"\nconst value = record\n  .output\n  .field\nexport const last = value\n",
+  "kind": "Module"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = f(1, 2\nconst y = 3\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = [1, 2\nconst y = 3\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = { a: 1\nconst y = 3\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = { a: 1 b: 2 }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "function f( {\n}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "if (x {\n}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const s = \"abc\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const s = `abc\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x;\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const { a };\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "let x = 1 2\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = )\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "import x from\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "import { a b } from \"./x.js\"\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export { a b }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const f = function () {\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "class A { m() { }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = a ? b\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "for (let i = 0; i < 3 i++) {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "return 1 +\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const r = /abc\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "/* never closed\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = 1\nconst y = @\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = 1n2\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "a.b.\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "new\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const { a: } = b\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "throw\nx\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "switch (x) { foo }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "try {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "x => { return }\n=> 1\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const t = `a${b`\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "label: { break label }\nconst x = while\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "function () {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "class { }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "import * from \"./x.js\"\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = 08\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = \"\\u{zz}\"\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const a = x / y / z\nconst b = /re/g.test(s)\nconst c = (1) / 2\nconst d = a++ / 2\nif (x) /re/.test(y)\nconst e = [] / 1\nconst f = {} / 1\nconst g = x\n/re/g\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const t = `a${`b${c}d`}e${ {a: 1}.a }f`\nconst u = tag`x${y}z`\nconst v = String.raw`\\unicode`\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "let x = 1\nx\n++y\nconst a = b\n(c)\nconst d = e\n[f]\nreturn\nx\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "class A extends B {\n  static #p = 1\n  #q\n  static { this.x = 1 }\n  get a() { return 1 }\n  set a(v) {}\n  static async *gen() { yield* other() }\n  'quoted'() {}\n  [computed]() {}\n  123() {}\n  async = 1\n  get = 2\n  static = 3\n  #m() { return #q in this }\n}\nreturn { A }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "outer: for (const a of b) { inner: while (x) { if (y) break outer; else continue inner } }\nfor await (const x of y) {}\nfor (;;) { break }\nfor (var i = 0, j = 1; i < j; i++, j--) {}\nfor (x in y) {}\ndo x++; while (x < 3) y()\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const a = b?.c?.[d]?.(e)\nconst f = new.target\nconst g = import.meta.url\nconst h = await import(\"./x.js\")\nconst i = a ?? b ?? c\nconst j = a ||= b\nconst k = a &&= b\nconst l = a ??= b\nconst m = 2 ** 3 ** 2\nconst n = -x ** 2\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const { a, b: { c, d = 1 }, ...e } = f\nconst [g, , h = 2, ...[i, j]] = k\nconst o = { a, b: 1, [c]: 2, ...d, e() {}, get f() { return 1 }, set f(v) {}, async g() {}, *h() {}, async *i() {}, 'j': 1, 2: 3, async, get, set }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const f = async (a, { b, c } = {}, [d] = [], ...e) => { await a }\nconst g = async x => x\nconst h = (a) => (b) => (c) => a + b + c\nconst i = () => ({ a: 1 })\nconst j = async function* named() {}\nconst k = (async) => async\nasync()\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "import def, { a, b as c, \"str name\" as d, default as e } from \"./x.js\"\nimport * as ns from \"./ns.js\"\nimport def2, * as ns2 from \"./y.js\"\nimport \"./side.js\"\nimport {} from \"./empty.js\"\nimport pkg from \"left-pad\"\nimport other from \"../up/other.js\"\nexport { a, c as \"str out\", d as default2 }\nexport * from \"./all.js\"\nexport * as everything from \"./every.js\"\nexport { x, y as z, default as w } from \"./re.js\"\nexport {} from \"./nothing.js\"\nexport const [p, q] = [1, 2], { r, s: t } = {}\nexport function fn() {}\nexport class K {}\nexport let mutable = 1\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default function () { return 1 }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default function named() { return 1 }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default class {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default class Named {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default async function () {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default (1 + 2)\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default {\n  a: 1,\n  b: Date.now(),\n}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export\nconst x = 1\nexport default\n  42\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const a = Math.random()\nconst b = new Date()\nconst c = new Date\nconst d = new Date(1)\nconst e = Date()\nconst f = crypto.randomUUID()\nconst g = performance.now()\nconst h = Math.floor(1)\nconst i = window.crypto.x\nconst j = Math?.random()\nconst k = crypto\nconst l = (Date).now()\nconst m = Date.UTC(1)\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const a = thermite.plugin(...args)\nconst b = thermite.plugin(`./plugins/${x}`, {})\nconst c = thermite.plugin(`./plugins/plain`, {})\nconst d = thermite.plugin((\"./paren\"), {})\nconst e = thermite.plugin(x ? (y ? \"./a\" : \"./b\") : \"./c\", {})\nconst f = thermite.plugin()\nconst g = thermite.outputs(\"\\u002e/esc\\x2fx\")\nconst h = thermite.plugin(\"./a\")\nconst i = thermite.plugin(\"./a\")\nconst j = thermite[\"plugin\"](\"x\")\nconst k = (thermite).plugin(z)\nconst l = thermite.plugin?.(\"./opt\")\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const one = \"./one\"\nconst two = one\nconst three = cond ? two : \"./three\"\nconst four = `./four`\nexport const five = \"./five\"\nconst six = \"./six\", seven = six\nlet eight = \"./eight\"\nvar nine = \"./nine\"\nconst { ten } = { ten: \"./ten\" }\nthermite.plugin(one)\nthermite.plugin(two)\nthermite.plugin(three)\nthermite.plugin(four)\nthermite.plugin(five)\nthermite.plugin(seven)\nthermite.plugin(eight)\nthermite.plugin(nine)\nthermite.plugin(ten)\nthermite.plugin(later)\nconst later = \"./later\"\nfunction f() { const inner = \"./inner\"; thermite.plugin(inner) }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = 1 // trailing\n/* block\n comment */ const y = 2\n#!not a hashbang here\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "#!/usr/bin/env node\nconst a = 1\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const é = \"ü\"\nconst emoji = \"😀\"; if (é) {}\nconst s = \"😀😀\" ? 1 : 2\n  /* 😀 */ while (x) {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "if (typeof a === \"string\") {}\nif (\"string\" === typeof a) {}\nif (typeof a == `x`) {}\nif (a === null) {}\nif (null != a) {}\nif (a === undefined) {}\nif (a === void 0) {}\nif (a < 3) {}\nif (a in b) {}\nif (a instanceof B) {}\nif (!a) {}\nif (!(a === null)) {}\nif (!!a) {}\nif ((a)) {}\nif (a + \"x\") {}\nif (a + b) {}\nif (`${a}`) {}\nif (`x${a}`) {}\nif (\"\") {}\nif (\"x\") {}\nif (a.b) {}\nif (a()) {}\nif (a ?? b) {}\nif (a = b) {}\nif (a, b) {}\nconst c = a && b || c && d\nconst d = (a || b) && c\nconst e = a ?? (b || c)\nconst f = a ? b ? c : d : e ? f : g\nswitch (a) { case 1: if (b) {} }\nwhile (a) { do {} while (b) }\nfor (;;) {}\nfor (const x of y) { if (x) {} }\nfor (const k in o) {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "function f() { return 1 }\nconst g = () => { return 2 }\nclass A { m() { return 3 } get x() { return 4 } }\nconst o = { m() { return 5 } }\nreturn 6\nif (x) { return 7 }\n{ return 8 }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const url = `https://${host}/`\nconst name = \"x\"\nconst empty = \"\"\nconst sum = \"a\" + b\nlet notConst = `x${y}`\nconst twice = `a${b}`\nfunction g(twice) {}\nif (url) {}\nif (name) {}\nif (empty) {}\nif (sum) {}\nif (notConst) {}\nif (twice) {}\nconst short = cond ? url : name\nconst last = url && name\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export default async function main() { if (a) return }\nexport const a = b ? c : d\nexport function* gen() { while (true) yield 1 }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "label:\nfor (;;) break label\nlet\nx = 1\nlet [y] = [2]\nlet\n[z] = [3]\nyield\nawait\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = a\n?.b\nconst y = a\n? b\n: c\nconst z = (\n  a,\n  b\n)\nconst w = function\nname() {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const a = { if: 1, class: 2, new: 3, default: 4, import: 5 }\nconst b = a.if + a.class + a.new + a.default + a.import\nclass C { if() {} static() {} get() {} set() {} async() {} }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = 0x1F + 0o17 + 0b11 + 1_000 + .5 + 5. + 1e3 + 1E-3 + 10n + 0xFFn\nconst y = 1..toString()\nconst z = 1.5.toFixed()\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const s = 'it\\'s' + \"q\\\"q\" + '\\\n' + \"\\0\" + '\\x41\\u0042\\u{43}'\nconst t = thermite.plugin('./single')\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "async function f() {\n  for await (const x of y) {}\n  const z = await a, w = await (b)\n  await c\n}\nfunction* g() { const x = yield; yield a, b; yield* c }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "if (a) b()\nelse if (c) d()\nelse e()\nif (a) { } else { }\nif (a)\n  b()\nelse\n  c()\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const a = b\n++c\nconst d = e\n--f\nconst g = h /* c */ ++i\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const o = {\n  'a-b': 1,\n  \"c\": 2,\n  3: 4,\n}\nexport { o as \"o-o\", o as plain }\nexport { o as default }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "export * from \"pkg\"\nexport { a } from \"pkg2\"\nimport \"pkg3\"\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "class A {\n  a = 1\n  b\n  ['c'] = 2\n  static d = () => { return 1 }\n  e = function () { if (x) {} }\n}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "x = class Named extends (a ? B : C) {}\ny = class {}\n@dec class D {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const fn = function f(a = () => { return 1 }) { return a }\nreturn fn\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "a\n/b/g\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "a\n(b)\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "let x = y\n`t`\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "var a = 1, b, c = 3\nlet d\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "if (a) function f() {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "with (a) { b }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "debugger\n;;;\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const big = [\n  { id: 0, ok: x0 ? \"y\" : \"n\" },\n  { id: 1, ok: x1 ? \"y\" : \"n\" },\n  { id: 2, ok: x2 ? \"y\" : \"n\" },\n  { id: 3, ok: x3 ? \"y\" : \"n\" },\n  { id: 4, ok: x4 ? \"y\" : \"n\" },\n  { id: 5, ok: x5 ? \"y\" : \"n\" },\n  { id: 6, ok: x6 ? \"y\" : \"n\" },\n  { id: 7, ok: x7 ? \"y\" : \"n\" },\n  { id: 8, ok: x8 ? \"y\" : \"n\" },\n  { id: 9, ok: x9 ? \"y\" : \"n\" },\n  { id: 10, ok: x10 ? \"y\" : \"n\" },\n  { id: 11, ok: x11 ? \"y\" : \"n\" },\n  { id: 12, ok: x12 ? \"y\" : \"n\" },\n  { id: 13, ok: x13 ? \"y\" : \"n\" },\n  { id: 14, ok: x14 ? \"y\" : \"n\" },\n  { id: 15, ok: x15 ? \"y\" : \"n\" },\n  { id: 16, ok: x16 ? \"y\" : \"n\" },\n  { id: 17, ok: x17 ? \"y\" : \"n\" },\n  { id: 18, ok: x18 ? \"y\" : \"n\" },\n  { id: 19, ok: x19 ? \"y\" : \"n\" },\n  { id: 20, ok: x20 ? \"y\" : \"n\" },\n  { id: 21, ok: x21 ? \"y\" : \"n\" },\n  { id: 22, ok: x22 ? \"y\" : \"n\" },\n  { id: 23, ok: x23 ? \"y\" : \"n\" },\n  { id: 24, ok: x24 ? \"y\" : \"n\" },\n  { id: 25, ok: x25 ? \"y\" : \"n\" },\n  { id: 26, ok: x26 ? \"y\" : \"n\" },\n  { id: 27, ok: x27 ? \"y\" : \"n\" },\n  { id: 28, ok: x28 ? \"y\" : \"n\" },\n  { id: 29, ok: x29 ? \"y\" : \"n\" },\n  { id: 30, ok: x30 ? \"y\" : \"n\" },\n  { id: 31, ok: x31 ? \"y\" : \"n\" },\n  { id: 32, ok: x32 ? \"y\" : \"n\" },\n  { id: 33, ok: x33 ? \"y\" : \"n\" },\n  { id: 34, ok: x34 ? \"y\" : \"n\" },\n  { id: 35, ok: x35 ? \"y\" : \"n\" },\n  { id: 36, ok: x36 ? \"y\" : \"n\" },\n  { id: 37, ok: x37 ? \"y\" : \"n\" },\n  { id: 38, ok: x38 ? \"y\" : \"n\" },\n  { id: 39, ok: x39 ? \"y\" : \"n\" },\n  { id: 40, ok: x40 ? \"y\" : \"n\" },\n  { id: 41, ok: x41 ? \"y\" : \"n\" },\n  { id: 42, ok: x42 ? \"y\" : \"n\" },\n  { id: 43, ok: x43 ? \"y\" : \"n\" },\n  { id: 44, ok: x44 ? \"y\" : \"n\" },\n  { id: 45, ok: x45 ? \"y\" : \"n\" },\n  { id: 46, ok: x46 ? \"y\" : \"n\" },\n  { id: 47, ok: x47 ? \"y\" : \"n\" },\n  { id: 48, ok: x48 ? \"y\" : \"n\" },\n  { id: 49, ok: x49 ? \"y\" : \"n\" },\n]\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const s = '\\u2028' + \"a b\"\nconst t = x if (y) {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "/* a */ /** b */ // c\n/*\n*/ return 1\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = a\n?? b\nconst y = a\n|| b\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = <T>(a) => a\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "const x = a < b > c\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "export const a = 1\nexport function b() {}\nexport { a as c }\nexport * from \"./d.js\"\nexport * as e from \"./e.js\"\nexport default 3\n",
+  "kind": "Module"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const x = 1\n",
+  "kind": "Module"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "export { default } from \"./d.js\"\nexport { default as x, y } from \"./e.js\"\n",
+  "kind": "Module"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const x: Array<Map<string, Set<number>>> = new Map()\nconst y = a >> b >>> c\nlet z = 1; z >>= 1; z >>>= 2\nconst w = a >= b\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f<T extends keyof U, U = {}>(a: T[], b: U[T] | null): asserts a is T[] {}\nfunction g(x: unknown): x is string { return true }\nconst h = (x: { a: string; b?: number }): [string, number?] => [x.a, x.b]\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A<T> = T extends (infer U)[] ? U : never\ntype B = { [K in keyof T as `get${K}`]-?: () => T[K] }\ntype C = typeof import(\"./x\")\ntype D = new (...args: any[]) => object\ntype E = abstract new () => void\ntype F = `a${string}b`\ntype G = readonly string[]\ntype H = unique symbol\ntype I = A.B.C<D>\ntype J = -1 | 1n | true\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export abstract class X { abstract m(): void }\nexport declare const y: number\nexport declare function z(): void\nexport function over(a: string): void\nexport function over(a: number): void\nexport function over(a: any) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let a = b as const\nlet c = <const>[1]\nlet d = e satisfies F as G\nlet h = i!\n!j\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class A<T> implements B<T> {\n  constructor(readonly x: number, public y = 1) {}\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export const enum E { A }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare namespace N { const x: number }\nmodule M {}\ndeclare module 'm'\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type T from \"./t.ts\"\nimport type, { a } from \"./u.ts\"\nimport { type as as } from \"./v.ts\"\nexport type { T }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(this: Window) {}\nfunction g(this: Window, ...rest: number[]) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const x = y as\n  string\nconst z = (a as any).b\nfor (const k of (m as string[])) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "label: if (a) {}\nconst o = { a: 1 as number, b: <number>2 }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: (a: number) => void = (a) => {}\nlet y: { (a: number): void; new (): Y; readonly [k: string]: unknown; m?(): void }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<string>\n(b)\nconst c = f < d\nconst e = g<h>(i)\nconst j = k<l, m>(n)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type { A, B } from \"./c.ts\"\nexport { type D, E } from \"./f.ts\"\nexport { G, type H }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { var x: number }\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export = 1\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export import A = B.C\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = 1\nenum Size { Small }\nnamespace Q {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string\n[1, 2].forEach(f)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a?, b?: number) {}\nclass K { m?(): void {} n!: number; o? = 1 }\n"
+ },
+ {
+  "name": "lib/x.mts",
+  "source": "export const a: number = 1\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): number\n  get value(): string\n  set value(v: string)\n}\nexport function make<T extends Props = Props>(props: Partial<T>, ...more: T[]): T {\n  return { ...props } as T\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class Store<K extends string, V> implements Iterable<[K, V]> {\n  #items = new Map<K, V>()\n  private static instances: number = 0\n  protected readonly name: string\n  declare readonly brand: unique symbol\n  accessor count: number = 0\n  constructor(name: string) {\n    this.name = name\n    Store.instances++\n  }\n  get size(): number { return this.#items.size }\n  set(key: K, value: V): this\n  set(key: K, value: V): this {\n    this.#items.set(key, value)\n    return this\n  }\n  *[Symbol.iterator](): Iterator<[K, V]> { yield* this.#items }\n  static of<K extends string, V>(entries: [K, V][]): Store<K, V> { return new Store<K, V>(\"x\") }\n  public async load?(): Promise<void>\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function isString(x: unknown): x is string { return typeof x === \"string\" }\nfunction assert(x: unknown, message?: string): asserts x { if (!x) throw new Error(message) }\nfunction assertString(x: unknown): asserts x is string {}\nconst handler = async <T extends object>(event: T, ctx: { id: string }): Promise<T | undefined> => {\n  const value = (event as any)!.detail as T | undefined\n  return value ?? undefined\n}\nconst tuple = <const T extends readonly unknown[]>(...xs: T): T => xs\nlet maybe: string | undefined\nlet definite!: number\nconst list = [1, 2, 3] as number[]\nconst casted = <unknown>list as string[]\nconst nonNull = maybe!.length!\nconst generic = new Map<string, Array<{ a: number }>>([[\"x\", [{ a: 1 }]]])\nconst call = fn<string, number>(\"a\")\nconst tagged = tag<string>`x${1}`\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type A, B, type C as D, type E } from \"./types.ts\"\nimport type * as T from \"./t.ts\"\nimport type Def from \"./def.ts\"\nexport type { A }\nexport { B, type D }\nexport type { X as Y } from \"./xy.ts\"\nexport * as all from \"./all.ts\"\nexport type * as types from \"./types.ts\"\ndeclare const process: { env: Record<string, string | undefined> }\ndeclare let later: number\ndeclare var old: any\ndeclare function fn(): void\ndeclare class Ambient { x: number }\ndeclare abstract class Abs {}\ndeclare namespace NS { export const y: number }\ndeclare module \"mod\" { export function z(): void }\ndeclare global { interface Array<T> { last(): T } }\nconst thermite = globalThis as unknown as { plugin(s: string, c: object): any }\nconst aws = thermite.plugin(\"./plugins/aws\" as string, {} satisfies object)\nconst other = thermite.plugin(`./plugins/other`, {})\nreturn { aws, other }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "enum Color { Red, Green }\nconst enum Fast { A }\nexport enum Exported { X = \"x\" }\ndeclare enum Declared { Y }\ndeclare const enum DC { Z }\nnamespace Foo.Bar { }\nmodule Baz { }\nmodule \"quoted\" { }\nimport req = require(\"./req\")\nimport type treq = require(\"./treq\")\nexport import alias = Foo.Bar\nclass P { constructor(public a: string, private b: number, protected c: boolean, readonly d: string, override e: number) {} }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Shape {\n  abstract area(): number\n  abstract get name(): string\n  abstract readonly sides: number\n  protected abstract helper?(): void\n  describe(): string { return `${this.name}: ${this.area()}` }\n}\nexport default abstract class Base {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export default interface I { a: number }\nexport default function overloaded(a: string): string\nexport default function overloaded(a: any) { return a }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "@decorator\nclass Decorated {\n  @prop() field: string = \"x\"\n  @method\n  run(@param a: string): void {}\n  @a @b(1) static s?: number\n}\nexport @dec class E {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "for (const [k, v] of Object.entries(o) as [string, number][]) {}\nfor (let i: number = 0; i < 10; i++) {}\nfor (const x of <string[]>xs) {}\ntry {} catch (e: any) {}\nconst fnType: (a: number, b?: string) => void = () => {}\nconst objType: { a: number; b?: string; c(): void } = { a: 1, c() {} }\nlet unionFn: (() => void) | undefined\nlet arr: Array<string>[] = []\nlet ro: readonly string[] = []\nlet tup: [string, number] = [\"a\", 1]\nlet opt = obj?.a!.b?.[c]!\nif (a < b && c > d) {}\nconst cmp = a < b ? c : d\nconst gt = x > (y as number)\nconst shifted = a >> 1\nconst sh2 = a >>> b\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(this: Foo, a: string): void\nfunction f(this: Foo, a: any) {}\nconst o = {\n  method(this: Window, x: number): void {},\n  get prop(): number { return 1 },\n  set prop(v: number) {},\n  async *gen<T>(x: T): AsyncGenerator<T> { yield x },\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A = {\n  a: string,\n  b: number;\n  c?: boolean\n}\ninterface B { (x: number): string; new (x: string): B; readonly [i: number]: string }\ntype C = { -readonly [K in keyof A]-?: A[K] }\ntype D = A extends B ? C extends D ? 1 : 2 : 3\ntype E<T> = T extends [infer H extends string, ...infer R] ? H : never\ntype F = typeof x[number]\ntype G = abstract new () => object\ntype H = asserts\nlet h: H\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export const value = 1 as const\nexport let x: number, y: string = \"a\", z!: boolean\nexport function f<T>(a: T): T { return a }\nexport class C<T> extends Base<T> implements I<T>, J {}\nexport abstract class D {}\nexport declare const e: number\nexport type T = string\nexport interface U {}\nexport enum V {}\nexport namespace W {}\nexport declare namespace X {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = b as unknown as\n  string\nconst c = (d satisfies E)\nconst f = g!\n  .h\nconst i = j\n!k\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string = \"a\"; let y: Array<\n  number\n> = []\nfunction g<\n  T,\n  U extends keyof T,\n>(t: T, u: U): T[U] { return t[u] }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const veryLong = thermite.plugin(cond ? \"./a\" as const : \"./b\", {})\nconst typed = thermite.plugin<Config>(\"./typed\", {})\nconst outputs = thermite.outputs(\"../core\" satisfies string)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class K {\n  a?: number\n  b!: string\n  c?(): void\n  static d?: number = 1\n  private e?\n  [\"computed\"]?: string\n  'quoted'!: number\n  42?: boolean\n  #priv?: number\n  override f(): void {}\n  public static override readonly g = 1\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a?: number, { b, c }: { b: string; c?: number } = { b: \"\" }, [d]: [string] = [\"\"], ...rest: any[]): void {}\nconst g = ({ a }: { a: string }): string => a\nconst h = async ({ a }: Props, b?: number) => a\nconst i = function <T>(this: void, x: T) { return x }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string\n[1, 2].forEach(f)\nlet y: string[]\n[3].map(g)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<T>\nconst b = f<T>(x)\nconst c = f < g > h\nconst d = f<T>.x\nconst e = new F<T>\nconst g2 = a as any as B<C>\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module 'x';\ndeclare module 'y' {}\ntype X = typeof import('z');\n"
+ },
+ {
+  "name": "lib/types.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): number\n  get value(): string\n  set value(v: string)\n}\nexport function make<T extends Props = Props>(props: Partial<T>, ...more: T[]): T {\n  return { ...props } as T\n}\n"
+ },
+ {
+  "name": "lib/types.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n",
+  "kind": "Module"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicWan.Static"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.logs.FieldExtractor, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.logs.FieldExtractor(\"case\", {\n  \"extractor\": \"thermite-test-extractor\",\n  \"rules\": [\n    {\n      \"fields\": [\n        {\n          \"expression\": \"(http.host eq \\\"thermite-test.dev.example.org\\\")\",\n          \"name\": \"thermite-test-name\"\n        }\n      ],\n      \"ref\": \"thermite-test\",\n      \"description\": \"thermite-test-description-updated\"\n    }\n  ]\n})\n\nreturn "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.precursor.Precursor, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudfla"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// One stack, two agents.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\naws.rds.Instance(\"main\", { engine: \"postgres\", engineVersion: \"16.2\", masterUsername: \"app\", manageMasterUserPassword: true })\naws.cloudfront.Distribution(\"cdn\", { aliases: [\"shop.example\"], origin: { domainName: \"origin.shop.example\" }, behaviors: { \"/*\": { ttl: 60 } } })\n\nconst role = aws.iam.Role(\"api\", { service: \"lambda.amazonaws.com\" })\naws.lambda.Function(\"api\", { code: thermite.asset(\"./fn\"), runtime: \"nod"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.rules.ManagedTransforms, run live against dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.rules.ManagedTransforms(\"case\", {\n  zoneId: zone.id,\n  managedRequestHeaders: [\n    { id: \"add_client_certificate_headers\", enabled: false },\n    { id: \"add_visitor_location_headers\", enabled: false },\n    { id: \"remove_visitor_ip_headers\", enabled: false },\n    { id: \"add_waf_credential_check_status_header\", enabled: false },\n  ],\n  managedResponseHeaders: "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": zone-level authenticated origin pulls of dev.example.org. A setting is always there, so making one takes it over and deleting one puts back what it was.\n\nconst clou"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"ther"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst pool = aws.cognito.UserPool(\"users\", { tags: { \"thermite:test\": \"true\" } })\naws.cognito.UserPoolClient(\"web\", { userPoolId: pool.id, accessTokenValidity: 2 })\naws.cognito.ResourceServer(\"api\", { userPoolId: pool.id, identifier: \"https://api.thermite.test\", scopes: ["
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.actions.EnvironmentSecret: a secret of an environment's Actions\n// workflows, whose value is sealed to the environment's public key on its way out. Live, it runs in a private\n// repository of the token's own account that the case makes and deletes, as everything the case makes is in it. A\n// secret's name is letters, digits and underscores, which GitHub keeps in capitals.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\nconst environment = github.repos.Environment(\"parent-environment\", { repository: repo.name, environmentName: \"thermite-test-environment\", deploymentBranchPolicy: { protectedBranches: false, customBranchPolicies: true } })\nconst value = random.Password(\"value\", { length: 32 }).result\n\nconst ma"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A CloudFront distribution on anoma.ly, with a certificate validated through DNS records in Cloudflare.\nconst account = \"111111111111\"\nconst aws = thermite.plugin(\"./plugins/fake\", { account, region: \"us-east-2\" })\nconst use1 = thermite.plugin(\"./plugins/fake\", { account, region: \"us-east-1\" }) // CloudFront reads certificates here\nconst cloudflare = thermite.plugin(\"./plugins/fake\", {\n  account: \"cf-anomaly\",\n  region: \"global\",\n  token: aws.secrets.getSecret({ id: \"shared/cloudflare\" }).fields[\"apiToken\"],\n})\n\nconst domain = \"anoma.ly\"\nconst zone = cloudflare.dns.getZone({ name: domain }) // a read: known at plan\n\nconst bucket = aws.s3.Bucket(\"site\", {}) // declared before the cut, so it is in the first plan\n\nconst cert = use1.acm.Certificat"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// The update of the case snippets.Rules: the rule says what it is for, in place.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst snippet = cloudflare.snippets."
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": a build that runs on this machine as part of a deploy. A build whose key and\n// output are what its note says is not run again, so a crash after it ran doesn't run it twice.\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.AutolinkReference: a prefix that links what follows it to another\n// site. Live, it runs in a private repository of the token's own account that the case makes and deletes, as\n// everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\nconst made = github.repos.AutolinkReference(\"case\", { repository: repo.name, keyPrefix: \"THERMITE-\", urlTemplate: \"https://e"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cloudforceOne.ThreatSignalsSkill, made up from Cloudflare's description by script"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst random = thermite.plugin(\"t"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A GitHub repository with environments and secrets. Secrets are write-only on GitHub's side.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\nconst github = thermite.plugin(\"./plugins/fake\", {\n  account: \"gh-anomalyco\",\n  region: \"global\",\n  token: aws.secrets.getSecret({ id: \"gh/pat\" }).fields[\"token\"],\n})\n\nthermite.component(\"gh\", () => {\n  const repo = github.github.Repository(\"shop\", { owner: \"anomalyco\", repo"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.argo.TieredCaching, about the zone's Tiered Cache setting (value on, then off in place).\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"d8e944f537ceef3f06a5bd3aec1d7"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for the reads of what Latitude.sh only reads: the plans a server or a machine can be,\n// the sites, the operating systems, the team and its roles, what a program looks up before it declares anything. A tag\n// takes what they say, so the reads run before it. It costs nothing, and scripts/latitude/live.sh runs it against\n// Latitude.sh itself.\n\nconst latitude = thermite.plugin(\"./plugins/latitude\", {})\n\nconst team = latitude.team.getTeam({})\nconst profile = latitude.team.getUserProfile({})\nconst plans = latitude.plans.findPlans({})\nconst regions = latitude.regions.findRegions({})\nconst ips = latitude.ips.findIps({})\nconst roles = latitude.team.findRoles({})\nconst apps = latitude.marketplace.findApps({})\n// E"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.ssl.OriginCaCertificate: an Origin CA certificate for a name under dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.ssl.OriginCaCertificate(\"case\", {\n  csr: \"-----BEGIN CERTIFICATE REQUEST-----\\nMIICojCCAYoCAQAw"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.customPages.ZoneAsset, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.customPages.ZoneAsset(\"case\", {\n  \"zoneId\": zone.id,\n  \"description\": \"thermite-test-descrip"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst secretText = random.Password(\"text\", { length: 3"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.emailRouting.Dns, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": a record of every common type in the zone the tests have, with what a record\n// can say besides its value. Against Cloudflare itself, with --live, the records are made in dev.anom"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line a"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.r2.CustomDomain: a bucket served at a hostname of dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.realt"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.brandProtection.Brand, made"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cloudforceOne.TakedownNotice, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.cloudforceOne.TakedownNotice(\"case\", {\n  \"domain\": \"thermite-test.dev.example.org-updated\"\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.customHo"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a public hosted zone, and a record in it.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// Shapes: how a field is spelled in a program and on the wire, and what of a value plan() and the driver may look\n// into. Pure, so that plan.js can import it.\n\nexport const snake = (name) => name.replace(/[A-Z]/g, (letter) => \"_\" + letter.toLowerCase())\nexport const camel = (name) => name.replace(/_+([a-z0-9])/g, (_, letter) => letter.toUpperCase())\n\nexport const plain = (value) => value !== null && typeof value === \"object\" && !Array.isArray(value)\n\n// What stand"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.web3.ContentListEntry, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.z"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.emailRouting.Settings, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.emai"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.loadBalancers.Monitor, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A small program. Every other folder of this check is this program with one mistake in it.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst vpc = aws.ec2.Vpc(\"main\", { cidrBlock: \"10.0.0.0/16\" })\nconst id = vpc"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cws.TenantStructure, made up from Cloudflare's description by scripts/factory.\n\nconst c"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.organizations.Member, made up from Cloudflare's des"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.dex.Test(\"case\", {\n  name: \"thermite-test-dex-test\",\n  data: {\n    host: \"https://thermite-test.dev.example.org\",\n    kind: \"http\",\n    method: \"GET\"\n  },\n  enabled: false,\n  interval: \"0h30m0s\"\n})\n\nreturn { "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst queue = aws.sqs.Queue(\"target\", { tags: { \"thermite:test\": \"true\" } })\nconst rule = aws.cloudwatch.EventRule(\"rule\", { scheduleExpression: \"rate(2 days)\", state: \"DISABLED\", description: \"made "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": a repository under a name the program gives, with a label and a file in it,\n// and what a read finds. Its update renames the repository.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst user = github.getUser()\n\nconst repo = github.Repository(\"named\", { name: \"thermite-test-named\", private: true, description: `a repository of ${user.login}` })\n\n// What is in a repository takes the repository's name, and so is made after it.\ngithub.Label(\"label\", { "
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A small program. Every other folder of this check is this program with one mistake in it.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst vpc = aws.ec2.Vpc(\"main\", { cidrBlock: \"10.0.0.0/16\" })\nconst subnet = aws.ec2.Subnet(\"a\", { vpcId: v"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicTransit.SiteWan, made up from Cloudflare's description by scripts/fact"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.web3.Hostname, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for latitude.vms.VirtualMachine, made up from Latitude.sh's description by scripts/factory.\n\nconst latitude = thermite.plugin("
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\nconst app = aws.appconfig.Application(\"flags\", { description: \"feature flags, changed\", tags })\naws.appconfig.Environment(\"flags\", { applicationId: app.id, description: \"where the flag"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// The update of the case pages.Project: the build command changes in place.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst project = cloudflare.pages.Project(\"case\", {\n  name: \"thermite-test-pages-project\",\n  productionBranch: \"main\",\n  buildConfig: { buildCommand: \"npm run build:prod\", destinationDir: \"dist\""
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.gateway.Certificate, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { account"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// Bootstrap ArgoCD on a cluster, apply the root Application, then hand the apps over to Git.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\nconst k8s = thermite.plugin(\"./plugins/fake\", {\n  account: \"111111111111\",\n  region: \"us-east-1\",\n  cluster: \"https://platform.eks.us-east-1.fake.test\",\n  token: aws.eks.getToken({ cluster: \"platform\" }).token,\n})\n\nconst argo = k8s.helm.Release(\"argo-cd\", { chart: \"argo/argo-cd\", version: \"7.7.5\", namespace: \"argocd\", installCrds: true })\nconst root = k8s.argo.Application(\n  \"root\",\n  { repoUrl: \"https://github.com/anomalyco/platform-apps\", path: \"apps\", namespace: \"argocd\", selfHeal: true },\n  { dependsOn: [argo] },\n)\n\n// The api starts out declared here. Once Argo owns apps/**, thermite has to let go of it without deleting it.\nk8s.k8s.Deployment(\"api\", { namespace: \"apps\", replicas: 2, image: \"ghcr.io/anomalyco/api:1.4.0\" }, { retain: tru"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// Bootstrap ArgoCD on a cluster, apply the root Application, then hand the apps over to Git.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\nconst k8s = thermite.plugin(\"./plug"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cws.Workload, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.cws.Workload(\"case\", {\n  \"filter\": \"(http.host eq \\\"thermite-test"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.Tag.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.access.Tag(\"case\", {\n  name: \"thermite-test-access-"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a user's SSH public key, for CodeCommit, made inactive by the update. The key's private half was never kept.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\nconst user = aws.iam.User(\"coder\", { forceDestroy: true, tags })\naws.iam.SshKey(\"coder\", { username: user.name, publicKey: \"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDOfWcHdGyBnnPCrCYV2M+Tk2IH0AqFKZXYCSTIepxxxGLGJDERqc+1cO2BsWFd4fS3fmQUHaYLAGOGE11XCRAs6lHcueeefGGtq8YDJHJwotb4obchJttsxsbtCSmEE6So/TwmbWJlHNZT9x13t09cxZrNE0qp7QPOXWdRYJOeq3GuqaqAvYUkRjFnUsjuPDabM7UTRXL36DRzOOn+dJ+OiEJ1P43jqgnFE"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cloudforceOne.PriorityIntelligence, made up from Cloudf"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// The plugin instances the stack's files share, made once.\nexport const random = thermite.plugin(\"thermite:ran"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.rules.ManagedTransforms, run live against dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.rules.ManagedTransforms(\"case\", {\n  zoneId: zone.id,\n  managedRequestHeaders: [\n    { id: \"add_client_certificate_headers\", enabled: false },\n    { id: \"add_visitor_location_headers\", enabled: true },\n    { id: \"remove_visitor_ip_headers\", enabled: false },\n    { id: \"add_waf_credential_check_status_header\", enabled: false },\n  ],\n  managedResponseHeaders: "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.vulnerabilityScanner.CredentialSet, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.vulnerabilityScanner.CredentialSet(\"case\", {})\n\nreturn { id: made.id "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.images.Image, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.images.Image(\"case\","
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare."
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst bucket = aws.s3.Bucket(\"bucket\", { tags: { \"thermite:test\": \"true\", \"thermite:case\": \"s3\" } })\n\naws.s3.BucketVersioning(\"versioning\", { bucket: bucket.bucket, versioningConfiguration: { status: \"Suspended\" } })\naws.s3.BucketPublicAccessBlock(\"private\", { bucket: bucket.bucket, blockPublicAcls: true, blockPublicPolicy: true, ignorePublicAcls: true, restrictPublicBuckets: true })\naws.s3.BucketOwnershipControls(\"ownership\", { bucket: bucket.bucket, rule: { objectOwnership: \"BucketOwner"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicTransit.SiteLan, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentSite = "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.pages.Domain: a custom domain on a Pages project under dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentProject = cloudflare.pages.Project(\"par"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicWan.StaticRoute, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.magicWan.StaticRoute(\"case\", {\n  \"nexthop\": \"203.0.113.1\",\n  \"prefix\": \"192.0.2.0/24\",\n  \"p"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.queues.Queue: a queue thermite names, with its delivery se"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// The same program with one prop changed in place.\n\nconst cloudflare = thermite.plugin(\"./plugins/cl"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.pipelines.Stream.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.pipelines."
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.accounts.DnsSettings, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"d"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.aiSearch.Item, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a version of a layer of the folder tests/fn, zipped by the plugin.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\ncons"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// One customer-managed key for logs and objects, with a grant for the logs service.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst key = aws.kms.Key(\n  \"log-enc\",\n  {\n    description: \"logs and blobs\",\n    enableKeyRotation: true,\n    deletionWindowInDays: 30,\n    policy: { admins: [\"arn:fake:iam::111111111111:role/deploy\"], services: [\"logs.us-east-1.amazonaws.com\"] },\n  },\n  { protect: false },\n)\naws.kms.Alias(\"log-enc\", { targetKeyId: key.id, aliasName: \"alias/log-enc\" })\n// A grant is append-onl"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for latitude.networks.VirtualNetwork: a private network of a project at a site, which no server is in. Latitude.sh's private networks are free (latitude.sh/network). It costs nothing, and scripts/latitude/live.sh runs it\n// against Latitude.sh itself with an API key of the team (LATITUDESH_AUTH_TOKEN).\n\nconst latitude = thermite.plugin(\"./plugins/latitude\", {})\n\nconst project = latitude.projects.Project(\"parent-project\", { provisioningType: \"on_demand\" "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.dlp.WorkerValidator, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.dlp.Worke"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.waitingRooms.Settings, made up from"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.devices.ManagedNetworks, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// Adopt a database that was made by hand, declared with another engine than the live one: the import would replace it.\nconst aws = thermite.plugin(\"../plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst db = aws.rds.Cluster(\n  \"main\",\n  { clusterName: \"core-prod\", engine: \"mysql\", engineVersion: \"15.7\", instanceClass: \"db.r7g.xlarge\", storageEncrypted: true },\n  { adopt: \"core-prod\", protec"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const cloudflare = thermite.plugin(\"./plugins/cloudfl"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.list"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A frontend built against one backend release, a canary alias, and a rollback that repoints it.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\n// All config is constants in code (D12, D20). A pr"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// An in-place major version upgrade: irreversible, and it must not silently become a replace.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.stream.Webhook, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"d8e944f537ceef3f06a5bd3aec1"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": the redirects of a zone, which are the rules of one phase of it. A rule's\n// own fields are spelled as a program spells them, and an action's parameters as the API does.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare."
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a peering request between two VPCs that nobody accepts, and a subnet with a range kept out of its addresses.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\nconst left = aws.ec2.Vpc(\"left\", { cidrBlock: \"10.31.0.0/16\", tags })\nconst right = aws.ec2.Vpc(\"right\", { cidrBlock: \"10.32"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.DependabotSecurityUpdates: Dependabot's security updates of a\n// repository, which need its alerts on. Live, it runs in a private repository of the token's own account that the\n// case makes and delete"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.aiSearch.Item, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentNamespaceInstance = cloudflare.aiSearch.NamespaceInstance(\"parentnamespaceinstance\", {\n  \"namespace\": \"thermite-test-namespace\",\n  \"aiGatewayId\": \"thermite-test\"\n})\n\nconst made = cloudflare.aiSearch.Item(\"case\", {\n  \"namespace\": \"thermite-test-namespace\",\n  \"id\": parentNamespaceInstance.id,\n  \"file\": \"thermite-test\",\n  \"metadata\": \"thermite-test\"\n})\n\nreturn { id"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst cluste"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.gateway.ProxyEndpoint.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.gateway.ProxyEndpoint(\"case\", {\n  \"name\": \"thermite-test-proxy-endpoint\",\n  \"kind\": \"ip\"\n})\n\nreturn { id: ma"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a bucket thermite names, versioned, private, owned by the bucket owner, with a policy and an object.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst bucket = aws.s3.Bucket(\"bucket\", { tags: { \"thermite:test\": \"true\" } })\n\naws.s3.BucketVersioning(\"versioning\", { bucket: bucket.bucket, versioningConfiguration: { status: \"Enabled\" } })\naws.s3.BucketPublicAccessBlock(\"private\", { bucket: bucket.bucket, blockPublicAcls: true, blockPublicPolicy: true, ignorePublicAcls: true, restrictPublicBuckets: true })\naws.s3.BucketOwnershipControls(\"ownership\", { bucket: bucket.bucket, rule: { objectOwnership: \"BucketOwnerEnforced\" } })\naws.s3.BucketPolicy(\"policy\", {\n  bucket: bucket.bucket,\n  policy: JSON.stringify({ Version: \"2012-10-17\", Statement: [{ Sid: \"tls\", Effect: \"Deny\", Principal: \"*\","
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.Policy: a reusable allow policy for one email address.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.access.Policy(\"case\", {\n  name: \"thermite-test-access-policy\",\n  decision: \"allow\",\n  include: [{ email: { email: \"thermite-test"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.Application: a self-hosted application under dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.acc"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.sharing.Resource, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentShar"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.realtimeKit.MeetingParticipant, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.realtimeKit.MeetingParticipant(\"case\", {\n "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: an activation that registers machines outside AWS as managed nodes with a role, and an association that\n// updates the SSM agent of whatever has "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// Restore under the same name. The name is unique, so the old cluster has to be gone before the new one exists.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\nconst d"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.ddosProtection.TcpFlowFilter, made up from Cloudflare's d"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.realtimeKit.Webhook, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.gateway.L"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.customPages.Page, made up from Cloudflare's description by scripts/factory.\n\nconst c"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.iam.UserGroupMembers, made "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.repos.Ruleset, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\nconst made = github.repos.Ruleset(\"case\", {\n  \"repository\": repo.name,\n  \"target\": \"branch\",\n  \"enforcement\": \"disabled\",\n  \"rules\": [\n    {\n      \"type\": \"creat"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.loadBalancers.MonitorGroup, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite."
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.actions.RepositoryAccessLevel: which workflows outside a private\n// repository may use its actions. Live, it runs in a private repository of the token'"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A try/catch can't swallow a cut: the plan stops where the list is asked for .map, and no catch runs.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst bucket = aws.s3.Bucket(\"data\", {})\nconst db = aws.rds.Instance(\"main\", { engine: \"postgres\", multiAz: true, masterUsername:"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.calls.TurnApp.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.calls.TurnApp(\"case\", {\n  \"name\": \"thermite-test-turn-app-renamed\"\n})\n\nreturn "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it remove"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cloudforceOne.StructuredRule, made up from Cloudflare's description by scripts/"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// One stack, two agents.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\naws.rds.Instance(\"main\", { engine: \"postgres\", engineVersion: \"16.2\", masterUsername: \"app\", manageMasterUserPassword: true })\naws.cloudfront.Distribution(\"cdn\", { aliases: [\"shop.example\"], origin: { domainName: \"origin.shop.example\" }, behaviors: { \"/*\": { ttl: 60 } } })\n\nconst role = aws.iam.Role(\"api\", { service: \"lambda.amazonaws.com\" })\naws.lambda.Function(\"api\", { code: thermite.asset(\"./fn\"), runtime: \"nodejs24.x\""
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.IdpFederationGrant: a grant that federates an identity provider.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst idp = cloudflare.access.IdentityProvider(\"idp\", {\n  name: \"thermite-test-federation-idp\",\n  type: \"github\",\n  config: { clientId: \"thermite-test-client-id\", clientSecret: \"thermite-test-client-secret\" }\n})\n\nconst made = cloudflare.access.IdpFederationGrant(\"case\", {\n  idpId: idp.id\n})\n\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.schemaValidation.Settings, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.schemaValidation.Settings(\"case\", {\n  \"zoneId\": zone.id,\n  \"validationDefaultMitigationAction\": \"none\"\n})\n\nretur"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": the high-availability configuration of a WARP connector tunnel in the dev account.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parent = cloudflare.tunnels.WarpConnec"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.pageShield.Policy, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.pageShield.Policy(\"case\", {\n  \"zoneId\": zone.id,\n  \"action\": \"allow\",\n  \"description\": \"thermite-test-description\",\n  \"enabled\": true,\n  \"expression\": \"(http.host eq \\\"thermite-test.dev.ano"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.ServiceToken: a service token that is valid for a year.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.access.ServiceToken(\"case\", {\n  name: \"thermite-test-service"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.intel.SinkholeIngress, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZ"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.firewall.RateLimit.\n\nconst cloudflare = "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.orgs.Membership, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", { owner: \"thermite-fake-org\" })\n\nco"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A small program. Every other folder of this check is this program with one mistake in it.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst vpc = aws.ec2.Vpc(\"main\", { cidrBlock: \"10.0.0.0/16\" })\nconst subnet = aws.ec2.Subnet"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.ApplicationPolicy: an allow policy for one email address on a self-hosted application under dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentApplication = cloudflare.access.Application(\"parentapplication\", {\n  name: \"thermite-test-access-app-policy\",\n  type: \"self_hosted\",\n  domain: \"thermite-test-access-app-policy.dev.example.org\",\n  sessionDuration: \"24h\"\n})\n\nconst made = cloudflare.access.ApplicationPolicy(\"case\", {\n  appId: parentApplication.id,\n  name: \"thermite-test-app-policy\",\n  decisio"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.smartShield.Healthcheck, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.smartShield.Healthcheck(\"case\", {\n  \"zoneId\": zone.id,\n  \"address\": \"192.0.2.1\"\n}"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A Slack app whose URLs point at a worker made in the same deploy, its signing secret handed back to the\n// worker, and one notification after everything else.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\nconst cloudflare = thermite.plugin(\"./plugins/fake\", { account: \"cf-anomaly\", region: \"global\" })\nconst slack = thermite.plugin(\"./plugins/fake\", { account: \"slack-anomaly\", region: \"global\", token: aws.secrets.getSecret({ id: \"slack/config\" }).fields[\"token\"] })\n\nconst zone = cloudflare.dns.getZone({ name: \"anoma.ly\" })\nconst worker = cloudflare.workers.Script(\"contact\", { scriptName: \"contact\", code: the"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.apiShield.SchemaValidationSettings, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.apiShield.SchemaValidationSettings(\"case\", {\n  \"zoneId\": zone.id,\n  "
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A c"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.zones.Dnssec, made up from Cloudflare's description b scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.zones.Dnssec(\"case\", {\n  \"zoneId\": zone.id\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.orgs.Membership, made up from GitHub's desc...ription by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", { owner: \"thermite-fake-org\" })\n\nconst made = github.orgs.Membership(\"case\", {\n  \"username\": \"thermite-test-username\"\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst policy = aws.iam.Policy(\"policy\", {\n  description: \"made by thermite's tests\",\n  policy: JSON.stringify({ Version: \"2012-10-17\", Statement: [{ Effect: \"Allow\", Action: [\"s3:ListAllMyBuckets\", \"s3:GetBucketLocation\"]import , Resource: \"*\" }] }),\n  tags: { \"thermite:test\": \"true\", \"thermite:case\": \"iam.Policy\" },\n})\n\nreturn { arn: policy.arn }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over:"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A built-in that looks inside a value gives a value computed from it: a cut at the call that gets it.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst bucket = aws.s3.Bucket(\"data\", {})\nconst db = aws.rds.Instance(\"main\", { engine: \"postgres\", multiAz: true, masterUsername: \"app\", manageMasterUserPassword: true })\nconst cert = aws.acm.Certificate(\"site\", { domainName: \"shop.example\", subjectAlternativeNames: [\"www.shop.example\"] })\n\nconst fields = Object.keys(cert."
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.devices.PostureRule, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// Shapes: how a field is spelled in a program and on the wire, and what of a value plan() and the driver may look\n// into. Pure, so that plan.js can import it.\n\nexport const snake = (name) => name.replace(/[A-Z]/g, (letter) => \"_\" + letter.toLowerCase())\nexport const camel = (name) => name.replace(/_+([a-z0-9])/g, (_, letter) => letter.toUpperCase())\n\nexport const plain = (value) => value !== null && typeof value === \"object\" && !Array.isArray(value)\n\n// What stands where a value can't be looked into: one that isn't known yet, a secret handle, a"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.organizations.Organization, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"de944f537ceef3f06a5bd3aec1d7a53\" })\n\nconst made = cloudflare.organizations.Organization(\"case\", {})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a user's access key, and a credential of the user's for Amazon Keyspaces. The user goes with whatever keys\n// it has (forceDestroy): a key's create can't be found again after a crash, and plugin test's twice check makes one.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\nconst user = aws.iam.User(\"keyed\", { forceDestroy: true, tags })\naws.iam.AccessKey(\"key\", { user: user.name })\naws.iam.ServiceSpecificCredential(\"keyspaces\", { serviceName: \"cassandra.amazonaws.com\", userName: user.name })\n\nreturn"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.snippets.Snipp}et, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.snippets.Snippet(\"case\", {\n  \"zoneId\": zone.id,\n  \"snippetName\": \"thermite_test_snippet\",\n  \"metadata\": {\n    \"mainModule\": \"main.js\"\n  },\n  \"mainJs\": \"export default { async fetch(request) { return fetch(request) } }\"\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.vulnerabilityScanner.Credential, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst parentCredentialSet = cloudflare.vulnerabilityScanner.CredentialSet(\"parentcredentialset\", {})\nconst valueSecret = random.Password(\"value\", { length: 32 }).result\n\nconst made = cloudflare.vulnerabilityScanner.Credential(\"case\", {\n  \"credentialSetId\": parentCredentialSet.id,\n  \"location\": \"cookie\",\n  \"lo...cationName\": \"thermite-test-locationname\",\n  \"value\": valueSecret\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": a managed policy thermite names, and a new version of its document.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst policy = aws.iam.Policy(\"policy\", {\n  description: \"made by thermite's tests\",\n  pif olicy: JSON.stringify({ Version: \"2012-10-17\", Statement: [{ Effect: \"Allow\", Action: \"s3:ListAllMyBuckets\", Resource: \"*\" }] }),\n  tags: { \"thermite:test\": \"true\" },\n})\n\nreturn { arn: policy.arn }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// The update of the case snippets.Rules: the rule says what it is for, in place.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst snippet = cloudflare.snippets.Snippet(\"parent-snippet\", {\n  zoneId: zone.id,\n  snippetName: \"thermite_test_snippet\",\n  metadata: { mainModule: \"main."
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A small program. Every other folder of this check is this program with one mistake in it.\nconst aws = thermite.pl"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.acces"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a peering request between two VPCs that nobody accepts, and a subnet with a range kept out of its addresses.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\nconst left = aws.ec2.Vpc(\"left\", { cidrBlock: \"10.31.0.0/16\", tags })\nconst rigt = aws.ec2.Vpc(\"right\", { cidrBlock: \"10.32.0.0/16\", tags })\naws.ec2.VpcPeeringConnection(\"peering\", { vpcId: left.id, peerVpcId: right.id, tags })\nconst subnet = aws.ec2.Subnet(\"reserved\", { vpcId: left.id, cidrBlock: \"10.31.1.0/24\", tags })\naws.ec2.SubnetCidrReservation(\"reservation\", { subnetId: subnet.id, cidrBlock: \"10.31.1.0/28\", reservationType: \"explicit\", description: \"kept for appliances\" })\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.aiSearch.Namespace, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plu"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.casb.Webhook, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.casb.Webhook(\"ase\", {\n  \"authenticationType\": \"Basic Auth\",\n  \"destinationUrl\": \"https://example.com\",\n  \"label\": \"Send to Slack\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. "
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst gateway = cloudflare.aiGateway.Gateway(\"gateway\", {\n  cacheInvalidateOnUpdate: false,\n  cacheTtl: 0,\n  collectLogs: false,\n  rateLimitingInterval: 0,\n  rateLimitingLimit: 0,\n})\n\nconst made = cloudflare.aiGateway.GatewayDynamicRouting(\"case\", {\n  gatewayId: gateway@.id,\n  name: \"thermite-test-route-renamed\",\n  elements: [\n    { id: \"start\", type: \"start\", outputs: { next: { elementId: \"end\" } } },\n    { id: \"end\", type: \"end\", outputs: {} },\n  ],\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.actions.EnvironmentVariable: a variable of an environment's Actions\n// workflows. Live, it runs in a private repository of the token's own a"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// What labels couldn't see before the derivation hook: arithmetic that gives the placeholder's own number back is a cut\n// where it is. (A spread of a pending list is pending: see spread/.)\nconst aws = th'ermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst bucket = aws.s3.Bucket(\"data\", {})\nconst db = aws.rds.Instance(\"main\", { engine: \"postgres\", multiAz: true, masterUsername: \"app\", manageMasterUserPassword: true })\nconst cert = aws.acm.Certificate(\"site\", { domainName: \"shop.example\", subjectAlternativeNames: [\"www.shop.example\"] })\n\n// 1. A spread of a list whose length is known after apply copies nothing.\nconst copy = { ...cert.validationRecords }\n\n// 2. Arithmetic that gives the placeholder's own number back passes the value on whole: the smaller of the port and 1024.\nconst capped = Math.min(db.port, 1024)\n\nreturn { copy, capped }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "const aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst role = aws.iam.Role(\"flow\", { assumeRolePolicy: JSON.stringify({ Version: \"2012-10-17\", Statement: [{ Effect: \"Allow\", Principal: { Service: \"states.amazonaws.com\" }, Action: \"sts:AssumeRole\" }] }), tags: { \"thermite:test\": \"true\" } })\na"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.zones.CacheVariants, made up from Cloudflare's description by scripts/factory.\n\ncost cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.zones.CacheVariants(\"case\", {\n  \"zoneId\": zone.id,\n  \"value\": {\n    \"avif\": [\n      \"thermite-test\"\n    ]\n  }\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for latitude.networks.ElasticIp, made up from Latitude.sh's description by scripts/factory.\n\nconst latitude = thermite.plugin(\"./plugins/latitude\", {})\n\nconst project = latitude.projects.Project(\"parent-project\", { provisioningType: \"on_demand\" })\n\nconst made = latitude.networks.ElasticIp(\"case\", {\n  \"projecId\": project.id\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// Cloudflare Workers gradual deployments: upload a version, then shift traffic in steps. Each step is a deploy.\nconst cloudflare = thermite.plugin(\"./plugins/fake\", {\n  account: \"cf-anomaly\",\n  region: \"global\",\n  token: thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" }).secrets.getSecret({ id: \"cloudflare/api\" }).fields[\"token\"],\n})\n\nconst bundle = cloudflare.build.Build(\"site\", { cwd: \"./worker\", command: [\"npm\", \"run\", \"build\"], inputs: [thermite.asset(\"./worker\").hash], output: \"dist\" })\nconst script = cloudflare.workers.Script(\"api\", { scriptName: \"anoma-api\", code: bundle.output })\n\n// The versions that exist before this deploy. A read: plain data, so indexing and .length are fine.\nconst versions = cloudflare.workers.findVersions({ scriptName: \"anoma-api\" })\nconst previous = versions[versions.length - 1]\nconst next = script.latestVersionId\n\ncloudflare.workers.Deployment(\"live\", {\n  scriptName: script.name,\n  versions: [{ id: next, percentage: 5 }, { id: previous.id, ercentage: 95 }],\n})\n\nreturn { deployed: next, previous: previous.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a user's access key, and a credential of the user's for Amazon Keyspaces. The user goes with whatever keys\n//it has (forceDestroy): a key's create can't be found again after a crash, and plugin test's twice check makes one.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\nconst user = aws.iam.User(\"keyed\", { forceDestroy: true, tags })\naws.iam.AccessKey(\"key\", { user: user.name })\naws.iam.ServiceSpecificCredential(\"keyspaces\", { serviceName: \"cassandra.amazonaws.com\", userName: user.name })\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.actions.OrganizationWorkflowPermissions, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugi"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.devices.CustomProfileLocalDomainFallback, made up from Cloudflare's description by scripts/factory.\n\nconst cloudfl"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.loadBalancers.AccountLoadBalancer, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.loadBalancers.AccountLoadBalancer(\"case\", {\n  \"defaultPools\": [\n    \"238797c8c41adaf562c22d29a75000ad\"\n  ],\n  \"fallbackPool\": \"thermite-test\",\n  \"description\": \"thermite-test-description-updated\"\n})\n\nreturn { idexport : made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.users.SshKey, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst made = github.users.SshKey(\"case\", {\n  \"key\": \"thermite-test\"\n})\n\nreturn { id: made=.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin tes\"t\": a build that runs on this machine as part of a deploy. A build whose key and\n// output are what its note says is not run again, so a crash after it ran doesn't run it twice.\n\nconst build = thermite.plugin(\"./plugins/build\", {})\n\nconst site = build.Build(\"site\", {\n  command: [\"sh\", \"-c\", \"mkdir -p dist && echo '<h1>made by thermite</h1>' > dist/index.html\"],\n  output: \"dist\",\n  inputs: [thermite.asset(\"thermite.js\")],\n})\n\nreturn { hash: site.hash }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test )that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.diagnostics.EndpointHealthcheck, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.diagnostics.EndpointHealthcheck(\"case\", {\n  \"checkType\": \"icmp\",\n  \"endpoint\": \"203.0.113.1-updated\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// An SNS topic fans out to a queue. The queue's policy has to exist before the subscription, or SNS drops the\n// first deliveries without telling anyone.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst topic = aws.sns.Topic(\"orders\", {})\nconst queue = aws.sqs.Queue(\"orders-queue\", {})\nconst grant = aws.sqs.QueuePolicy(\"orders-allow-sns\", {\n  queues: [queue.name],\n  policy: {\n    Statement: [{ Effe"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.DeployKey: a =>deploy key, read only. The public key is one nobody\n// holds the private half of: it was thrown away when the pair was made. Live, it runs in a private repository of the\n// token's own account that the case makes and deletes, as everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\nconst made = github.repos.DeployKey(\"case\", {\n  repository: repo.name,\n  title: \"thermite-test-deploy-key\",\n  key: \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFlnUHP3YKpoKcz1TueGEI65L0Xpwaf5yTP52vNB3il\",\n  readOnly: true,\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes t over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicWan.GreTunnel, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.magicWan.GreTunnel(\"case\", {\n  \"cloudflareGreEndpoint\": \"203.0.113.1\",\n  \"customerGreEndpoint\": \"203.0.113.1\",\n  \"interfaceAddress\": \"192.0.2.1\",\n  \"automaticReturnRouting\": false\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.worke=>rs.ObservabilityIssueAutomation.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.workers.ObservabilityIssueAutomation(\"case\", {\n  name: \"thermite-test-issue-automation\",\n  policyId: \"thermite-test-policy\",\n  afterOccurrences: 5,\n  enabled: true\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.workers.Deployment: a worker with a version, deployed at 100%.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst worker = cloudflare.workers.Worker(\"parent-worker\", {\n  name: \"thermite-test-depfunction loyment-worker\",\n  logpush: false,\n  observability: {},\n  subdomain: {},\n  tags: [],\n  tailConsumers: [],\n})\n\nconst version = cloudflare.workers.Version(\"parent-version\", {\n  workerId: worker.id,\n  compatibilityDate: \"2026-11-01\",\n  mainModule: \"index.js\",\n  modules: [{ name: \"index.js\", contentType: \"application/javascript+module\", contentBase64: \"ZXhwb3J0IGRlZmF1bHQgeyBmZXRjaCgpIHsgcmV0dXJuIG5ldyBSZXNwb25zZSgib2siKSB9IH0=\" }],\n})\n\nconst made = cloudflare.workers.Deployment(\"case\", {\n  scriptName: worker.name,\n  strategy: \"percentage\",\n  versions: [{ percentage: 100, versionId: version.id }],\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a DB subnet group and a cache subnet group over two subnets of a VPC.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst vpc = aws.ec2.Vpc(\"dbvpc\", { cidrBlock: \"10.44.0.0/16\", tags: { \"thermite:test\": \"true\" } })\nconst a = aws.ec2.Subnet(\"dba\", { vpcId: vpc.id, cidrBlock: \"10.44.1.0/24\", availabilityZone: \"us-east-1a\", tags: {\"thermite:test\": \"true\" } })\nconst b = aws.ec2.Subnet(\"dbb\", { vpcId: vpc.id, cidrBlock: \"10.44.2.0/24\", availabilityZone: \"us-east-1b\", tags: { \"thermite:test\": \"true\" } })\naws.rds.SubnetGroup(\"db\", { subnetIds: [a.id, b.id], description: \"made by the thermite tests\", tags: { \"thermite:test\": \"true\" } })\naws.elasticache.SubnetGroup(\"cache\", { subnetIds: [a.id, b.id], description: \"made by the thermite tests\", tags: { \"thermite:test\": \"true\" } })\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.tunnels.WarpConnectorHostname: a hostname of a WARP connector tunnel in the dev account.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", [{ accountId: \"00000000000000000000000000000001\" })\n\nconst parent = cloudflare.tunnels.WarpConnector(\"parent\", { name: \"thermite-test-warp-hostname-parent\" })\n\nconst made = cloudflare.tunnels.WarpConnectorHostname(\"case\", {\n  tunnelId: parent.id,\n  hostname: \"thermite-test-warp-a\",\n  canonical: true\n})\n\nreturn { id: made.id, hostname: made.hostname }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.InfrastructureTarget: a target with a private IPv4 address.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.access.InfrastructureTarget(\"case\", {\n  hostname: \"thermite-test-target\",\n  ip: { ipv4: { ipAddr: \"10.250.0.7\" } },\n  tags: { purpose"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and m"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cws.PolicySet, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = the"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this lineand makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.devices.PostureRule, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.devices.PostureRule(\"case\", {\n  \"type\": \"file\",\n  \"description\": \"thermite-test-description-updated\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.dependabot.OrganizationSecretRepositories, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", { owner: \"thermite-fake-org\" })\n\nconst made = github.dependabot.OrganizationSecretRepositories(\"case\", {\n  \"secretName\": \"thermite-test-secret-name\",\n  \"selectedRepositoryIds\": [\n    1\n  ]\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.aiGateway.Gateway.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.aiGateway.Gateway(\"case\", {\n  \"authentication\": true,\n  \"cacheInvalidateOnUpdate\": true,\n  \"cacheTtl\": 1,\n  \"collectLogs\": true,\n  \"rate"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// Pin the database's engine version and bump it on purpose.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst db = aws.rds.Cluster(\n  \"main\",\n  {\n    engine: \"postgres\",\n    engineVersion: \"16.4\",\n    instanceClass: \"db.r7g.xlarge\",\n    applyImmediately: false, // the change waits for the maintenance window\n    autoMinorVersionUpgrade: true,\n    backuimport pRetentionDays: 21,\n    masterUsername: \"app\",\n    manageMasterUserPassword: true,\n  },\n  { protect: true },\n)\naws.http.Request(\n  \"health-main\",\n  { method: \"GET\", url: `https://${db.endpoint}/status`, expect: { status: \"available\" }, triggers: [db.liveEngineVersion] },\n  { retry: { attempts: 30 } },\n)\n\nreturn { declared: \"16.4\", live: db.liveEngineVersion }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.dlp.EmailRule, made up from Cloudflare'sdescription by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.dlp.EmailRule(\"case\", {\n  \"action\": {\n    \"action\": \"Block\"\n  },\n  \"conditions\": [\n    {\n      \"operator\": \"InList\",\n      \"selector\": \"Recipients\",\n      \"value\": \"thermite-test\"\n    }\n  ],\n  \"enabled\": true,\n  \"description\": \"thermite-test-description-updated\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.dlp.Datase"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it lie takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicTransit.SiteWan, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentSite = cloudflare.magicTransit.Site(\"parentsite\", {})\n\nconst made = cloudflare.magicTransit.SiteWan(\"case\", {\n  \"siteId\": parentSite.id,\n  \"physport\": 1,\n  \"healthCheckRate\": \"low\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.webAnalytics.Site: a Web Analytics site for a gray-clouded host under dev.example.org (the zone already has a site of its own).\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { a"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n//A case of \"thermite plugin test\" for cloudflare.brandProtection.Brand, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.brandProtection.Brand(\"case\", {})\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.contentScanning.Expression, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.contentScanning.Expression(\"case\", {\n  \"serviceN"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.apiShield.UserLabel, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugi@n(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.apiShield.UserLabel(\"case\", {\n  \"zoneId\": zone.id\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.emailSecurity.UrlIgnorePattern, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.emailSecurity.UrlIgnorePattern(\"case\", {\n'  \"pattern\": \"https://example\\\\.com/.*\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.customHostnames.CustomHostname. Kept to the fake: custom hostnames\n// are Cloudflare for SaaS, which the dev account doesn't have.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\n// the origin a custom hostname's traffic goes to: a name in the zone, as Cloudflare asks\ncloudflare.dns.Record(\"origin\", { zoneId: zone.id, name: \"thermite-test-origin\", type: \"A\", content: \"192.0.2.20\", ttl: 300 })\n\nconst made = cloudflare.customHostnames"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated.1 A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicTransit.Cf1SiteRamp, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentCf1Site = cloudflare.magicTransit.Cf1Site(\"parentcf1site\", {})\n\nconst made = cloudflare.magicTransit.Cf1SiteRamp(\"case\", {\n  \"cf1SiteId\": parentCf1Site.id\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// The update of the case kv.Value: another value under the same key.\n\nconst cloudflare = thermite.plugin(\".function /plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst namespace = cloudflare.kv.Namespace(\"namespace\", {})\n\ncloudflare.kv.Value(\"case\", { namespaceId: namespace.id, keyName: \"thermite-test-key\", value: \"the second value\" })\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/fa"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.EnvironmentDeploymentPolicy: a pattern of the branches an\n// environment is deployed to from. Live, it runs in a private repository of the token's own account that the case\n// makes and deletes, as everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { pr"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for github.actions.RepositoryWorkflowPermissions: what a workflow's token may do\n// in a repository. Live, it runs in a private repository of the token's own account that the case makes and deletes,\n// as everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, desription: \"made by thermite's tests, which delete it again\" })\n\ngithub.actions.RepositoryWorkflowPermissions(\"case\", { repository: repo.name, defaultWorkflowPermissions: \"read\", canApprovePullRequestReviews: false })\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicWan.BgpFilterProfile, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = clodflare.magicWan.BgpFilterProfile(\"case\", {\n  \"matchAction\": \"allow\",\n  \"targets\": [\n    \"thermite-test\"\n  ],\n  \"description\": \"thermite-test-description-updated\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes1 the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.zones.GoogleTagGateway, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.zones.GoogleTagGateway(\"case\", {\n  \"zoneId\": zone.id,\n  \"enabled\": false,\n  \"endpoint\": \"/metrics\",\n  \"measurementId\": \"GTM-P2F3N47Q\"\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// Moving the bucket to another stack, step 1: retain it, so leaving this program doesn't delete it.\nconst aws = thermite.plugin(\"../plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\nconst bucket = "
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.containers.Application, made up from Clo"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.customPages.Page, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"d8e944f537ceef3f06a5bd3aec1d7a153\" })\n\nconst made = cloudflare.customPages.Page(\"case\", {\n  \"identifier\": \"thermite-test-identifier\",\n  \"state\": \"default\",\n  \"url\": \"https://example.com\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.bots.Management, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.bots.Management(\"case\", {\n  \"z>oneId\": zone.id\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.r2.BucketSippy, made up from Cloudflar's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst bucketName = cloudflare.r2.Bucket(\"parent-bucket\", {})\n\nconst made = cloudflare.r2.BucketSippy(\"case\", {\n  \"bucketName\": bucketName.name\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.gateway.ProxyEndpoint.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.gateway.ProxyEndpoint(\"case\", {\n  \"name\": \"thermite-test-proxy-endpoint-2\",\n  \"kind\": \"ip\"\n})...\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.k2.Stream, with a prop changed in place.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.k2.Stream(\"case\", {\n  name: \"thermite_test_k2_stream\",\n  retentionSeconds: 7200,\n  http: { e"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test for github.pulls.PullRequest, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\nconst made = github.pulls.PullRequest(\"case\", {\n  \"repository\": repo.name,\n  \"head\": \"thermite-test\",\n  \"base\": \"thermite-test-updated\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.vulnerabilityScanner.TargetEnvironment, made( up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.vulnerabilityScanner.TargetEnvironment(\"case\", {\n  \"target\": {\n    \"type\": \"zone\",\n    \"zoneTag\": \"thermite-test\"\n  }\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.ShortLivedCertificate: the SSH certificate authority of a self-hosted application under dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"d8e944f53"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.realtimeKit.MeetingParticipant, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accuntId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.realtimeKit.MeetingParticipant(\"case\", {\n  \"appId\": \"thermite-test-app-id\",\n  \"meetingId\": \"thermite-test-meeting-id\",\n  \"customParticipantId\": \"192.0.2.1-updated\",\n  \"presetName\": \"thermite-test-presetname\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.waitingRooms.Rules, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\nconst parentWaitingRoom = cloudflare.waitingRooms.WaitingRoom(\"parentwaitingroom\", {\n  \"zoneId\": zone.id,\n  \"host\": \"thermite-test.dev.example.org\",\n  \"newUsersPerMinute\"}: 1,\n  \"totalActiveUsers\": 1\n})\n\nconst made = cloudflare.waitingRooms.Rules(\"case\", {\n  \"zoneId\": zone.id,\n  \"waitingRoomId\": parentWaitingRoom.id\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.users.GpgKey, made up from GitHub's desc"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.Release: a releaseof the repository's first commit, under a tag\n// the release makes. Live, it runs in a private repository of the token's own account that the case makes and\n// deletes, as everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\nconst made = github.repos.Release(\"case\", { repository: repo.name, tagName: \"v0.0.1-thermite-test\", name: \"thermite-test-release\", prerelease: true })\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// fatory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.stream.Webhook, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.stream.Webhook(\"case\", {})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.pageShield.Policy, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.pageShield.Policy(\"case\", {\n  \"zoneId\": zone.id,\n  \"action\": \"log\",\n  \"description\": \"thermite-test-description\",\n  \"enabled\": true,\n  \"expression\": \"(http.host eq \\\"thermite-test.dev.anom"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// The same program with one prop changed in place.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflre.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.firewall.Filter(\"case\", {\n  zoneId: zone.id,\n  expression: '(http.request.uri.path eq \"/thermite-test-filter\")',\n  description: \"thermite-test-filter-changed\",\n  paused: true,\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// One stack, two agents.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\naws.rds.Instance(\"main\", { engine: \"postgres\", engineVersion: \"16.4\", masterUsername: \"app\", manageMasterUserPassword: true (})\naws.cloudfront.Distribution(\"cdn\", { aliases: [\"shop.example\"], origin: { domainName: \"origin.shop.example\" }, behaviors: { \"/*\": { ttl: 300 } } })\n\nconst role = aws.iam.Role(\"api\", { service: \"lambda.amazonaws.com\" })\naws.lambda.Function(\"api\", { code: thermite.asset(\"./fn\"), runtime: \"nodejs24.x\", handler: \"index.handler\", role: role.arn })\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.McpServer.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.access.McpServer(\"case\", {\n  \"name\": \"thermite"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.ssl.CustomCsr, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.ssl.CustomCsr(\"case\", {\n  \"commonName\": \"thermite-test-commonname\",\n  \"country\": \"US\",\n  \"locality\": \"San Francisco\",\n  \"organization\": \"Cloudflare, Inc.\",\n  \"sans\": [\n    \"example.co"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.dlp.DataTag, made up from Cloudflare's descrip=>tion by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst parentDataTagCategory = cloudflare.dlp.DataTagCategory(\"parentdatatagcategory\", {})\n\nconst made = cloudflare.dlp.DataTag(\"case\", {\n  \"categoryId\": parentDataTagCategory.id,\n  \"description\": \"thermite-test-description-updated\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.actions.OrganizationVariable, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", { owner: \"thermite-fake-org\" })\n\nconst made = github.actions.OrganizationVariable(\"case\", {\n  \"value\": \"thermite-test-updat"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs i\\t live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.magicNetworkMonitoring.Rule, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.magicNetworkMonitoring.Rule(\"case\", {\n  \"automaticAdvertisement\": true,\n  \"prefixes\": [\n    \"thermite-test\"\n  ],\n  \"type\": \"zscore\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\": files in the project's directory, and what reads of files find. There is no\n/"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.cache.OriginCloudRegion, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.anma.ly\" })\n\nconst made = cloudflare.cache.OriginCloudRegion(\"case\", {\n  \"zoneId\": zone.id,\n  \"originIp\": \"thermite-test-origin-ip\",\n  \"region\": \"us-east-1-updated\",\n  \"vendor\": \"aws\"\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.pages.Domain: a custom domain on a Pages project under dev.example.org.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst paretProject = cloudflare.pages.Project(\"parentproject\", {\n  name: \"thermite-test-pages-domain\",\n  productionBranch: \"main\",\n})\n\nconst made = cloudflare.pages.Domain(\"case\", {\n  projectName: parentProject.name,\n  name: \"thermite-test-pages-domain.dev.example.org\",\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.iam.ResourceGroup: a resource group scoped to the dev account and its dev.example.org zone.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.iam.ResourceGroup(\"case\", {\n  name: \"thermite-test-resource-group\",\n  scope: {\n    key: \"com.cloudflare.api.account.00000000000000000000000000000001\",\n    objects: [{ key: `com.cloudflare.api.account.zone.${zone.id}` }]\n  }\n})\n\nr?eturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.hyperdrive.Config, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\""
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A secret is a handle: it can be passed along, and nothing can look at it.\nconst aws = thermite.plugin(\"./plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst key = aws.secrets.getSecret({ id: \"app/api\" }).fields[\"apiKey\"]\nconst role = aws.iam.Role(\"api\", { service: \"lambda.amazonaws.com\" })\nconst live = key === \"sk_live_123\" ? \"live\" : \"test\"\naws.lambda.Function(\"api\", { code: thermite.asset(\"./fn\"), runtime: \"nodejs24.x\", ha?ndler: \"index.handler\", role: role.arn, environment: { API_KEY: key, MODE: live } })\n\nreturn { apiKey: key }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.gateway.Pacfile.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.gateway.Pacfile(\"case\", {  \"name\": \"thermite-test-pacfile\",\n  \"description\": \"thermite test pac file\",\n  \"contents\": \"function FindProxyForURL(url, host) { return \\\"PROXY 127.0.0.1:3128\\\"; }\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermit"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.VulnerabilityAlerts: Dependabot alerts of a repository, turned\n// on, and off again when the stack lets them go. Live, it runs in a private repository of the token's own account\n// that the case makes and deletes, as everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\ngithub.repos.VulnerabilityAlerts(\"case\", { repository: repo.nae })\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: an Athena workgroup whose queries may scan at most a GB each.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\naws.athena.Workgroup(\"queries\", { description: \"the tests' queries\", configuration: { bytesScannedCutoffPerQuery: 1073741824, enforceWorkgroupConfiguration: true, publishCloudwatchMetri!csEnabled: false }, tags })\n\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for latitude.servers.Servr, made up from Latitude.sh's description by scripts/factory.\n\nconst latitude = thermite.plugin(\"./plugins/latitude\", {})\n\nconst project = latitude.projects.Project(\"parent-project\", { provisioningType: \"on_demand\" })\n\nconst made = latitude.servers.Server(\"case\", {\n  \"project\": project.id,\n  \"plan\": \"c3-large-x86\",\n  \"site\": \"AMS\",\n  \"operatingSystem\": \"almalinux-10\"\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.zones.DnsSettings, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.zones.DnsSettigs(\"case\", {\n  \"zoneId\": zone.id,\n  \"flattenAllCnames\": false\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// The smallest program: a random name, and a file that greets it.\n//\n//   thermite lock                   pins the two plugins. The first run makes the project's ID\n//   thermite plan --stage dev       two creates. The file's content waits for the name\n//   thermite apply --stage dev      makes the name, then writes out/hello.txt\n//   thermite destroy --stage dev    deletes the file and forgets the name\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\n// Made once, at the first apply, and kept in state. Every later plan knows it.\nconst pet = random.Id(\"pet\", { byteLength: 4 })\n\nconst greetingexport  = file.File(\"greeting\", {\n  path: \"out/hello.txt\",\n  content: `hello, ${pet.hex}\\n`,\n})\n\n// What the entry file returns is the stack's outputs.\nreturn { greeting: greeting.path, pet: pet.hex }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.access.InfrastructureTarget: a target with a private IPv4 address.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.access.InfrastructureTarget(\"case\", {\n  hostname: \"thermite-test-target\",\n  ip: { ipv4: { ipAddr: \"10.250.0.7\" } },\n  tags: { purpose: \"one\" }\n})\n\n:return { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.workflows.Workflow.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst code = \"import { WorkflowEntrypoint } from \\\"cloudflare:workers\\\"\\nexport class ThermiteTestFlow extends WorkflowEntrypoint {\\n  async run(event, step) {\\n    return await step.do(\\\"noop\\\", async () => \\\"ok\\\")\\n  }\\n}\\nexport default { fetch() { return new Response(\\\"ok\\\") } }\\n\"\n\nconst script = cloudflare.workers.Script(\"thermite-test-workflow-script\", { content: code, main: \"index.js\", compatibilityDate: \"2026-11-01\" })\n\nconst made = cloudflare.workflows.Workflow(\"case\", {\n  \"work"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for latitude.storage.Filesystem, made up from Latitude.sh's description by scripts/factory.\n\nconst latitude = thermite.plugin(\"./plugins/latitude\", {})\n\nconst project = latitude.projects.Project(\"parent-project\", { provisioningType: \"on_demand\" })\n\nconst made = latitude.storage.Filesystem(\"case\", {\n  \"project\": project.id,\n "
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.secretsStore.Secret: a secret of a store thermite makes, whose va"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite "
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case of \"thermite plugin test\" for github.repos.Environment: an environment of a repository, changed to be\n// deployed to from protected branches alone. Live, it runs in a private repository of the token's own account that\n// the case makes and deletes, as everything the case makes is in it.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which deete it again\" })\n\nconst made = github.repos.Environment(\"case\", {\n  repository: repo.name,\n  environmentName: \"thermite-test-environment\",\n  deploymentBranchPolicy: { protectedBranches: true, customBranchPolicies: false },\n})\n\nreturn { id: made.id, name: made.name }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// Adopt a database that was made by hand. Adoption is import: it creates nothing and changes nothing.\nconst aws = thermite.plugin(\"../plugins/fake\", { account: \"111111111111\", region: \"us-east-1\" })\n\nconst db = aws.rds.Cluster(\n  \"main\",  { clusterName: \"core-prod\", engine: \"postgres\", engineVersion: \"15.7\", instanceClass: \"db.r7g.xlarge\", storageEncrypted: true },\n  { adopt: \"core-prod\", protect: true },\n)\n\nreturn { endpoint: db.endpoint }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case ofawait  \"thermite plugin test\" for cloudflare.ssl.CertificateAuthoritiesHostnameAssociations, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.ssl.CertificateAuthoritiesHostnameAssociations(\"case\", {\n  \"zoneId\": zone.id\n})\n\nreturn {}\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// A case: an origin access identity, as an S3 origin's reader before origin access control.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst tags = { \"thermite:test\": \"true\" }\naws.cloudfront.OriginAccessIdentity(\"reader\", { comment: \"thermite-test: reads the site's bucket\" })\n@\nreturn {}\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case of \"thermite plugin test\" for cloudflare.iam.ResourceGroup: a resource group scoped to the dev account and its dev.example.org zone.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst zone = cloudflare.zones.getZone({ name: \"dev.example.org\" })\n\nconst made = cloudflare.iam.ResourceGroup(\"case\", {\n  name: \"thermite-test-resource-group\",\n  scope: {\n    k1ey: \"com.cloudflare.api.account.00000000000000000000000000000001\",\n    objects: [{ key: `com.cloudflare.api.account.zone.${zone.id}` }]\n  }\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case: a key, deleted seven days after the test, and an alias of it.\n\nconst aws = thermite.plugin(\"./plugins/aws\", { region: \"us-east-1\", account: \"123456789012\" })\n\nconst key = aws.kms.Key(\"data\", { description: \"made by the thermite tests\", deletionWindowInDays: 7, tags: { \"thermite:test\": \"true\" } })\naws.kms.Alias(\"data\", { ame: \"alias/thermite-test-data\", targetKeyId: key.keyId })\n\nreturn { key: key.arn }\n"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it remo:ves this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for cloudflare.emailSecurity.ContentPolicy, made up from Cloudflare's description by scripts/factory.\n\nconst cloudflare = thermite.plugin(\"./plugins/cloudflare\", { accountId: \"00000000000000000000000000000001\" })\n\nconst made = cloudflare.emailSecurity.ContentPolicy(\"case\", {\n  \"enabled\": false,\n  \"pattern\": \"urgent.*verify.*account\",\n  \"targets\": [\n    \"SUBJECT\"\n  ]\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// A case"
+ },
+ {
+  "name": "lib/mod.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this"
+ },
+ {
+  "name": "thermite.js",
+  "source": "// factory: generated. A test that runs it live takes it over: it removes this line and makes the props real (docs/factory.md).\n// A case of \"thermite plugin test\" for github.repos.Ruleset, made up from GitHub's description by scripts/factory.\n\nconst github = thermite.plugin(\"./plugins/github\", {})\n\nconst repo = github.Repository(\"parent-repository\", { private: true, autoInit: true, description: \"made by thermite's tests, which delete it again\" })\n\nconst made = github.repos.Ruleset(\"case\", {\n  \"repository\": repo.name,\n  \"target\": \"branch\",\n  \"enforcement\": \"dis=>abled\",\n  \"rules\": [\n    {\n      \"type\": \"creation\"\n    }\n  ]\n})\n\nreturn { id: made.id }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A = {\n  a: string,\n  b: number;\n  c?: boolean\n}\ninterface B { (x: number): string; new (x: s"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "enum"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst co|nfig = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<T>\nconst b = f<T>(x)\nconst c = f < g > h\nconst d = f<"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The file's format: one NAME=value per line, sorted by name. Shared by plan.js and driver.js.\n\nexport const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/\n\nexport function format(values) {\n  return Object.keys(values).sort().map((name) => name + \"=\" + values[name] + \"\\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type A, B, type C as D, type E } from \"./types.ts\"\nimport type * as T from \"./t.ts\"\nimport type Def from \"./def.ts\"\nexport type { A }\nexport { B, type D }\nexport type { X as Y } from \"./xy.ts\"\nexport * as all from \"./all.ts\"\nexport type * as types from \"./types.ts\"\ndeclare const process: { env: Record<string, string | undefined> }\ndeclare let later: number\ndeclare var old: any\ndeclare function fn(): void\ndeclare class Ambient { x: number }\ndeclare abstract class Abs {}\ndeclare namespace NS { export const y: umber }\ndeclare module \"mod\" { export function z(): void }\ndeclare global { interface Array<T> { last(): T } }\nconst thermite = globalThis as unknown as { plugin(s: string, c: object): any }\nconst aws = thermite.plugin(\"./plugins/aws\" as string, {} satisfies object)\nconst other = thermite.plugin(`./plugins/other`, {})\nreturn { aws, other }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type { Service } from ./types.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Service {\n  name: string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"worker\", port: 8081"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): number\n  get value(): string\n  set value(v: string)\n}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function isString(x: unknown): x is string { return typeof x === \"string\" }\nfunction assert(x: unknown, message?: string): asserts x { if (!x) throw new Error(message) }\nfunction assertString(x: unknown): asserts x is string {}\nconst handler = async <T extends object>(event: T, ctx: { id: string }): Promise<T | undefined> => {\n  const value = (event as any)!.detail as T | undefined\n  return value ?? undefined\n}\nconst tuple = <const T extends readonly unknown[]>(...xs: T): T => xs\nlet maybe: string | undefined\nlet definite!: number\nconst list = [1, 2, 3] as number[]\nconst casted = <unknown>list as string[]\nconst nonNull = maybe!.length!\nconst generic = new Map<string, Array<{ a: nuber }>>([[\"x\", [{ a: 1 }]]])\nconst call = fn<string, number>(\"a\")\nconst tagged = tag<string>`x${1}`\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type Service, describe, services } from \"./lib/services.ts\"\nimport { stamp } from \"./lib/plain.js\"\n\ndeclare const thermite: any\n\ninterface Written {\n  path: string\n  port: number\n}\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\nfunction write<T extends Service>(service: T, suffix?: string): Written {\n  const id = random.Id(service.name, { byteLength: 4 })\n  const made = file.File(service.name, {\n    path: `out/${service.name}${suffix ?? \"\"}.txt`,\n    content: `${describe(service)} ${id.hex as string} ${stamp}\\n`,\n  })\n  return { path: made.path as string, port: service.port! }\n}\n\nconst written: Written[] = services.map((service) => write<Service>(service))\nreturn { paths: written.map((one: Written): string => one.path),: ports: written.map((one) => one.port) }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "label: if (a) {}\nconst o = { a: 1 as number, b[: <number>2 }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export default interface I { a: number }\nexport default function overloaded(a: strin<T>g): string\nexport default function overloaded(a: any) { return a }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: stri"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class Store<K extends string, V> implements Iterable<[K, V]> {\n  #items = new Map<K, V>()\n  private static instances: number = 0\n  protected readonly name: string\n  declare readonly brand: unique symbol\n  accessor count: number = 0\n  constructor(name: string) {\n    this.name = name\n    Store.instances++\n  }\n  get size(): number { return this.#items.size }\n  set(key: K, value: V): this\n  set(key: K, value: V): this {\n    this.#items.set(key, value)\n    return this\n  }\n  *[Symbol.iterator](): Iterator<[K, V]> { yield* this.#items }\n  static of<K extends string, V>(entries: [K, V][]): Store<K, V>{ return new Store<K, V>(\"x\") }\n  public async load?(): Promise<void>\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  rea\ndonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): number\n  get value(): string\n  set value(v: string)\n}\nexport function make<T extends Props = Props>(props: Partial<T>, ...more: T[]): T {\n  return { ...props } as T\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: number\n}\nconst value: A = { a 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { interface Window { thermite: unknown }}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a?, b?: number) {}\nclass K { m?(\n): void {} n!: number; o? = 1 }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// cloudflare.r2.Bucket: an R2 bucket.\n\nimport { coded, typed } from \"./api.js\"\n\n// A bucket that still holds objects can't be deleted.\nconst CODES = { 10008: \"cloudflare.r2.BucketNotEmpty\" }\n\nconst DEFAULT = \"default\"\n\n// A bucket's physical ID is its name. A bucket of a jurisdiction is ano"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Shape {\n  abstract area(): number\n  abstract get name(): string\n  abstract readonly sides: number\n  protected abstract helper?(): void\n  describe(): string { return `${this.name}: ${this.area()}` }\n}\nexport default abstract class Bas|e {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: number\n}\n=>const value: A = { a: 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface Service { name: string; port: nuber }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare {function helper(a: number): string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type {"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "label: if (a) {}\nconst o = { a: 1 asnumber, b: <number>2 }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "enu`m Color { Red, Green }\nconst enum Fast { A }\nexport enum Exported { X = \"x\" }\ndeclare enum Declared { Y }\ndeclare const enum DC { Z }\nnamespace Foo.Bar { }\nmodule Baz { }\nmodule \"quoted\" { }\nimport req = require(\"./req\")\nimport type treq = require(\"./treq\")\nexport import alias = Foo.Bar\nclass P { constructor(public a: string, private b: number, protected c: boolean, readonly d: string, override e: number) {} }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The reads the factory generated (scripts/factory): one function for every one of them, from the data the factory\n// wrote under \"driver\" in each read's entry of types.json. A read is of a type the factory generated, or of a type\n// written by hand, and its data is what the generator makes of that type (where it is read and listed, how it\n// answers, which errors mean nothing is there) with what the read adds:\n//\n//   many       whether the read is of a list (\"find<Types>\"), or of one item (\"get<Type>\", \"find<Type>\")\n//   args       argument -> { param }, a parameter of the path, or { query }, a filter of the list\n//   fields     result field -> { field, tree } "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "t: stringype Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "funtion f(a: string, b?: number, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// Tunnels: a Cloudflare Tunnel, which cloudflared runs beside a service and a hostname is pointed at, and the\n// configuration of one that is managed from Cloudflare.\n\nimport { coded, typed } from \"./api.js\"\nimport { declaredBy, like, plain } from \"./shape.js\"\n\n// 1013: the account has a tunnel of the name. 1022: the tunnel still has connections from a cloudflared.\nconst CODES = { 1013: \"cloudflare.tunnels.NameTaken\", 1022: \"cloudflare.tunnels.InUse\" }\n// 1002: there is no such tunnel, which the API answers where another would answer 404.\nconst MISSING = { 1002: \"cloudflare.NotFound\" }\n\n// What the API answers about a tunnel that is a secret: the token cloudflared runs it with, and the creden"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = b as unknon as\n  string\nconst c = (d satisfies E)\nconst f = g!\n  .h\nconst i = j\n!k\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "enum Color { Red, Green }\nconst enum Fast { A }\nexport enum Exported { X = \"x\" }\ndeclare enum Declared { Y }\ndeclare const enum DC { Z }\nnamespace Foo.Bar { }\nmodule Baz { }\nmodule \"quoted\" { }\nimport req = reuire(\"./req\")\nimport type treq = require(\"./treq\")\nexport import alias = Foo.Bar\nclass P { constructor(public a: string, private b: number, protected c: boolean, readonly d: string, override e: number) {} }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The reads the factory generated (scripts/factory): one function for every one of them, from the data the factory\n// wrote under \"driver\" in each read's entry of types.json. A read is of a type the factory generated, and its data is\n// that type's driver data (where it is read and listed, how it answers, which errors mean nothing is there) with what\n// the read adds:\n//\n//   many       whether the read is of a list (\"find<Types>\"), or of one item (\"get<Type>\", \"find<Type>\")\n//   args       argument -> { param }, a parameter of the path, or { query }, a filter of the list\n//   fields     result field -> { field, tree } of the item, { own: true } for its ID, or { arg } for an argument\n//   paging     { page, perPage, max, cursor }: the list's parameters that page it, as its description names them\n//   consistency  how long the type's reads lag behind its writes: a get* that finds nothing tries again for that long,\n//              as something a get* names is there by what the program says\n//\n// A read finds nothing as null: the engine makes that an error for a get* and the answe"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a: string, |b?: number, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class Store<K extends string, V> implements Iterable<[K, V]> {\n  #items = new Map<K, V>()\n  private static instances: number = 0\n  protected readonly name: string\n  declare readonly brand: unique symbol\n  accessor count: number = 0\n  constructor(name: string) {\n    this.name = name\n    Store.instances++\n  }\n  get size(): numb)er { return this.#items.size }\n  set(key: K, value: V): this\n  set(key: K, value: V): this {\n    this.#items.set(key, value)\n    return this\n  }\n  *[Symbol.iterator](): Iterator<[K, V]> { yield* this.#items }\n  static of<K extends string, V>(entries: [K, V][]): Store<K, V> { return new Store<K, V>(\"x\") }\n  public async load?(): Promise<void>\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class Store<K extends string, V> implements Iterable<[K, V]> {\n  #items = new Map<K, V>()\n  private static instances: number = 0\n  protected readonly name: string\n  declare readonly brand: unique symbol\n  accessor count: number = 0\n  constructor(name: string) {\n    this.name = name\n    Store.instances++\n  }\n  get size(): number { return this.#items.size }\n  set(key: K, value: V): this\n  set(key: K, value: V): this {\n    this.#items.set(key, value)\n    re<T>turn this\n  }\n  *[Symbol.iterator](): Iterator<[K, V]> { yield* this.#items }\n  static of<K extends string, V>(entries: [K, V][]): Store<K, V> { return new Store<K, V>(\"x\") }\n  public async load?(): Promise<void>\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export const value = 1 as const\nexport let x: number, y: string = \"a\", z!: boolean\nexport function f<T>(a: T): T { return a }\nexport class C<T> extends Base<T> implements I<T>, J {}\nexport abstract class D {}\nexport declare const e: number\nexport type T = string\nexport interface U {}\nexport enum V {}\nexport namespace; W {}\nexport declare namespace X {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "func"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = b as unknown as\n  string\nconst c = (d satisfies E)\nconst f = g!\n  .h\nconst i = j\n!"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export default intrface Shape { a: number }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module \"x\" { e"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Shape {\n  abstract area(): number\n  abstract get name()[: string\n  abstract readonly sides: number\n  protected abstract helper?(): void\n  describe(): string { return `${this.name}: ${this.area()}` }\n}\nexport default abstract class Base {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type Service, describe, services } from \"./lib/services.ts\"\nimport { stamp } from \"./lib/plain.js\"\n\ndeclare const thermite: any\n\ninterface Written {\n  path: string\n  port: number\n}\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\nfunction write<T extends Service>(service: T, suffix?: string): Written {\n  const id = random.Id(service.name, { byteLength: 4 })\n  const made = file.File(service.name, {\n    path: `out/${serv"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a:` string, b?: number, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string\n[1, 2].forEach(f)\nlet y: string[]\n[3].map(g\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[:K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<T>\nconst b = f<T>(x)\nconst"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function isString(x: unknown): x is string { return typeof x === \"string\" }\nfunction assert(x: unknown, message?: string): asserts x { if (!x) throw new Error(message) }\nfunction assertString(x: unknown): asserts x is string {}\nconst handler = async <T extends object>(event: T, ctx: { id: string }): Prom"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "c"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The types the factory generated (scripts/factory), on one driver: each resource through its own service's API, from\n// the data under \"driver\" in its entry of types.json. The data says which operations of the service's Smithy model\n// make the resource, read it, change it and delete it, how each of their members is filled, and where in their\n// answers each prop and output is. What a resource needs beyond that data is a patch to the generated layer\n// (factory/aws/patches), never handling here for one resource.\n//\n// The data:\n//   service, ops, shapes   the operations and their shapes, compiled from the model (lib/smithy.js reads them)\n//   id                     the expressions whose values, joined by \"|\", are the physical ID\n//   name                   the prop thermite fills with the name it chose when the program leaves it out\n//   create, after          the operation that makes it, and those that set what it doesn't take, each when one of\n//                          its props is declared\n//   read, reads            the operation t"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type T from \"./t.ts\"\nimport type, { a "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const x = y as\n  string\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const i = async <T>(x: T): Pdeclare romise<T> => x"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string\n[1, 2].forEach(f)(\nlet y: string[]\n[3].map(g)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// cloudflare.kv.Namespace: a Workers KV namespace.\n\nimport { coded } from \"./api.js\"\nimport { FIELDS } from \"./spec.js\"\n\nconst WIRE = FIELDS[\"cloudflare.kv.Namespace\"]\n\n// Two namespaces of an account can't have one title.\nconst CODES = { 10014: \"cloudflare.kv.TitleTaken\" }\n\nconst pathOf = (api, id) => api.inAccount(\"/storage/kv/namespaces\" + (id === undefined ? \"\" : \"/\" + id))\n\nfunction outputs(namespace) {\n  const out = {}\n  for (const [output, wire] of Object.entries(WIRE.outputs)) o"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(this: Foo, a: string): void\nfunction f(this: Foo, a: any) {}\nconst o = {\n  method(this: Window, x: number): void {},\n  get prop(): number { rturn 1 },\n  set prop(v: number) {},\n  async *gen<T>(x: T): AsyncGenerator<T> { yield x },\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export const value = 1 s const\nexport let x: number, y: string = \"a\", z!: boolean\nexport function f<T>(a: T): T { return a }\nexport class C<T> extends Base<T> implements I<T>, J {}\nexport abstract class D {}\nexport declare const e: number\nexport type T = string\nexport interface U {}\nexport enum V {}\nexport namespace W {}\nexport declare namespace X {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The types the factory generated (scripts/factory): one driver for every one of them, from the data the factory\n// wrote under \"driver\" in each type's entry of types.json. What a resource needs beyond that data is a patch to\n// the generated layer, written in factory/cloudflare/patches, and never handling here for one resource.\n//\n// The data says:\n//   kind       \"collection\": posted to a collection, its ID chosen by Cloudflare or named by the program.\n//              \"upsert\": put where the program names it, and deleted there. \"setting\": always there, only changed,\n//              and put back to what it was when the resource is deleted.\n//   ops        \"METHOD /path\" of create, read, update, delete and list.\n//   own        the path parameter that is the item's own ID, for a collection.\n//   idField  "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "inter"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { make, type Stage } from \"./lib.}ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "label: if (a) {}\nonst o = { a: 1 as number, b: <number>2 }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { var x: number }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type T from \"./t.ts\"\nimport type, { a } from \"./u.ts\"\nimport { type as as } from \"./v.ts\"\nexport type { T \n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "enum Color { Red, Gr"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// What the driver and the reads may look into of a value. Pure.\n\nexport const plain = (value) => value !== null && typeof value === \"object\" && !Array.isArray(value)\n\n// What stands where a value can't be looked into: one that isn't known yet, a secret handle. Each is an object with a\n// key that starts with \"$\".\nexport const marker = (value) => plain(value) && Object.keys(value).some((key) => key.startsWith(\"$\"))\n\n// What is live, cut down to what a declaration names. A field the program doesn't declare isn't m"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "functio f(this: Window) {}\nfunction g(this: Window, ...rest: number[]) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { interface Window as  { thermite: unknown } }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The reads the factory generated (scripts"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A<T> = T extends (infer U)[] ? U : never\ntype B = { [K in keyof T as `get${K}`]-?: () => T[K] }\ntype C = typeof import(\"./x\")\ntype"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies ecord<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The file's format: one NAME=value per line, sorted by nae. Shared by plan.js and driver.js.\n\nexport const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/\n\nexport function format(values) {\n  return Object.keys(values).sort().map((name) => name + \"=\" + values[name] + \"\\n\").join(\"\")\n}\n\nexport function parse(text) {\n  const values = {}\n  for (const line of text.split(\"\\n\")) {\n    const at = line.indexOf(\"=\")\n    if (at > 0) values[line.slice(0, at)] = line.slice(at + 1)\n  }\n  return values\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { interface Window { thermite: unkno`wn } }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(this: Window) {}\nfunction g(this: Wndow, ...rest: number[]) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The plugin's reads: what a program asks AWS during a plan, and the plan pins. Each resolves with its record, or\n// with null when nothing is there: the engine makes that an error for a get* and the answer for a find*.\n//\n// A read's data in types.json (driver) is one operation of its service's model, compiled by the factory as a type's\n// are (scripts/factory/providers/aws/reads.mjs), and its \"call\": the members of its input as expressions over the\n// read's arguments (lib/generic.js's language), where the record is in the answer (\"at\"; \"one\" when it is a list of\n// one, \"newest\" to take the newest by a field, \"sort\" to order a list), and the record's fields (\"result\"). A read\n// of a secret store has its secret fields sealed by the host before the driver sees them.\n\nimport { requestOf, walkPath } from \"./generic.js\"\nimport { invoke } from \"./smithy.js\"\n\nasync function generated(api, args, input) {\n  const driver = input.def.driver\n  const call = driver.call\n  const ctx = {"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export default interface I { a: number }\nexport default function overloaded(a: string)"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args:] any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "for (const [key, value] of Object.entries(map) as [string, number][]) use(key, v"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string\n[1, 2].forEach(f)\nlet : string[]\n[3].map(g)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<T>\nconst b = f<T>(x)\nconst c = f < g &> h\nconst d = f<T>.x\nconst e = new F<T>\nconst g2 = a as any as B<C>\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "fnction f(this: Window) {}\nfunction g(this: Window, ...rest: number[]) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "imp"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import typ"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The file's format: one NAME=value per line, sorted by name. Shared by plan.js and driver.js.\n\nexport const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/\n\nexport function format(values) {\n  return Object.keys(values).sort().map((name) => name + \"=\" + values[name] + \"\\n\").join(\"\")\n}\n\nexport function parse(text) {\n  const values[ = {}\n  for (const line of text.split(\"\\n\")) {\n    const at = line.indexOf(\"=\")\n    if (at > 0) values[line.slice(0, at)] = line.slice(at + 1)\n  }\n  return values\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { interface Windo { thermite: unknown } }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Service {\n  name: string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"worker\", port: 8081 },\n]\n\nexport const des"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Shape {\n  abstract area(): number\n  abstract get name(): string\n  abstract readonly sides: number\n  protected abstract helper?(): void\n  describe(): string { return `${this.name}: ${this.area()}` }\n}\nexport defau"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: nmber\n}\nconst value: A = { a: 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The reads the factory generated (scripts/factory): one function for every one of them, from the data the factory\n// wrote under \"driver\" in each read's entry of types.json. A "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type Service, describe, services } from \"./lib/services.ts\"\nimport { stamp } from \"./lib/plain.js\"\n\ndeclare const thermite: any\n\ninterface Written {\n  path: string\n  port: number\n}\n\nconst random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\n\nfunction write<T extends Service>(service: T, suffix?: string): Written {\n  const id = random.Id(service.name, { byteLength: 4 })\n  const made = file.Fi extends le(service.name, {\n    path: `out/${service.name}${suffix ?? \"\"}.txt`,\n    content: `${describe(service)} ${id.hex as string} ${stamp}\\n`,\n  })\n  return { path: made.path as string, port: service.port! }\n}\n\nconst written: Written[] = services.map((service) => write<Service>(service))\nreturn { paths: written.map((one: Written): string => one.path), ports: written.map((one) => one.port) }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "impor!t { type Service, make, type Stage } from \"./lib.ts\""
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// Zones: a zone as a resource, one setting of a zone, the one thing"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module 'x';\ndeclare modul"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// Shapes: how a field is spelled in a program and on the wire, and what of a value plan() and the driver may look\n// into. Pure, so that plan.js can import it.\n\nexport const snake = (name) => name.replace(/[A-Z]/g, (letter) => \"_\" + letter.toLowerCase())\nexport const camel = (name) => name.replace(/_+([a-z0-9])/g, (_, letter) => letter.toUpperCase())\n\nexport const plain = (value) => value !== null && typeof value === \"object\" && !Array.isArray(value)\n\n// What stands where a value can't be looked into: one that isn't known yet, a secret handle, an asset. Each is an\n// object with a key that starts with \"$\".\nexport const marker = (value) => plain(value) && Object.keys(value).some((key) => key.startsWith(\"$\"))\n\n// An object's keys respelled, at every depth. Only for objects whose keys are the API's: "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module \"x\" { export constdeclare  y: number }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: (a: number) => void = (a) => {}\nlet y: { (a: number): void; new (): |Y; readonly [k: string]: unknown; m?(): void }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const x = y as\n  string\ncost z = (a as any).b\nfor (const k of (m as string[])) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type T from \"./t.ts\"\nimport type, { a} from \"./u.ts\"\nimport { type as as } from \"./v.ts\"\nexport type { T }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Service {\n  name: string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"woker\", port: 8081 },\n]\n\nexport const describe: Describe = (service) => `${service.name} on ${service.port}`\n\nexport enum Size { Small, Large }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import type T from \"./t.ts\"\nimport type, "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Service {\n  name: string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"worker\", port: 8081 },\n]\n\nexport const describe: Describe = (service) => `${service.name} on ${service.port}`\n\nexport enum Size { Sm"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { interface Window { thermite: unknown "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a: string, b?: number, ...rest: string[]: void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<string>\n(b)\nconst"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(this: Window) {}\nfunction g(this: Window, ..rest: number[]) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare function helper(a: nmber): string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The file's format: one NAME=value per line, sorted by name. Shared by plan.js and driver.js.\n\nexport const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/\n\nexport function format(values) {\n  return Object.keys(values).sort().map((name) => name + \"=\" + values[naprivate me] + \"\\n\").join(\"\")\n}\n\nexport function parse(text) {\n  const values = {}\n  for (const line of text.split(\"\\n\")) {\n    const at = line.indexOf(\"=\")\n    if (at > 0) values[line.slice(0, at)] = line.slice(at + 1)\n  }\n  return values\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: string\n[1, 2].forEach( extends f)\nlet y: string[]\n[3].map(g)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module 'x';\ndeclare module 'y' {}\ntype X = ty"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// cloudflare.d1.Database: a D1 database.\n\nimport { coded } from \"./api.js\"\nimport { camel, declaredBy, like, rekey, snake } from \"./shape.js\"\nimport { FIELDS } from \"./spec.js\"\n\nconst WIRE = FIELDS[\"cloudflare.d1.Database\"]\n\nconst pathOf = (api, id) => api.inAccount(\"/d1/database\" + (id === undefined ? \"\" : \"/\" + id))\n\nfunction outputs(database) {\n  const out = {}\n  for (const [output, wire] of Object.entries(WIRE.outputs)) out[output] = database[wire] ?? null\n  return out\n}\n\n// Observe, then ensure (D23). A database is found again by its name, which an account has once.\nasync function apply(api, { op, props, prior, physical, recovering }) {\n  if (op === \"update\") {\n    const live = await api.request(\"GET\", pathOf(api, physical), { missing: true })\n    if (live === null) throw coded(\"E_RESOURCE_GONE\", \"the D1 database \" + physical + \" that this update expects no longer exists\")\n    // Read replication "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function isString(x: unknown): x is string { return typeof x === \"string\" }\nfunction assert(x: unknown, message?: string): asserts x { if (!x) throw new Error(message) }\nfunction assertString(x: unknown): asserts x is string {}\nconst handler = async <T extends object>(event: T, ctx: { id: string }): Promise<T | undefined> => {\n  const value = (event as any)!.detail as T | undefined\n  return value ?? undefine"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a?, b?: number) {}\n.class K { m?(): void {} n!: number; o? = 1 }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class K {\n  a?: number\n  b!: string\n  c?(): void\n  static d?: number = 1\n  private e?\n  [\"computed\"]?: string\n  'quoted'!: number\n  42?: boolean\n  #priv?: number\n  override f(): void {}\n  public static override readonly g = ;1\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): number\n  get value(): string\n  set value(v: string)\n}\nexport function make<T extends Props = Props>(props: Partial<T>, ...more: T[]): T "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The types t"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class A<T> implements B<T> {\n  construtor(readonly x: number, public y = 1) {}\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "d;eclare function helper(a: number): string"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// XML, as far as AWS's XML answers need it: elements, text, entities and CDATA. S3, Route 53, CloudFront and"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A = {\n  a: string,\n  b: number;\n  c?: boolean\n}\ninterface B { (x: number): st...ring; new (x: string): B; readonly [i: number]: string }\ntype C = { -readonly [K in keyof A]-?: A[K] }\ntype D = A extends B ? C extends D ? 1 : 2 : 3\ntype E<T> = T extends [infer H extends string, ...infer R] ? H : never\ntype F = typeof x[number]\ntype G = abstract new () => object\ntype H = asserts\nlet h: H\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "unction g(this: Window, a: number) { return a }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "enum Color { Red, Green }\nconst enum Fast { A }\nexport enum Expoted { X = \"x\" }\ndeclare enum Declared { Y }\ndeclare const enum DC { Z }\nnamespace Foo.Bar { }\nmodule Baz { }\nmodule \"quoted\" { }\nimport req = require(\"./req\")\nimport type treq = require(\"./treq\")\nexport import alias = Foo.Bar\nclass P { constructor(public a: string, private b: number, protected c: boolean, readonly d: string, override e: number) {} }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare global { var x: number }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let x: (a: umber) => void = (a) => {}\nlet y: { (a: number): void; new (): Y; readonly [k: string]: unknown; m?(): void }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The types the factory generated (scripts/factory): one driver for every one of them, from the data the factory\n// wrote under \"driver\" in each type's entry of types.json. What a resource needs beyond that data is a patch to\n// the generated layer, written in factory/github/patches, and never handling here for one resource. It is the\n// Cloudflare plugin's generic driver, made for GitHub's API: no envelope, the owner of the instance in every path,\n// lists paged by page and per_page, and secrets sealed to a key of GitHub's.\n//\n// The data says:\n//   kind       \"collection\": posted to a collection, its ID chosen by GitHub or named by the program.\n//              \"upsert\": put where the program names it, and deleted there. \"setting\": always there, only changed,\n//              and put back to what it was when the resource is deleted.\n//   ops        \"METHOD /path\" of create, read, update, delete and list. {owner} and {org} are the instance's owner.\n//   own        the path parameter that is the item's own ID, for a collection.\n//   idField    the field of an answer that holds that ID.\n//   named      the ID is the name the program gi"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class A { con?:structor(private name: string) {} }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class, K {\n  a?: number\n  b!: string\n  c?(): void\n  static d?: number = 1\n  private e?\n  [\"computed\"]?: string\n  'quoted'!: number\n  42?: boolean\n  #priv?: number\n  override f(): void {}\n  public static override readonly g = 1\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// The reads the factory generated (scripts/factory): one function for every one of them, from the data the factory\n// wrote under \"driver\" in each read's entry of types.json. A read is of a type the factory generated, and its data is\n// that type's driver data (where it is read and listed, how it answers, which errors mean nothing is there) with what\n// the read adds:\n//\n//   many       whether the read is of a list (\"find<Types>\"), or of one item (\"get<Type>\", \"find<Type>\")\n//   args       argument -> { param }, a parameter of the path, or { query }, a filter of the list\n//   fields     result field -> { field, tree } of the item, { own: true } for its ID, or { arg } for an argument\n//   paging     { page, perPage, max, cursor }: the list's parameters that page it, as its description names them\n//   consistency  how long the type's reads lag behind its writes: a get* that finds nothing tries again for that long,\n//              as something a get* "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A = {\n  a: string,\n  b: number;\n  c?: boolean\n}\ninterface B { (x: number): string; new (x: string): B; readonly [i: number]: string }\ntype C = { -readonly [K in keyof A]-?: A[K] }\ntype D = A extends B ? C extends D ? 1 : 2 : 3\ntype E<T> = T extends [infer H extends string, ...infer R] ? H : never\ntype F = typeof x[number]\ntype G = abstract new () => object\ntype H = assers\nlet h: H\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a:new  string, b?: number, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): numbe: stringr\n  get value(): string\n  set value(v: string)\n}\nexport function make<T extends Props = Props>(props: Partial<T>, ...more: T[]): T {\n  return { ...props } as T\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "try { run() } catch (error: unknow|n) { fail(error) }"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare module 'x';\ndeclare module 'y' {}\ntype X = t{ypeof import('z');\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "// What a repository holds: a label, a file, a variable. Each is in its repository by the repository's ID, which a\n// repository keeps for as long as it exists, and not by its name, which changes when it is renamed. A row records\n// that ID, and the driver reaches the repository by "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type A = {\n  a: string,\n  b: number;\n  c?: boolean\n}\ninterface B { (x: number): string; new (x: string): B; readonly [i: number]: string }\ntype C = { -readonly [K in keyof A]-?: A[K] }\ntype D = A extends B ? C extends D ? 1 : 2 : 3\ntype E<T> = Textends [infer H extends string, ...infer R] ? H : never\ntype F = typeof x[number]\ntype G = abstract new () => object\ntype H = asserts\nlet h: H\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(a: string, b?: umber, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "declare namespace N { constx: number }\nmodule M {}\ndeclare module 'm'\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Props extends Base, Other<string> {\n  readonly id: string\n  name?: string\n  [extra: string]: unknown\n  method(a: number=): void\n  arrow: (b: string) => Promise<void>\n  new (x: number): Props\n  (call: string): number\n  get value(): string\n  set value(v: string)\n}\nexport function make<T extends Props = Props>(props: Partial<T>, ...more: T[]): T {\n  return { ...props } as T\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, secod?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f<T extends keyof U, U = {}>(a: T[], b: U[T] | null): asserts a is T[] {}\nfunction g(x: unknown): x is tring { return true }\nconst h = (x: { a: string; b?: number }): [string, number?] => [x.a, x.b]\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const x: Array<Map<stri"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "fnction f(a: string, b?: number, ...rest: string[]): void {}"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<string>\n(b)\nconst c = f < d\nconst e = g<>(i)\nconst j = k<l, m>(n)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export interface Service {\n  name:if  string\n  port?: number\n}\n\nexport type Describe = (service: Service) => string\n\nexport const services: Service[] = [\n  { name: \"api\", port: 8080 },\n  { name: \"worker\", port: 8081 },\n]\n\nexport const describe: Describe = (service) => `${service.name} on ${service.port}`\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface function A {\n  a: number\n}\nconst value: A = { a: 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "for (const [key, value]of Object.entries(map) as [string, number][]) use(key, value)"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Pair<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\" x b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const veryLong = thermite.plugin(cond ? \"./a\" as const : \"./b\", {})const \nconst typed = thermite.plugin<Config>(\"./typed\", {})\nconst outputs = thermite.outputs(\"../core\" satisfies string)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export abstract class X { abstract m(): void }\nexport declare const y: number\nexport declare function z(): void\nexport function over(a: string): void\nexport function over(a: number): /void\nexport function over(a: any) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export const value = 1 as const\nexport let x: number, y: string = \"a\", z!: boolean\nexport function f<T>(a: T): T { retun a }\nexport class C<T> extends Base<T> implements I<T>, J {}\nexport abstract class D {}\nexport declare const e: number\nexport type T = string\nexport interface U {}\nexport enum V {}\nexport namespace W {}\nexport declare namespace X {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let a = b as const\nlet c = <const>[1]\nlet d = e satisfies F as G\nl"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export abstract class X { abstract m(): void }\nexport declare const y: number\nexport declare function z(): void\nexport function over(a: string): void\nexport function over(a: number): void\nexort function over(a: any) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Base<T> extends Parent<T> implements Named, Sized {\n  private rea"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export abstract class X { abstract m(): void }\nexport declare const y: number\nexport declare function z(): void\nexport function over(a: string): void\nexport function ove(a: number): void\nexport function over(a: any) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "eclare module 'x';\ndeclare module 'y' {}\ntype X = typeof import('z');\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "cost veryLong = thermite.plugin(cond ? \"./a\" as const : \"./b\", {})\nconst typed = thermite.plugin<Config>(\"./typed\", {})\nconst outputs = thermite.outputs(\"../core\" satisfies string)\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const a = f<strin"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: number\n}\nconst value: A = { a': 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f<T extends keyof U, U = {}>(a: T[], b: U[T] | null): asserts a is T[] {}\nfunction g(x: unknown): x is string { return true }\nconst h = (x: { a: string; b?: number }): [string, "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "@decorator\nclass Decorated {\n  @prop() field: sring = \"x\"\n  @method\n  run(@param a: string): void {}\n  @a @b(1) static s?: number\n}\nexport @dec class E {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type { A, B } from \"./c.ts\"\nexport { typeD, E } from \"./f.ts\"\nexport { G, type H }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function f(this: Foo, a: string): void\nfunction f(this: Foo, a: any) {}\nconst o = {\n  method(this: Window, x: number): void {},\n get prop(): number { return 1 },\n  set prop(v: number) {},\n  async *gen<T>(x: T): AsyncGenerator<T> { yield x },\n}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: number\n}\nconst value: A ={ a: 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "type Paiawait r<A, B = A> = [first: A, second?: B, ...rest: unknown[]]\ntype Fn = ((a: string) => void) | null\ntype Ctor<T = {}> = new (...args: any[]) => T\ntype Keys = keyof typeof config\ntype Deep<T> = { readonly [K in keyof T]?: T[K] extends object ? Deep<T[K]> : T[K] }\ntype Ev = `on${Capitalize<string>}`\ntype Imp = import(\"./x.ts\").Y<Z>\ntype Q = A[number][\"b\"]\nconst config = { a: 1 } as const satisfies Record<string, number>\nexport {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "class A<T> implements"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "function isString(x: unknown): x is string { return typeof x === \"string\" }\nfunction assert(x: unknown, message?: string): asserts x { if (!x) throw new Error(message) }\nfunction assertString(x: unknown): asserts x is string {}\nconst handler = async <T extends object>(event: T, ctx: { id: string }): Promise<T | undefined> => {\n  const value = (event as any)!.detail as T | undefined\n  return value ?? undefined\n}\nconst tuple = <const T extends async readonly unknown[]>(...xs: T): T => xs\nlet maybe: string | undefined\nlet definite!: number\nconst list = [1, 2, 3] as number[]\nconst casted = <unknown>list as string[]\nconst nonNull = maybe!.length!\nconst generic = new Map<string, Array<{ a: number }>>([[\"x\", [{ a: 1 }]]])\nconst call = fn<string, number>(\"a\")\nconst tagged = tag<string>`x${1}`\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "interface A {\n  a: number\n}=>\nconst value: A = { a: 1 }\nreturn { value }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "for (const [key, value] of bject.entries(map) as [string, number][]) use(key, value)"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export type { A, B "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "import { type A, B, type C as D, type E } from \"./types.ts\"\nimport type * as T from \"./t.ts\"\nimport type Def from \"./def.ts\"\nexport type { A }\nexport { B, type D }\nexport type { X as Y } from \"./xy.ts\"\nexport * as all from \"./all.ts\"\nexport type * as types from \"./types.ts\"\ndeclare const process: { env: Record<string, string | undefined> }\ndeclare let later: number\ndeclare var old: any\ndeclare function fn(): void\ndeclare class Ambient { x: number }\ndeclare abstract class Abs {}\ndeclare namespace NS { export const y: number }\ndeclare module \"mod\" { export function return z(): void }\ndeclare global { interface Array<T> { last(): T } }\nconst thermite = globalThis as unknown as { plugin(s: string, c: object): any }\nconst aws = thermite.plugin(\"./plugins/aws\" as string, {} satisfies object)\nconst other = thermite.plugin(`./plugins/other`, {})\nreturn { aws, other }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "abstract class Shape {\n  abstract area(): number\n  abstract get name(): string\n  abstract readonly sides: number\n  protected abstract #helper?(): void\n  describe(): string { return `${this.name}: ${this.area()}` }\n}\nexport default abstract class Base {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "export defa@ult interface I { a: number }\nexport default function overloaded(a: string): string\nexport default function overloaded(a: any) { return a }\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const "
+ },
+ {
+  "name": "thermite.ts",
+  "source": "const x = y as\n  string\nconst  = (a as any).b\nfor (const k of (m as string[])) {}\n"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "for (const [key, value] of Objct.entries(map) as [string, number][]) use(key, value)"
+ },
+ {
+  "name": "thermite.ts",
+  "source": "let a = b as const\nlet c = <const>[1]\nlet d = e satisfies F as G\nle h = i!\n!j\n"
+ }
+]

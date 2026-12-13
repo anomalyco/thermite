@@ -1,0 +1,123 @@
+{
+  "id": "09-5",
+  "title": "Neon, PlanetScale, LaunchDarkly: branches, a human in the deploy request, flags",
+  "source": "09-saas-app-provisioning.md, scenario 5",
+  "verdict": "passes",
+  "notes": "The open pull requests are a read, so the per-PR branches are a plain loop with IDs from data, and a closed PR is a delete in the next plan. Adopting the default branch works with an ID that is itself known after apply: the adoption runs once the project exists and makes no cloud call. Flags show the cost of having no drift check (O25): a flag ops turned on in the UI is left alone as long as the program doesn't touch it, and silently reset the moment an unrelated prop of the same resource is edited, because the plan compares the program with state and never with the live flag.",
+  "issues": [
+    "I1"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "gh-anomalyco,neon-anomaly,planetscale-anomaly,ld-anomaly"
+  },
+  "seed": {
+    "data": {
+      "pulls": [
+        {
+          "repo": "anomalyco/shop",
+          "number": 482,
+          "branch": "feat/tags"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "one complete plan; the adoption waits for the project",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changesInclude": {
+          "fake.neon.Branch:neon/main": "adopt",
+          "fake.neon.Branch:neon/pr-482": "create"
+        },
+        "cut": null
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "live": 16
+      }
+    },
+    {
+      "name": "a PR opens and another closes",
+      "cloud": [
+        {
+          "data": {
+            "collection": "pulls",
+            "items": [
+              {
+                "repo": "anomalyco/shop",
+                "number": 490,
+                "branch": "fix/seed"
+              }
+            ]
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.neon.Branch:neon/pr-490": "create",
+          "fake.neon.Branch:neon/pr-482": "delete"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 16
+      }
+    },
+    {
+      "name": "ops turns the flag on in the UI: the plan is empty and an apply leaves it on",
+      "cloud": [
+        {
+          "props": {
+            "key": "fake.launchdarkly.FlagEnvironment:flags/checkout-v2-production",
+            "set": {
+              "on": true
+            }
+          }
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "an unrelated edit of the same resource: the plan shows only the targets",
+      "use": "targets",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.launchdarkly.FlagEnvironment:flags/checkout-v2-production": "update",
+          "fake.launchdarkly.FlagEnvironment:flags/checkout-v2-staging": "update"
+        }
+      }
+    },
+    {
+      "name": "and applying it turns the flag off again, unannounced",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 2
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

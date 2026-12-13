@@ -1,0 +1,265 @@
+namespace thermite;
+
+// Reads: synchronous to the program, fetched between passes in one batch (Rust: eval/read.rs).
+
+/// The ID of a read: its type and a digest of the instance and the arguments.
+fn thermite.read_id(instance: str, type_name: str, args: jv.Json) -> str {
+    let d = jv.obj()
+    jv.Json.set(mut d, "instance", jv.s(instance))
+    jv.Json.set(mut d, "args", args.clone())
+    "$type_name#${thermite.short(thermite.digest(d), 8)}"
+}
+
+priv fn thermite_read_answer(value: jv.Json, shape: jv.Json) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "value", value.clone())
+    jv.Json.set(mut out, "shape", shape.clone())
+    out
+}
+
+fn thermite.h_read(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 3))
+    let type_name: str = thermite.eval_text(thermite.eval_arg(args, 1))
+    let index: u64 = match thermite.PassState.instance(w.state, thermite.eval_text(thermite.eval_arg(args, 0))) {
+        .Some(i) => i,
+        .None => fail thermite.raise_diag("E_INTERNAL", "the call names no instance", "report it", at),
+    }
+    thermite.resolve_instance(mut w, index)?
+    let instance: thermite.Instance = w.state.instances[index].clone()
+    let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)
+    let def: thermite.ReadDef = match thermite.Plugin.read(plugin, type_name) {
+        .Some(d) => d,
+        .None => fail thermite.raise_diag("E_UNKNOWN_TYPE", "there is no read $type_name", "use a read the plugin has", at),
+    }
+    thermite.checked(w.state, 2, at)?
+    let read_args: jv.Json = thermite.eval_arg(args, 2)
+    let refs: thermite.Refs = thermite.refs_of(read_args)
+    if refs.secrets.len() > 0 {
+        fail thermite.raise_diag("E_SECRET_LEAK", "an argument of $type_name holds the secret handle ${refs.secrets[0]}. Reads run before anyone reviews the plan", "pass plain data to a read", at)
+    }
+    if thermite.Refs.waits_on_read(refs) { fail thermite.Raise.Wait }
+    // The arguments are checked against the read's schema like a type's props (D30).
+    let problems: Vec<thermite.Problem> = []
+    let fields: thermite.Spec = thermite.fields_of(def.args)
+    let given: jv.Json = if jv.Json.is_obj(read_args) { read_args.clone() } else { jv.obj() }
+    thermite.Checked.fields(thermite.Checked { what: "argument", of: type_name.clone() }, fields.names, fields.fields, given, "", thermite.SecretRule.No, .None, mut problems)
+    if problems.len() > 0 { fail thermite.raise_diag(problems[0].code, problems[0].message, problems[0].fix, at) }
+    let shape: jv.Json = thermite.Spec.shape(def.result)
+    let name: str = match thermite.rfind(type_name, ".") { .Some(i) => type_name[(i + 1)..type_name.len].clone(), .None => type_name.clone() }
+    let id: str = thermite.read_id(instance.id, type_name, read_args)
+    if thermite.Refs.is_pending(refs) || instance.pending {
+        // It can't run before its arguments exist: the result is pending, and forcing it is an ordinary cut.
+        let reference: str = "read:$id"
+        let producers: Vec<str> = thermite.PassState.producers_of(w.state, refs)
+        thermite.set_extend(mut producers, instance.deps)
+        let placed: bool = false
+        for i in 0..w.state.deferred.len() {
+            if w.state.deferred[i].id == reference {
+                w.state.deferred[i].names = producers.clone()
+                placed = true
+            }
+        }
+        if !placed {
+            let i: u64 = 0
+            while i < w.state.deferred.len() && thermite.cmp_str(w.state.deferred[i].id, reference) is Ordering.Less { i += 1 }
+            let _ = try w.state.deferred.insert(i, thermite.NamesEntry { id: reference.clone(), names: producers })
+        }
+        return thermite_read_answer(thermite.marker(reference, shape, true), shape)
+    }
+    let result: thermite.ReadResult = match thermite.reads_get(w.input.reads, id) {
+        .Some(r) => r,
+        .None => {
+            w.state.read_requests.push(thermite.ReadRequest { id: id.clone(), instance: instance.id.clone(), type_name: type_name.clone(), args: read_args.clone(), at: at ?? "" })
+            return thermite_read_answer(thermite.marker("read!:$id", shape, true), shape)
+        },
+    }
+    thermite.set_insert(mut w.state.reads_used, id)
+    if jv.Json.is_null(result.value) && name.starts_with("get") {
+        let code: str = if def.secret { "E_SECRET_MISSING" } else { "E_NOT_FOUND" }
+        let fix: str = if def.secret { "ask the user to create the secret. Never invent or paste a value" } else { "create what the read looks for, or use the find form and handle null" }
+        let tried = jv.obj()
+        jv.Json.set(mut tried, "step", jv.s(type_name))
+        jv.Json.set(mut tried, "outcome", jv.s("missing"))
+        jv.Json.set(mut tried, "detail", jv.s("in ${instance.ctx}"))
+        let d = thermite.Diag.at_opt(thermite.diag(code, "$type_name found nothing for ${jv.Json.canonical(result.args)}", fix), at)
+        d = thermite.Diag.with(d, "instance", jv.s(instance.id))
+        d = thermite.Diag.with(d, "tried", jv.list([tried]))
+        fail thermite.Raise.Diag { diag: d }
+    }
+    thermite_read_answer(result.value, shape)
+}
+
+/// Runs one read through the plugin's driver and gives its secret fields their handle IDs (Rust: `run_read`).
+fn thermite.run_read(plugin: thermite.Plugin, cwd: str, instance: str, config: jv.Json, target: jv.Json, type_name: str, args: jv.Json, at: str) -> thermite.ReadResult needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let def: thermite.ReadDef = match thermite.Plugin.read(plugin, type_name) {
+        .Some(d) => d,
+        .None => fail thermite.diag("E_UNKNOWN_TYPE", "there is no read $type_name", "use a read the plugin has"),
+    }
+    let input = jv.obj()
+    jv.Json.set(mut input, "read", jv.s(type_name))
+    jv.Json.set(mut input, "def", thermite.Plugin.raw_type(plugin, type_name))
+    jv.Json.set(mut input, "args", args.clone())
+    jv.Json.set(mut input, "config", thermite.driver_config(config, target))
+    // A driver has one function per read, named as the read is. One that drives its reads from its type data exports
+    // "query" for all of them.
+    let function: str = match thermite.rfind(type_name, ".") { .Some(i) => type_name[(i + 1)..type_name.len].clone(), .None => type_name.clone() }
+    let value: jv.Json = try { thermite.call_driver(plugin, cwd, function, .Some("query"), input)? } catch {
+        e => match e {
+            thermite.DriverError.Typed { tag, message, .. } => {
+                let code: str = if def.secret { "E_SECRET_SOURCE" } else { "E_READ_FAILED" }
+                fail thermite.Diag.at(thermite.diag(code, "$type_name failed: $message ($tag)", "fix access to what the read reaches. A failed read is an error, never a null"), at)
+            },
+            thermite.DriverError.Coded { code, message, fix } => fail thermite.Diag.at(thermite.diag(code, "$type_name: $message", fix.clone() ?? "fix access to what the read reaches"), at),
+            thermite.DriverError.Bug { message } => fail thermite.Diag.at(thermite.diag("E_PLUGIN_ERROR", "$type_name: $message", "patch the plugin"), at),
+        },
+    }
+    // A secret read pins by the version its store gives it, when it gives one (D11).
+    let version: Option<jv.Json> = .None
+    match jv.Json.field(value, "version") {
+        .Some(v) => if def.secret && (jv.Json.is_str(v) || jv.Json.is_num(v)) { version = .Some(v) },
+        .None => (),
+    }
+    // A value the host sealed is "sealed:n" until here: now it is a field of this read.
+    let identity: str = ""
+    let named: jv.Json = if jv.Json.has(args, "id") { jv.Json.get(args, "id") } else { jv.Json.get(args, "name") }
+    match named.as_str() {
+        .Some(s) => { identity = s },
+        .None => { identity = thermite.short(thermite.digest(args), 8) },
+    }
+    let prefix: str = if def.ephemeral { "mint" } else { "read" }
+    // The sealed handles in the value, in the order the walk meets them, with their paths.
+    let found: Vec<thermite.Change> = []
+    thermite_read_sealed(value, "", mut found)
+    let secrets = jv.obj()
+    let handles: Vec<str> = []
+    let olds: Vec<str> = []
+    let news: Vec<str> = []
+    for f in found {
+        let sealed: str = f.from.s.clone()
+        if !sealed.starts_with("sealed:") { continue }
+        let field: str = if f.path.starts_with("fields.") { f.path[7..f.path.len].clone() } else { f.path.clone() }
+        let handle: str = "$prefix:$type_name:$identity#$field"
+        thermite.HandleStore.rename(sealed, handle)
+        match version {
+            .Some(v) => {
+                let pin = jv.obj()
+                jv.Json.set(mut pin, "by", jv.s("version"))
+                jv.Json.set(mut pin, "version", v.clone())
+                thermite.HandleStore.set_pin(handle, pin)
+            },
+            .None => (),
+        }
+        if !def.ephemeral {
+            let entry = jv.obj()
+            jv.Json.set(mut entry, "pin", thermite.HandleStore.pin_of(handle) ?? jv.null())
+            let fp: jv.Json = match thermite.HandleStore.fingerprint_of(handle) { .Some(s) => jv.s(s), .None => jv.null() }
+            jv.Json.set(mut entry, "fingerprint", fp)
+            jv.Json.set(mut secrets, handle, entry)
+        }
+        handles.push(handle.clone())
+        olds.push(sealed)
+        news.push(handle)
+    }
+    let renamed: jv.Json = thermite_read_rename(value, olds, news)
+    thermite.ReadResult {
+        instance: instance.clone(),
+        type_name: type_name.clone(),
+        at: at.clone(),
+        args: args.clone(),
+        hash: thermite.digest(renamed),
+        value: renamed,
+        secrets: thermite.store_sorted_keys(secrets),
+        handles,
+        ephemeral: def.ephemeral,
+    }
+}
+
+/// The handle markers of a value, with their paths ("a.b.0"), in the order a walk meets them.
+priv fn thermite_read_sealed(v: jv.Json, path: str, mut out: Vec<thermite.Change>) {
+    if jv.Json.is_obj(v) {
+        match thermite.as_secret(v) {
+            .Some(id) => {
+                out.push(thermite.Change { path: path.clone(), from: jv.s(id), to: jv.null() })
+                return
+            },
+            .None => (),
+        }
+        for i in 0..v.keys.len() {
+            let next: str = if path.len == 0 { v.keys[i].clone() } else { "$path.${v.keys[i]}" }
+            thermite_read_sealed(v.items[i], next, mut out)
+        }
+        return
+    }
+    if jv.Json.is_arr(v) {
+        for i in 0..v.items.len() {
+            let next: str = if path.len == 0 { "$i" } else { "$path.$i" }
+            thermite_read_sealed(v.items[i], next, mut out)
+        }
+    }
+}
+
+/// The value with each handle marker of `olds` named as the same place of `news`.
+priv fn thermite_read_rename(v: jv.Json, olds: Vec<str>, news: Vec<str>) -> jv.Json {
+    if jv.Json.is_arr(v) {
+        let out = jv.arr()
+        for item in v.items { out.items.push(thermite_read_rename(item, olds, news)) }
+        return out
+    }
+    if !jv.Json.is_obj(v) { return v.clone() }
+    match thermite.as_secret(v) {
+        .Some(id) => {
+            for i in 0..olds.len() { if olds[i] == id { return thermite.secret_marker(news[i]) } }
+            return thermite.secret_marker(id)
+        },
+        .None => (),
+    }
+    let out = jv.obj()
+    for i in 0..v.keys.len() {
+        out.keys.push(v.keys[i].clone())
+        out.items.push(thermite_read_rename(v.items[i], olds, news))
+    }
+    out
+}
+
+/// Fetches the reads a pass asked for, and returns their results by ID (Rust: `fetch_reads`, one at a time here: the
+/// tape keys a read's run by its bindings, not its order).
+fn thermite.fetch_reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let out: Vec<thermite.FetchedRead> = []
+    for request in requests {
+        let w: thermite.World = thermite.EvalBox.take()
+        let found: Option<thermite.Instance> = .None
+        for i in instances { if found.is_none() && i.id == request.instance { found = .Some(i.clone()) } }
+        let fetched = thermite.FetchedRead { id: request.id.clone(), ok: false, result: thermite.read_result_empty(), diag: thermite.diag("", "", "") }
+        match found {
+            .Some(instance) => {
+                let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)
+                let cwd: str = w.ctx.stack_dir.clone()
+                thermite.EvalBox.put(w)
+                try {
+                    fetched.result = thermite.run_read(plugin, cwd, instance.id, instance.config, instance.target, request.type_name, request.args, request.at)?
+                    fetched.ok = true
+                } catch {
+                    d => { fetched.diag = d.clone() },
+                }
+            },
+            .None => {
+                thermite.EvalBox.put(w)
+                fetched.diag = thermite.diag("E_INTERNAL", "a read names no instance", "report it")
+            },
+        }
+        out.push(fetched)
+    }
+    out
+}
+
+/// A read that was fetched: its result, or what it failed with.
+struct thermite.FetchedRead {
+    id: str
+    ok: bool
+    result: thermite.ReadResult
+    diag: thermite.Diag
+}
+
+fn thermite.read_result_empty() -> thermite.ReadResult {
+    thermite.ReadResult { instance: "", type_name: "", at: "", args: jv.null(), value: jv.null(), hash: "", secrets: jv.obj(), handles: [], ephemeral: false }
+}

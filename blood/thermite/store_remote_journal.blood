@@ -1,0 +1,119 @@
+namespace thermite;
+
+priv fn thermite_remote_piece(objects: thermite.Objects, generation: str, kind: str, digest: str) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let text = thermite.journal_get(objects, generation, kind, digest)?
+    try { jv.parse(text)? } catch {
+        jv.Bad { .. } => fail thermite.StoreError { text: "journal/$generation/$kind/$digest.json: invalid journal JSON; restore a valid version" },
+    }
+}
+
+priv fn thermite_remote_check_serial(path: str, packed: jv.Json, serial: u64) fails { thermite.StoreError } {
+    if (jv.Json.get(packed, "serial").as_u64() ?? 0) != serial {
+        fail thermite.StoreError { text: "$path: broken state journal sequence at serial $serial; restore a valid version" }
+    }
+}
+
+priv fn thermite_remote_read(cfg: thermite.S3, path: str) -> Option<thermite.RemoteStage> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let head = thermite_remote_fetch(cfg, path)? ?? { return .None }
+    // Do not populate the cache by packing a legacy read: packing may write
+    // immutable blobs. The first publication will snapshot the legacy state.
+    if head.snapshot == "" { return .Some(head.stage) }
+    .Some(thermite.journal_replay(thermite.remote_objects(cfg), move head)?)
+}
+
+// Each record is an after-image relative to the preceding sealed serial.
+// A coalesced update may skip intermediate serials but never a predecessor.
+priv fn thermite_journal_apply(mut packed: jv.Json, record: jv.Json) fails { thermite.StoreError } {
+    let base = jv.Json.get(record, "base").as_u64() ?? 0
+    if base == 0 || record.keys.len() != 2 || base != (jv.Json.get(packed, "serial").as_u64() ?? 0) {
+        fail thermite_delta_bad()
+    }
+    let delta = jv.Json.get(record, "delta")
+    if (jv.Json.dig(delta, ["set", "serial"]).as_u64() ?? 0) <= base { fail thermite_delta_bad() }
+    thermite.replay_delta(mut packed, delta)?
+}
+
+// Changes to lock or abort are not changes to the packed predecessor.
+priv fn thermite_journal_identity(head: RemoteHead) -> str {
+    thermite.sha256_hex("${head.snapshot}:${std.text.join(head.deltas, ":")}:${jv.Json.write(head.active)}")
+}
+
+fn thermite.journal_replay(objects: thermite.Objects, move head: RemoteHead) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let path = head.stage.path.clone()
+    let generation = head.stage.state.generation.clone()
+    let packed = thermite_remote_piece(objects, generation, "snapshots", head.snapshot)?
+    for digest in head.deltas {
+        let record = thermite_remote_piece(objects, generation, "journal", digest)?
+        thermite_journal_apply(mut packed, record)?
+    }
+    let baseline = packed.clone()
+    if !jv.Json.is_null(head.active) { thermite_journal_apply(mut packed, head.active)? }
+    thermite_remote_check_serial(path, packed, head.stage.state.serial)?
+    let state = thermite.unpack_state(objects, generation, packed)?
+    if state.project != objects.project || state.stack != head.stage.state.stack || state.stage != head.stage.state.stage ||
+        state.serial != head.stage.state.serial || state.generation != generation ||
+        !jv.Json.eq(state.uses, head.stage.state.uses) || !jv.Json.eq(state.use_generations, head.stage.state.use_generations) {
+        fail thermite.StoreError { text: "$path: state journal disagrees with stage head; restore a valid version" }
+    }
+    state.remote_base = baseline
+    state.journal_id = thermite_journal_identity(head)
+    head.stage.state = state
+    head.stage
+}
+
+// One publication for ordinary edits. A new after-image replaces the previous
+// one only when the head commits. Spill the whole range on overflow. Neither a
+// flush nor a fold ever requires overwriting a referenced piece.
+fn thermite.journal_checkpoint(objects: thermite.Objects, mut head: RemoteHead, before: jv.Json, after: jv.Json) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let generation = head.stage.state.generation.clone()
+    thermite_remote_check_serial(head.stage.path, after, head.stage.state.serial)?
+    if head.snapshot != "" && !jv.Json.is_null(before) {
+        let base = jv.Json.get(before, "serial").as_u64() ?? 0
+        if base == 0 || base >= head.stage.state.serial { fail thermite_delta_bad() }
+        let record = jv.obj()
+        jv.Json.set(mut record, "base", jv.u(base))
+        jv.Json.set(mut record, "delta", thermite.state_delta(before, after))
+        let bytes = jv.Json.write(record)
+        if bytes.len <= JOURNAL_ACTIVE_LIMIT {
+            head.active = record
+            return
+        }
+        if head.deltas.len() < thermite_remote_limit() && bytes.len <= JOURNAL_PIECE_LIMIT {
+            head.deltas.push(thermite.journal_put(objects, generation, "journal", bytes)?)
+            head.active = jv.null()
+            return
+        }
+    }
+    head.snapshot = thermite.journal_put(objects, generation, "snapshots", jv.Json.write(after))?
+    head.deltas = []
+    head.active = jv.null()
+}
+
+// A delayed immutable PUT may land after stage rm swept this generation.
+// Only a confirmed removal permits cleanup: a lost response, stale serial
+// or takeover can still leave the objects in use by the current head.
+priv fn thermite_remote_retry(cfg: thermite.S3, path: str, generation: str) -> RemoteHead needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let current = thermite_remote_fetch(cfg, path)? ?? {
+        thermite_remove_objects(cfg, generation)?
+        fail thermite.StoreError { text: "$path: stage no longer exists" }
+    }
+    if current.stage.state.generation != generation {
+        thermite_remove_objects(cfg, generation)?
+        fail thermite.StoreError { text: "$path: stage was recreated" }
+    }
+    current
+}
+
+// Lease traffic and checkpoints both fence on this ETag. Always randomize
+// the bytes, including a release back to the identical unlocked state (ABA).
+priv fn thermite_remote_cas(cfg: thermite.S3, head: RemoteHead) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let content = thermite_remote_document(head, thermite_remote_id()?)
+    if content.len > BACKEND_MAX_BYTES { fail thermite.StoreError { text: "${head.stage.path}: S3 head exceeds the remote read limit; split the stack" } }
+    if head.stage.lock is .Some(h) {
+        if h.expires <= thermite.now_ms() {
+            let _ = thermite_remote_retry(cfg, head.stage.path, head.stage.state.generation)?
+            fail thermite.StoreError { text: "${head.stage.path}: lease expired before publication" }
+        }
+    }
+    thermite.s3_put(cfg, head.stage.path, content, head.stage.etag)?.is_some()
+}

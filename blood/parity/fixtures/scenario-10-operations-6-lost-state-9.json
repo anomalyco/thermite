@@ -1,0 +1,124 @@
+{
+ "about": "scenarios/10-operations/6-lost-state as its runner leaves it before step 9 (apply: four rows again, and the secret sent twice).",
+ "scenario": "10-operations/6-lost-state",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "props": {
+     "key": "fake.rds.Instance:main",
+     "set": {
+      "instanceClass": "db.t4g.xlarge"
+     }
+    }
+   }
+  },
+  {
+   "do": "rm",
+   "path": ".thermite/state/_root/prod.json"
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/10-operations/6-lost-state/adopt",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "fill",
+   "dir": ".",
+   "fill": {
+    "%db%": "fake.rds.Instance:main",
+    "%role%": "fake.iam.Role:api",
+    "%fn%": "fake.lambda.Function:api",
+    "%bucket%": "fake.s3.Bucket:uploads"
+   }
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/10-operations/6-lost-state/kept",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "fill",
+   "dir": ".",
+   "fill": {
+    "%db%": "fake.rds.Instance:main",
+    "%role%": "fake.iam.Role:api",
+    "%fn%": "fake.lambda.Function:api",
+    "%bucket%": "fake.s3.Bucket:uploads"
+   }
+  }
+ ]
+}

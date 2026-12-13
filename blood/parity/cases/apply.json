@@ -1,0 +1,374 @@
+[
+ {
+  "area": "apply",
+  "name": "hello json, then plan and apply",
+  "fixture": "example-hello",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ],
+   [
+    "apply",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ],
+  "files": [
+   ".thermite/state/dev.json"
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "hello",
+  "fixture": "example-hello",
+  "args": [
+   "apply",
+   "--stage",
+   "dev"
+  ],
+  "tape": true,
+  "unordered": true
+ },
+ {
+  "area": "apply",
+  "name": "hello yes",
+  "fixture": "example-hello",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--yes"
+  ],
+  "tape": true,
+  "unordered": true
+ },
+ {
+  "area": "apply",
+  "name": "services json, then plan",
+  "fixture": "example-services",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ],
+  "files": [
+   ".thermite/state/dev.json"
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "services prod json",
+  "fixture": "example-services",
+  "args": [
+   "apply",
+   "--stage",
+   "prod",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true
+ },
+ {
+  "area": "apply",
+  "name": "probe json, then apply and plan",
+  "fixture": "example-probe",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "apply",
+    "--stage",
+    "dev",
+    "--json"
+   ],
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "site json, then plan",
+  "fixture": "example-site",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "plugin json, then plan",
+  "fixture": "example-plugin",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "stacks shared then app json",
+  "fixture": "example-stacks",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "cwd": "shared",
+  "and": [
+   [
+    "apply",
+    "--stage",
+    "dev",
+    "--json",
+    "--dir",
+    "../app"
+   ],
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json",
+    "--dir",
+    "../app"
+   ]
+  ],
+  "files": [
+   ".thermite/state/shared/dev.consumers",
+   ".thermite/state/app/dev.json"
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "the plan named json",
+  "fixture": "example-hello-planned",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json",
+   "--plan",
+   "$plan"
+  ],
+  "tape": true,
+  "unordered": true
+ },
+ {
+  "area": "apply",
+  "name": "a stale plan json",
+  "fixture": "example-hello-planned-edited",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json",
+   "--plan",
+   "$plan"
+  ],
+  "tape": true
+ },
+ {
+  "area": "apply",
+  "name": "an unknown plan json",
+  "fixture": "example-hello",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json",
+   "--plan",
+   "sha256:0000"
+  ],
+  "tape": true
+ },
+ {
+  "area": "apply",
+  "name": "nothing to do json",
+  "fixture": "example-hello-applied",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "files": [
+   ".thermite/state/dev.json"
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "an update, a delete and a create json",
+  "fixture": "example-hello-applied-edited",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ],
+  "files": [
+   ".thermite/state/dev.json"
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "a file changed by hand json",
+  "fixture": "example-hello-drifted",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true
+ },
+ {
+  "area": "apply",
+  "name": "a plan with diagnostics json",
+  "fixture": "plan-syntax-error",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true
+ },
+ {
+  "area": "apply",
+  "name": "a program that throws json",
+  "fixture": "plan-program-throws",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true
+ },
+ {
+  "area": "apply",
+  "name": "no stage json",
+  "fixture": "example-hello",
+  "args": [
+   "apply",
+   "--stage",
+   "prod",
+   "--json"
+  ],
+  "tape": true
+ },
+ {
+  "area": "apply",
+  "name": "a timeout and a failed command json, then apply again",
+  "fixture": "apply-commands",
+  "args": [
+   "apply",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  "tape": true,
+  "unordered": true,
+  "and": [
+   [
+    "apply",
+    "--stage",
+    "dev",
+    "--json"
+   ],
+   [
+    "plan",
+    "--stage",
+    "dev",
+    "--json"
+   ]
+  ],
+  "files": [
+   ".thermite/state/dev.json"
+  ]
+ },
+ {
+  "area": "apply",
+  "name": "a timeout and a failed command",
+  "fixture": "apply-commands",
+  "args": [
+   "apply",
+   "--stage",
+   "dev"
+  ],
+  "tape": true,
+  "unordered": true
+ }
+]

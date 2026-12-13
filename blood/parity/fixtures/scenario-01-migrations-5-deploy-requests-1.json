@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/01-migrations/5-deploy-requests as its runner leaves it before step 1 (deploy N: branch and request).",
+ "scenario": "01-migrations/5-deploy-requests",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

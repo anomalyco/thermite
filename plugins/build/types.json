@@ -1,0 +1,60 @@
+{
+  "build.Build": {
+    "props": {
+      "command": {
+        "type": {
+          "list": "string"
+        },
+        "required": true
+      },
+      "output": {
+        "type": "string",
+        "required": true
+      },
+      "cwd": {
+        "type": "string"
+      },
+      "env": {
+        "type": {
+          "map": "string"
+        },
+        "secret": "allowed"
+      },
+      "inherit": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "inputs": {
+        "type": "any"
+      },
+      "timeoutMs": {
+        "type": "number"
+      }
+    },
+    "outputs": {
+      "key": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "hash": {
+        "type": "string",
+        "restore": true
+      }
+    },
+    "effect": true,
+    "errors": [
+      "build.Failed",
+      "build.NotFound",
+      "build.TimedOut",
+      "build.NoOutput"
+    ],
+    "delete": {
+      "kind": "none"
+    },
+    "recovery": "upsert",
+    "plan": true
+  }
+}

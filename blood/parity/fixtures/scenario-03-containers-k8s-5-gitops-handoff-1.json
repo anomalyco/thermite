@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/03-containers-k8s/5-gitops-handoff as its runner leaves it before step 1 (bootstrap).",
+ "scenario": "03-containers-k8s/5-gitops-handoff",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

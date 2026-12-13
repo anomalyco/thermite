@@ -1,0 +1,52 @@
+namespace thermite;
+
+// thermite plan, end to end (Rust: engine.rs `Engine::plan` and main.rs): open the stack, run the program on the seam
+// until it is answered or cut, build the plan, keep it in the plan store, print it without its kept reads.
+
+/// The world of a command over an opened stack: what every pass of it shares (Rust: `EvalCtx::new`).
+fn thermite.eval_world(o: thermite.Opened) -> thermite.World {
+    let w: thermite.World = thermite.world_empty()
+    w.ctx = thermite.EvalCtx {
+        project_root: o.root.clone(), project_id: o.lock.id.clone(), project_name: o.lock.name.clone(),
+        stack: o.stack.clone(), stack_dir: o.stack_dir.clone(), stage: o.stage.clone(), plugins: o.plugins.clone(),
+        store: o.store.clone(), files: [], sites: [], identities: [], assets: [], adoptions: [],
+        override_props: jv.obj(), override_adopt: jv.obj(), again: [],
+    }
+    w
+}
+
+/// What a driver holds for a secret is text with a tag nobody outside this run can guess.
+fn thermite.handle_seed() -> Vec<u8> needs { std.sys.Random } fails { thermite.Diag } {
+    try { thermite.random(16)? } catch {
+        e => fail thermite.diag("E_INTERNAL", thermite.VaultError.text(e), "report it"),
+    }
+}
+
+/// thermite plan: evaluates the program for the stage and returns the plan. It changes nothing but the plan store
+/// (Rust: `Engine::plan`). The world, the handles and the plugin runs are the caller's layers.
+fn thermite.plan_stack(o: thermite.Opened) -> thermite.Plan needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let _ = thermite.entry_of(o.stack_dir)?
+    let state: thermite.State = thermite.Opened.state(o)?
+    let plan = provide { thermite.PlanHost } { thermite_plan_from_state(state) }
+    try { thermite.Store.save_plan(o.store, o.stack, o.stage, plan.id, plan.json)? } catch {
+        e => fail thermite.store_failed(e),
+    }
+    plan
+}
+
+/// thermite plan --stage <stage>: the plan as the CLI prints it.
+fn thermite.cmd_plan(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
+    let opened = try { thermite.open_stack(dir, stage)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
+    }
+    let seed: Vec<u8> = thermite.handle_seed()?
+    let plan: thermite.Plan = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem } {
+        match thermite.existing_key(thermite.key_scope(opened))? {
+            .Some(key) => thermite.HandleStore.start(key, seed),
+            .None => thermite.HandleStore.start_plan(thermite.key_scope(opened), seed),
+        }
+        thermite.EvalBox.put(thermite.eval_world(opened))
+        thermite.plan_stack(opened)?
+    }
+    thermite.printable(plan.json)
+}

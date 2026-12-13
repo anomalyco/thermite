@@ -1,0 +1,99 @@
+{
+ "about": "scenarios/05-environments/6-monorepo-multi-region as its runner leaves it before step 9.",
+ "scenario": "05-environments/6-monorepo-multi-region",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "web-us",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "web-us",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "web-us",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "web-eu",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "web-eu",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "edge",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "edge",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/05-environments/6-monorepo-multi-region/shared-v2",
+   "to": "shared"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "web-us",
+   "words": [
+    "destroy",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  }
+ ]
+}

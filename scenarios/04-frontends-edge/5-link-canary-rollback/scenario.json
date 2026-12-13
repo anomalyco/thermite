@@ -1,0 +1,119 @@
+{
+  "id": "04-5",
+  "title": "Frontend/backend link, canary promotion, rollback",
+  "source": "04-frontends-edge.md, scenario 5",
+  "verdict": "passes",
+  "notes": "Promotion and rollback are edits of constants: each is a plan with a single update on the alias. A new release runs the migration before the alias moves; a kill -9 between the two is recovered without running the migration again. Published versions are kept by retain, so a rollback pins one of them. The in-program approval is gone (D7).",
+  "issues": [
+    "I6"
+  ],
+  "stage": "prod",
+  "seed": {
+    "secrets": [
+      {
+        "id": "shop/db-url",
+        "version": "v1",
+        "fields": {
+          "url": "postgres://app:PLANTED-shop-pw@db:5432/shop"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "first deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 3,
+        "live": 10
+      }
+    },
+    {
+      "name": "canary to 5%: one update",
+      "use": "canary5",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.lambda.Alias:api/live": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1,
+        "effects": 0
+      }
+    },
+    {
+      "name": "to 100%",
+      "use": "canary100",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "a new release; killed after the migration, before the alias",
+      "use": "r2",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.lambda.Alias:api/live"
+              },
+              "crash": "before"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "apply again: the migration doesn't run again",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 0
+      }
+    },
+    {
+      "name": "rollback: pin version 1",
+      "use": "rollback",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.lambda.Alias:api/live": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "destroy is refused: the database is protected",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    }
+  ]
+}

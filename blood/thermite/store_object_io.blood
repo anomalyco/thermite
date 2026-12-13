@@ -1,0 +1,64 @@
+namespace thermite;
+
+// A stage generation owns a closed namespace of immutable content. Nothing
+// about deltas, compaction or large-value tags depends on the storage medium.
+struct thermite.Objects {
+    root: str
+    project: str
+    remote: Option<thermite.S3>
+}
+
+fn thermite.remote_objects(cfg: thermite.S3) -> thermite.Objects {
+    thermite.Objects { root: "", project: cfg.project.clone(), remote: .Some(cfg.clone()) }
+}
+
+fn thermite.local_objects(store: thermite.Store, project: str, stack: str, stage: str) -> thermite.Objects {
+    thermite.Objects { root: store.root.clone(), project: project.clone(), remote: .None }
+}
+
+fn thermite.local_generation(project: str, stack: str, stage: str) -> str {
+    let digest = thermite.sha256_hex("${project.len}:$project${stack.len}:$stack$stage")
+    digest[0..32].clone()
+}
+
+priv fn thermite_local_object(path: str, digest: str) -> str needs { std.sys.Host } fails { thermite.StoreError } {
+    let content = thermite.store_read_text(path)? ?? {
+        fail thermite.StoreError { text: "$path: missing committed object; restore the referenced object from backup" }
+    }
+    if thermite.sha256_hex(content) != digest {
+        fail thermite.StoreError { text: "$path: journal checksum mismatch; restore the referenced object from backup" }
+    }
+    content
+}
+
+fn thermite.journal_get(objects: thermite.Objects, generation: str, kind: str, digest: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let path = thermite_object_path(generation, kind, digest)?
+    if objects.remote is .Some(cfg) { return thermite_remote_get_object(cfg, path, kind, digest)? }
+    let local = thermite.join(objects.root, path)
+    if thermite.JournalCache.get(local) is .Some(content) { return content.clone() }
+    let content = thermite_local_object(local, digest)?
+    thermite.JournalCache.remember(local, content)
+    content
+}
+
+fn thermite.journal_put(objects: thermite.Objects, generation: str, kind: str, content: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if content.len > BACKEND_MAX_BYTES { fail thermite.StoreError { text: "state object exceeds the read limit; split the stack" } }
+    let digest = thermite.sha256_hex(content)
+    let path = thermite_object_path(generation, kind, digest)?
+    if objects.remote is .Some(cfg) { return thermite_remote_put_object(cfg, path, kind, digest, content)? }
+    let local = thermite.join(objects.root, path)
+    if thermite.JournalCache.contains(local) { return digest }
+    let dir = thermite.parent(local)
+    try { thermite_store_mkdir(dir, true)? } catch { e => fail thermite_store_io(dir, e) }
+    if thermite.store_exists(local) || !thermite_store_publish(local, content)? {
+        // A competing or interrupted publisher may not have reached its
+        // durability barriers yet. Verify and finish them before publication.
+        let _ = thermite_local_object(local, digest)?
+        try {
+            thermite_store_sync(local)?
+            thermite_store_sync(dir)?
+        } catch { e => fail thermite_store_io(local, e) }
+    }
+    thermite.JournalCache.remember(local, content)
+    digest
+}

@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/03-containers-k8s/2-eks-in-one-program as its runner leaves it before step 1 (one plan shows the cluster and what goes in it).",
+ "scenario": "03-containers-k8s/2-eks-in-one-program",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

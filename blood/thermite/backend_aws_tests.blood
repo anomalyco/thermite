@@ -1,0 +1,74 @@
+namespace thermite;
+
+// Independent SHA-256 / HMAC vectors (Node crypto), including session token,
+// non-default port, conditional write, fractional clock and KMS target.
+test "backend transport signs S3 and KMS wire headers" {
+    let creds = thermite.AwsCredentials { access: "example", secret: "synthetic", token: "test-token", expires: 0 }
+    let now = std.time.parse_rfc3339("2026-12-11T03:38:21.123Z")?
+    let put = BackendRequest {
+        service: "s3", method: http.Method.Put, path: "/example/p/a%20b", query: "",
+        condition: "\"etag\"", action: "", body: "content",
+    }
+    let signed = backend_sign(put, "127.0.0.1:9001", "us-east-1", creds, now)?
+    assert signed.ends_with("Signature=ca5577da2dd9b5c6cae339c458a1146705f6c9a7ceab433f6afc399cd2a49e5d\r\n")
+    assert signed.starts_with("if-match:\"etag\"\r\n")
+    let decrypt = BackendRequest {
+        service: "kms", method: http.Method.Post, path: "/", query: "",
+        condition: "", action: "Decrypt", body: "{}",
+    }
+    let kms = backend_sign(decrypt, "kms.us-east-1.amazonaws.com", "us-east-1", creds, now)?
+    assert kms.ends_with("Signature=5e1652a14cbb71d8d00db934bb1a664255aa486e82481a39af9ecbcd4fa7b1cc\r\n")
+}
+
+test "backend transport restricts overrides to loopback and keeps quoted ETags" {
+    let cfg = thermite.S3 { bucket: "example", prefix: "", r#region: "us-east-1", kms: "", project: "p", endpoint: "", kms_endpoint: "", identity: Map.new(), credentials: .None, cache: "" }
+    assert backend_origin(cfg, "s3")? == "https://example.s3.us-east-1.amazonaws.com"
+    cfg.bucket = "example.team"
+    assert backend_origin(cfg, "s3")? == "https://s3.us-east-1.amazonaws.com"
+    assert backend_root(cfg) == "p/"
+    cfg.endpoint = "http://127.0.0.1:9001"
+    assert backend_origin(cfg, "s3")? == "http://127.0.0.1:9001"
+    for endpoint in ["http://localhost.example", "http://127.0.0.1@other.host", "https://other.host", "http://127.0.0.1:12/path"] {
+        cfg.kms_endpoint = endpoint.clone()
+        let refused: bool = try { let _ = backend_origin(cfg, "kms")?; false } catch { _ => true }
+        assert refused
+    }
+    assert backend_s3_etag("Content-Length: 0\r\neTaG: \"abc-2\"\r\n")? == "\"abc-2\""
+    assert !backend_etag("\"one\", \"two\"")
+    assert !backend_etag("\"x\r\nother: y\"")
+}
+
+test "backend transport reads complete paginated lists and rejects misleading results" {
+    let page: str = "<?xml version=\"1.0\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><EncodingType>url</EncodingType><Contents><Key>p%2Fa%2Fb%20%2B%25</Key></Contents><NextContinuationToken>+/=&amp;</NextContinuationToken></ListBucketResult>"
+    let paths: Vec<str> = []
+    let token = backend_list_page(page, "p/", "p/a", mut paths)?
+    assert backend_component(token) == "%2B%2F%3D%26"
+    assert paths.len() == 1 && paths[0] == "a/b +%"
+    let last: str = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/a&amp;b</Key></Contents></ListBucketResult>"
+    assert backend_list_page(last, "p/", "p/a", mut paths)? == ""
+    assert paths[1] == "a&b"
+    for invalid in [last.replace("</ListBucketResult>", ""), last.replace("p/a", "p/b"), last.replace("false", "true"), page.replace(">1<", ">2<")] {
+        let rejected: bool = try { let _ = backend_list_page(invalid, "p/", "p/a", mut paths)?; false } catch { _ => true }
+        assert rejected
+    }
+    assert backend_xml("<Error><Code>NoSuchBucket</Code></Error>", "Error")?.code == "NoSuchBucket"
+}
+
+test "backend transport only treats a missing object as absent" {
+    let reply = http.FetchReply {
+        status: 404, headers: "", final_url: "",
+        body: std.text.to_bytes("<Error><Code>NoSuchKey</Code></Error>"),
+    }
+    assert backend_get_response(reply)?.is_none()
+    for status in [403u16, 307u16, 500u16, 200u16] {
+        reply.status = status
+        let refused: bool = try { let _ = backend_get_response(reply)?; false } catch { _ => true }
+        assert refused
+    }
+    reply.status = 404
+    for body in ["", "<Error><Code>NoSuchBucket</Code></Error>", "<Error><Code>NoSuchKey</Code>", "<Error><Code>NoSuchBucket</Code><Code>NoSuchKey</Code></Error>"] {
+        reply.body = std.text.to_bytes(body)
+        let refused: bool = try { let _ = backend_get_response(reply)?; false } catch { _ => true }
+        assert refused
+    }
+}

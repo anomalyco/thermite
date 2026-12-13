@@ -1,0 +1,184 @@
+namespace thermite;
+
+// What serde and serde_json say when a document doesn't have the shape a struct declares, for the messages a user
+// sees (a plugin's manifest.json and types.json). Rust: the derives of plugin.rs, timeouts.rs.
+
+/// An error serde reports: `message`, and `at line L column C` when it has a position (a document read from text;
+/// one read from a `Value` has none).
+struct thermite.SerdeError {
+    message: str
+    line: u64
+    column: u64
+}
+
+fn thermite.serde_error(message: str) -> thermite.SerdeError {
+    thermite.SerdeError { message: message.clone(), line: 0, column: 0 }
+}
+
+/// serde_json's `Display` of its error.
+fn thermite.SerdeError.text(e: thermite.SerdeError) -> str {
+    if e.line == 0 { return e.message.clone() }
+    "${e.message} at line ${e.line} column ${e.column}"
+}
+
+/// A string as Rust's `{:?}` writes it.
+fn thermite.debug_str(s: str) -> str {
+    let out: str = "\""
+    let from: u64 = 0
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        let esc: str = ""
+        if c == '"' { esc = "\\\"" }
+        else if c == 92u8 { esc = "\\\\" }
+        else if c == 10u8 { esc = "\\n" }
+        else if c == 13u8 { esc = "\\r" }
+        else if c == 9u8 { esc = "\\t" }
+        else if c == 0u8 { esc = "\\0" }
+        else if c < 32u8 || c == 127u8 { esc = "\\u{${thermite_hex_short(c)}}" }
+        if esc.len > 0 {
+            if i > from { out.push(s[from..i].clone()) }
+            out.push(esc)
+            from = i + 1
+        }
+    }
+    if s.len > from { out.push(s[from..s.len].clone()) }
+    out.push("\"")
+    out
+}
+
+priv fn thermite_hex_short(c: u8) -> str {
+    let hi: u8 = c >> 4
+    let lo: u8 = c & 15u8
+    let digits: str = "0123456789abcdef"
+    if hi == 0u8 { return digits[lo.to_u64()..(lo.to_u64() + 1)].clone() }
+    "${digits[hi.to_u64()..(hi.to_u64() + 1)].clone()}${digits[lo.to_u64()..(lo.to_u64() + 1)].clone()}"
+}
+
+/// A float as serde writes it in a message (the text serde_json writes it as: `100.0`, `1e+20`).
+fn thermite.serde_float(v: jv.Json) -> str {
+    jv.Json.write(v)
+}
+
+/// What serde calls a value in "invalid type: <this>, expected ..." (serde_json's `Value`).
+fn thermite.serde_unexpected(v: jv.Json) -> str {
+    if v.kind is jv.Kind.Null { return "null" }
+    if v.kind is jv.Kind.Bool { return "boolean `${jv.Json.write(v)}`" }
+    if v.kind is jv.Kind.Int || v.kind is jv.Kind.UInt { return "integer `${jv.Json.write(v)}`" }
+    if v.kind is jv.Kind.Float { return "floating point `${thermite.serde_float(v)}`" }
+    if v.kind is jv.Kind.Str { return "string ${thermite.debug_str(v.s)}" }
+    if v.kind is jv.Kind.Arr { return "sequence" }
+    "map"
+}
+
+/// `invalid type: <value>, expected <what>`.
+fn thermite.serde_invalid_type(v: jv.Json, expected: str) -> thermite.SerdeError {
+    thermite.serde_error("invalid type: ${thermite.serde_unexpected(v)}, expected ${expected}")
+}
+
+/// `unknown field \`x\`, expected one of ...` in serde's three forms.
+fn thermite.serde_unknown_field(name: str, expected: Vec<str>) -> thermite.SerdeError {
+    thermite.serde_error("unknown field `${name}`, expected ${thermite_one_of(expected)}")
+}
+
+fn thermite.serde_unknown_variant(name: str, expected: Vec<str>) -> thermite.SerdeError {
+    thermite.serde_error("unknown variant `${name}`, expected ${thermite_one_of(expected)}")
+}
+
+priv fn thermite_one_of(names: Vec<str>) -> str {
+    if names.len() == 1 { return "`${names[0]}`" }
+    if names.len() == 2 { return "`${names[0]}` or `${names[1]}`" }
+    let parts: Vec<str> = []
+    for n in names { parts.push("`${n}`") }
+    "one of ${std.text.join(parts, ", ")}"
+}
+
+fn thermite.serde_string(v: jv.Json) -> str fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Str { return v.s.clone() }
+    fail thermite.serde_invalid_type(v, "a string")
+}
+
+fn thermite.serde_bool(v: jv.Json) -> bool fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Bool { return v.b }
+    fail thermite.serde_invalid_type(v, "a boolean")
+}
+
+/// `Option<String>`: null is none.
+fn thermite.serde_opt_string(v: jv.Json) -> Option<str> fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Null { return .None }
+    .Some(thermite.serde_string(v)?)
+}
+
+fn thermite.serde_opt_bool(v: jv.Json) -> Option<bool> fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Null { return .None }
+    .Some(thermite.serde_bool(v)?)
+}
+
+/// An unsigned integer of at most `max`, named `ty` ("u32", "usize") in the messages.
+fn thermite.serde_uint(v: jv.Json, ty: str, max: u64) -> u64 fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Int {
+        let n: i64 = v.bits.to_i64()
+        if n < 0 { fail thermite.serde_error("invalid value: integer `${n}`, expected ${ty}") }
+        if n.to_u64() > max { fail thermite.serde_error("invalid value: integer `${n}`, expected ${ty}") }
+        return n.to_u64()
+    }
+    if v.kind is jv.Kind.UInt {
+        if v.bits > max { fail thermite.serde_error("invalid value: integer `${v.bits}`, expected ${ty}") }
+        return v.bits
+    }
+    fail thermite.serde_invalid_type(v, ty)
+}
+
+fn thermite.serde_opt_uint(v: jv.Json, ty: str, max: u64) -> Option<u64> fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Null { return .None }
+    .Some(thermite.serde_uint(v, ty, max)?)
+}
+
+/// A `BTreeMap` field: an object.
+fn thermite.serde_map(v: jv.Json) -> jv.Json fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Obj { return v.clone() }
+    fail thermite.serde_invalid_type(v, "a map")
+}
+
+/// A `Vec` field: an array.
+fn thermite.serde_seq(v: jv.Json) -> jv.Json fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Arr { return v.clone() }
+    fail thermite.serde_invalid_type(v, "a sequence")
+}
+
+/// What a struct whose fields all have defaults reads from a value: an object as it is, or an array whose items are
+/// the fields in declaration order (serde derives `visit_seq` too). `fields` are the keys in declaration order.
+fn thermite.serde_struct(v: jv.Json, name: str, fields: Vec<str>) -> jv.Json fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Obj { return v.clone() }
+    if v.kind is jv.Kind.Arr {
+        if v.items.len() > fields.len() {
+            fail thermite.serde_error("invalid length ${v.items.len()}, expected fewer elements in array")
+        }
+        let out = jv.obj()
+        for i in 0..v.items.len() { jv.Json.set(mut out, fields[i], v.items[i].clone()) }
+        return out
+    }
+    fail thermite.serde_invalid_type(v, "struct ${name}")
+}
+
+/// The byte order that `BTreeMap` iterates in: the indexes of `keys`, by key.
+fn thermite.sorted_order(keys: Vec<str>) -> Vec<u64> {
+    let order: Vec<thermite.Scored> = []
+    for i in 0..keys.len() { order.push(thermite.Scored { far: i, name: keys[i].clone() }) }
+    order.sort_by(|a: thermite.Scored, b: thermite.Scored| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    let out: Vec<u64> = []
+    for s in order { out.push(s.far) }
+    out
+}
+
+/// Where `name` is among sorted names (a binary search by byte order).
+fn thermite.sorted_find(names: Vec<str>, name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = names.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let c: Ordering = thermite.cmp_str(names[mid], name)
+        if c is Ordering.Equal { return .Some(mid) }
+        if c is Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}

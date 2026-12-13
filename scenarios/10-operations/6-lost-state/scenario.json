@@ -1,0 +1,200 @@
+{
+  "id": "10-6",
+  "title": "Disaster recovery (lost state) and the audit trail",
+  "source": "10-operations-failure.md, scenario 6",
+  "verdict": "out-of-v1",
+  "notes": "Out of v1 by decision (D18, D26): lost state is recovered by adopt, one resource at a time, with no recover command, and there is no audit trail. Losing the state loses the stage with it, as a Pulumi stack goes with its checkpoint, and thermite stage new makes it again (D41). It loses nothing in the cloud and creates nothing twice: the first plan shows four creates, because a plan never reads the cloud, and the apply fails each create with E_OWNED and the physical ID to adopt. That holds for types whose create recovery finds a resource by its name; a type recovered by an idempotency key alone would be created twice. The adopt plan is where the code and the cloud meet: the console's resize shows as an update that would undo it, and the author picks. A write-only prop can't be compared, so adopting the database and the function sends the secret again, as an import does in Terraform. State keeps no history, and status knows only the last run.",
+  "issues": [
+    "I5"
+  ],
+  "stage": "prod",
+  "seed": {
+    "secrets": [
+      {
+        "id": "shop/db",
+        "version": "v1",
+        "fields": {
+          "password": "db-PLANTED-password-1"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "name": "a console edit before the loss: the database is resized",
+      "cloud": [
+        {
+          "props": {
+            "key": "fake.rds.Instance:main",
+            "set": {
+              "instanceClass": "db.t4g.xlarge"
+            }
+          }
+        }
+      ],
+      "run": "none"
+    },
+    {
+      "name": "the state is lost, and the stage with it, as a Pulumi stack goes with its checkpoint: a command for it says how to make it again",
+      "remove": [
+        ".thermite/state/_root/prod.json"
+      ],
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_STAGE_UNKNOWN"
+        ],
+        "includes": [
+          "thermite stage new prod"
+        ]
+      }
+    },
+    {
+      "name": "the stage, made again",
+      "run": "stage new",
+      "expect": {
+        "exit": 0
+      }
+    },
+    {
+      "name": "a plan never reads the cloud, so it shows four creates",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 4
+        },
+        "changes": {
+          "fake.rds.Instance:main": "create",
+          "fake.iam.Role:api": "create",
+          "fake.lambda.Function:api": "create",
+          "fake.s3.Bucket:uploads": "create"
+        }
+      }
+    },
+    {
+      "name": "apply: every create finds a resource this state doesn't own, and creates nothing",
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.rds.Instance:main": "E_OWNED",
+          "fake.iam.Role:api": "E_OWNED",
+          "fake.s3.Bucket:uploads": "E_OWNED"
+        },
+        "blocked": [
+          "fake.lambda.Function:api"
+        ],
+        "mutations": 0,
+        "live": 4,
+        "includes": [
+          "adopt it with the option adopt"
+        ]
+      }
+    },
+    {
+      "name": "adopt each by the ID its error names: the plan shows where the code and the cloud differ",
+      "use": "adopt",
+      "fill": {
+        "%db%": "fake.rds.Instance:main",
+        "%role%": "fake.iam.Role:api",
+        "%fn%": "fake.lambda.Function:api",
+        "%bucket%": "fake.s3.Bucket:uploads"
+      },
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.rds.Instance:main": [
+            "adopt",
+            "update"
+          ],
+          "fake.iam.Role:api": "adopt",
+          "fake.lambda.Function:api": [
+            "adopt",
+            "update"
+          ],
+          "fake.s3.Bucket:uploads": "adopt"
+        },
+        "includes": [
+          "db.t4g.xlarge",
+          "db.t4g.large"
+        ]
+      }
+    },
+    {
+      "name": "keep reality: the code takes the console's value; what is left to update is what can't be read",
+      "use": "kept",
+      "fill": {
+        "%db%": "fake.rds.Instance:main",
+        "%role%": "fake.iam.Role:api",
+        "%fn%": "fake.lambda.Function:api",
+        "%bucket%": "fake.s3.Bucket:uploads"
+      },
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.rds.Instance:main": [
+            "adopt",
+            "update"
+          ],
+          "fake.iam.Role:api": "adopt",
+          "fake.lambda.Function:api": [
+            "adopt",
+            "update"
+          ],
+          "fake.s3.Bucket:uploads": "adopt"
+        },
+        "includes": [
+          "masterUserPassword"
+        ],
+        "excludes": [
+          "db.t4g.large"
+        ]
+      }
+    },
+    {
+      "name": "apply: four rows again, and the secret sent twice",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "rows": 4,
+        "live": 4,
+        "mutations": 2
+      }
+    },
+    {
+      "name": "the serial starts over and nothing says what happened before",
+      "run": "status",
+      "expect": {
+        "exit": 0,
+        "includes": [
+          "\"resources\": 4"
+        ]
+      }
+    },
+    {
+      "name": "destroy stops at the protected database",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ],
+        "live": 4
+      }
+    }
+  ]
+}

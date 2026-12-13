@@ -1,0 +1,1172 @@
+[
+ {
+  "area": "plugintest",
+  "name": "fake http: hooks through their life",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/http"
+  ],
+  "tape": false,
+  "requests": [
+   "GET /ping HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "PUT /hooks/a%20b HTTP/1.1\r\nHost: api.test\r\nContent-Type: application/json\r\nContent-Length: 42\r\n\r\n{\"url\":\"https://x.test\",\"events\":[\"push\"]}",
+   "GET /hooks/a%20b HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /__thermite/state HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "DELETE /hooks/a%20b HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /hooks/a%20b HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "PATCH /hooks/x HTTP/1.1\r\nHost: api.test\r\nContent-Length: 10\r\n\r\nplain text",
+   "GET /__thermite/log HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake http: as a proxy, a tunnel and the query",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/http"
+  ],
+  "tape": false,
+  "requests": [
+   "PUT http://api.test/hooks/p?x=1&y=a+b%2Fc&z HTTP/1.1\r\nHost: api.test\r\nContent-Length: 18\r\n\r\n{\"n\":1.5,\"s\":\"é\"}",
+   "CONNECT api.test:443 HTTP/1.1\r\nHost: api.test:443\r\n\r\nGET /hooks/p HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET https://api.test/hooks/p?only HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /__thermite/state HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake http: state put and an answer lost",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/http"
+  ],
+  "tape": false,
+  "requests": [
+   "PUT /__thermite/state HTTP/1.1\r\nHost: api.test\r\nContent-Length: 38\r\n\r\n{\"hooks\":{\"k\":{\"name\":\"k\",\"url\":\"u\"}}}",
+   "GET /hooks/k HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "PUT /__thermite/state HTTP/1.1\r\nHost: api.test\r\nContent-Length: 3\r\n\r\n[1]",
+   "POST /__thermite/lose HTTP/1.1\r\nHost: api.test\r\nContent-Length: 11\r\n\r\n{\"write\":2}",
+   "POST /__thermite/lose HTTP/1.1\r\nHost: api.test\r\nContent-Length: 11\r\n\r\n{\"write\":0}",
+   "PUT /hooks/one HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\n{}",
+   "PUT /hooks/two HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\n{}",
+   "PUT /hooks/three HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\n{}",
+   "GET /__thermite/other HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /__thermite/log HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /__thermite/state HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake github: a repository and its label",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/github"
+  ],
+  "tape": false,
+  "requests": [
+   "GET /user HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /user HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /user HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nAccept: application/vnd.github+json\r\n\r\n",
+   "POST /user/repos HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json\r\nContent-Length: 41\r\n\r\n{\"name\":\"thermite-test-r\",\"private\":true}",
+   "GET /repos/thermite-fake/thermite-test-r HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nAccept: application/vnd.github+json\r\n\r\n",
+   "POST /repos/thermite-fake/thermite-test-r/labels HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nAccept: application/vnd.github+json\r\nContent-Length: 31\r\n\r\n{\"name\":\"bug\",\"color\":\"d73a4a\"}",
+   "GET /repos/thermite-fake/thermite-test-r/labels/bug HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nAccept: application/vnd.github+json\r\n\r\n",
+   "DELETE /repos/thermite-fake/thermite-test-r HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nAccept: application/vnd.github+json\r\n\r\n",
+   "GET /__thermite/log HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake cloudflare: a few requests",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/cloudflare"
+  ],
+  "tape": false,
+  "requests": [
+   "GET /user/tokens/verify HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nContent-Type: application/json\r\n\r\n",
+   "GET /zones?name=example.com HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nContent-Type: application/json\r\n\r\n",
+   "GET /accounts HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nContent-Type: application/json\r\n\r\n",
+   "GET /__thermite/state HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake latitude: a project",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/latitude"
+  ],
+  "tape": false,
+  "requests": [
+   "GET /projects HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nContent-Type: application/json\r\n\r\n",
+   "POST /projects HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"data\":{\"type\":\"projects\",\"attributes\":{\"name\":\"thermite-test-p\",\"provisioning_type\":\"on_demand\"}}}",
+   "GET /projects HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer thermite-planted-credential-4f9a61c2\r\nContent-Type: application/json\r\n\r\n",
+   "GET /__thermite/log HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake aws: a few requests",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/aws"
+  ],
+  "tape": false,
+  "requests": [
+   "POST / HTTP/1.1\r\nHost: api.test\r\nContent-Type: application/x-amz-json-1.0\r\nX-Amz-Target: DynamoDB_20120810.ListTables\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIATHERMITEFAKE0001/20260101/us-east-1/dynamodb/aws4_request\r\nContent-Length: 2\r\n\r\n{}",
+   "POST / HTTP/1.1\r\nHost: api.test\r\nContent-Type: application/x-www-form-urlencoded\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIATHERMITEFAKE0001/20260101/us-east-1/iam/aws4_request\r\nContent-Length: 35\r\n\r\nAction=ListRoles&Version=2010-05-08",
+   "GET /__thermite/log HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: not a plugin's folder",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "nowhere"
+  ],
+  "tape": true
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: a plugin without a fake",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/random"
+  ],
+  "tape": true
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: a manifest without a name",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "bad/noname"
+  ],
+  "tape": true,
+  "write": {
+   "bad/noname/manifest.json": "{\"contract\": 1}"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: a fake that imports",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "bad/imports"
+  ],
+  "tape": true,
+  "write": {
+   "bad/imports/manifest.json": "{\"name\":\"imports\"}",
+   "bad/imports/tests/fake.js": "import { x } from './x.js'\nexport function handle(r, s) { return { status: 200, body: x, state: s } }\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: a fake without handle",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "bad/nohandle"
+  ],
+  "tape": true,
+  "write": {
+   "bad/nohandle/manifest.json": "{\"name\":\"nohandle\"}",
+   "bad/nohandle/tests/fake.js": "export function answer(r, s) { return {} }\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: a fake that doesn't parse",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "bad/syntax"
+  ],
+  "tape": true,
+  "write": {
+   "bad/syntax/manifest.json": "{\"name\":\"syntax\"}",
+   "bad/syntax/tests/fake.js": "export function handle(r, s) { return { \n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "fake: a fake that throws and answers oddly",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "fake",
+   "plugins/../bad/odd"
+  ],
+  "tape": false,
+  "requests": [
+   "GET /throw HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /status HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /headers HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /text HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "POST /nowrite HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "POST /write HTTP/1.1\r\nHost: api.test\r\n\r\n",
+   "GET /__thermite/log HTTP/1.1\r\nHost: api.test\r\n\r\n"
+  ],
+  "write": {
+   "bad/odd/manifest.json": "{\"name\":\"odd\"}",
+   "bad/odd/tests/test.json": "{\"base\":\"ODD_URL\",\"env\":{\"Z\":\"1\",\"A\":\"2\"},\"token\":\"ODD_TOKEN\"}",
+   "bad/odd/tests/fake.js": "export function handle(request, state) {\n  if (request.path === \"/throw\") throw new Error(\"broken \" + request.method)\n  if (request.path === \"/status\") return { status: 65736, body: [1, 2], state: 5 }\n  if (request.path === \"/headers\") return { status: 302, headers: { Location: \"/x\", \"bad:name\": \"y\", \"X-N\": 3, \"X-Line\": \"a\\nb\", \"content-type\": 4 }, body: \"moved\", state: { at: request.headers } }\n  if (request.path === \"/text\") return { status: 200.5, body: \"plain\", state }\n  if (request.path === \"/nowrite\") return { status: 201, body: null, write: false, state }\n  return { body: { q: request.query }, state: { ...state, n: (state.n ?? 0) + 1 } }\n}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test http: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/http",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/http/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test github: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/github",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/github/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test cloudflare: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/cloudflare",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/cloudflare/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test latitude: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/latitude",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/latitude/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test aws: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/aws",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/aws/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test random: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/random/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test command: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/command",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/command/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test build: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/build",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/build/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test file: the folder's checks, with no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/file",
+   "--json"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/file/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test github: the checks, text, quick",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/github",
+   "--quick"
+  ],
+  "tape": true,
+  "setup": [
+   {
+    "rm": [
+     "plugins/github/tests"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "test: not a plugin's folder",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "nowhere"
+  ],
+  "tape": true
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a manifest that doesn't load",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/m",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "bad/m/manifest.json": "{\"name\": 3}"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a manifest that doesn't load, text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/m"
+  ],
+  "tape": true,
+  "write": {
+   "bad/m/manifest.json": "{\"name\": \"m\", \"contract\": 1, \"what\": 1}"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: config, driver and plan checks fail",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/p",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "bad/p/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{\"token\":{\"type\":\"string\",\"class\":\"target\",\"secret\":true},\"region\":{\"type\":\"string\",\"class\":\"machine\"},\"key\":{\"type\":\"string\",\"class\":\"access\",\"secret\":true},\"home\":{\"type\":\"string\",\"class\":\"machine\",\"env\":\"HOME\"}}}",
+   "bad/p/types.json": "{\"Thing\":{\"props\":{\"name\":{\"type\":\"string\"}},\"outputs\":{\"id\":{\"type\":\"string\"}}}}",
+   "bad/p/plan.js": "import { helper } from './lib/help.js'\nimport { other } from '../p/lib/../lib/more.js'\nexport function plan(input) {\n  const crypto = 1\n  return helper(Date.now(), Math.random(), new Date, Date(), crypto, env.get('x'))\n}\n",
+   "bad/p/lib/help.js": "export function helper() { return fetch('x').then(() => performance.now(), setTimeout) }\nexport const t = { time, zip }\n",
+   "bad/p/lib/more.js": "export const other = process.env\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: config, driver and plan checks fail, text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/p"
+  ],
+  "tape": true,
+  "write": {
+   "bad/p/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{\"token\":{\"type\":\"string\",\"class\":\"target\",\"secret\":true}}}",
+   "bad/p/types.json": "{\"Thing\":{\"props\":{\"name\":{\"type\":\"string\"}},\"outputs\":{\"id\":{\"type\":\"string\"}}}}",
+   "bad/p/plan.js": "export function plan(input) { return { at: Date.now() } }\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: --quick doesn't look at plan.js",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/p",
+   "--quick",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "bad/p/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/p/types.json": "{\"Thing\":{\"props\":{\"name\":{\"type\":\"string\"}},\"outputs\":{\"id\":{\"type\":\"string\"}}}}",
+   "bad/p/driver.js": "export function apply() {}\n",
+   "bad/p/plan.js": "export function plan(input) { return { at: Date.now() } }\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with an unknown field",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{\n  \"base\": \"X\",\n  \"tokens\": \"Y\"\n}",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with base not a string",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"base\": 3 }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with fakeOnly not a list",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"fakeOnly\": \"a\" }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with a fakeOnly item not a string",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"fakeOnly\": [\"a\", 1] }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with env not a map",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"env\": [] }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with an env value not a string",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"env\": { \"A\": true } }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with local not a boolean",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"local\": \"yes\" }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with history not a map of maps",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"history\": { \"T\": 1 } }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with not JSON",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"base\": ",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with not an object",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "\"base\"",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: test.json with a field twice",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"local\": true, \"local\": false }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a fake and no base",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"token\": \"T\" }",
+   "bad/s/tests/a.js": "export default {}\n",
+   "bad/s/tests/fake.js": "export function handle(r, s) { return { state: s } }\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: cases and no fake",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"base\": \"B\" }",
+   "bad/s/tests/a.js": "export default {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a fake that doesn't load",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"base\": \"B\" }",
+   "bad/s/tests/a.js": "export default {}\n",
+   "bad/s/tests/fake.js": "export function nothing() {}\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: --only finds no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/github",
+   "--only",
+   "nothing.here",
+   "--only",
+   "nor.this"
+  ],
+  "tape": true
+ },
+ {
+  "area": "plugintest",
+  "name": "test: --only finds no case of a shipped plugin",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random",
+   "--only",
+   "zzz",
+   "--json"
+  ],
+  "tape": true
+ },
+ {
+  "area": "plugintest",
+  "name": "test: local and no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{ \"local\": true }"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a fake and no case",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/s",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "bad/s/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/s/tests/test.json": "{}",
+   "bad/s/tests/fake.js": "export function handle() {}\n",
+   "bad/s/tests/x.update.js": "1\n",
+   "bad/s/tests/notes.txt": "x"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a case that doesn't lock, on this machine",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/l",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "bad/l/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/l/tests/test.json": "{ \"local\": true }",
+   "bad/l/tests/broken.js": "const p = thermite.plugin(\"./plugins/p\", {})\nreturn {\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: a case that doesn't lock, against the fake",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "bad/l"
+  ],
+  "tape": true,
+  "write": {
+   "bad/l/manifest.json": "{\"name\":\"p\",\"contract\":1,\"config\":{}}",
+   "bad/l/tests/test.json": "{ \"base\": \"P_URL\", \"token\": \"P_TOKEN\", \"env\": { \"P_REGION\": \"x\" } }",
+   "bad/l/tests/fake.js": "export function handle(r, s) { return { state: s } }\n",
+   "bad/l/tests/a.js": "return {\n",
+   "bad/l/tests/b.js": "import x from 'nowhere'\nexport default x\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "test: random's case doesn't lock",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random",
+   "--json"
+  ],
+  "tape": true,
+  "write": {
+   "plugins/random/tests/values.js": "const random = thermite.plugin(\"./plugins/random\", {})\nconst x = Date.now()\n"
+  }
+ },
+ {
+  "area": "plugintest",
+  "name": "life random: the whole life and every check",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life random: text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life random: --quick",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random",
+   "--quick",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life file: the whole life and every check",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/file",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life file: text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/file"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life file: --quick",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/file",
+   "--quick",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life command: the whole life and every check",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/command",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life command: text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/command"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life command: --quick",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/command",
+   "--quick",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life build: the whole life and every check",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/build",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life build: text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/build"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life build: --quick",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/build",
+   "--quick",
+   "--json"
+  ],
+  "tape": false
+ },
+ {
+  "area": "plugintest",
+  "name": "life random: its scratch under TMPDIR, and nothing left",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/random",
+   "--json"
+  ],
+  "tape": false,
+  "env": {
+   "TMPDIR": "tmp"
+  },
+  "write": {
+   "tmp/.keep": ""
+  },
+  "files": [
+   "tmp"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life http: the whole life and every check, against its fake",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/http",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life http: text",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/http"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life http: --quick",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/http",
+   "--quick",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life http: its scratch under TMPDIR, and nothing left",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/http"
+  ],
+  "env": {
+   "TMPDIR": "tmp"
+  },
+  "write": {
+   "tmp/.keep": ""
+  },
+  "files": [
+   "tmp"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life github --only named",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/github",
+   "--only",
+   "named",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life github --only issues.Milestone",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/github",
+   "--only",
+   "issues.Milestone"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life github --only repos.DeployKey",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/github",
+   "--only",
+   "repos.DeployKey",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life latitude --only networks.Firewall",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/latitude",
+   "--only",
+   "networks.Firewall",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life cloudflare --only zones.AutoOriginTlsKex",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/cloudflare",
+   "--only",
+   "zones.AutoOriginTlsKex",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life aws --only cloudwatch.LogGroup",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/aws",
+   "--only",
+   "cloudwatch.LogGroup",
+   "--json"
+  ]
+ },
+ {
+  "area": "plugintest",
+  "name": "life aws --only iam.Policy",
+  "fixture": "plugintest-plugins",
+  "args": [
+   "plugin",
+   "test",
+   "plugins/aws",
+   "--only",
+   "iam.Policy"
+  ]
+ }
+]

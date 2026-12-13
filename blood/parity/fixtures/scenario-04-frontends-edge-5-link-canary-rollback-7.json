@@ -1,0 +1,137 @@
+{
+ "about": "scenarios/04-frontends-edge/5-link-canary-rollback as its runner leaves it before step 7 (rollback: pin version 1).",
+ "scenario": "04-frontends-edge/5-link-canary-rollback",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/04-frontends-edge/5-link-canary-rollback/canary5",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/04-frontends-edge/5-link-canary-rollback/canary100",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/04-frontends-edge/5-link-canary-rollback/r2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "update",
+       "key": "fake.lambda.Alias:api/live"
+      },
+      "crash": "before"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/04-frontends-edge/5-link-canary-rollback/rollback",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

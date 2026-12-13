@@ -1,0 +1,282 @@
+namespace thermite;
+
+// manifest.json, read as serde_json's `from_str::<Manifest>` reads it: the same values, and the same errors with the
+// line and column serde_json gives them. A document that isn't JSON fails as `jv.parse` fails it. The typed reading
+// is done over the text, since where an error is depends on where serde_json had read to when it found it.
+//
+// What this doesn't reproduce: a manifest whose top level is an array with items (serde reads a struct from an
+// array too), and a `class` that is an object with members.
+
+/// One member of an object in the text: its name, where its key ended, and where its value starts and ends.
+struct thermite.Member {
+    key: str
+    key_end: u64
+    vstart: u64
+    vend: u64
+}
+
+priv fn man_space(c: u8) -> bool { c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 }
+
+priv fn man_ws(text: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < text.len && man_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn man_string_end(text: str, at: u64) -> u64 {
+    let i: u64 = at + 1
+    while i < text.len {
+        let c: u8 = text.byte(i)
+        if c == 92u8 { i += 2 }
+        else if c == '"' { return i + 1 }
+        else { i += 1 }
+    }
+    text.len
+}
+
+/// Where the value that starts at `at` ends (the text is known to be JSON).
+priv fn man_value_end(text: str, at: u64) -> u64 {
+    let c: u8 = text.byte(at)
+    if c == '"' { return man_string_end(text, at) }
+    if c == '{' || c == '[' {
+        let depth: u64 = 0
+        let i: u64 = at
+        while i < text.len {
+            let d: u8 = text.byte(i)
+            if d == '"' { i = man_string_end(text, i); continue }
+            if d == '{' || d == '[' { depth += 1 }
+            if d == '}' || d == ']' {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            i += 1
+        }
+        return text.len
+    }
+    let i: u64 = at
+    while i < text.len {
+        let d: u8 = text.byte(i)
+        if man_space(d) || d == ',' || d == '}' || d == ']' { return i }
+        i += 1
+    }
+    i
+}
+
+/// The members of the object that starts at `start`, in the order written, duplicates included.
+fn thermite.members(text: str, start: u64) -> Vec<thermite.Member> {
+    let out: Vec<thermite.Member> = []
+    let i: u64 = start + 1
+    while i < text.len {
+        i = man_ws(text, i)
+        if i >= text.len { return out }
+        let c: u8 = text.byte(i)
+        if c == '}' { return out }
+        if c == ',' { i += 1; continue }
+        let kend: u64 = man_string_end(text, i)
+        let key: str = ""
+        try { key = jv.Json.text(jv.parse(text[i..kend].clone())?) } catch { jv.Bad { .. } => () }
+        let j: u64 = man_ws(text, kend)
+        j = man_ws(text, j + 1)
+        let vend: u64 = man_value_end(text, j)
+        out.push(thermite.Member { key, key_end: kend, vstart: j, vend })
+        i = vend
+    }
+    out
+}
+
+/// serde_json's position of a byte offset: the line, and the bytes of it before the offset.
+fn thermite.line_column(text: str, pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let start: u64 = 0
+    let end: u64 = if pos > text.len { text.len } else { pos }
+    for i in 0..end {
+        if text.byte(i) == 10u8 {
+            line += 1
+            start = i + 1
+        }
+    }
+    (line, pos - start)
+}
+
+priv fn man_at(text: str, message: str, pos: u64) -> thermite.SerdeError {
+    let lc: (u64, u64) = thermite.line_column(text, pos)
+    thermite.SerdeError { message: message.clone(), line: lc.0, column: lc.1 }
+}
+
+/// Where an "invalid type" about a value is reported: after a scalar, at the start of a sequence or a map.
+priv fn man_type_pos(text: str, m: thermite.Member) -> u64 {
+    let c: u8 = text.byte(m.vstart)
+    if c == '[' || c == '{' { return m.vstart }
+    m.vend
+}
+
+priv fn man_value(text: str, m: thermite.Member) -> jv.Json {
+    try { jv.parse(text[m.vstart..m.vend].clone())? } catch { jv.Bad { .. } => jv.null() }
+}
+
+/// Where serde_json stands after it found a field it can't take: past the key and the space after it.
+priv fn man_key_pos(text: str, m: thermite.Member) -> u64 { man_ws(text, m.key_end) }
+
+priv fn man_string(text: str, m: thermite.Member) -> str fails { thermite.SerdeError } {
+    try { thermite.serde_string(man_value(text, m))? } catch {
+        thermite.SerdeError { message, .. } => fail man_at(text, message, man_type_pos(text, m)),
+    }
+}
+
+priv fn man_bool(text: str, m: thermite.Member) -> bool fails { thermite.SerdeError } {
+    try { thermite.serde_bool(man_value(text, m))? } catch {
+        thermite.SerdeError { message, .. } => fail man_at(text, message, man_type_pos(text, m)),
+    }
+}
+
+priv fn man_opt_string(text: str, m: thermite.Member) -> Option<str> fails { thermite.SerdeError } {
+    try { thermite.serde_opt_string(man_value(text, m))? } catch {
+        thermite.SerdeError { message, .. } => fail man_at(text, message, man_type_pos(text, m)),
+    }
+}
+
+priv fn man_u32(text: str, m: thermite.Member) -> u64 fails { thermite.SerdeError } {
+    try { thermite.serde_uint(man_value(text, m), "u32", 4294967295)? } catch {
+        thermite.SerdeError { message, .. } => fail man_at(text, message, man_type_pos(text, m)),
+    }
+}
+
+/// A struct's value must be an object: otherwise serde says what it found.
+priv fn man_expect_struct(text: str, m: thermite.Member, name: str) -> bool fails { thermite.SerdeError } {
+    if text.byte(m.vstart) == '{' { return true }
+    fail man_at(text, thermite.serde_invalid_type(man_value(text, m), "struct $name").message, man_type_pos(text, m))
+}
+
+priv fn man_check_member(text: str, members: Vec<thermite.Member>, i: u64, allowed: Vec<str>) fails { thermite.SerdeError } {
+    let m: thermite.Member = members[i].clone()
+    let known: bool = false
+    for a in allowed { if a == m.key { known = true } }
+    if !known { fail man_at(text, thermite.serde_unknown_field(m.key, allowed).message, man_key_pos(text, m)) }
+    for k in 0..i {
+        if members[k].key == m.key { fail man_at(text, "duplicate field `${m.key}`", man_key_pos(text, m)) }
+    }
+}
+
+priv fn man_class(text: str, m: thermite.Member) -> thermite.Class fails { thermite.SerdeError } {
+    if text.byte(m.vstart) != '"' {
+        // serde_json peeks for a string, or a map with a single key: anything else is "expected value", one byte on.
+        let at: u64 = m.vstart + 1
+        if text.byte(m.vstart) == '{' { at = man_ws(text, m.vstart + 1) + 1 }
+        fail man_at(text, "expected value", at)
+    }
+    let name: str = man_string(text, m)?
+    if name == "target" { return thermite.Class.Target }
+    if name == "access" { return thermite.Class.Access }
+    if name == "machine" { return thermite.Class.Machine }
+    fail man_at(text, thermite.serde_unknown_variant(name, ["target", "access", "machine"]).message, m.vend)
+}
+
+priv fn man_config_field(text: str, entry: thermite.Member) -> thermite.ConfigField fails { thermite.SerdeError } {
+    man_expect_struct(text, entry, "ConfigField")?
+    let members: Vec<thermite.Member> = thermite.members(text, entry.vstart)
+    let allowed: Vec<str> = ["type", "class", "required", "secret", "verify", "env"]
+    let ty: Option<str> = .None
+    let class: Option<thermite.Class> = .None
+    let out = thermite.ConfigField { ty: "", class: thermite.Class.Target, required: false, secret: false, verify: .None, env: .None }
+    for i in 0..members.len() {
+        man_check_member(text, members, i, allowed)?
+        let m: thermite.Member = members[i].clone()
+        if m.key == "type" { ty = .Some(man_string(text, m)?) }
+        else if m.key == "class" { class = .Some(man_class(text, m)?) }
+        else if m.key == "required" { out.required = man_bool(text, m)? }
+        else if m.key == "secret" { out.secret = man_bool(text, m)? }
+        else if m.key == "verify" { out.verify = man_opt_string(text, m)? }
+        else if m.key == "env" { out.env = man_opt_string(text, m)? }
+    }
+    match ty {
+        .Some(t) => out.ty = t.clone(),
+        .None => fail man_at(text, "missing field `type`", entry.vend),
+    }
+    match class {
+        .Some(c) => out.class = c,
+        .None => fail man_at(text, "missing field `class`", entry.vend),
+    }
+    out
+}
+
+priv fn man_auth(text: str, m: thermite.Member) -> Option<thermite.Auth> fails { thermite.SerdeError } {
+    if text[m.vstart..m.vend].clone() == "null" { return .None }
+    man_expect_struct(text, m, "Auth")?
+    let members: Vec<thermite.Member> = thermite.members(text, m.vstart)
+    let whoami: Option<str> = .None
+    for i in 0..members.len() {
+        man_check_member(text, members, i, ["whoami"])?
+        whoami = .Some(man_string(text, members[i])?)
+    }
+    match whoami {
+        .Some(w) => .Some(thermite.Auth { whoami: w.clone() }),
+        .None => fail man_at(text, "missing field `whoami`", m.vend),
+    }
+}
+
+/// Puts a config entry into a sorted list, replacing one of the same name (a BTreeMap insert).
+priv fn man_put(mut entries: Vec<thermite.ConfigEntry>, entry: thermite.ConfigEntry) {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let c: Ordering = thermite.cmp_str(entries[mid].name, entry.name)
+        if c is Ordering.Equal { entries[mid] = entry.clone(); return }
+        if c is Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    entries.insert(lo, entry.clone())?? ()
+}
+
+/// Reads manifest.json (Rust: `serde_json::from_str::<Manifest>`).
+fn thermite.manifest_parse(text: str) -> thermite.Manifest fails { thermite.SerdeError } {
+    try { jv.parse(text)? } catch {
+        jv.Bad { message, line, column } => fail thermite.SerdeError { message: message.clone(), line, column },
+    }
+    let root: u64 = man_ws(text, 0)
+    let first: u8 = text.byte(root)
+    if first != '{' {
+        let whole = thermite.Member { key: "", key_end: root, vstart: root, vend: man_value_end(text, root) }
+        if first == '[' {
+            // An empty sequence: serde's `visit_seq` finds no first field, after the closing bracket.
+            if man_ws(text, root + 1) < text.len && text.byte(man_ws(text, root + 1)) == ']' {
+                fail man_at(text, "invalid length 0, expected struct Manifest with 5 elements", man_ws(text, root + 1) + 1)
+            }
+        }
+        if first == '[' {
+            // A sequence whose first item isn't a string: that item is the `name`, and serde says so where it ends.
+            let at: u64 = man_ws(text, root + 1)
+            let item = thermite.Member { key: "", key_end: at, vstart: at, vend: man_value_end(text, at) }
+            if text.byte(at) != '"' {
+                fail man_at(text, thermite.serde_invalid_type(man_value(text, item), "a string").message, man_type_pos(text, item))
+            }
+        }
+        fail man_at(text, thermite.serde_invalid_type(man_value(text, whole), "struct Manifest").message, man_type_pos(text, whole))
+    }
+    let end: u64 = man_value_end(text, root)
+    let members: Vec<thermite.Member> = thermite.members(text, root)
+    let allowed: Vec<str> = ["name", "contract", "config", "ctx", "auth"]
+    let out = thermite.Manifest { name: "", contract: 0, config: [], ctx: "", auth: .None }
+    let name: Option<str> = .None
+    for i in 0..members.len() {
+        man_check_member(text, members, i, allowed)?
+        let m: thermite.Member = members[i].clone()
+        if m.key == "name" { name = .Some(man_string(text, m)?) }
+        else if m.key == "contract" { out.contract = man_u32(text, m)? }
+        else if m.key == "config" {
+            if text.byte(m.vstart) != '{' {
+                fail man_at(text, thermite.serde_invalid_type(man_value(text, m), "a map").message, man_type_pos(text, m))
+            }
+            let entries: Vec<thermite.Member> = thermite.members(text, m.vstart)
+            for e in entries {
+                man_put(mut out.config, thermite.ConfigEntry { name: e.key.clone(), field: man_config_field(text, e)? })
+            }
+        }
+        else if m.key == "ctx" { out.ctx = man_string(text, m)? }
+        else if m.key == "auth" { out.auth = man_auth(text, m)? }
+    }
+    match name {
+        .Some(n) => out.name = n.clone(),
+        .None => fail man_at(text, "missing field `name`", end),
+    }
+    out
+}

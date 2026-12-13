@@ -1,0 +1,168 @@
+namespace thermite;
+
+// Only singleton objects are tags. Escape that exact shape, including the
+// escape tag itself. Rows and the rows map are schema, never tag positions.
+priv const DELTA_BLOB_MIN: u64 = 65536
+// Count references, not distinct objects: a tiny document can name one very
+// large object many times. Enforce the same bound on writes and reads.
+priv const DELTA_BLOB_BUDGET: u64 = 134217728
+
+priv fn thermite_delta_invalid() -> thermite.StoreError {
+    thermite.StoreError { text: "invalid journal document or blob; restore a valid object version" }
+}
+
+priv fn thermite_delta_charge(mut remaining: u64, size: u64) fails { thermite.StoreError } {
+    if size > remaining { fail thermite.StoreError { text: "journal document exceeds 128 MiB of referenced data; reduce large inputs and outputs" } }
+    remaining -= size
+}
+
+priv fn thermite_delta_tag(v: jv.Json) -> str {
+    if v.keys.len() != 1 { return "" }
+    let key = v.keys[0]
+    if key == "$$blob" || key == "$$tree" || key == "$$inline" { return key.clone() }
+    ""
+}
+
+priv fn thermite_delta_wrap(tag: str, move value: jv.Json) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, tag, value)
+    out
+}
+
+// Extract strings before considering the containing field. The same Worker
+// source in a plan, an intent and a committed row has the same JSON bytes.
+priv fn thermite_delta_pack(cfg: thermite.Objects, generation: str, mut v: jv.Json, field: bool, mut remaining: u64) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if jv.Json.is_str(v) {
+        // Each input byte contributes at most six JSON bytes plus two quotes.
+        if v.s.len < 10923 { return }
+        let text = jv.Json.write(v)
+        if text.len >= DELTA_BLOB_MIN {
+            thermite_delta_charge(mut remaining, text.len)?
+            v = thermite_delta_wrap("$$blob", jv.s(thermite.journal_put(cfg, generation, "blobs", text)?))
+        }
+        return
+    }
+    if !jv.Json.is_obj(v) && !jv.Json.is_arr(v) { return }
+    let items = v.items
+    v.items = Vec.with_capacity<jv.Json>(items.len())
+    for item in move items {
+        let child = item
+        thermite_delta_pack(cfg, generation, mut child, false, mut remaining)?
+        v.items.push(move child)
+    }
+    if thermite_delta_tag(v) != "" { v = thermite_delta_wrap("$$inline", v.clone()) }
+    if field {
+        let text = jv.Json.write(v)
+        if text.len >= DELTA_BLOB_MIN {
+            thermite_delta_charge(mut remaining, text.len)?
+            v = thermite_delta_wrap("$$tree", jv.s(thermite.journal_put(cfg, generation, "blobs", text)?))
+        }
+    }
+}
+
+priv fn thermite_delta_unpack(cfg: thermite.Objects, generation: str, mut v: jv.Json, field: bool, mut remaining: u64) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let tag = thermite_delta_tag(v)
+    if tag == "$$inline" {
+        let literal = v.items.pop() ?? jv.null()
+        if thermite_delta_tag(literal) == "" { fail thermite_delta_invalid() }
+        v = literal
+        // Skip the literal object's tag, but decode its children normally.
+    } else if tag != "" {
+        if tag == "$$tree" && !field { fail thermite_delta_invalid() }
+        let digest = v.items[0].as_str() ?? ""
+        if digest.len != 64 || thermite.unhex(digest).is_none() { fail thermite_delta_invalid() }
+        let text = thermite.journal_get(cfg, generation, "blobs", digest)?
+        thermite_delta_charge(mut remaining, text.len)?
+        if text.len < DELTA_BLOB_MIN { fail thermite_delta_invalid() }
+        let value = try { jv.parse(text)? } catch { jv.Bad { .. } => fail thermite_delta_invalid() }
+        if jv.Json.write(value) != text { fail thermite_delta_invalid() }
+        if tag == "$$blob" {
+            if !jv.Json.is_str(value) { fail thermite_delta_invalid() }
+            v = value
+            return
+        }
+        if !jv.Json.is_obj(value) && !jv.Json.is_arr(value) { fail thermite_delta_invalid() }
+        // A tree contains only inline values and terminal string references.
+        v = value
+        let nested = thermite_delta_tag(v)
+        if nested == "$$inline" {
+            let literal = v.items.pop() ?? jv.null()
+            if thermite_delta_tag(literal) == "" { fail thermite_delta_invalid() }
+            v = literal
+        } else if nested != "" { fail thermite_delta_invalid() }
+    }
+    let items = v.items
+    v.items = Vec.with_capacity<jv.Json>(items.len())
+    for item in move items {
+        let child = item
+        thermite_delta_unpack(cfg, generation, mut child, false, mut remaining)?
+        v.items.push(move child)
+    }
+}
+
+fn thermite.pack_document(cfg: thermite.Objects, generation: str, doc: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let out = doc.clone()
+    let remaining = DELTA_BLOB_BUDGET
+    thermite_delta_pack(cfg, generation, mut out, false, mut remaining)?
+    out
+}
+
+fn thermite.unpack_document(cfg: thermite.Objects, generation: str, packed: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let out = packed.clone()
+    let remaining = DELTA_BLOB_BUDGET
+    thermite_delta_unpack(cfg, generation, mut out, false, mut remaining)?
+    out
+}
+
+// Keep row identities, serial and stage identity visible to replay. All user
+// data is below a field boundary, never interpreted as part of this schema.
+priv fn thermite_delta_fields(cfg: thermite.Objects, generation: str, mut doc: jv.Json, packing: bool) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let remaining = DELTA_BLOB_BUDGET
+    let at = jv.Json.index(doc, "rows") ?? { fail thermite_delta_invalid() }
+    if !jv.Json.is_obj(doc.items[at]) { fail thermite_delta_invalid() }
+    for i in 0..doc.keys.len() {
+        let key = doc.keys[i]
+        if key == "rows" || key == "project" || key == "stack" || key == "stage" || key == "serial" { continue }
+        if packing { thermite_delta_pack(cfg, generation, mut doc.items[i], true, mut remaining)? }
+        else { thermite_delta_unpack(cfg, generation, mut doc.items[i], true, mut remaining)? }
+    }
+    for i in 0..doc.items[at].keys.len() {
+        thermite_delta_row(cfg, generation, mut doc.items[at].items[i], packing, mut remaining)?
+    }
+}
+
+priv fn thermite_delta_row(cfg: thermite.Objects, generation: str, mut row: jv.Json, packing: bool, mut remaining: u64) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    for i in 0..row.keys.len() {
+        if row.keys[i] == "key" { continue }
+        if packing { thermite_delta_pack(cfg, generation, mut row.items[i], true, mut remaining)? }
+        else { thermite_delta_unpack(cfg, generation, mut row.items[i], true, mut remaining)? }
+    }
+}
+
+fn thermite.pack_state(cfg: thermite.Objects, state: thermite.State) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let out = thermite.State.json(state)
+    jv.Json.set(mut out, "useGenerations", thermite.store_sorted_keys(state.use_generations))
+    thermite_delta_fields(cfg, state.generation, mut out, true)?
+    out
+}
+
+fn thermite.unpack_state(cfg: thermite.Objects, generation: str, packed: jv.Json) -> thermite.State needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if generation.len != 32 || thermite.unhex(generation).is_none() { fail thermite_delta_invalid() }
+    let doc = packed.clone()
+    thermite_delta_fields(cfg, generation, mut doc, false)?
+    let uses = jv.Json.remove(mut doc, "useGenerations") ?? jv.null()
+    if !jv.Json.is_obj(uses) { fail thermite_delta_invalid() }
+    let state = try { thermite.State.parse(jv.Json.write(doc))? } catch { thermite.StoreBad { .. } => fail thermite_delta_invalid() }
+    // Local state parsing accepts older shapes. Journal records must round
+    // trip exactly, including the correspondence of row map keys to row IDs.
+    if state.project != cfg.project || state.serial == 0 || jv.Json.canonical(thermite.State.json(state)) != jv.Json.canonical(doc) {
+        fail thermite_delta_invalid()
+    }
+    for i in 0..uses.keys.len() {
+        let id = uses.items[i].as_str() ?? ""
+        if id.len != 32 || thermite.unhex(id).is_none() || !jv.Json.has(state.uses, uses.keys[i]) { fail thermite_delta_invalid() }
+    }
+    state.generation = generation.clone()
+    state.use_generations = thermite.store_sorted_keys(uses)
+    state
+}

@@ -1,0 +1,342 @@
+namespace thermite;
+
+// What a plugin package is, as the host reads it (api.md, section 9): its manifest, its types, and the files that
+// run in the plugin's VMs. Rust: plugin.rs. The loading is in plugin.blood, the manifest's text in plugin_manifest.blood.
+
+/// What a config field says (design.md, section 5.9).
+copy enum thermite.Class {
+    /// Where calls land. Never secret. It makes the ctx.
+    Target
+    /// How to authenticate. Changing one never changes a resource.
+    Access
+    /// Which of this machine's logins to try first. Set only by an environment variable, rejected in code.
+    Machine
+}
+
+fn thermite.Class.name(c: thermite.Class) -> str {
+    match c {
+        thermite.Class.Target => "target",
+        thermite.Class.Access => "access",
+        thermite.Class.Machine => "machine",
+    }
+}
+
+fn thermite.Class.same(a: thermite.Class, b: thermite.Class) -> bool { thermite.Class.name(a) == thermite.Class.name(b) }
+
+struct thermite.ConfigField {
+    /// `type` in the manifest.
+    ty: str
+    class: thermite.Class
+    required: bool
+    secret: bool
+    /// The field of the plugin's identity document this value must equal. A field with it may be omitted and is then
+    /// pinned from credentials on a stage's first deploy.
+    verify: Option<str>
+    env: Option<str>
+}
+
+/// A config field with its name; a manifest's fields are in name order, as a BTreeMap iterates.
+struct thermite.ConfigEntry {
+    name: str
+    field: thermite.ConfigField
+}
+
+struct thermite.Auth {
+    /// The driver function that returns { principal, account }.
+    whoami: str
+}
+
+/// A plugin's manifest: its name and its config schema. It lists no capabilities and no operations: a plugin is a
+/// trusted dependency, and nothing would enforce them (design.md, section 5.7).
+struct thermite.Manifest {
+    name: str
+    contract: u64
+    config: Vec<thermite.ConfigEntry>
+    /// How the target is printed on every change and row: "fake:{account}/{region}".
+    ctx: str
+    auth: Option<thermite.Auth>
+}
+
+/// A prop of a resource type, or an argument of a read.
+struct thermite.PropDef {
+    /// Its type, at every depth.
+    spec: thermite.Spec
+    required: bool
+    /// Changing it forces a replace.
+    replace: bool
+    secret: thermite.SecretRule
+    /// The platform takes it and never gives it back, as a private key or a password: an adoption can't compare it
+    /// with what is live, so it takes the program's value for it (D46).
+    write_only: bool
+}
+
+struct thermite.PropEntry {
+    name: str
+    def: thermite.PropDef
+}
+
+/// An output of a resource type.
+struct thermite.OutputDef {
+    spec: thermite.Spec
+    /// The prop it equals: known at plan.
+    echo: Option<str>
+    /// It keeps its value across an in-place update.
+    stable: bool
+    /// A handle in the program, ciphertext in state.
+    secret: bool
+    nullable: bool
+    /// An update puts it back when it was changed outside thermite.
+    restore: bool
+    /// Data only the plugin's driver reads: how it makes the value.
+    driver: jv.Json
+}
+
+struct thermite.OutputEntry {
+    name: str
+    def: thermite.OutputDef
+}
+
+struct thermite.ErrorDef {
+    tag: str
+    transient: bool
+}
+
+copy enum thermite.ReplaceOrder {
+    /// The new one is created, dependents move to it, the old one is deleted last.
+    CreateFirst
+    /// The type can't hold both at once. The plan labels it.
+    DestroyFirst
+}
+
+/// As serde writes it: "create-first" or "destroy-first".
+fn thermite.ReplaceOrder.name(r: thermite.ReplaceOrder) -> str {
+    match r {
+        thermite.ReplaceOrder.CreateFirst => "create-first",
+        thermite.ReplaceOrder.DestroyFirst => "destroy-first",
+    }
+}
+
+struct thermite.DeleteDef {
+    /// "delete", "archive", "scheduled" or "none".
+    kind: str
+    /// A prop that, while true, makes a plan refuse the delete.
+    refuse: Option<str>
+}
+
+/// A resource type's data.
+struct thermite.ResourceDef {
+    props: Vec<thermite.PropEntry>
+    outputs: Vec<thermite.OutputEntry>
+    replace: thermite.ReplaceOrder
+    errors: Vec<thermite.ErrorDef>
+    delete: thermite.DeleteDef
+    recovery: str
+    /// An effect: it runs when created and when its props change, gets no silent re-run after a crash.
+    effect: bool
+    /// It holds data: a delete next to an identical create is suspicious (E_RECREATE_AMBIGUOUS).
+    stateful: bool
+    name_max: Option<u64>
+    plan: bool
+    /// How long a create, an update and a delete may take when the program's option doesn't say (D40).
+    timeouts: thermite.Timeouts
+    driver: jv.Json
+}
+
+/// A read's data.
+struct thermite.ReadDef {
+    args: Vec<thermite.PropEntry>
+    /// The type of the result: what a result that is pending is shaped like, and which fields a record of it has.
+    result: thermite.Spec
+    /// A short-lived credential: accepted only as plugin config, never pinned or stored.
+    ephemeral: bool
+    /// A read of a secret store: a get* that finds nothing is E_SECRET_MISSING.
+    secret: bool
+    driver: jv.Json
+}
+
+enum thermite.TypeDef {
+    Resource(thermite.ResourceDef)
+    Read(thermite.ReadDef)
+}
+
+fn thermite.TypeDef.is_read(d: thermite.TypeDef) -> bool {
+    match d {
+        thermite.TypeDef.Resource(r) => false,
+        thermite.TypeDef.Read(r) => true,
+    }
+}
+
+/// A type with its name; a plugin's types are in name order, as a BTreeMap iterates.
+struct thermite.TypeEntry {
+    name: str
+    def: thermite.TypeDef
+}
+
+/// A loaded plugin (Rust: `Plugin`). What Rust also holds of it, the compiled `modules` and `loader`, waits for the
+/// runtime: `has_driver`, `has_plan` and `components` say which files exist and what components.js says.
+struct thermite.Plugin {
+    name: str
+    hash: str
+    manifest: thermite.Manifest
+    /// The "$defaults" entry of the type data: what every resource type of the plugin shares (null when none).
+    raw_defaults: jv.Json
+    /// Which root files of the folder run in the plugin's VMs: the ones of driver.js and plan.js that exist, in that
+    /// order (what Rust compiles as `modules`, before it follows imports).
+    modules: Vec<str>
+    /// components.js, as written: Rust prepares it like a program file, and it runs in the program's VM.
+    components: Option<str>
+    /// The names components.js exports.
+    component_names: Vec<str>
+    /// The source the project's lock pins this plugin under (set by the caller that loaded it from the lock; ""
+    /// otherwise): what `thermite schema` prints as `source`.
+    source: str
+    /// The folder it was loaded from: where its driver's and plan()'s files are read when a run asks for them.
+    folder: str
+    /// Shared immutable type data; copying a Plugin copies only this handle.
+    data: u64
+}
+
+/// A plugin's type data, kept once in a shared box (plugin_load_raw).
+struct thermite.TypeData {
+    types: Vec<thermite.TypeEntry>
+    raw_types: jv.Json
+}
+
+// Each read of the box takes it for a moment; another thread holding it is waited for.
+
+/// The plugin's types and reads, in name order (a copy: for what goes through all of them).
+fn thermite.Plugin.entries(p: thermite.Plugin) -> Vec<thermite.TypeEntry> {
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, Vec<thermite.TypeEntry>>(p.data, |d: thermite.TypeData| -> Vec<thermite.TypeEntry> { d.types.clone() }) {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+}
+
+/// The type data of one type as written, null when there is none (what a driver gets with each call).
+fn thermite.Plugin.raw_type(p: thermite.Plugin, name: str) -> jv.Json {
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, jv.Json>(p.data, |d: thermite.TypeData| -> jv.Json { jv.Json.get(d.raw_types, name) }) {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+}
+
+/// All of the type data as written.
+fn thermite.Plugin.raw_types_all(p: thermite.Plugin) -> jv.Json {
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, jv.Json>(p.data, |d: thermite.TypeData| -> jv.Json { d.raw_types.clone() }) {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+}
+
+/// How many types and reads the plugin has.
+fn thermite.Plugin.type_count(p: thermite.Plugin) -> u64 {
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, u64>(p.data, |d: thermite.TypeData| -> u64 { d.types.len() }) {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+}
+
+priv fn plugin_type_find(types: Vec<thermite.TypeEntry>, name: str) -> Option<thermite.TypeDef> {
+    let lo: u64 = 0
+    let hi: u64 = types.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match thermite.cmp_str(types[mid].name, name) {
+            Ordering.Equal => return .Some(types[mid].def.clone()),
+            Ordering.Less => lo = mid + 1,
+            Ordering.Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+fn thermite.Plugin.has_types(p: thermite.Plugin) -> bool { thermite.Plugin.type_count(p) > 0 }
+
+fn thermite.Plugin.has_module(p: thermite.Plugin, file: str) -> bool {
+    for m in p.modules { if m == file { return true } }
+    false
+}
+
+/// The plugin with the source its lock entry has.
+fn thermite.Plugin.with_source(move p: thermite.Plugin, source: str) -> thermite.Plugin {
+    let out: thermite.Plugin = p
+    out.source = source.clone()
+    out
+}
+
+/// The type or read of a name (Rust: `plugin.types.get`).
+fn thermite.Plugin.type_def(p: thermite.Plugin, name: str) -> Option<thermite.TypeDef> {
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, Option<thermite.TypeDef>>(p.data, |d: thermite.TypeData| -> Option<thermite.TypeDef> { plugin_type_find(d.types, name) }) {
+            .Some(v) => return v,
+            .None => (),
+        }
+    }
+}
+
+/// A resource type, not a read (Rust: `Plugin::resource`).
+fn thermite.Plugin.resource(p: thermite.Plugin, name: str) -> Option<thermite.ResourceDef> {
+    match thermite.Plugin.type_def(p, name) {
+        .Some(d) => match d {
+            thermite.TypeDef.Resource(r) => .Some(r.clone()),
+            thermite.TypeDef.Read(r) => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// A read, not a resource type (Rust: `Plugin::read`).
+fn thermite.Plugin.read(p: thermite.Plugin, name: str) -> Option<thermite.ReadDef> {
+    match thermite.Plugin.type_def(p, name) {
+        .Some(d) => match d {
+            thermite.TypeDef.Read(r) => .Some(r.clone()),
+            thermite.TypeDef.Resource(r) => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// A config field of the manifest, by name.
+fn thermite.Manifest.field(m: thermite.Manifest, name: str) -> Option<thermite.ConfigField> {
+    for e in m.config { if e.name == name { return .Some(e.field.clone()) } }
+    .None
+}
+
+/// A prop (or an argument) by name among a type's, which are in name order.
+fn thermite.props_find(props: Vec<thermite.PropEntry>, name: str) -> Option<thermite.PropDef> {
+    let names: Vec<str> = []
+    for p in props { names.push(p.name.clone()) }
+    match thermite.sorted_find(names, name) {
+        .Some(i) => .Some(props[i].def.clone()),
+        .None => .None,
+    }
+}
+
+/// An output by name among a type's.
+fn thermite.outputs_find(outputs: Vec<thermite.OutputEntry>, name: str) -> Option<thermite.OutputDef> {
+    let names: Vec<str> = []
+    for o in outputs { names.push(o.name.clone()) }
+    match thermite.sorted_find(names, name) {
+        .Some(i) => .Some(outputs[i].def.clone()),
+        .None => .None,
+    }
+}
+
+/// The props of a type, or the arguments of a read, as the fields of a record: an object spec, which is what
+/// `Checked.fields` takes the names and fields of (Rust: `resource::fields_of`).
+fn thermite.fields_of(props: Vec<thermite.PropEntry>) -> thermite.Spec {
+    let out = thermite.spec_of(thermite.SpecKind.Object)
+    for p in props {
+        out.names.push(p.name.clone())
+        out.fields.push(thermite.Field { spec: p.def.spec.clone(), required: p.def.required, secret: .Some(p.def.secret) })
+    }
+    out
+}

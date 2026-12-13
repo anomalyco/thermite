@@ -1,0 +1,264 @@
+namespace thermite;
+
+struct thermite.S3Object { content: str, etag: str }
+
+priv fn backend_root(cfg: thermite.S3) -> str {
+    if cfg.prefix == "" { return "${cfg.project}/" }
+    "${cfg.prefix}/${cfg.project}/"
+}
+
+priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    // A regional wildcard certificate cannot cover a multi-label bucket.
+    let base: str = if cfg.endpoint != "" || cfg.bucket.contains(".") { "/${cfg.bucket}/" } else { "/" }
+    let key: str = if query == "" { backend_component("${backend_root(cfg)}$path").replace("%2F", "/") } else { "" }
+    backend_send(cfg, BackendRequest {
+        service: "s3", method, path: "$base$key", query: query.clone(),
+        condition: condition.clone(), action: "", body: content.clone(),
+    })?
+}
+
+priv fn backend_s3_etag(headers: str) -> str fails { thermite.StoreError } {
+    let etag: str = ""
+    for line in headers.split("\r\n") {
+        if line.len >= 5 && line[0..5].eq_ignore_ascii_case("etag:") {
+            if etag != "" { fail thermite.StoreError { text: "S3 returned multiple ETags" } }
+            etag = line[5..line.len].clone().trim()
+            if !backend_etag(etag) { fail thermite.StoreError { text: "S3 returned an invalid ETag" } }
+        }
+    }
+    if etag == "" { fail thermite.StoreError { text: "missing S3 ETag; cannot safely update state" } }
+    etag
+}
+
+fn thermite.s3_get(cfg: thermite.S3, path: str) -> Option<thermite.S3Object> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let reply = backend_s3(cfg, http.Method.Get, path, "", "", "")?
+    backend_get_response(reply)?
+}
+
+priv fn backend_get_response(reply: http.FetchReply) -> Option<thermite.S3Object> fails { thermite.StoreError } {
+    if reply.status == 404 {
+        let error = backend_xml(backend_body(reply)?, "Error")?
+        if error.code == "NoSuchKey" { return .None }
+    }
+    if reply.status != 200 { fail backend_status("S3 GetObject", reply.status) }
+    .Some(thermite.S3Object { content: backend_body(reply)?, etag: backend_s3_etag(reply.headers)? })
+}
+
+fn thermite.s3_put(cfg: thermite.S3, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let reply = backend_s3(cfg, http.Method.Put, path, "", content, condition)?
+    if reply.status == 412 && condition != "" { return .None }
+    if reply.status != 200 { fail backend_status("S3 PutObject", reply.status) }
+    .Some(backend_s3_etag(reply.headers)?)
+}
+
+fn thermite.s3_delete(cfg: thermite.S3, path: str, etag: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let reply = backend_s3(cfg, http.Method.Delete, path, "", "", etag)?
+    if reply.status == 412 { return false }
+    if reply.status != 204 && reply.status != 200 { fail backend_status("S3 DeleteObject", reply.status) }
+    true
+}
+
+priv struct BackendEntry { path: str, etag: str }
+
+priv struct BackendXml {
+    code: str
+    truncated: str
+    next_token: str
+    encoding: str
+    count: str
+    entries: Vec<BackendEntry>
+}
+
+priv fn backend_bad_xml() -> thermite.StoreError {
+    thermite.StoreError { text: "invalid S3 XML response; verify bucket and endpoint" }
+}
+
+priv fn backend_unescape(value: str) -> str fails { thermite.StoreError } {
+    let out: str = ""
+    let at: u64 = 0
+    while at < value.len {
+        let amp: u64 = value.find_from("&", at) ?? value.len
+        out.push(value[at..amp])
+        if amp == value.len { break }
+        let end: u64 = value.find_from(";", amp) ?? fail backend_bad_xml()
+        let entity: str = value[(amp + 1)..end].clone()
+        if entity == "amp" { out.push("&") }
+        else if entity == "lt" { out.push("<") }
+        else if entity == "gt" { out.push(">") }
+        else if entity == "quot" || entity == "#34" { out.push("\"") }
+        else if entity == "apos" || entity == "#39" { out.push("'") }
+        else if entity == "#13" || entity == "#xD" { out.push("\r") }
+        else if entity == "#10" || entity == "#xA" { out.push("\n") }
+        else { fail backend_bad_xml() }
+        at = end + 1
+    }
+    out
+}
+
+// S3 can return an incomplete XML document even on HTTP 200. Require a
+// closed root, balanced children, one Key per Contents and a pagination flag.
+// Only read the fields of the two S3 response shapes the backend consumes.
+priv fn backend_xml(text: str, root: str) -> BackendXml fails { thermite.StoreError } {
+    let result = BackendXml { code: "", truncated: "", next_token: "", encoding: "", count: "", entries: [] }
+    let stack: Vec<str> = []
+    let closed = false
+    let key = ""
+    let etag = ""
+    let has_etag = false
+    let at: u64 = 0
+    while at < text.len {
+        let open: u64 = text.find_from("<", at) ?? text.len
+        let value: str = text[at..open].clone()
+        if open == text.len {
+            if value.trim() != "" { fail backend_bad_xml() }
+            break
+        }
+        let end: u64 = text.find_from(">", open) ?? fail backend_bad_xml()
+        let tag: str = text[(open + 1)..end].clone()
+        at = end + 1
+        if closed { fail backend_bad_xml() }
+        if tag.starts_with("/") {
+            let name: str = stack.pop() ?? fail backend_bad_xml()
+            if tag != "/$name" { fail backend_bad_xml() }
+            if stack.len() == 0 { closed = true }
+            if stack.len() == 1 {
+                if name == "Code" {
+                    if result.code != "" || value == "" { fail backend_bad_xml() }
+                    result.code = value.clone()
+                }
+                if name == "IsTruncated" {
+                    if result.truncated != "" || value == "" { fail backend_bad_xml() }
+                    result.truncated = value.clone()
+                }
+                if name == "NextContinuationToken" {
+                    if result.next_token != "" || value == "" { fail backend_bad_xml() }
+                    result.next_token = backend_unescape(value)?
+                }
+                if name == "EncodingType" {
+                    if result.encoding != "" || value == "" { fail backend_bad_xml() }
+                    result.encoding = value.clone()
+                }
+                if name == "KeyCount" {
+                    if result.count != "" || value == "" { fail backend_bad_xml() }
+                    result.count = value.clone()
+                }
+                if name == "Contents" {
+                    if key == "" { fail backend_bad_xml() }
+                    result.entries.push(BackendEntry { path: key.clone(), etag: etag.clone() })
+                }
+            }
+            if stack.len() == 2 && stack[1] == "Contents" {
+                if name == "Key" {
+                    if key != "" || value == "" { fail backend_bad_xml() }
+                    key = backend_unescape(value)?
+                }
+                if name == "ETag" {
+                    if has_etag { fail backend_bad_xml() }
+                    has_etag = true
+                    let tag_value = backend_unescape(value)?
+                    if backend_etag(tag_value) { etag = tag_value.clone() }
+                }
+            }
+        } else {
+            if value.trim() != "" { fail backend_bad_xml() }
+            if stack.len() == 0 && tag.starts_with("?xml ") && tag.ends_with("?") { continue }
+            let stop: u64 = tag.find(" ") ?? (tag.find("/") ?? tag.len)
+            let name: str = tag[0..stop].clone()
+            if stack.len() == 0 && name != root { fail backend_bad_xml() }
+            if name == "" || name.starts_with("!") || stack.len() >= 16 { fail backend_bad_xml() }
+            // Never interpret a suffix of a nested key, validator or page flag.
+            if stack.len() > 0 {
+                let parent = stack[stack.len() - 1].clone()
+                if parent == "Key" || parent == "ETag" || parent == "IsTruncated" || parent == "KeyCount" ||
+                    parent == "NextContinuationToken" || parent == "EncodingType" || parent == "Code" { fail backend_bad_xml() }
+            }
+            if name == "Contents" {
+                if stack.len() != 1 || tag != name { fail backend_bad_xml() }
+                key = ""
+                etag = ""
+                has_etag = false
+            }
+            if root == "ListBucketResult" && (name == "Key" || name == "ETag") {
+                if stack.len() != 2 || stack[1] != "Contents" { fail backend_bad_xml() }
+                if tag == "ETag/" || tag == "ETag /" {
+                    if has_etag { fail backend_bad_xml() }
+                    has_etag = true
+                    continue
+                }
+                if tag != name { fail backend_bad_xml() }
+            }
+            if name == "IsTruncated" || name == "KeyCount" || name == "NextContinuationToken" || name == "EncodingType" {
+                if stack.len() != 1 || tag != name { fail backend_bad_xml() }
+            }
+            if tag.ends_with("/") { continue }
+            stack.push(name)
+        }
+    }
+    if !closed { fail backend_bad_xml() }
+    result
+}
+
+priv fn backend_list_page(text: str, root: str, prefix: str, mut paths: Vec<str>) -> str fails { thermite.StoreError } {
+    let entries: Vec<BackendEntry> = []
+    let token = backend_list_entries(text, root, prefix, mut entries)?
+    for entry in entries { paths.push(entry.path.clone()) }
+    token
+}
+
+priv fn backend_list_entries(text: str, root: str, prefix: str, mut entries: Vec<BackendEntry>) -> str fails { thermite.StoreError } {
+    let page = backend_xml(text, "ListBucketResult")?
+    if page.count != "" && page.count != "${page.entries.len()}" { fail backend_bad_xml() }
+    if page.encoding != "" && page.encoding != "url" { fail backend_bad_xml() }
+    for entry in page.entries {
+        let decoded: str = ""
+        if page.encoding == "url" {
+            try { std.url.decode_segment(entry.path, mut decoded)? } catch { _ => fail backend_bad_xml() }
+        } else { decoded = entry.path.clone() }
+        if !decoded.starts_with(prefix) || !decoded.starts_with(root) { fail backend_bad_xml() }
+        entries.push(BackendEntry { path: decoded[root.len..decoded.len].clone(), etag: entry.etag.clone() })
+    }
+    if page.truncated == "false" && page.next_token == "" { return "" }
+    if page.truncated != "true" || page.next_token == "" { fail backend_bad_xml() }
+    page.next_token.clone()
+}
+
+fn thermite.s3_list(cfg: thermite.S3, prefix: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let paths: Vec<str> = []
+    for entry in backend_s3_entries(cfg, prefix)? { paths.push(entry.path.clone()) }
+    paths
+}
+
+priv fn backend_s3_entries(cfg: thermite.S3, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let root = backend_root(cfg)
+    let full: str = "$root$prefix"
+    let params: str = "encoding-type=url&list-type=2&prefix=${backend_component(full)}"
+    let entries: Vec<BackendEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    let query: str = params.clone()
+    loop {
+        let reply = backend_s3(cfg, http.Method.Get, "", query, "", "")?
+        if reply.status != 200 { fail backend_status("S3 ListObjectsV2", reply.status) }
+        let token = backend_list_entries(backend_body(reply)?, root, full, mut entries)?
+        if token == "" { break }
+        if seen.lookup_str(token).is_some() { fail backend_bad_xml() }
+        let _ = seen.put(token.clone(), true)
+        query = "continuation-token=${backend_component(token)}&$params"
+    }
+    entries
+}
+
+test "S3 listing keeps strong validators with their own keys across pages" {
+    let entries: Vec<BackendEntry> = []
+    let first = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><ETag>&quot;Ab-2&quot;</ETag><Key>p/a</Key></Contents><Contents><Key>p/b</Key></Contents><NextContinuationToken>n</NextContinuationToken></ListBucketResult>"
+    let last = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/c</Key><ETag>W/&quot;Ab-2&quot;</ETag></Contents></ListBucketResult>"
+    assert backend_list_entries(first, "p/", "p/", mut entries)? == "n"
+    assert backend_list_entries(last, "p/", "p/", mut entries)? == ""
+    assert entries.len() == 3
+    assert entries[0].path == "a" && entries[0].etag == "\"Ab-2\""
+    assert entries[1].path == "b" && entries[1].etag == ""
+    assert entries[2].path == "c" && entries[2].etag == ""
+    for invalid in [first.replace("<Key>p/a", "<ETag/><Key>p/a"), first.replace("<ETag>", "<ETag><x/>"), first.replace("true", "false")] {
+        let rejected: bool = try { let _ = backend_list_entries(invalid, "p/", "p/", mut entries)?; false } catch { _ => true }
+        assert rejected
+    }
+}

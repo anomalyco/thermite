@@ -1,0 +1,155 @@
+{
+  "id": "07-5",
+  "title": "Brownfield import and state surgery",
+  "source": "07-stateful-data.md, scenario 5",
+  "verdict": "passes",
+  "notes": "adopt is an inert import: the plan reads the live resource, the apply writes the row and makes no cloud call. A declaration that differs from the live resource shows the difference as an update in the same plan, so an import that would mutate production says so before it does. One that differs in a prop that replaces the resource plans adopt and replace, as Terraform's import does, and protect refuses it. Moving a resource between stacks is retain, remove, adopt: three deploys and the resource never blinks. Bulk import from tfstate is out of v1 (D18), so an estate is one adopt per resource.",
+  "issues": [],
+  "stage": "prod",
+  "seed": {
+    "resources": [
+      {
+        "type": "fake.rds.Cluster",
+        "physical": "core-prod",
+        "props": {
+          "clusterName": "core-prod",
+          "engine": "postgres",
+          "engineVersion": "15.7",
+          "instanceClass": "db.r7g.xlarge",
+          "storageEncrypted": true,
+          "backupRetentionDays": 14
+        }
+      },
+      {
+        "type": "fake.s3.Bucket",
+        "physical": "legacy-assets",
+        "props": {
+          "bucketName": "legacy-assets"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "a wrong ID is an error, not a create",
+      "dir": "core",
+      "use": "core/typo",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_ADOPT_NOT_FOUND"
+        ]
+      }
+    },
+    {
+      "name": "one prop is off: the plan shows the update the import would make",
+      "dir": "core",
+      "use": "core-off",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "changes": {
+          "fake.rds.Cluster:main": [
+            "adopt",
+            "update"
+          ]
+        },
+        "includes": [
+          "db.r7g.xlarge",
+          "db.r6g.xlarge"
+        ]
+      }
+    },
+    {
+      "name": "the engine is off: the import would replace a protected database, and the plan refuses",
+      "dir": "core",
+      "use": "core-engine",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ],
+        "mutations": 0
+      }
+    },
+    {
+      "name": "the declaration matches: a pure adoption",
+      "dir": "core",
+      "use": "core-ok",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.rds.Cluster:main": "adopt"
+        },
+        "mutations": 0
+      }
+    },
+    {
+      "name": "apply makes no cloud call",
+      "dir": "core",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0,
+        "rows": 1
+      }
+    },
+    {
+      "name": "the bucket, adopted by its first stack",
+      "dir": "assets",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0,
+        "rows": 1
+      }
+    },
+    {
+      "name": "move it, step 1: retain",
+      "dir": "assets",
+      "use": "assets-retain",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "step 2: out of this stack",
+      "dir": "assets",
+      "use": "assets-gone",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0,
+        "rows": 0,
+        "live": 2
+      }
+    },
+    {
+      "name": "step 3: adopted by the other stack",
+      "dir": "ops",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0,
+        "rows": 1,
+        "live": 2
+      }
+    },
+    {
+      "name": "destroy is refused for both: protected",
+      "dir": "ops",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    }
+  ]
+}

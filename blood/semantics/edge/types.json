@@ -1,0 +1,24 @@
+{
+  "edge.Service": {
+    "props": {
+      "region": "string",
+      "url": "string",
+      "env": "object",
+      "auth": { "type": "string", "secret": "allowed" }
+    },
+    "outputs": {
+      "region": { "type": "string", "echo": "region" },
+      "host": "string",
+      "ready": "boolean",
+      "replicas": "number",
+      "routes": "list"
+    },
+    "delete": { "kind": "delete" },
+    "recovery": "read-by-identity"
+  },
+  "edge.getZone": {
+    "kind": "read",
+    "args": { "host": "string" },
+    "result": { "object": { "name": "string" } }
+  }
+}

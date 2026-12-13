@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/04-frontends-edge/1-atomic-static-deploy as its runner leaves it before step 2.",
+ "scenario": "04-frontends-edge/1-atomic-static-deploy",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

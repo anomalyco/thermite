@@ -1,0 +1,71 @@
+{
+  "id": "07-6",
+  "title": "Retained and orphaned resources",
+  "source": "07-stateful-data.md, scenario 6",
+  "verdict": "out-of-v1",
+  "notes": "Out of v1 by decision (D26): a retained resource drops out of state, as with Terraform's removed block and Pulumi's retainOnDelete. On destroy both rows are dropped and both resources survive, and the destroy's output lists them under left with the physical IDs they are adopted by again; after that status knows nothing of them. The other half works: deleting a database whose deletion protection is on is refused at plan with the two-step fix, not at apply.",
+  "issues": [
+    "I4"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 2
+      }
+    },
+    {
+      "name": "the database stops being retained...",
+      "use": "owned",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "...and leaves the program: refused at plan while deletion protection is on",
+      "use": "removed",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLUGIN_REFUSED"
+        ]
+      }
+    },
+    {
+      "name": "back to retained",
+      "use": "retained",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "destroy: both rows are dropped, both resources survive",
+      "run": "teardown",
+      "expect": {
+        "live": 2,
+        "rows": 0,
+        "mutations": 0,
+        "includes": [
+          "\"left\""
+        ]
+      }
+    },
+    {
+      "name": "and nothing knows they exist",
+      "run": "status",
+      "expect": {
+        "exit": 0,
+        "includes": [
+          "\"resources\": 0"
+        ]
+      }
+    }
+  ]
+}

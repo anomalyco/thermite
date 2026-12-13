@@ -1,0 +1,128 @@
+{
+  "id": "10-4",
+  "title": "Concurrent agents on one stack",
+  "source": "10-operations-failure.md, scenario 4",
+  "verdict": "passes",
+  "notes": "Two agents plan against the same serial. While A's apply holds the stack's lock, B's apply is E_APPLY_IN_PROGRESS and a plan still works, reading the last committed state. When A is done the serial has moved and B's plan is E_PLAN_STALE; B plans again and applies. The lock expires, so a dead holder can't block the stack (10-2). v2's mid-apply approval that a crash asked for twice doesn't exist (D7).",
+  "issues": [
+    "I16"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "name": "pA",
+      "use": "agent-a",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.rds.Instance:main": "update",
+          "fake.cloudfront.Distribution:cdn": "update"
+        }
+      }
+    },
+    {
+      "name": "pB",
+      "use": "agent-b",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.lambda.Function:api": "update"
+        }
+      }
+    },
+    {
+      "name": "A applies; the database takes a while",
+      "use": "agent-a",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.rds.Instance:main"
+              },
+              "latencyMs": 2500
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan:pA"
+      ],
+      "background": true
+    },
+    {
+      "name": "a plan during A's apply reads committed state",
+      "sleepMs": 400,
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true
+      }
+    },
+    {
+      "name": "B applies meanwhile",
+      "use": "agent-b",
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan:pB"
+      ],
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_APPLY_IN_PROGRESS"
+        ]
+      }
+    },
+    {
+      "name": "A finishes",
+      "join": "A applies; the database takes a while",
+      "run": "apply",
+      "expect": {
+        "exit": 0,
+        "outcome": "converged"
+      }
+    },
+    {
+      "name": "B's plan is stale now",
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan:pB"
+      ],
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLAN_STALE"
+        ]
+      }
+    },
+    {
+      "name": "B rebases on A's change, plans again and applies",
+      "use": "merged",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

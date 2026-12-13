@@ -1,0 +1,75 @@
+{
+  "plugin": "command",
+  "source": "./plugins/command",
+  "hash": "sha256:48115e2afe4bf0b62c92062169e9b30b80b0bb36bca1389a9d22cca8cfcb1b86",
+  "config": {},
+  "types": {
+    "command.Command": {
+      "kind": "resource",
+      "props": {
+        "cwd": {
+          "type": "string"
+        },
+        "destroy": {
+          "type": {
+            "list": "string"
+          }
+        },
+        "env": {
+          "type": {
+            "map": "string"
+          },
+          "secret": "allowed"
+        },
+        "inherit": {
+          "type": {
+            "list": "string"
+          }
+        },
+        "run": {
+          "type": {
+            "list": "string"
+          },
+          "required": true
+        },
+        "stdin": {
+          "type": "string",
+          "secret": "allowed"
+        },
+        "triggers": {
+          "type": "any"
+        }
+      },
+      "outputs": {
+        "exitCode": {
+          "type": "number"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "stdout": {
+          "type": "string"
+        }
+      },
+      "replace": "create-first",
+      "errors": [
+        {
+          "tag": "command.Failed",
+          "transient": false
+        },
+        {
+          "tag": "command.NotFound",
+          "transient": false
+        },
+        {
+          "tag": "command.TimedOut",
+          "transient": false
+        }
+      ],
+      "delete": "delete",
+      "effect": true,
+      "stateful": false
+    }
+  },
+  "components": []
+}

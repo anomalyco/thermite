@@ -1,0 +1,64 @@
+namespace thermite;
+
+test "backend identity rejects partial env and keeps explicit profiles isolated" {
+    let env: Map<str, str> = Map.new()
+    assert identity_environment(env, false)?.is_none()
+    env.insert("AWS_ACCESS_KEY_ID", "temporary")
+    assert try { let _ = identity_environment(env, false)?; false } catch { _ => true }
+    env.insert("AWS_SECRET_ACCESS_KEY", "dummy")
+    env.insert("AWS_SESSION_TOKEN", "session==")
+    let keys = identity_environment(env, false)? ?? { fail identity_bad_ini() }
+    assert keys.token == "session=="
+    env.insert("AWS_PROFILE", "missing")
+    assert identity_environment(env, false)?.is_none()
+    let settings = identity_settings("", "[default]\naws_access_key_id=default\naws_secret_access_key=other", identity_profile(env)?)?
+    assert identity_static(settings)?.is_none()
+    assert try { let _ = identity_role("", settings)?; false } catch { _ => true }
+    assert try { let _ = identity_environment(env, true)?; false } catch { _ => true }
+}
+
+test "backend identity custom endpoints require synthetic credentials even with a profile" {
+    let env: Map<str, str> = Map.new()
+    env.insert("AWS_PROFILE", "unrelated")
+    assert try { let _ = identity_environment(env, true)?; false } catch { _ => true }
+    env.insert("AWS_ACCESS_KEY_ID", "THERMITEFAKEACCESS")
+    env.insert("AWS_SECRET_ACCESS_KEY", "synthetic-signing-key-only")
+    assert identity_environment(env, true)?.is_some()
+    env.insert("AWS_SESSION_TOKEN", "ambient")
+    assert try { let _ = identity_environment(env, true)?; false } catch { _ => true }
+}
+
+test "backend identity selects whole credential sets and redacts malformed values" {
+    let config = "[profile team]\r\naws_access_key_id = config\r\naws_secret_access_key = dummy\r\n"
+    let shared = "[team]\naws_access_key_id=shared\naws_secret_access_key=opaque==\naws_session_token = session\n[other]\naws_access_key_id=ignored"
+    let keys = identity_static(identity_settings(config, shared, "team")?)? ?? { fail identity_bad_ini() }
+    assert keys.access == "shared" && keys.secret == "opaque==" && keys.token == "session"
+    let partial = identity_settings(config, "[team]\naws_secret_access_key = never-print", "team")?
+    let message = try { let _ = identity_static(partial)?; "" } catch { thermite.StoreError { text } => text.clone() }
+    assert message.len > 0 && !message.contains("never-print")
+    assert try { let _ = identity_settings(config, "[team]\naws_access_key_id=a\naws_access_key_id=b", "team")?; false } catch { _ => true }
+}
+
+test "backend identity locates modern and legacy SSO caches and pins the portal" {
+    let profile = "[profile dev]\nsso_account_id=000000000000\nsso_role_name=Test+Role\n"
+    let session = "sso_region=us-east-1\nsso_start_url=https://example.invalid/start\n"
+    let config = "${profile}sso_session=team\n[sso-session team]\n$session"
+    let modern = identity_role(config, identity_settings(config, "", "dev")?)?
+    assert modern.hash == "d25187dc137f35c88bc80ec8c3ffbdb17b5eb873"
+    assert modern.url == "https://portal.sso.us-east-1.amazonaws.com/federation/credentials?account_id=000000000000&role_name=Test%2BRole"
+    let legacy = identity_role("", identity_settings("$profile$session", "", "dev")?)?
+    assert legacy.hash == "1a456e1a50f672d76dbb7e005eadd369d967380a"
+    let bad = config.replace("us-east-1", "example.invalid/")
+    assert try { let _ = identity_role(bad, identity_settings(bad, "", "dev")?)?; false } catch { _ => true }
+}
+
+test "backend identity checks both SSO expiration boundaries and rejects header injection" {
+    let login = "{\"accessToken\":\"dummy\",\"expiresAt\":\"1970-01-01T00:01:00UTC\"}"
+    assert identity_login(login, 59999)? == "dummy"
+    assert try { let _ = identity_login(login, 60000)?; false } catch { _ => true }
+    assert try { let _ = identity_login(login.replace("dummy", "x\\r\\ny"), 0)?; false } catch { _ => true }
+    let response = "{\"roleCredentials\":{\"accessKeyId\":\"temporary\",\"secretAccessKey\":\"dummy\",\"sessionToken\":\"session\",\"expiration\":60000}}"
+    assert identity_response(response, 59999)?.token == "session"
+    assert try { let _ = identity_response(response, 60000)?; false } catch { _ => true }
+    assert try { let _ = identity_response(response.replace("sessionToken", "missing"), 0)?; false } catch { _ => true }
+}

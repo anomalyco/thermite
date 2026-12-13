@@ -1,0 +1,99 @@
+{
+  "id": "02-3",
+  "title": "ECS blue/green through CodeDeploy",
+  "source": "02-rollouts.md, S3",
+  "verdict": "passes",
+  "notes": "The deployment is a resource the platform runs. A kill -9 right after CreateDeployment is recovered by observe-then-ensure: the run finds the deployment it started and does not start a second one. The manual promotion is an edit and another deploy (D9). A rollback by alarm is a typed error.",
+  "issues": [],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "killed right after the deployment was created",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.codedeploy.Deployment:release"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "apply again: no second deployment",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 13
+      }
+    },
+    {
+      "name": "promote",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.codedeploy.Deployment:release": "update"
+        }
+      }
+    },
+    {
+      "name": "the bake alarm fires",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.codedeploy.Deployment:release"
+              },
+              "live": {
+                "status": "RolledBack"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.codedeploy.Deployment:release": "fake.codedeploy.RolledBackByAlarm"
+        }
+      }
+    },
+    {
+      "name": "promote again",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.codedeploy.Deployment:release",
+            "set": {
+              "status": "Succeeded"
+            }
+          }
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

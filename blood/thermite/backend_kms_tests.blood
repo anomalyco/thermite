@@ -1,0 +1,55 @@
+namespace thermite;
+
+test "kms binds the envelope to the exact project, nested stack, stage and generation" {
+    let ctx = thermite_kms_context("p", "a/b", "dev", "abc")
+    let body = thermite_kms_request("alias/key", ctx)
+    assert jv.Json.get(body, "KeyId").text() == "alias/key"
+    let expected = jv.parse("{\"thermite:project\":\"p\",\"thermite:stack\":\"a/b\",\"thermite:stage\":\"dev\",\"thermite:generation\":\"abc\"}")?
+    assert jv.Json.eq(jv.Json.get(body, "EncryptionContext"), expected)
+    let record = thermite_kms_record(ctx, "+/8=")
+    assert (thermite_kms_read(ctx, record) ?? "") == "+/8="
+    assert thermite_kms_read(thermite_kms_context("q", "a/b", "dev", "abc"), record).is_none()
+    assert thermite_kms_read(thermite_kms_context("p", "c/b", "dev", "abc"), record).is_none()
+    assert thermite_kms_read(thermite_kms_context("p", "a/b", "prod", "abc"), record).is_none()
+    assert thermite_kms_read(thermite_kms_context("p", "a/b", "dev", "def"), record).is_none()
+    assert thermite_kms_path(".", "dev", "abc") != thermite_kms_path(".", "dev", "def")
+    assert thermite_secret_path(".", "dev", "abc") != thermite_secret_path(".", "dev", "def")
+    assert thermite_kms_path(".", "dev", "abc") == "keys/abc/s2e/t646576.json"
+    assert thermite_kms_path("../é", "x/y", "abc") == "keys/abc/s2e2e2fc3a9/t782f79.json"
+    assert thermite_kms_path("a/b", "c", "abc") != thermite_kms_path("a", "b/c", "abc")
+}
+
+test "kms rejects malformed envelopes, unsupported versions and noncanonical base64" {
+    let ctx = thermite_kms_context("p", ".", "dev", "abc")
+    let record = thermite_kms_record(ctx, "YQ==")
+    assert thermite_kms_read(ctx, "{").is_none()
+    assert thermite_kms_read(ctx, "{}").is_none()
+    assert thermite_kms_read(ctx, record.replace(":1,", ":2,")).is_none()
+    assert thermite_kms_read(ctx, record.replace(":1,", ":0,\"version\":1,")).is_none()
+    assert thermite_kms_read(ctx, record.replace("\"YQ==\"", "42")).is_none()
+    let bad: Vec<str> = ["", "YQ", "YQ==\n", "_w==", "YR==", "====", "a==b"]
+    for blob in bad {
+        assert thermite_kms_read(ctx, thermite_kms_record(ctx, blob)).is_none()
+    }
+}
+
+test "kms accepts exactly 32 decoded bytes and rejects bad padding bits" {
+    let reply = jv.obj()
+    let bytes = std.buf.new<u8>()
+    assert !thermite_kms_plain(reply, mut bytes)
+    let bad: Vec<str> = [
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=",
+    ]
+    for text in bad {
+        let scratch = std.buf.new<u8>()
+        jv.Json.set(mut reply, "Plaintext", jv.s(text))
+        assert !thermite_kms_plain(reply, mut scratch)
+    }
+    jv.Json.set(mut reply, "Plaintext", jv.s("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="))
+    assert thermite_kms_plain(reply, mut bytes)
+    assert bytes.len() == 32 && bytes.get(31) == 31u8
+    thermite_kms_wipe(mut bytes)
+    assert bytes.get(31) == 0u8
+}

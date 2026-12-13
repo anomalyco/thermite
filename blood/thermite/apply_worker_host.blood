@@ -1,0 +1,144 @@
+namespace thermite;
+
+// Blood 0.0.2 rejects SystemEnv (argv/getenv) and SystemProcess (even its Windows
+// environment path) across a fork. Only environment reads need the coordinator.
+// Each request owns a one-use reply sink; releasing it also wakes a worker when the
+// coordinator stops on a failed checkpoint. No driver code or network IO runs here.
+linear enum thermite.WorkerMessage {
+    Env { name: str, reply: std.sync.Sink<Option<str>> },
+    Completed { answer: thermite.DriverAnswer },
+}
+
+service thermite.WorkerMail {
+    fn env(name: str) -> Option<str>
+    fn cached(key: str) -> Option<str>
+    fn keep(key: str, code: str)
+    fn complete(move answer: thermite.DriverAnswer)
+    fn receive(block: bool) -> thermite.WorkerMessage fails { std.sync.ChannelClosed }
+    fn close()
+}
+
+layer thermite.WorkerInbox: thermite.WorkerMail needs { thermite.PluginBox } {
+    let inbox: std.sync.Channel<thermite.WorkerMessage> = std.sync.Channel.unbounded<thermite.WorkerMessage>()
+    defer thermite_release_inbox(move inbox);
+    // The process environment is read-only for the command. Remember both hits and
+    // misses so drivers can keep running while the coordinator publishes a checkpoint.
+    let env_cache: std.sync.Shared<std.sync.Mutex<Map<str, Option<str>>>> =
+        std.sync.Shared.new_mutex<Map<str, Option<str>>>(Map.new())
+
+    fn env(name: str) -> Option<str> {
+        let cached = std.sync.Shared.with_mutex<Map<str, Option<str>>, Option<Option<str>>>(env_cache, |mut cache: Map<str, Option<str>>| -> Option<Option<str>> {
+            cache.lookup_str(name)
+        })
+        if cached is .Some(hit) { return hit.clone() }
+        let ch = std.sync.Channel.unbounded<Option<str>>()
+        thermite_send(inbox, thermite.WorkerMessage.Env { name: name.clone(), reply: ch.sink() })
+        let value = ch.recv() ?? .None
+        let _ = ch.into_vec()
+        std.sync.Shared.with_mutex<Map<str, Option<str>>, ()>(env_cache, |mut cache: Map<str, Option<str>>| {
+            if cache.len() < 256 { let _ = cache.put(name.clone(), value.clone()) }
+        })
+        value
+    }
+    // The command's synchronized source cache is keyed by plugin hash and path.
+    // A read during planning may already have prepared the driver's modules.
+    fn cached(key: str) -> Option<str> { thermite.PluginBox.cached(key) }
+    fn keep(key: str, code: str) { thermite.PluginBox.keep(key, code) }
+    fn complete(move answer: thermite.DriverAnswer) {
+        thermite_send(inbox, thermite.WorkerMessage.Completed { answer: move answer })
+    }
+    fn receive(block: bool) -> thermite.WorkerMessage fails { std.sync.ChannelClosed } {
+        if block { return inbox.recv()? }
+        match move inbox.try_recv() {
+            std.Result.Ok { value } => move value,
+            std.Result.Err { .. } => fail std.sync.ChannelClosed {},
+        }
+    }
+    fn close() {
+        inbox.close()
+        loop {
+            try { thermite_discard_message(inbox.recv()?) } catch { _ => break }
+        }
+    }
+}
+
+// Only prepared text is shared. Each worker selects its own plugin for module
+// resolution and each driver call still gets a fresh VM. Workers never plan.
+layer thermite.WorkerPlugin: thermite.PluginBox needs { thermite.WorkerMail } {
+    let active: std.sync.Shared<std.sync.Mutex<thermite.PluginRun>> =
+        std.sync.Shared.new_mutex<thermite.PluginRun>(thermite.PluginRun { name: "", hash: "", folder: "" })
+    fn set(run: thermite.PluginRun) {
+        std.sync.Shared.with_mutex<thermite.PluginRun, ()>(active, |mut current: thermite.PluginRun| { current = run.clone() })
+    }
+    fn current() -> thermite.PluginRun {
+        std.sync.Shared.with_mutex<thermite.PluginRun, thermite.PluginRun>(active, |mut current: thermite.PluginRun| -> thermite.PluginRun { current.clone() })
+    }
+    fn cached(key: str) -> Option<str> { thermite.WorkerMail.cached(key) }
+    fn keep(key: str, code: str) { thermite.WorkerMail.keep(key, code) }
+    fn plan(key: str) -> Option<jv.Json> { .None }
+    fn keep_plan(key: str, value: jv.Json) { () }
+}
+
+priv fn thermite_release_inbox(move ch: std.sync.Channel<thermite.WorkerMessage>) {
+    ch.close_drain(|move m: thermite.WorkerMessage| { thermite_discard_message(move m) })
+}
+
+priv fn thermite_discard_message(move m: thermite.WorkerMessage) {
+    match move m {
+        thermite.WorkerMessage.Env { name, reply } => reply.release(),
+        thermite.WorkerMessage.Completed { answer } => (),
+    }
+}
+
+priv fn thermite_send(ch: std.sync.Channel<thermite.WorkerMessage>, move msg: thermite.WorkerMessage) {
+    match move ch.send(move msg) {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            std.sync.SendError.Full { item } => thermite_discard_message(move item),
+            std.sync.SendError.Closed { item } => thermite_discard_message(move item),
+        },
+    }
+}
+
+priv fn thermite_service_message(move msg: thermite.WorkerMessage) -> Option<thermite.DriverAnswer> needs { std.sys.Env } {
+    match move msg {
+        thermite.WorkerMessage.Completed { answer } => .Some(move answer),
+        thermite.WorkerMessage.Env { name, reply } => {
+            let _ = reply.send(std.sys.Env.var(name))
+            reply.release()
+            .None
+        },
+    }
+}
+
+// Journal renewal needs Process.pid. The VM spawns and reaps children directly via
+// shareable ProcSys. Keep the worker-safe Process layer for the Host bundle.
+// The Host bundle also includes Tty, Zone and process-global controls, unavailable on workers.
+layer thermite.WorkerEnv: std.sys.Env needs { thermite.WorkerMail } {
+    fn var(name: str) -> Option<str> { thermite.WorkerMail.env(name) }
+    fn arg(i: u64) -> Option<str> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+layer thermite.WorkerProcess: std.sys.Process {
+    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    fn pid() -> u32 { std.os.current_pid() }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { () }
+}
+layer thermite.WorkerZone: std.sys.Zone {
+    fn offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+layer thermite.WorkerTty: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}

@@ -1,0 +1,159 @@
+{
+ "about": "scenarios/07-stateful-data/5-brownfield-import as its runner leaves it before step 10 (destroy is refused for both: protected).",
+ "scenario": "07-stateful-data/5-brownfield-import",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/5-brownfield-import/core/typo",
+   "to": "core"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/5-brownfield-import/core-off",
+   "to": "core"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/5-brownfield-import/core-engine",
+   "to": "core"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/5-brownfield-import/core-ok",
+   "to": "core"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": "core",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "assets",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "assets",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/5-brownfield-import/assets-retain",
+   "to": "assets"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": "assets",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/5-brownfield-import/assets-gone",
+   "to": "assets"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": "assets",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "ops",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "ops",
+   "stage": "prod",
+   "env": {}
+  }
+ ]
+}

@@ -1,0 +1,54 @@
+{
+ "about": "scenarios/08-event-driven/5-step-functions as its runner leaves it before step 2 (one apply; the role takes two tries to be assumable).",
+ "scenario": "08-event-driven/5-step-functions",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.stepfunctions.StateMachine:orders"
+      },
+      "times": 2,
+      "fail": {
+       "tag": "fake.states.RoleNotAssumable",
+       "message": "not authorized to assume the provided role",
+       "transient": true
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -1,0 +1,134 @@
+namespace thermite;
+
+// State.json is the public JSON view. On every journal write, stream the
+// repeated row fields straight from the borrowed rows into the file buffer.
+// Use the same envelope, escaping and number spelling as that view.
+priv fn thermite_store_bytes(state: thermite.State, serial: u64) -> std.bytes.Bytes {
+    let envelope = thermite_store_envelope(state, serial)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..envelope.keys.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("\n  ")
+        jv.put_str(mut out, envelope.keys[i])
+        out.push_str(": ")
+        if envelope.keys[i] == "rows" {
+            out.push_byte('{')
+            for k in 0..state.rows.len() {
+                if k > 0 { out.push_byte(',') }
+                out.push_str("\n    ")
+                jv.put_str(mut out, state.rows[k].key)
+                out.push_str(": ")
+                thermite_store_row_bytes(mut out, state.rows[k])
+            }
+            if state.rows.len() > 0 { out.push_str("\n  ") }
+            out.push_byte('}')
+        } else {
+            thermite_store_value(mut out, envelope.items[i], 1)
+        }
+    }
+    out.push_str("\n}")
+    out
+}
+
+priv fn thermite_store_row_bytes(mut out: std.bytes.Bytes, r: thermite.Row) {
+    out.push_str("{\n      \"key\": ")
+    jv.put_str(mut out, r.key)
+    out.push_str(",\n      \"type\": ")
+    jv.put_str(mut out, r.type_name)
+    out.push_str(",\n      \"plugin\": {\n        \"name\": ")
+    jv.put_str(mut out, r.plugin.name)
+    out.push_str(",\n        \"hash\": ")
+    jv.put_str(mut out, r.plugin.hash)
+    out.push_str(",\n        \"config\": ")
+    thermite_store_value(mut out, r.plugin.config, 4)
+    out.push_str(",\n        \"target\": ")
+    thermite_store_value(mut out, r.plugin.target, 4)
+    out.push_str("\n      },\n      \"instance\": ")
+    jv.put_str(mut out, r.instance)
+    out.push_str(",\n      \"ctx\": ")
+    jv.put_str(mut out, r.ctx)
+    out.push_str(",\n      \"physical\": ")
+    jv.put_str(mut out, r.physical)
+    out.push_str(",\n      \"generation\": ")
+    out.push_u64(r.generation)
+    out.push_str(",\n      \"inputs\": ")
+    thermite_store_value(mut out, r.inputs, 3)
+    out.push_str(",\n      \"outputs\": ")
+    thermite_store_value(mut out, r.outputs, 3)
+    out.push_str(",\n      \"deps\": ")
+    thermite_store_names(mut out, r.deps)
+    out.push_str(",\n      \"protect\": ")
+    out.push_str(if r.protect { "true" } else { "false" })
+    out.push_str(",\n      \"retain\": ")
+    out.push_str(if r.retain { "true" } else { "false" })
+    if !thermite.StoreTimeouts.is_empty(r.timeouts) {
+        out.push_str(",\n      \"timeouts\": ")
+        thermite_store_value(mut out, thermite.StoreTimeouts.json(r.timeouts), 3)
+    }
+    out.push_str(",\n      \"pending\": ")
+    match r.pending {
+        .Some(intent) => thermite_store_value(mut out, thermite.Intent.json(intent), 3),
+        .None => out.push_str("null"),
+    }
+    if r.deferred.len() > 0 {
+        out.push_str(",\n      \"deferred\": ")
+        thermite_store_names(mut out, r.deferred)
+    }
+    if r.drift.keys.len() > 0 {
+        out.push_str(",\n      \"drift\": ")
+        thermite_store_value(mut out, r.drift, 3)
+    }
+    if r.replaced.len() > 0 {
+        out.push_str(",\n      \"replaced\": [")
+        for i in 0..r.replaced.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("\n        ")
+            thermite_store_value(mut out, thermite.Replaced.json(r.replaced[i]), 4)
+        }
+        out.push_str("\n      ]")
+    }
+    out.push_str("\n    }")
+}
+
+priv fn thermite_store_names(mut out: std.bytes.Bytes, names: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("\n        ")
+        jv.put_str(mut out, names[i])
+    }
+    if names.len() > 0 { out.push_str("\n      ") }
+    out.push_byte(']')
+}
+
+// jv.Json.pretty returns a separate string at depth zero. Here nested values
+// must start at the surrounding field's depth, in the same byte buffer.
+priv fn thermite_store_value(mut out: std.bytes.Bytes, v: jv.Json, depth: u64) {
+    if v.kind is jv.Kind.Str { jv.put_str(mut out, v.s); return }
+    if v.kind is jv.Kind.Null { out.push_str("null"); return }
+    if v.kind is jv.Kind.Bool { out.push_str(if v.b { "true" } else { "false" }); return }
+    if v.kind is jv.Kind.UInt { out.push_u64(v.bits); return }
+    if v.kind is jv.Kind.Int { out.push_i64(v.bits.to_i64()); return }
+    if v.kind is jv.Kind.Float { out.push_str(jv.Json.write(v)); return }
+    let obj = jv.Json.is_obj(v)
+    out.push_byte(if obj { '{' } else { '[' })
+    for i in 0..v.items.len() {
+        if i > 0 { out.push_byte(',') }
+        thermite_store_indent(mut out, depth + 1)
+        if obj {
+            jv.put_str(mut out, v.keys[i])
+            out.push_str(": ")
+        }
+        thermite_store_value(mut out, v.items[i], depth + 1)
+    }
+    if v.items.len() > 0 { thermite_store_indent(mut out, depth) }
+    out.push_byte(if obj { '}' } else { ']' })
+}
+
+priv fn thermite_store_indent(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    let spaces = "                                "
+    if depth <= 16 { out.push_str_range(spaces, 0, depth * 2); return }
+    for _i in 0..depth { out.push_str("  ") }
+}

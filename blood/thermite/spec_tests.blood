@@ -1,0 +1,165 @@
+namespace thermite;
+
+// spec.rs's tests.
+
+priv fn spec_t(text: str) -> thermite.Spec fails { jv.Bad, thermite.SpecError } {
+    thermite.Spec.parse(jv.parse(text)?)?
+}
+
+priv fn spec_parses(text: str) -> bool {
+    try { spec_t(text)?; true } catch { thermite.SpecError { .. } => false, jv.Bad { .. } => false }
+}
+
+priv fn spec_j(text: str) -> jv.Json fails { jv.Bad } { jv.parse(text)? }
+
+/// The problems as "code message" lines.
+priv fn spec_problems_with(spec: thermite.Spec, value: jv.Json, rule: thermite.SecretRule) -> str {
+    let given = jv.obj()
+    jv.Json.set(mut given, "p", value.clone())
+    jv.Json.set(mut given, "kind", jv.s("b"))
+    let fields: Vec<thermite.Field> = [
+        thermite.Field { spec: thermite.spec_string(), required: false, secret: .None },
+        thermite.Field { spec: spec.clone(), required: false, secret: .Some(rule) },
+    ]
+    let out: Vec<thermite.Problem> = []
+    let c = thermite.Checked { what: "prop", of: "x.T" }
+    thermite.Checked.fields(c, ["kind", "p"], fields, given, "", thermite.SecretRule.No, .None, mut out)
+    let lines: Vec<str> = []
+    for p in out { lines.push("${p.code} ${p.message}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn spec_problems(spec: thermite.Spec, value: jv.Json) -> str {
+    spec_problems_with(spec, value, thermite.SecretRule.No)
+}
+
+test "a spec reads back as it is written and the short names as what they mean" {
+    let written: Vec<str> = [
+        "\"string\"",
+        "{\"list\":\"number\"}",
+        "{\"map\":{\"list\":\"string\"}}",
+        "{\"enum\":[\"a\",\"b\"]}",
+        "{\"object\":{\"name\":\"string\",\"port\":{\"type\":\"number\",\"required\":true},\"key\":{\"type\":\"string\",\"secret\":true}}}",
+        "{\"union\":{\"a\":{\"object\":{\"x\":\"string\"}},\"b\":{\"object\":{}}},\"by\":\"kind\"}",
+        "{\"union\":{\"a\":\"string\",\"b\":{\"list\":\"string\"}}}",
+        "{\"union\":{\"A\":{\"object\":{\"x\":\"number\"}}},\"on\":\"type\"}",
+    ]
+    for w in written {
+        // An object's fields come back sorted, as a BTreeMap iterates: these are written sorted.
+        let again: str = jv.Json.write(thermite.Spec.json(spec_t(w)?))
+        let sorted: str = jv.Json.write(jv.Json.sorted(spec_j(w)?))
+        let back: str = jv.Json.write(jv.Json.sorted(thermite.Spec.json(spec_t(w)?)))
+        assert back == sorted
+        assert again.len > 0
+    }
+    assert jv.Json.write(thermite.Spec.json(spec_t("\"string[]\"")?)) == "{\"list\":\"string\"}"
+    assert jv.Json.write(thermite.Spec.json(spec_t("\"list\"")?)) == "{\"list\":\"any\"}"
+    assert jv.Json.write(thermite.Spec.json(spec_t("\"object\"")?)) == "{\"map\":\"any\"}"
+    let wrong: Vec<str> = [
+        "\"text\"", "7", "{\"list\":\"string\",\"more\":1}", "{\"enum\":[]}", "{\"enum\":[1]}", "{\"object\":\"string\"}",
+        "{\"object\":{\"a\":{\"type\":\"string\",\"replace\":true}}}", "{\"union\":{}}", "{\"union\":{\"a\":\"string\"},\"by\":\"kind\"}",
+        "{\"union\":{\"a\":\"string\"},\"by\":\"kind\",\"on\":\"kind\"}", "{\"shape\":\"string\"}",
+    ]
+    for w in wrong {
+        assert !spec_parses(w)
+    }
+}
+
+test "a spec that doesn't parse says why as Rust does" {
+    let cases: Vec<str> = [
+        "\"text\"", "\"\\\"text\\\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }\"",
+        "{\"list\":\"string\",\"more\":1}", "\"a list type has no more\"",
+        "{\"object\":{\"f\":{\"type\":\"string\",\"bogus\":1}}}", "\"f: a field says its type, required and secret, not bogus\"",
+        "{\"union\":{\"x\":\"string\"},\"by\":\"k\"}", "\"x: the forms of a union with \\\"by\\\" are objects, so that each can hold the field k\"",
+        "{\"nothing\":1}", "\"{\\\"nothing\\\":1} is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }\"",
+        "{\"object\":{\"f\":{\"type\":\"string\",\"secret\":\"no\"}}}", "\"f: secret is true, false or \\\"allowed\\\", not \\\"no\\\"\"",
+        "\"nope[]\"", "\"\\\"nope\\\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }\"",
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        let got: str = try { spec_t(cases[i])?; "ok" } catch {
+            thermite.SpecError { message } => message,
+            jv.Bad { message, .. } => message,
+        }
+        let want: str = jv.Json.text(spec_j(cases[i + 1])?)
+        assert got == want
+        i += 2
+    }
+}
+
+test "a pending value carries the shape its type declares" {
+    let declared = spec_t("{\"object\":{\"records\":{\"list\":{\"object\":{\"name\":\"string\",\"ttl\":{\"type\":\"number\",\"required\":true}}}},\"tags\":{\"map\":\"string\"},\"tier\":{\"enum\":[\"a\",\"b\"]},\"form\":{\"union\":{\"a\":\"string\",\"b\":\"number\"}}}}")?
+    assert jv.Json.write(thermite.Spec.shape(declared)) == "{\"object\":{\"form\":\"any\",\"records\":{\"list\":{\"object\":{\"name\":\"string\",\"ttl\":\"number\"}}},\"tags\":{\"map\":\"string\"},\"tier\":\"string\"}}"
+}
+
+test "a value is checked at every depth and an error says where" {
+    let nested = spec_t("{\"object\":{\"name\":{\"type\":\"string\",\"required\":true},\"ports\":{\"list\":\"number\"},\"labels\":{\"map\":\"string\"},\"tier\":{\"enum\":[\"small\",\"large\"]}}}")?
+    assert spec_problems(nested, spec_j("{\"name\":\"a\",\"ports\":[1,2],\"labels\":{\"x\":\"y\"},\"tier\":\"small\"}")?) == ""
+    let got: str = spec_problems(nested, spec_j("{\"nam\":\"a\",\"ports\":[1,\"2\"],\"labels\":{\"x\":1},\"tier\":\"medium\"}")?)
+    let want: Vec<str> = [
+        "E_UNKNOWN_PROP prop p of x.T has no field nam",
+        "E_PROP_TYPE prop p.ports[1] of x.T takes a number",
+        "E_PROP_TYPE prop p.labels.x of x.T takes a string",
+        "E_PROP_TYPE prop p.tier of x.T takes one of: small, large",
+        "E_MISSING_PROP prop p of x.T needs the field name",
+    ]
+    assert got == std.text.join(want, "\n")
+    assert spec_problems(nested, spec_j("\"text\"")?) == "E_PROP_TYPE prop p of x.T takes an object"
+    // What isn't known yet fits anything, at any depth, and a string built from parts is a string.
+    let pending: str = "{\"$$pending\":\"a.b\"}"
+    assert spec_problems(nested, spec_j("{\"name\":${pending},\"ports\":${pending},\"labels\":{\"x\":{\"$$join\":[\"a\",${pending}]}}}")?) == ""
+    assert spec_problems(nested, spec_j(pending)?) == ""
+    assert spec_problems(nested, spec_j("{\"name\":\"a\",\"ports\":[{\"$$join\":[\"8\",${pending}]}]}")?) == "E_PROP_TYPE prop p.ports[0] of x.T takes a number"
+}
+
+test "a union is told apart by its own field by the field beside it or by what fits" {
+    let own = spec_t("{\"map\":{\"union\":{\"kv\":{\"object\":{\"id\":{\"type\":\"string\",\"required\":true}}},\"text\":{\"object\":{\"text\":{\"type\":\"string\",\"required\":true}}}},\"by\":\"type\"}}")?
+    assert spec_problems(own, spec_j("{\"A\":{\"type\":\"kv\",\"id\":\"1\"},\"B\":{\"type\":\"text\",\"text\":\"x\"}}")?) == ""
+    let got: str = spec_problems(own, spec_j("{\"A\":{\"type\":\"kv\",\"text\":\"x\"},\"B\":{\"type\":\"queue\"},\"C\":{\"id\":\"1\"},\"D\":1}")?)
+    let want: Vec<str> = [
+        "E_UNKNOWN_PROP prop p.A of x.T has no field text",
+        "E_MISSING_PROP prop p.A of x.T needs the field id",
+        "E_PROP_TYPE prop p.B.type of x.T is \"queue\", and it takes one of: kv, text",
+        "E_MISSING_PROP prop p.C of x.T needs the field type, which says what it is",
+        "E_PROP_TYPE prop p.D of x.T takes an object",
+    ]
+    assert got == std.text.join(want, "\n")
+    // A form that isn't known yet is checked by the pass that knows it.
+    assert spec_problems(own, spec_j("{\"A\":{\"type\":{\"$$pending\":\"a.b\"},\"whatever\":1}}")?) == ""
+
+    // The field "kind" beside the value is "b" in these checks.
+    let beside = spec_t("{\"union\":{\"a\":{\"object\":{\"x\":\"string\"}},\"b\":{\"object\":{\"y\":\"number\"}}},\"on\":\"kind\"}")?
+    assert spec_problems(beside, spec_j("{\"y\":1}")?) == ""
+    assert spec_problems(beside, spec_j("{\"x\":\"1\"}")?) == "E_UNKNOWN_PROP prop p of x.T has no field x"
+    let other = spec_t("{\"union\":{\"a\":\"string\"},\"on\":\"kind\"}")?
+    assert spec_problems(other, spec_j("\"x\"")?) == "E_PROP_TYPE prop p of x.T is not taken when kind is \"b\": it goes with kind a"
+
+    let either = spec_t("{\"union\":{\"one\":\"string\",\"many\":{\"list\":\"string\"}}}")?
+    assert spec_problems(either, spec_j("\"a\"")?) == ""
+    assert spec_problems(either, spec_j("[\"a\",\"b\"]")?) == ""
+    assert thermite_spec_lines(spec_problems(either, spec_j("1")?)) == 1
+}
+
+priv fn thermite_spec_lines(text: str) -> u64 {
+    if text.len == 0 { return 0 }
+    text.split("\n").len()
+}
+
+test "a handle goes where a field takes secrets and nowhere else" {
+    let handle: str = "{\"$$secret\":\"local:key\"}"
+    let nested = spec_t("{\"map\":{\"union\":{\"plain\":{\"object\":{\"text\":{\"type\":\"string\",\"required\":true}}},\"secret\":{\"object\":{\"text\":{\"type\":\"string\",\"required\":true,\"secret\":true}}}},\"by\":\"type\"}}")?
+    assert spec_problems(nested, spec_j("{\"A\":{\"type\":\"secret\",\"text\":${handle}},\"B\":{\"type\":\"plain\",\"text\":\"x\"}}")?) == ""
+    let got: str = spec_problems(nested, spec_j("{\"A\":{\"type\":\"plain\",\"text\":${handle}},\"B\":{\"type\":\"secret\",\"text\":\"x\"}}")?)
+    let want: Vec<str> = [
+        "E_SECRET_LEAK prop p.A.text of x.T doesn't accept secrets, and it holds a handle",
+        "E_SECRET_LITERAL prop p.B.text of x.T requires a secret handle, and it holds a literal",
+    ]
+    assert got == std.text.join(want, "\n")
+    // Under a value that takes secrets a handle goes anywhere, also inside text.
+    let environment = spec_t("{\"map\":\"string\"}")?
+    let url: str = "{\"$$join\":[\"postgres://app:\",${handle},\"@db\"]}"
+    assert spec_problems_with(environment, spec_j("{\"URL\":${url},\"KEY\":${handle}}")?, thermite.SecretRule.Allowed) == ""
+    assert spec_problems(environment, spec_j("{\"URL\":${url}}")?) == "E_SECRET_LEAK prop p.URL of x.T doesn't accept secrets, and it holds a handle"
+    // A handle inside a value nothing describes is found too.
+    assert spec_problems(thermite.spec_any(), spec_j("{\"deep\":[${handle}]}")?) == "E_SECRET_LEAK prop p of x.T doesn't accept secrets, and it holds a handle"
+}

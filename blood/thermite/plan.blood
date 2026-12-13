@@ -1,0 +1,771 @@
+namespace thermite;
+
+// thermite plan (Rust: plan.rs): evaluate the program, compare with state, say what would happen. Planning changes
+// nothing. Its only outside traffic is reads and identity checks, through the plugins' drivers.
+
+/// How many rounds of reads one evaluation may take before it is called a loop.
+const thermite.MAX_READ_ROUNDS: u64 = 24
+/// How many combinations of assumptions a boolean cut may have previews for (D3).
+const thermite.MAX_PREVIEWS: u64 = 4
+
+/// One entry of a plan's changes (api.md, section 6.4).
+struct thermite.PlanChange {
+    key: str
+    type_name: str
+    component: str
+    id: str
+    actions: Vec<thermite.Action>
+    instance: str
+    ctx: str
+    at: Option<str>
+    cause: Option<str>
+    props: Option<jv.Json>
+    diff: Vec<thermite.DiffEntry>
+    has_replace: bool
+    replace_order: thermite.ReplaceOrder
+    replace_because: Vec<str>
+    renamed_from: Option<str>
+    adopt: Option<jv.Json>
+    uncompared: Vec<str>
+    deps: Vec<str>
+    protect: bool
+    retain: bool
+    physical: Option<str>
+}
+
+fn thermite.PlanChange.has(c: thermite.PlanChange, a: thermite.Action) -> bool { thermite.actions_have(c.actions, a) }
+
+fn thermite.PlanChange.json(c: thermite.PlanChange) -> jv.Json {
+    let out = jv.obj()
+    // An ordinary create has ten fields, even without a diff or options.
+    out.keys = Vec.with_capacity<str>(10)
+    out.items = Vec.with_capacity<jv.Json>(10)
+    jv.Json.set(mut out, "key", jv.s(c.key))
+    jv.Json.set(mut out, "type", jv.s(c.type_name))
+    jv.Json.set(mut out, "component", jv.s(c.component))
+    jv.Json.set(mut out, "id", jv.s(c.id))
+    let actions = jv.arr()
+    for a in c.actions { actions.items.push(jv.s(thermite.Action.name(a))) }
+    jv.Json.set(mut out, "actions", actions)
+    jv.Json.set(mut out, "instance", jv.s(c.instance))
+    jv.Json.set(mut out, "ctx", jv.s(c.ctx))
+    match c.at { .Some(a) => jv.Json.set(mut out, "at", jv.s(a)), .None => () }
+    match c.cause { .Some(a) => jv.Json.set(mut out, "cause", jv.s(a)), .None => () }
+    match c.props { .Some(p) => jv.Json.set(mut out, "props", p.clone()), .None => () }
+    if c.diff.len() > 0 {
+        let diff = jv.obj()
+        for d in c.diff {
+            let entry = jv.obj()
+            jv.Json.set(mut entry, "from", d.from.clone())
+            jv.Json.set(mut entry, "to", d.to.clone())
+            jv.Json.set(mut diff, d.path, entry)
+        }
+        jv.Json.set(mut out, "diff", diff)
+    }
+    if c.has_replace {
+        let r = jv.obj()
+        jv.Json.set(mut r, "order", jv.s(thermite.ReplaceOrder.name(c.replace_order)))
+        jv.Json.set(mut r, "because", jv.strs(c.replace_because))
+        jv.Json.set(mut out, "replace", r)
+    }
+    match c.renamed_from { .Some(a) => jv.Json.set(mut out, "renamedFrom", jv.s(a)), .None => () }
+    match c.adopt { .Some(a) => jv.Json.set(mut out, "adopt", a.clone()), .None => () }
+    if c.uncompared.len() > 0 { jv.Json.set(mut out, "uncompared", jv.strs(c.uncompared)) }
+    match c.physical { .Some(a) => jv.Json.set(mut out, "physical", jv.s(a)), .None => () }
+    jv.Json.set(mut out, "deps", jv.strs(c.deps))
+    if c.protect || c.retain {
+        let options = jv.obj()
+        if c.protect { jv.Json.set(mut options, "protect", jv.b(true)) }
+        if c.retain { jv.Json.set(mut options, "retain", jv.b(true)) }
+        jv.Json.set(mut out, "options", options)
+    }
+    out
+}
+
+/// A plan: the JSON an agent reads, and what apply needs of it.
+struct thermite.Plan {
+    id: str
+    json: jv.Json
+    diagnostics: Vec<thermite.Diag>
+    complete: bool
+}
+
+/// The rows a program is compared with: every row except those that only hold the intent of a create.
+fn thermite.rows_for_eval(state: thermite.State) -> Vec<thermite.Row> {
+    let out: Vec<thermite.Row> = []
+    for r in state.rows { if !thermite.Row.is_stub(r) { out.push(r.clone()) } }
+    out
+}
+
+/// Evaluates the program until every read with known arguments is answered or a cut ends the evaluation. The rounds in
+/// between are internal: a caller sees one pass (D2).
+priv fn thermite_evaluate(rows: Vec<thermite.Row>, targets: jv.Json, mut reads: Vec<thermite.ReadEntry>, assumptions: Vec<bool>) -> thermite.PassOutput needs { thermite.PlanPass } {
+    let rounds: u64 = 0
+    loop {
+        let input = thermite.PassInput { rows: rows.clone(), targets: targets.clone(), reads: reads.clone(), assumptions: assumptions.clone() }
+        let pass: thermite.PassOutput = thermite.PlanPass.run(input)
+        // A pass that still asks for reads saw placeholders where their results go: it is run again with the reads.
+        if pass.read_requests.len() == 0 && pass.adopt_requests.len() == 0 { return pass }
+        rounds += 1
+        if rounds > thermite.MAX_READ_ROUNDS {
+            pass.diagnostics.push(thermite.diag("E_READ_LOOP", "the program still asks for new reads after ${thermite.MAX_READ_ROUNDS} rounds", "make read arguments depend on plain data, not on the results of an unbounded chain of reads"))
+            return pass
+        }
+        let wanted: Vec<thermite.ReadRequest> = []
+        for request in pass.read_requests {
+            let seen: bool = false
+            for other in wanted { if other.id == request.id { seen = true } }
+            if !seen { wanted.push(request.clone()) }
+        }
+        let failed: Vec<thermite.Diag> = []
+        for fetched in thermite.PlanPass.reads(wanted, pass.instances) {
+            if fetched.ok { thermite.reads_put(mut reads, fetched.id, fetched.result.clone()) } else { failed.push(fetched.diag.clone()) }
+        }
+        if failed.len() > 0 {
+            // A read that failed has no answer, so no pass gets further than this one. The failure comes first.
+            for d in pass.diagnostics { failed.push(d.clone()) }
+            pass.diagnostics = failed
+            return pass
+        }
+        // What the pass adopts is read. One that can't be read is an error of the declaration that adopts it, in the
+        // pass that follows.
+        thermite.PlanPass.adoptions(pass.adopt_requests, pass.instances)
+    }
+}
+
+priv fn thermite_change_of(pass: thermite.PassOutput, decl: thermite.Decl, planned: thermite.Planned) -> thermite.PlanChange {
+    let ctx: str = ""
+    for instance in pass.instances {
+        if instance.id == decl.instance { ctx = instance.ctx.clone(); break }
+    }
+    let creates: bool = thermite.actions_have(planned.actions, thermite.Action.Create) || thermite.actions_have(planned.actions, thermite.Action.Replace) || thermite.actions_only(planned.actions, thermite.Action.Adopt)
+    thermite.PlanChange {
+        key: decl.key.clone(), type_name: decl.type_name.clone(), component: decl.component.clone(), id: decl.id.clone(),
+        actions: planned.actions.clone(), instance: decl.instance.clone(), ctx, at: .Some(decl.at.clone()),
+        cause: planned.cause.clone(), props: if creates { .Some(decl.props.clone()) } else { .None }, diff: planned.diff.clone(),
+        has_replace: thermite.actions_have(planned.actions, thermite.Action.Replace), replace_order: planned.replace_order,
+        replace_because: planned.replace_because.clone(), renamed_from: planned.renamed_from.clone(),
+        adopt: decl.options.adopt.clone(), uncompared: planned.uncompared.clone(), deps: decl.deps.clone(),
+        protect: decl.options.protect, retain: decl.options.retain, physical: .None,
+    }
+}
+
+priv fn thermite_delete_of(row: thermite.Row) -> thermite.PlanChange {
+    let type_name: str = row.type_name.clone()
+    let rest: str = row.key.clone()
+    match thermite.find_from(row.key, ":", 0) {
+        .Some(i) => {
+            type_name = row.key[0..i].clone()
+            rest = row.key[(i + 1)..row.key.len].clone()
+        },
+        .None => (),
+    }
+    let component: str = ""
+    let id: str = rest.clone()
+    match thermite.rfind(rest, "/") {
+        .Some(i) => {
+            component = rest[0..i].clone()
+            id = rest[(i + 1)..rest.len].clone()
+        },
+        .None => (),
+    }
+    thermite.PlanChange {
+        key: row.key.clone(), type_name, component, id, actions: [thermite.Action.Delete], instance: row.instance.clone(),
+        ctx: row.ctx.clone(), at: .None, cause: .Some("the program no longer declares it"), props: .None, diff: [],
+        has_replace: false, replace_order: thermite.ReplaceOrder.CreateFirst, replace_because: [], renamed_from: .None,
+        adopt: .None, uncompared: [], deps: [], protect: row.protect, retain: row.retain, physical: .Some(row.physical.clone()),
+    }
+}
+
+/// The rows a pass didn't account for: not declared, and not taken over under another key.
+fn thermite.unreached(pass: thermite.PassOutput, rows: Vec<thermite.Row>) -> Vec<str> {
+    let taken: Vec<str> = []
+    for e in pass.planned { match e.planned.renamed_from { .Some(r) => taken.push(r.clone()), .None => () } }
+    let out: Vec<str> = []
+    for r in rows {
+        if thermite.planned_index(pass.planned, r.key).is_none() && !thermite.has_str(taken, r.key) { out.push(r.key.clone()) }
+    }
+    out
+}
+
+/// What a pass would change: every declaration that differs from its row, and when the evaluation was complete, a
+/// delete for every row the program no longer declares.
+fn thermite.changes_of(pass: thermite.PassOutput, rows: Vec<thermite.Row>) -> Vec<thermite.PlanChange> {
+    let changes = Vec.with_capacity<thermite.PlanChange>(pass.decls.len())
+    for decl in pass.decls {
+        match thermite.planned_index(pass.planned, decl.key) {
+            .Some(i) => if pass.planned[i].planned.actions.len() > 0 {
+                changes.push(thermite_change_of(pass, decl, pass.planned[i].planned))
+            },
+            .None => (),
+        }
+    }
+    if pass.cut.is_none() {
+        for key in thermite.unreached(pass, rows) {
+            match thermite.rows_get(rows, key) { .Some(row) => changes.push(thermite_delete_of(row)), .None => () }
+        }
+    }
+    changes
+}
+
+/// Whether a change an approved plan showed covers what a later pass makes of it (design.md, section 2.3).
+fn thermite.covers(shown: jv.Json, now: jv.Json) -> bool {
+    let before: Vec<str> = thermite.texts(jv.Json.get(shown, "actions"))
+    for a in thermite.texts(jv.Json.get(now, "actions")) { if !thermite.has_str(before, a) { return false } }
+    match jv.Json.field(shown, "props") {
+        .Some(props) => if !thermite.matches_shown(props, jv.Json.get(now, "props")) { return false },
+        .None => (),
+    }
+    let shown_diff: jv.Json = jv.Json.get(shown, "diff")
+    let now_diff: jv.Json = jv.Json.get(now, "diff")
+    if jv.Json.is_obj(now_diff) {
+        for i in 0..now_diff.keys.len() {
+            match jv.Json.field(shown_diff, now_diff.keys[i]) {
+                .Some(before_entry) => if !thermite.matches_shown(jv.Json.get(before_entry, "to"), jv.Json.get(now_diff.items[i], "to")) { return false },
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn thermite_summary(changes: Vec<thermite.PlanChange>, cuts: u64) -> jv.Json {
+    let names: Vec<str> = ["create", "update", "replace", "delete", "rename", "adopt"]
+    let counts: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    let present: Vec<bool> = [true, true, true, true, false, false]
+    for c in changes {
+        // A change the plan can't decide yet counts as its worst case.
+        let worst: Option<thermite.Action> = .None
+        for a in c.actions {
+            if thermite.Action.same(a, thermite.Action.Adopt) { continue }
+            let better: bool = match worst { .Some(w) => thermite.Action.rank(a) >= thermite.Action.rank(w), .None => true }
+            if better { worst = .Some(a) }
+        }
+        if worst.is_none() && c.actions.len() > 0 { worst = .Some(c.actions[0]) }
+        match worst {
+            .Some(a) => {
+                let i: u64 = thermite.Action.rank(a)
+                counts[i] = counts[i] + 1
+                present[i] = true
+            },
+            .None => (),
+        }
+    }
+    let out = jv.obj()
+    for i in 0..names.len() { if present[i] { jv.Json.set(mut out, names[i], jv.u(counts[i])) } }
+    jv.Json.set(mut out, "cuts", jv.u(cuts))
+    out
+}
+
+/// What refuses an adoption that would replace the resource it takes over: protect, and a prop of the live resource
+/// that makes the plugin refuse its deletion (D27, D29).
+priv fn thermite_adoption_checks(ctx: thermite.EvalCtx, pass: thermite.PassOutput, c: thermite.PlanChange) -> Vec<thermite.Diag> {
+    let out: Vec<thermite.Diag> = []
+    let because: str = if c.has_replace { std.text.join(c.replace_because, ", ") } else { "" }
+    if c.protect {
+        out.push(thermite.Diag.with(thermite.Diag.at_opt(thermite.diag("E_PROTECTED", "${c.key} is protected, and adopting it would replace it: what is live differs in $because", "declare $because as it is live, so that the adoption takes the resource as it is. If replacing it is intended, set protect to false"), c.at), "key", jv.s(c.key)))
+    }
+    let live: Option<jv.Json> = match thermite.planned_get(pass.planned, c.key) { .Some(p) => p.adopted.clone(), .None => .None }
+    let refuse: Option<str> = match thermite.PassOutput.instance(pass, c.instance) {
+        .Some(i) => match thermite.Plugin.resource(thermite.ctx_plugin(ctx, i.plugin), c.type_name) { .Some(def) => def.delete.refuse.clone(), .None => .None },
+        .None => .None,
+    }
+    match live {
+        .Some(l) => match refuse {
+            .Some(prop) => if jv.Json.get(jv.Json.get(l, "props"), prop).as_bool() == .Some(true) {
+                out.push(thermite.Diag.with(thermite.Diag.at_opt(thermite.diag("E_PLUGIN_REFUSED", "${c.key} has $prop on, so the plugin refuses to delete it, and adopting it would replace it", "declare $because as it is live. If replacing it is intended, adopt it as it is, set $prop to false, and then make this change"), c.at), "key", jv.s(c.key)))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn thermite_row_def(ctx: thermite.EvalCtx, row: thermite.Row) -> Option<thermite.ResourceDef> {
+    match thermite.ctx_plugin_by_hash(ctx, row.plugin.hash) {
+        .Some(i) => thermite.Plugin.resource(ctx.plugins[i].plugin, row.type_name),
+        .None => .None,
+    }
+}
+
+/// The diagnostics a plan adds on top of the evaluation's: what would be deleted or replaced that mustn't be.
+priv fn thermite_checks(ctx: thermite.EvalCtx, pass: thermite.PassOutput, changes: Vec<thermite.PlanChange>, state: thermite.State, consumers: jv.Json) -> Vec<thermite.Diag> {
+    let out: Vec<thermite.Diag> = []
+    for c in changes {
+        if thermite.PlanChange.has(c, thermite.Action.Adopt) && thermite.PlanChange.has(c, thermite.Action.Replace) {
+            for d in thermite_adoption_checks(ctx, pass, c) { out.push(d.clone()) }
+            continue
+        }
+        let row_key: str = c.renamed_from.clone() ?? c.key.clone()
+        let row: thermite.Row = match thermite.rows_get(state.rows, row_key) { .Some(r) => r, .None => continue }
+        let leaves: bool = thermite.PlanChange.has(c, thermite.Action.Delete)
+        let removes: bool = leaves && !row.retain
+        let replaces: bool = thermite.PlanChange.has(c, thermite.Action.Replace)
+        if (leaves || replaces) && row.protect {
+            let verb: str = if replaces { "replace" } else if row.retain { "forget" } else { "delete" }
+            out.push(thermite.Diag.with(thermite.Diag.at_opt(thermite.diag("E_PROTECTED", "${row.key} is protected, and this plan would $verb it", "if that is intended, set protect to false, apply, and then make this change"), c.at), "key", jv.s(row.key)))
+        }
+        if removes || replaces {
+            match thermite_row_def(ctx, row) {
+                .Some(def) => match def.delete.refuse {
+                    .Some(prop) => if jv.Json.get(row.inputs, prop).as_bool() == .Some(true) {
+                        out.push(thermite.Diag.with(thermite.Diag.at_opt(thermite.diag("E_PLUGIN_REFUSED", "${row.key} has $prop on, so the plugin refuses to delete it", "set $prop to false, apply, and then make this change"), c.at), "key", jv.s(row.key)))
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    // A stateful key disappears while an identical resource appears under another key: a rename someone forgot to say.
+    for deleted in changes {
+        if !thermite.actions_only(deleted.actions, thermite.Action.Delete) { continue }
+        let row: thermite.Row = match thermite.rows_get(state.rows, deleted.key) { .Some(r) => r, .None => continue }
+        let stateful: bool = match thermite_row_def(ctx, row) { .Some(def) => def.stateful, .None => false }
+        if !stateful || row.retain { continue }
+        for created in changes {
+            if !thermite.actions_only(created.actions, thermite.Action.Create) { continue }
+            let same: bool = match created.props { .Some(p) => jv.Json.eq(p, row.inputs), .None => false }
+            if created.type_name == deleted.type_name && same {
+                out.push(thermite.Diag.with(thermite.Diag.at_opt(thermite.diag("E_RECREATE_AMBIGUOUS", "${deleted.key} disappears while an identical ${created.type_name} appears as ${created.key}", "if it is the same resource, add renamedFrom: \"${deleted.key}\". If a new one is intended, deploy the delete and the create separately"), created.at), "key", jv.s(created.key)))
+            }
+        }
+    }
+    for d in thermite_consumer_checks(pass, consumers) { out.push(d.clone()) }
+    out
+}
+
+// A saved plan can predate the first deployment of a consumer. Recheck this
+// under the producer lease on apply, too, even if its serial hasn't moved.
+priv fn thermite_consumer_checks(pass: thermite.PassOutput, consumers: jv.Json) -> Vec<thermite.Diag> {
+    let out: Vec<thermite.Diag> = []
+    match pass.outputs {
+        .Some(outputs) => if jv.Json.is_obj(outputs) {
+            for i in 0..consumers.keys.len() {
+                let missing: Vec<str> = []
+                for n in consumers.items[i].items {
+                    let name: str = n.as_str() ?? ""
+                    if !jv.Json.has(outputs, name) { missing.push(name) }
+                }
+                if missing.len() > 0 {
+                    let one: bool = missing.len() == 1
+                    let message: str = "${consumers.keys[i]} uses the output${if one { "" } else { "s" }} ${std.text.join(missing, ", ")} of this stack, and the program no longer returns ${if one { "it" } else { "them" }}"
+                    out.push(thermite.Diag.with(thermite.diag("E_HAS_CONSUMERS", message, "change the consumers first, or keep returning the output"), "consumer", jv.s(consumers.keys[i])))
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+/// A use of a secret: in a resource's prop (key and path), or as an instance's credential.
+struct thermite.SecretUse {
+    id: str
+    entry: jv.Json
+    before: Option<str>
+}
+
+priv fn thermite_secret_uses(value: jv.Json, path: str, mut out: Vec<thermite.Change>) {
+    if jv.Json.is_obj(value) {
+        match thermite.as_secret(value) {
+            .Some(id) => {
+                out.push(thermite.Change { path: path.clone(), from: jv.s(id), to: jv.null() })
+                return
+            },
+            .None => (),
+        }
+        let parts: jv.Json = jv.Json.get(value, "$$join")
+        if parts.kind is jv.Kind.Arr {
+            for part in parts.items {
+                match thermite.as_secret(part) { .Some(id) => out.push(thermite.Change { path: path.clone(), from: jv.s(id), to: jv.null() }), .None => () }
+            }
+            return
+        }
+        for i in 0..value.keys.len() {
+            let next: str = if path.len == 0 { value.keys[i].clone() } else { "$path.${value.keys[i]}" }
+            thermite_secret_uses(value.items[i], next, mut out)
+        }
+        return
+    }
+    if jv.Json.is_arr(value) {
+        for i in 0..value.items.len() { thermite_secret_uses(value.items[i], "$path[$i]", mut out) }
+    }
+}
+
+priv fn thermite_fingerprint_in(value: jv.Json, id: str) -> Option<str> {
+    if jv.Json.is_obj(value) {
+        if thermite.as_secret(value) == .Some(id.clone()) { return jv.Json.get(value, "fingerprint").as_str() }
+        for item in value.items {
+            match thermite_fingerprint_in(item, id) { .Some(f) => return .Some(f), .None => () }
+        }
+        return .None
+    }
+    if jv.Json.is_arr(value) {
+        for item in value.items {
+            match thermite_fingerprint_in(item, id) { .Some(f) => return .Some(f), .None => () }
+        }
+    }
+    .None
+}
+
+/// Where each secret a pass used goes, with its pin and whether it moved since the rows were written.
+priv fn thermite_secret_pins(pass: thermite.PassOutput, state: thermite.State) -> jv.Json needs { thermite.PlanInputs } {
+    let ids: Vec<str> = []
+    let uses: Vec<jv.Json> = []
+    let befores: Vec<Vec<str>> = []
+    for decl in pass.decls {
+        if decl.refs.secrets.len() == 0 { continue }
+        let found: Vec<thermite.Change> = []
+        thermite_secret_uses(decl.props, "", mut found)
+        for f in found {
+            let id: str = f.from.s.clone()
+            let at: u64 = thermite_pin_slot(mut ids, mut uses, mut befores, id)
+            let entry = jv.obj()
+            jv.Json.set(mut entry, "key", jv.s(decl.key))
+            jv.Json.set(mut entry, "path", jv.s(f.path))
+            uses[at].items.push(entry)
+            match thermite.rows_get(state.rows, decl.key) {
+                .Some(row) => match thermite_fingerprint_in(row.inputs, id) {
+                    .Some(fp) => thermite.set_insert(mut befores[at], fp),
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    for instance in pass.instances {
+        for id in thermite.refs_of(instance.config).secrets {
+            let at: u64 = thermite_pin_slot(mut ids, mut uses, mut befores, id)
+            let entry = jv.obj()
+            jv.Json.set(mut entry, "credential", jv.s(instance.id))
+            uses[at].items.push(entry)
+        }
+    }
+    // A named secret exported directly is still part of the approved result,
+    // even when it never reaches a resource or a plugin configuration.
+    if pass.outputs is .Some(outputs) {
+        for i in 0..outputs.keys.len() {
+            for id in thermite.refs_of(outputs.items[i]).secrets {
+                if !id.starts_with("local:") { continue }
+                let at = thermite_pin_slot(mut ids, mut uses, mut befores, id)
+                let entry = jv.obj()
+                jv.Json.set(mut entry, "output", jv.s(outputs.keys[i]))
+                uses[at].items.push(entry)
+                if thermite.as_secret(outputs.items[i]) == .Some(id.clone()) {
+                    if thermite.as_sealed(jv.Json.get(state.outputs, outputs.keys[i])) is .Some(old) {
+                        thermite.set_insert(mut befores[at], old.fingerprint)
+                    }
+                }
+            }
+        }
+    }
+    let out = jv.obj()
+    for at in thermite.sorted_order(ids) {
+        let id: str = ids[at]
+        let fingerprint: Option<str> = thermite.PlanInputs.fingerprint(id)
+        let pin = thermite.PlanInputs.pin(id) ?? jv.null()
+        let entry = thermite_secret_pin(uses[at], befores[at], fingerprint, pin)
+        jv.Json.set(mut out, id, entry)
+    }
+    out
+}
+
+priv fn thermite_secret_pin(uses: jv.Json, before: Vec<str>, fingerprint: Option<str>, move pin: jv.Json) -> jv.Json {
+    let data_use: bool = false
+    for u in uses.items { if jv.Json.has(u, "key") || jv.Json.has(u, "output") { data_use = true } }
+    let status: str = "new"
+    if !data_use { status = "credential" } else {
+        match fingerprint {
+            .None => { status = "new" },
+            .Some(now) => {
+                if before.len() == 0 { status = "new" } else {
+                    let all: bool = true
+                    for old in before { if old != now { all = false } }
+                    status = if all { "unchanged" } else { "rotated" }
+                }
+            },
+        }
+    }
+    if jv.Json.is_null(pin) {
+        pin = jv.obj()
+        jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+    }
+    match fingerprint { .Some(fp) => jv.Json.set(mut pin, "fingerprint", jv.s(fp)), .None => () }
+    let entry = jv.obj()
+    jv.Json.set(mut entry, "status", jv.s(status))
+    jv.Json.set(mut entry, "pin", pin)
+    if status == "rotated" {
+        let was = jv.obj()
+        jv.Json.set(mut was, "fingerprint", if before.len() > 0 { jv.s(before[0]) } else { jv.null() })
+        jv.Json.set(mut entry, "was", was)
+    }
+    jv.Json.set(mut entry, "uses", uses.clone())
+    entry
+}
+
+priv fn thermite_pin_slot(mut ids: Vec<str>, mut uses: Vec<jv.Json>, mut befores: Vec<Vec<str>>, id: str) -> u64 {
+    for i in 0..ids.len() { if ids[i] == id { return i } }
+    ids.push(id.clone())
+    uses.push(jv.arr())
+    befores.push([])
+    ids.len() - 1
+}
+
+/// The pin of one output of another stack: a digest of a plain value, the fingerprint of a secret one.
+fn thermite.output_pin(value: jv.Json) -> jv.Json {
+    match thermite.as_sealed(value) {
+        .Some(s) => jv.s(s.fingerprint),
+        .None => jv.s(thermite.digest(value)),
+    }
+}
+
+priv fn thermite_output_pins(ctx: thermite.EvalCtx, pass: thermite.PassOutput, mut diagnostics: Vec<thermite.Diag>) -> jv.Json needs { thermite.PlanInputs } {
+    let out = jv.obj()
+    for e in pass.outputs_used {
+        let at: u64 = match thermite.rfind(e.id, "@") { .Some(i) => i, .None => continue }
+        let stack: str = e.id[0..at].clone()
+        let stage: str = e.id[(at + 1)..e.id.len].clone()
+        let producer: jv.Json = match try { thermite.PlanInputs.outputs(ctx.store, stack, stage)? } catch {
+            e => { diagnostics.push(thermite.store_failed(e)); continue },
+        } {
+            .Some(p) => p,
+            .None => {
+                diagnostics.push(thermite.diag("E_STACK_GONE", "${e.id} disappeared while pinning outputs", "deploy the producer, then plan again"))
+                continue
+            },
+        }
+        let pins = jv.obj()
+        for name in e.names { jv.Json.set(mut pins, name, thermite.output_pin(jv.Json.get(producer, name))) }
+        jv.Json.set(mut out, e.id, pins)
+    }
+    out
+}
+
+priv fn thermite_cut_json(cut: thermite.Cut, undetermined: Vec<str>, previews: Vec<jv.Json>) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "at", jv.s(cut.at))
+    jv.Json.set(mut out, "kind", jv.s(if previews.len() == 0 { "plain" } else { cut.kind.clone() }))
+    jv.Json.set(mut out, "why", jv.s(cut.why))
+    jv.Json.set(mut out, "needs", jv.strs(cut.needs))
+    jv.Json.set(mut out, "producers", jv.strs(cut.producers))
+    jv.Json.set(mut out, "undetermined", jv.strs(undetermined))
+    jv.Json.set(mut out, "previews", jv.list(previews.clone()))
+    out
+}
+
+/// Assumptions in Rust's order of `Vec<bool>`: false before true, shorter before longer at a common start.
+priv fn thermite_assumptions_cmp(a: Vec<bool>, b: Vec<bool>) -> Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] { Ordering.Greater } else { Ordering.Less } }
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+/// A preview that ran: its assumptions and its pass.
+struct thermite.PreviewRun {
+    assumptions: Vec<bool>
+    pass: thermite.PassOutput
+}
+
+/// The previews of a boolean cut: the program run again under each combination of assumed answers, at most four (D3).
+/// None when there would be more: the cut is then a plain one.
+priv fn thermite_previews(rows: Vec<thermite.Row>, targets: jv.Json, mut reads: Vec<thermite.ReadEntry>, base: Vec<thermite.PlanChange>) -> Option<Vec<jv.Json>> needs { thermite.PlanPass } {
+    let open: Vec<Vec<bool>> = [[true], [false]]
+    let done: Vec<thermite.PreviewRun> = []
+    while open.len() > 0 {
+        let assumptions: Vec<bool> = open.pop() ?? []
+        let pass: thermite.PassOutput = thermite_evaluate(rows, targets, mut reads, assumptions)
+        let again: bool = match pass.cut { .Some(c) => c.kind == "boolean", .None => false } && pass.diagnostics.len() == 0
+        if again {
+            // A second boolean site inside a preview doubles the count.
+            if done.len() + open.len() + 2 > thermite.MAX_PREVIEWS { return .None }
+            for answer in [false, true] {
+                let next: Vec<bool> = assumptions.clone()
+                next.push(answer)
+                open.push(next)
+            }
+            continue
+        }
+        done.push(thermite.PreviewRun { assumptions, pass })
+    }
+    .Some(thermite_preview_json(mut done, rows, base))
+}
+
+priv fn thermite_preview_json(mut done: Vec<thermite.PreviewRun>, rows: Vec<thermite.Row>, base: Vec<thermite.PlanChange>) -> Vec<jv.Json> {
+    done.sort_by(|a: thermite.PreviewRun, b: thermite.PreviewRun| -> Ordering { thermite_assumptions_cmp(b.assumptions, a.assumptions) })
+    let shown: Vec<str> = []
+    for c in base { shown.push(c.key.clone()) }
+    let out: Vec<jv.Json> = []
+    for run in done {
+        let changes = jv.arr()
+        for c in thermite.changes_of(run.pass, rows) {
+            if !thermite.has_str(shown, c.key) { changes.items.push(thermite.PlanChange.json(c)) }
+        }
+        let preview = jv.obj()
+        let assume = jv.arr()
+        for a in run.pass.assumed {
+            let one = jv.obj()
+            jv.Json.set(mut one, "at", jv.s(a.at))
+            jv.Json.set(mut one, "value", jv.b(a.value))
+            assume.items.push(one)
+        }
+        jv.Json.set(mut preview, "assume", assume)
+        jv.Json.set(mut preview, "complete", jv.b(run.pass.cut.is_none()))
+        jv.Json.set(mut preview, "changes", changes)
+        jv.Json.set(mut preview, "outputs", run.pass.outputs.clone() ?? jv.obj())
+        match run.pass.cut {
+            .Some(cut) => {
+                let c = jv.obj()
+                jv.Json.set(mut c, "at", jv.s(cut.at))
+                jv.Json.set(mut c, "why", jv.s(cut.why))
+                jv.Json.set(mut c, "needs", jv.strs(cut.needs))
+                jv.Json.set(mut preview, "cut", c)
+            },
+            .None => (),
+        }
+        if run.pass.diagnostics.len() > 0 {
+            let ds = jv.arr()
+            for d in run.pass.diagnostics { ds.items.push(thermite.Diag.json(d)) }
+            jv.Json.set(mut preview, "diagnostics", ds)
+        }
+        out.push(preview)
+    }
+    out
+}
+
+/// The initial evaluation and its previews share the read cache.
+priv fn thermite_plan_from_state(state: thermite.State) -> thermite.Plan needs { thermite.PlanPass, thermite.PlanInputs, thermite.EvalBox } {
+    let rows = thermite.rows_for_eval(state)
+    let reads: Vec<thermite.ReadEntry> = []
+    let pass = thermite_evaluate(rows, state.targets, mut reads, [])
+    thermite_build_plan(state, pass, mut reads, true)
+}
+
+/// Builds the plan of one evaluation against a state (Rust: `build_plan`).
+priv fn thermite_build_plan(state: thermite.State, pass: thermite.PassOutput, mut reads: Vec<thermite.ReadEntry>, with_previews: bool) -> thermite.Plan needs { thermite.PlanPass, thermite.PlanInputs, thermite.EvalBox } {
+    let rows: Vec<thermite.Row> = thermite.rows_for_eval(state)
+    let targets: jv.Json = state.targets.clone()
+    let changes: Vec<thermite.PlanChange> = thermite.changes_of(pass, rows)
+    let diagnostics: Vec<thermite.Diag> = pass.diagnostics.clone()
+    if diagnostics.len() == 0 {
+        let w: thermite.World = thermite.EvalBox.take()
+        let consumers = match pass.outputs {
+            .Some(outputs) => if jv.Json.is_obj(outputs) {
+                try { thermite.PlanInputs.consumers(w.ctx)? } catch { e => { diagnostics.push(thermite.store_failed(e)); jv.obj() } }
+            } else { jv.obj() },
+            .None => jv.obj(),
+        }
+        for d in thermite_checks(w.ctx, pass, changes, state, consumers) { diagnostics.push(d.clone()) }
+        thermite.EvalBox.put(w)
+    }
+    let cuts: Vec<jv.Json> = []
+    match pass.cut {
+        .Some(cut) => {
+            let shown: Vec<jv.Json> = []
+            if with_previews && cut.kind == "boolean" && diagnostics.len() == 0 {
+                shown = thermite_previews(rows, targets, mut reads, changes) ?? []
+            }
+            cuts.push(thermite_cut_json(cut, thermite.unreached(pass, rows), shown))
+        },
+        .None => (),
+    }
+    let w: thermite.World = thermite.EvalBox.take()
+    let secrets = thermite_secret_pins(pass, state)
+    let outputs = thermite_output_pins(w.ctx, pass, mut diagnostics)
+    let plan = thermite_assemble_plan(w.ctx, state, pass, reads, changes, diagnostics, cuts, secrets, outputs)
+    thermite.EvalBox.put(w)
+    plan
+}
+
+/// All observations, including preview reads, are fixed before forming the document and its digest.
+priv fn thermite_assemble_plan(ctx: thermite.EvalCtx, state: thermite.State, pass: thermite.PassOutput,
+    reads: Vec<thermite.ReadEntry>, changes: Vec<thermite.PlanChange>, move diagnostics: Vec<thermite.Diag>,
+    move cuts: Vec<jv.Json>, move secrets: jv.Json, move outputs: jv.Json) -> thermite.Plan {
+    let plugins = jv.obj()
+    let instances = jv.obj()
+    let pinning = jv.arr()
+    for instance in pass.instances {
+        let plugin: thermite.Plugin = thermite.ctx_plugin(ctx, instance.plugin)
+        let p = jv.obj()
+        jv.Json.set(mut p, "source", jv.s(instance.source))
+        jv.Json.set(mut p, "hash", jv.s(plugin.hash))
+        jv.Json.set(mut plugins, plugin.name, p)
+        if !instance.configured || !instance.resolved { continue }
+        let entry = jv.obj()
+        jv.Json.set(mut entry, "plugin", jv.s(plugin.name))
+        jv.Json.set(mut entry, "at", jv.s(instance.at))
+        jv.Json.set(mut entry, "ctx", jv.s(instance.ctx))
+        jv.Json.set(mut entry, "target", instance.target.clone())
+        match instance.identity { .Some(i) => jv.Json.set(mut entry, "identity", i.clone()), .None => () }
+        if instance.pending {
+            jv.Json.set(mut entry, "pending", jv.b(true))
+            jv.Json.set(mut entry, "deps", jv.strs(instance.deps))
+        }
+        jv.Json.set(mut instances, instance.id, entry)
+        for pin in instance.pinning { pinning.items.push(pin.clone()) }
+    }
+    let read_pins = jv.obj()
+    let kept = jv.obj()
+    for e in reads {
+        if e.result.ephemeral { continue }
+        let pin = jv.obj()
+        jv.Json.set(mut pin, "instance", jv.s(e.result.instance))
+        jv.Json.set(mut pin, "at", jv.s(e.result.at))
+        jv.Json.set(mut pin, "args", e.result.args.clone())
+        jv.Json.set(mut pin, "hash", jv.s(e.result.hash))
+        jv.Json.set(mut read_pins, e.id, pin)
+        jv.Json.set(mut kept, e.id, thermite.ReadResult.json(e.result))
+    }
+    let complete: bool = pass.cut.is_none()
+    let plan = jv.obj()
+    jv.Json.set(mut plan, "thermite", jv.s(thermite.VERSION))
+    let project = jv.obj()
+    jv.Json.set(mut project, "id", jv.s(ctx.project_id))
+    jv.Json.set(mut project, "name", jv.s(ctx.project_name))
+    jv.Json.set(mut plan, "project", project)
+    jv.Json.set(mut plan, "stack", jv.s(ctx.stack))
+    jv.Json.set(mut plan, "stage", jv.s(ctx.stage))
+    jv.Json.set(mut plan, "complete", jv.b(complete))
+    jv.Json.set(mut plan, "pinning", pinning)
+    let base = jv.obj()
+    jv.Json.set(mut base, "source", jv.s(thermite.ctx_source_digest(ctx)))
+    jv.Json.set(mut base, "serial", jv.u(state.serial))
+    if state.generation != "" { jv.Json.set(mut base, "generation", jv.s(state.generation)) }
+    jv.Json.set(mut plan, "base", base)
+    jv.Json.set(mut plan, "plugins", plugins)
+    jv.Json.set(mut plan, "instances", instances)
+    let pins = jv.obj()
+    jv.Json.set(mut pins, "reads", read_pins)
+    jv.Json.set(mut pins, "secrets", secrets)
+    jv.Json.set(mut pins, "outputs", outputs)
+    jv.Json.set(mut plan, "pins", pins)
+    jv.Json.set(mut plan, "summary", thermite_summary(changes, cuts.len()))
+    let shown = jv.arr()
+    shown.items = Vec.with_capacity<jv.Json>(changes.len())
+    for c in changes { shown.items.push(thermite.PlanChange.json(c)) }
+    jv.Json.set(mut plan, "changes", shown)
+    jv.Json.set(mut plan, "cuts", jv.list(cuts))
+    jv.Json.set(mut plan, "outputs", if complete { pass.outputs.clone() ?? jv.obj() } else { jv.obj() })
+    let ds = jv.arr()
+    for d in diagnostics { ds.items.push(thermite.Diag.json(d)) }
+    jv.Json.set(mut plan, "diagnostics", ds)
+    // The plan's ID is a digest of its content.
+    let id: str = thermite.digest(plan)
+    // Prefix the ID only after hashing, without copying all the changes.
+    let _ = try plan.keys.insert(0, "plan")
+    let _ = try plan.items.insert(0, jv.s(id))
+    // The results of the reads travel with the plan, so apply evaluates the program with the same data.
+    jv.Json.set(mut plan, "$$reads", kept)
+    thermite.Plan { id, json: plan, diagnostics, complete }
+}
+
+/// Once the plan is saved, remove the private read results without copying the changes.
+fn thermite.printable(move plan: jv.Json) -> jv.Json {
+    let _ = jv.Json.remove(mut plan, "$$reads")
+    plan
+}

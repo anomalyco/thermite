@@ -1,0 +1,115 @@
+{
+  "id": "05-6",
+  "title": "Monorepo with many stacks; multi-region within one stack",
+  "source": "05-environments-multi-account.md, scenario 6",
+  "verdict": "passes",
+  "notes": "Region is an instance, so one stack spans three of them and each change shows its ctx. Stacks share a constructor by importing a file above their directories; the import and export syntax is rewritten because psychoscript has no export yet (O37). An edit of the shared file shows up in the plans of the stacks that import it and not in the others. Ordering a fleet of stacks along their references is the caller's job: there is no multi-stack command.",
+  "issues": [
+    "I23"
+  ],
+  "stage": "prod",
+  "seed": {
+    "data": {
+      "azs": [
+        {
+          "name": "a",
+          "state": "available"
+        },
+        {
+          "name": "b",
+          "state": "available"
+        },
+        {
+          "name": "c",
+          "state": "impaired"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "dir": "web-us",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 3
+      }
+    },
+    {
+      "dir": "web-eu",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "name": "one plan, three regions",
+      "dir": "edge",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 3
+        },
+        "includes": [
+          "fake:111111111111/us-east-1",
+          "fake:111111111111/eu-west-1",
+          "fake:111111111111/global"
+        ]
+      }
+    },
+    {
+      "dir": "edge",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 9
+      }
+    },
+    {
+      "name": "the shared constructor changes",
+      "dir": "shared",
+      "use": "shared-v2",
+      "run": "none"
+    },
+    {
+      "name": "a stack that imports it sees the change",
+      "dir": "web-us",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.ec2.Vpc:web/main": "update"
+        }
+      }
+    },
+    {
+      "name": "a stack that doesn't is untouched",
+      "dir": "edge",
+      "run": "plan",
+      "expect": {
+        "summary": {
+          "create": 0,
+          "update": 0
+        }
+      }
+    },
+    {
+      "dir": "web-us",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "dir": "web-eu",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "dir": "edge",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

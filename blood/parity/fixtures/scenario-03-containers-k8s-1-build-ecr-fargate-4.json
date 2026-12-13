@@ -1,0 +1,88 @@
+{
+ "about": "scenarios/03-containers-k8s/1-build-ecr-fargate as its runner leaves it before step 4 (the rollout isn't stable).",
+ "scenario": "03-containers-k8s/1-build-ecr-fargate",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "effect",
+       "key": "fake.http.Request:smoke"
+      },
+      "times": 2,
+      "fail": {
+       "tag": "fake.http.UnexpectedStatus",
+       "message": "503",
+       "transient": true
+      }
+     }
+    ]
+   }
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/03-containers-k8s/1-build-ecr-fargate/v2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "update",
+       "key": "fake.ecs.Service:api"
+      },
+      "live": {
+       "status": "UNSTABLE"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

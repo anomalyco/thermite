@@ -1,0 +1,60 @@
+namespace thermite;
+
+// Recovery can ask for a sealed value by name or replay one recorded read.
+// Keep the identity check and the driver call together, with the rebuilt config.
+service thermite.StoredCipher {
+    fn stack(store: thermite.Store, stack: str, stage: str, name: str, id: str) -> bool;
+    fn local(store: thermite.Store, stack: str, stage: str, name: str) -> Option<str>;
+}
+
+layer thermite.ProjectCipher: thermite.StoredCipher needs { std.sys.Host, thermite.JournalCache, tls.Aes, thermite.HandleStore } {
+    fn stack(store: thermite.Store, stack: str, stage: str, name: str, id: str) -> bool {
+        let loaded = try { thermite.Store.load(store, stack, stage)? } catch { _ => return false }
+        let producer = loaded ?? { return false }
+        let sealed = thermite.as_sealed(jv.Json.get(producer.outputs, name)) ?? { return false }
+        if thermite.HandleStore.fingerprint_of(id) is .Some(pin) {
+            if pin != sealed.fingerprint { return false }
+        }
+        let scope = thermite.KeyScope { store: store.clone(), stack: stack.clone(), stage: stage.clone() }
+        scope.store.vault_generation = producer.generation.clone()
+        let available = try { thermite.existing_key(scope)? } catch { _ => return false }
+        let key = available ?? { return false }
+        let vault = thermite.Vault.new(key)
+        std.crypto.Wipe.wipe_in_place(mut key)
+        let bytes = try { thermite.Vault.open(vault, sealed.cipher)? } catch { _ => return false }
+        defer std.crypto.Wipe.wipe_in_place(mut bytes)
+        if thermite.Vault.fingerprint(vault, bytes) != sealed.fingerprint { return false }
+        thermite.HandleStore.import_output(id, bytes, sealed.fingerprint)
+        true
+    }
+    fn local(store: thermite.Store, stack: str, stage: str, name: str) -> Option<str> {
+        let secrets: jv.Json = try { thermite.stage_secrets(store, stack, stage)? } catch { thermite.StoreError { .. } => jv.obj() }
+        jv.Json.get(secrets, name).as_str()
+    }
+}
+
+service thermite.RecipeRead {
+    fn replay(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, recipe: thermite.Recipe, config: jv.Json) fails { thermite.Diag };
+}
+
+layer thermite.DriverRecipeRead: thermite.RecipeRead needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    fn replay(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, recipe: thermite.Recipe, config: jv.Json) fails { thermite.Diag } {
+        let target: jv.Json = recipe.plugin.target.clone()
+        thermite.ctx_verify_target(mut ctx, plugin, thermite.driver_config(config, target), target, thermite.Plugin.ctx(plugin, target))?
+        let _ = thermite.run_read(plugin, ctx.stack_dir, recipe.instance, config, target, recipe.type_name, recipe.args, "")?
+    }
+}
+
+fn thermite.hold_secret(ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, id: str) -> bool needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    provide { thermite.ProjectCipher } { thermite_hold_secret(ctx, rows, id) }
+}
+
+fn thermite.hold(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, id: str, depth: u64) -> bool needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    provide { thermite.ProjectCipher, thermite.DriverRecipeRead } { thermite_hold(mut ctx, rows, recipes, id, depth) }
+}
+
+fn thermite.row_config(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, plugin: thermite.PluginRef) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    provide { thermite.ProjectCipher, thermite.DriverRecipeRead } {
+        thermite.driver_config(thermite_config_again(mut ctx, rows, recipes, plugin, 0), plugin.target)
+    }
+}

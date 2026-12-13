@@ -1,0 +1,300 @@
+{
+  "id": "00-2",
+  "title": "Pending values: what flows and what cuts",
+  "source": "executable model",
+  "verdict": "passes",
+  "notes": "Pending values as a program sees them, on psychoscript's labels. A pending value flows through props, arrays, objects, spreads, templates, + with text, JSON.stringify and literal indexes into declared shapes, and a question with one answer (its type, null, a template with text in it) is answered where it is asked, so it is no cut: one complete plan. A branch or a comparison on one is a boolean cut with a preview of each answer; a loop, a computed key and a method of a pending list are plain cuts where they are made. Arithmetic, a string method or a built-in gives a value computed from a pending one, which is a plain cut at the operation, where the derivation hook sees it. A try/catch can't swallow a cut. A typeof used as data is the declared type, a spread of a pending list is pending, a string method or arithmetic that gives the placeholder back is a cut at the operation, and a branch on text with something around its pending part is no cut however the text was bound (psychoscript 0.7.0: derivations, parts of text, spreads).",
+  "issues": [],
+  "stage": "dev",
+  "steps": [
+    {
+      "name": "data positions: one complete plan",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "cut": null,
+        "summary": {
+          "create": 7
+        },
+        "includes": [
+          "$join"
+        ]
+      }
+    },
+    {
+      "name": "a branch on a pending boolean",
+      "use": "branch",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "boolean",
+          "previews": 2,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a comparison",
+      "use": "compare",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "boolean",
+          "previews": 2,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "questions about one value share one assumption",
+      "use": "asked-twice",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "boolean",
+          "previews": 2,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a loop over a pending list",
+      "use": "loop",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a method",
+      "use": "method",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a computed key",
+      "use": "key",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "arithmetic",
+      "use": "arithmetic",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a try/catch can't swallow a cut",
+      "use": "swallowed",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:10"
+        }
+      }
+    },
+    {
+      "name": "+ with a number",
+      "use": "plus",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:9"
+        }
+      }
+    },
+    {
+      "name": "a built-in that looks inside a value",
+      "use": "builtin",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a question about text with a pending part",
+      "use": "question",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:10"
+        }
+      }
+    },
+    {
+      "name": "a template is a string, and a prop that takes a number says so",
+      "use": "typed",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROP_TYPE"
+        ],
+        "at": "thermite.js:8"
+      }
+    },
+    {
+      "name": "a string operation that goes through a pending part",
+      "use": "mangled",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a typeof used as data is answered from the declared type",
+      "use": "asked",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "cut": null,
+        "includes": [
+          "\"kind\": \"number\""
+        ]
+      }
+    },
+    {
+      "name": "arithmetic that gives the placeholder's own number back is a cut where it is",
+      "use": "limits",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:13"
+        }
+      }
+    },
+    {
+      "name": "a spread of a pending list is pending",
+      "use": "spread",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "outputs": {
+          "copy": {
+            "$pending": "fake.acm.Certificate:site.validationRecords"
+          }
+        }
+      }
+    },
+    {
+      "name": "a string method that gives the placeholder back is a cut where it is",
+      "use": "trim",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a built-in whose answer's type depends on the text is a cut where it is",
+      "use": "split",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "cut": {
+          "kind": "plain",
+          "previews": 0,
+          "at": "thermite.js:8"
+        }
+      }
+    },
+    {
+      "name": "a branch on text with something around its part is no cut, however the name was bound",
+      "use": "text-twice",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "cut": null
+      }
+    },
+    {
+      "name": "the first program applies and converges",
+      "use": "base",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 7
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

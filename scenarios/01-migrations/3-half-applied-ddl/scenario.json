@@ -1,0 +1,143 @@
+{
+  "id": "01-3",
+  "title": "Half-applied MySQL migration, crash mid-DDL, long backfill",
+  "source": "01-migrations.md, scenario 3",
+  "verdict": "passes",
+  "notes": "A failed migration is a typed error with the command's message, and applying again runs it once more only because the agent asked: there are no engine retries for effects. The backfill is one command per batch, keyed by a batch list read at plan, so a crash costs one batch: the interrupted one runs again on the next apply (D28) and the finished ones don't.",
+  "issues": [
+    "I7"
+  ],
+  "stage": "prod",
+  "seed": {
+    "data": {
+      "batches": [
+        {
+          "id": "b001",
+          "table": "orders"
+        },
+        {
+          "id": "b002",
+          "table": "orders"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "first deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 3
+      }
+    },
+    {
+      "name": "a 5-statement migration fails on statement 3",
+      "use": "v2",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.command.Command:migrate"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.command.Failed",
+                "message": "statement 3 of 5 failed; statements 1 and 2 are applied",
+                "after": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.command.Command:migrate": "fake.command.Failed"
+        },
+        "effects": 1
+      }
+    },
+    {
+      "name": "applying again fails again: nothing retried it in between",
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.command.Command:migrate": "fake.command.Failed"
+        },
+        "effects": 1
+      }
+    },
+    {
+      "name": "a human repaired it",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "two more batches; killed during the first",
+      "cloud": [
+        {
+          "data": {
+            "collection": "batches",
+            "items": [
+              {
+                "id": "b001",
+                "table": "orders"
+              },
+              {
+                "id": "b002",
+                "table": "orders"
+              },
+              {
+                "id": "b003",
+                "table": "orders"
+              },
+              {
+                "id": "b004",
+                "table": "orders"
+              }
+            ]
+          }
+        },
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.command.Command:backfill-orders-b003"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "effects": 1
+      }
+    },
+    {
+      "name": "apply again: the interrupted batch runs again, then the one after it",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 1
+      }
+    }
+  ]
+}

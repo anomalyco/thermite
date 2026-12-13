@@ -1,0 +1,224 @@
+namespace thermite;
+
+// Ports of handles.rs's unit tests. Rust's `reveal` and `reveal_as` are psychoscript-std's own: they join the pieces
+// `split` gives, each secret escaped as a JSON string's content once for every JSON string it stands inside, and once
+// more where the text around it is a JSON string already (`Syntax::Json`). The runtime does that here; the helper
+// below does the same for the tests.
+
+priv fn thermite_ht_handles() -> thermite.Handles {
+    let vault = thermite.Vault.new(thermite_vt_bytes(32, 7))
+    thermite.Handles.new(vault, thermite_vt_text("seed"))
+}
+
+priv fn thermite_ht_pin() -> jv.Json {
+    let pin = jv.obj()
+    jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+    pin
+}
+
+/// A JSON string's content: what `serde_json` writes between the quotes.
+priv fn thermite_ht_escape(bytes: [u8]) -> Vec<u8> {
+    let quoted: str = jv.Json.write(jv.s(std.text.from_utf8_lossy(bytes)))
+    let out: Vec<u8> = []
+    for i in 1..quoted.len - 1 { out.push(quoted.byte(i)) }
+    out
+}
+
+/// The bytes that leave the process for `data`, or None for an unknown token (psychoscript-std's `reveal_as`, with
+/// `extra` JSON strings around the whole of it).
+priv fn thermite_ht_reveal(h: thermite.Handles, data: [u8], extra: u64) -> Option<Vec<u8>> {
+    let pieces: Vec<rt.Piece> = thermite.Handles.split(h, data) ?? { return .None }
+    let out: Vec<u8> = []
+    for piece in pieces {
+        match piece {
+            .Text { bytes } => { for b in bytes { out.push(b) } },
+            .Secret { bytes, json } => {
+                let wrapped: Vec<u8> = bytes.clone()
+                for _i in 0..json + extra { wrapped = thermite_ht_escape(wrapped) }
+                for b in wrapped { out.push(b) }
+            },
+        }
+    }
+    .Some(out)
+}
+
+priv fn thermite_ht_str(v: Vec<u8>) -> str { std.text.from_utf8_lossy(v) }
+
+priv fn thermite_ht_parse(text: str) -> jv.Json { jv.parse(text) ?? jv.null() }
+
+test "a handle crosses into a driver as a token and back as a marker" {
+    let h = thermite_ht_handles()
+    let plan = thermite_ht_parse("{\"password\":{\"$$secret\":\"out:db.password\"},\"url\":{\"$$join\":[\"postgres://app:\",{\"$$secret\":\"out:db.password\"},\"@db/app\"]},\"port\":5432}")
+    let driver: jv.Json = thermite.Handles.to_driver(mut h, plan)
+    let token: str = jv.Json.get(driver, "password").text()
+    assert token.len > 0
+    for i in 0..token.len {
+        let c: u8 = token.byte(i)
+        assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    }
+    assert jv.Json.get(driver, "url").text() == "postgres://app:${token}@db/app"
+    assert jv.Json.eq(jv.Json.get(driver, "port"), jv.u(5432))
+    assert jv.Json.eq(thermite.Handles.from_driver(h, driver), plan)
+    // The order of a map is kept, and the same handle is the same token.
+    assert jv.Json.write(driver) == "{\"password\":\"${token}\",\"url\":\"postgres://app:${token}@db/app\",\"port\":5432}"
+    assert jv.Json.write(thermite.Handles.from_driver(h, driver)) == jv.Json.write(plan)
+}
+
+test "tokens are numbered in the order they are given out, and say how many JSON strings they stand inside" {
+    let h = thermite_ht_handles()
+    let open: str = h.open.clone()
+    assert open.starts_with("__s")
+    assert open.len == 3 + 12 + 1
+    assert open.byte(open.len - 1) == '_'
+    assert thermite.Handles.token(mut h, "a", 0) == "${open}0__"
+    assert thermite.Handles.token(mut h, "b", 0) == "${open}1__"
+    assert thermite.Handles.token(mut h, "a", 0) == "${open}0__"
+    assert thermite.Handles.token(mut h, "a", 2) == "${open}0jj__"
+    // Another seed is another tag.
+    let other = thermite.Handles.new(thermite.Vault.new(thermite_vt_bytes(32, 7)), thermite_vt_text("seed 2"))
+    assert other.open != h.open
+}
+
+test "reveal puts the bytes where the token stands" {
+    let h = thermite_ht_handles()
+    let _fp = thermite.Vault.put(mut h.vault, "local:key", thermite_vt_text("hunter2"), thermite_ht_pin())
+    let text: str = "Bearer ${thermite.Handles.token(mut h, "local:key", 0)}"
+    let revealed: Vec<u8> = thermite_ht_reveal(h, text, 0) ?? []
+    assert thermite_ht_str(revealed) == "Bearer hunter2"
+    let pieces: Vec<rt.Piece> = thermite.Handles.split(h, text) ?? []
+    assert pieces.len() == 2
+    assert (pieces[1] is .Secret { .. })
+    // A handle the vault doesn't hold the bytes of is as unknown as a token nothing gave out.
+    let missing: str = thermite.Handles.token(mut h, "out:later", 0)
+    assert thermite.Handles.split(h, missing).is_none()
+}
+
+test "a handle inside a JSON string is escaped as one where its bytes go in" {
+    let h = thermite_ht_handles()
+    let _fp = thermite.Vault.put(mut h.vault, "local:key", thermite_vt_text("pa\"ss"), thermite_ht_pin())
+    // What a program made with JSON.stringify({ password: handle }): the handle stands inside one string.
+    let plan = thermite_ht_parse("{\"$$join\":[\"{\\\"password\\\":\\\"\",{\"$$secret\":\"local:key\",\"json\":1},\"\\\"}\"]}")
+    let driver: jv.Json = thermite.Handles.to_driver(mut h, plan)
+    assert jv.Json.eq(thermite.Handles.from_driver(h, driver), plan)
+    // As it is, the text is JSON that parses back to the secret.
+    let text: str = driver.s.clone()
+    let written: Vec<u8> = thermite_ht_reveal(h, text, 0) ?? []
+    let parsed: jv.Json = thermite_ht_parse(thermite_ht_str(written))
+    assert jv.Json.get(parsed, "password").text() == "pa\"ss"
+    // Inside a JSON body a driver built around it, it is a string inside a string, and still parses back.
+    let outer = jv.obj()
+    jv.Json.set(mut outer, "text", jv.s(text))
+    let body: str = jv.Json.write(outer)
+    let sent: Vec<u8> = thermite_ht_reveal(h, body, 1) ?? []
+    let outer2: jv.Json = thermite_ht_parse(thermite_ht_str(sent))
+    let inner: jv.Json = thermite_ht_parse(jv.Json.get(outer2, "text").text())
+    assert jv.Json.get(inner, "password").text() == "pa\"ss"
+}
+
+test "a sealed value is a new handle the vault holds" {
+    let h = thermite_ht_handles()
+    let token: str = thermite.Handles.seal(mut h, thermite_vt_text("whsec_1"))
+    let marker: jv.Json = thermite.Handles.from_driver(h, jv.s(token))
+    let id: str = thermite_handles_secret(marker) ?? ""
+    assert id.starts_with("sealed:")
+    assert thermite_ht_str(thermite.Vault.value(h.vault, id) ?? []) == "whsec_1"
+    assert jv.Json.write(thermite.Vault.pin_of(h.vault, id) ?? jv.null()) == "{\"by\":\"fingerprint\"}"
+    assert (thermite.Vault.fingerprint_of(h.vault, id) ?? "") == thermite.Vault.fingerprint(h.vault, thermite_vt_text("whsec_1"))
+    // A second one is the next ID and the next token.
+    let second: str = thermite.Handles.seal(mut h, thermite_vt_text("whsec_2"))
+    assert second != token
+    assert thermite.Vault.knows(h.vault, "sealed:1")
+}
+
+test "a token nothing gave out is not a handle" {
+    let h = thermite_ht_handles()
+    let forged: str = thermite.Handles.token(mut h, "a", 0).replace("_0__", "_9__")
+    assert thermite.Handles.split(h, forged).is_none()
+    assert (try { let _p = thermite.Handles.parts(h, forged)?; "" } catch { thermite.HandleUnknown { number } => number }) == "9"
+    assert jv.Json.eq(thermite.Handles.from_driver(h, jv.s(forged)), jv.s(forged))
+    // The start of a token without a number is text.
+    let start: str = thermite.Handles.token(mut h, "a", 0).replace("0__", "x")
+    assert thermite_ht_str(thermite_ht_reveal(h, start, 0) ?? []) == start
+    assert jv.Json.eq(thermite.Handles.from_driver(h, jv.s(start)), jv.s(start))
+    // So is a token that isn't closed, and a number past what a count holds.
+    let open: str = h.open.clone()
+    assert jv.Json.eq(thermite.Handles.from_driver(h, jv.s("${open}0jj_")), jv.s("${open}0jj_"))
+    assert thermite.Handles.split(h, "${open}99999999999999999999999999__").is_none()
+}
+
+test "text around a token becomes a join, and a token alone its marker" {
+    let h = thermite_ht_handles()
+    let one: str = thermite.Handles.token(mut h, "a", 0)
+    let two: str = thermite.Handles.token(mut h, "b", 1)
+    assert jv.Json.write(thermite.Handles.from_driver(h, jv.s(one))) == "{\"$$secret\":\"a\"}"
+    assert jv.Json.write(thermite.Handles.from_driver(h, jv.s(two))) == "{\"$$secret\":\"b\",\"json\":1}"
+    assert jv.Json.write(thermite.Handles.from_driver(h, jv.s("x${one}${two}y"))) == "{\"$$join\":[\"x\",{\"$$secret\":\"a\"},{\"$$secret\":\"b\",\"json\":1},\"y\"]}"
+    assert jv.Json.write(thermite.Handles.from_driver(h, jv.s("no token"))) == "\"no token\""
+    // A join with no text of its own and a literal that isn't text.
+    let join = thermite_ht_parse("{\"$$join\":[\"a\",1,{\"$$secret\":\"a\"}]}")
+    assert jv.Json.get(thermite.Handles.to_driver(mut h, join), "x").is_null()
+    assert thermite.Handles.to_driver(mut h, join).s == "a${one}"
+}
+
+test "the store and rt.Secrets work over one run's handles" {
+    provide { thermite.HandleStoreMem, thermite.DriverSecrets } {
+        thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("seed"))
+        let pin = jv.obj()
+        let fingerprint: str = thermite.HandleStore.put("local:key", thermite_vt_text("hunter2"), pin)
+        assert fingerprint == thermite.HandleStore.fingerprint(thermite_vt_text("hunter2"))
+        assert thermite.HandleStore.has_value("local:key")
+        let token: str = thermite.HandleStore.token("local:key", 0)
+        let plan = jv.obj()
+        jv.Json.set(mut plan, "password", thermite_handles_marker("local:key", 0))
+        let driver: jv.Json = thermite.HandleStore.to_driver(plan)
+        assert jv.Json.get(driver, "password").text() == token
+        assert jv.Json.eq(thermite.HandleStore.from_driver(driver), plan)
+        let pieces: Vec<rt.Piece> = rt.Secrets.split(thermite_vt_text("Bearer $token")) ?? []
+        assert pieces.len() == 2
+        assert (pieces[1] is .Secret { .. })
+        assert rt.Secrets.split(thermite_vt_text(token.replace("_0__", "_7__"))).is_none()
+        // A token of another run is only text.
+        assert (rt.Secrets.split(thermite_vt_text("__s000000000000_0__")) ?? []).len() == 1
+        // A secret a driver seals is a new handle the store holds.
+        let sealed: str = rt.Secrets.seal(thermite_vt_text("whsec_1"))
+        let id: str = thermite_handles_secret(thermite.HandleStore.from_driver(jv.s(sealed))) ?? ""
+        assert id == "sealed:0"
+        assert thermite_ht_str(thermite.HandleStore.value(id) ?? []) == "whsec_1"
+        thermite.HandleStore.rename(id, "out:webhook.secret")
+        assert thermite.HandleStore.knows("out:webhook.secret") && !thermite.HandleStore.knows(id)
+        // The journal's seal and open, through the store.
+        let journal: str = thermite.HandleStore.seal(thermite_vt_text("hunter2"))
+        assert thermite_ht_str(thermite.HandleStore.open(journal)?) == "hunter2"
+        assert thermite.HandleStore.next_sealed() == "sealed:1"
+    }
+}
+
+test "a keyless plan holds driver bytes until it can pin them under the winning key" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes, thermite.HandleStoreMem, thermite.DriverSecrets } {
+        let root = thermite_store_test_root()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = thermite.KeyScope { store: thermite.Store.new(root), stack: ".", stage: "dev" }
+        assert thermite.existing_key(store)?.is_none()
+        thermite.HandleStore.start_plan(store, thermite_vt_text("seed"))
+        thermite.HandleStore.declare("out:pending", .None, jv.obj())
+        assert thermite.HandleStore.pending_key().is_none()
+        let a = thermite_vt_text("synthetic-a")
+        let b = thermite_vt_text("synthetic-b")
+        let first = rt.Secrets.seal(a)
+        let second = rt.Secrets.seal(b)
+        assert thermite.HandleStore.fingerprint_of("sealed:0").is_none()
+        let pieces = rt.Secrets.split(thermite_vt_text(first)) ?? []
+        assert pieces.len() == 1 && (pieces[0] is .Secret { .. })
+        assert thermite.existing_key(store)?.is_none()
+        // Another process published first while the read was in flight.
+        let winner = thermite.Vault.new(thermite.project_key(store)?)
+        let pending = thermite.HandleStore.pending_key() ?? thermite.KeyScope { store: thermite.Store.new("unused"), stack: ".", stage: "dev" }
+        assert pending.store.root == store.store.root
+        thermite.HandleStore.install(thermite.project_key(pending)?)
+        assert thermite.HandleStore.pending_key().is_none()
+        assert thermite.HandleStore.knows("out:pending")
+        assert thermite.HandleStore.fingerprint_of("sealed:0") == .Some(thermite.Vault.fingerprint(winner, a))
+        assert thermite.HandleStore.fingerprint_of("sealed:1") == .Some(thermite.Vault.fingerprint(winner, b))
+        assert thermite_handles_secret(thermite.HandleStore.from_driver(jv.s(second))) == .Some("sealed:1")
+    }
+}

@@ -1,0 +1,90 @@
+namespace thermite;
+
+test "journal delta edits only changed rows and envelope fields, including removal and explicit null" {
+    let packed = jv.parse("{\"serial\":7,\"rows\":{\"rows\":{\"key\":\"rows\"},\"a\":{\"key\":\"a\",\"x\":2},\"b\":{\"key\":\"b\"}},\"recipes\":{\"old\":1},\"run\":{},\"outputs\":{\"unchanged\":1}}")?
+    let after = jv.parse("{\"serial\":8,\"rows\":{\"c\":{\"key\":\"c\"},\"a\":{\"key\":\"a\",\"x\":3},\"rows\":{\"key\":\"rows\"}},\"run\":null,\"outputs\":{\"unchanged\":1}}")?
+    let delta = thermite.state_delta(packed, after)
+    assert jv.Json.eq(delta, jv.parse("{\"set\":{\"serial\":8,\"run\":null},\"remove\":[\"recipes\"],\"rows\":{\"a\":{\"key\":\"a\",\"x\":3},\"c\":{\"key\":\"c\"}},\"deleteRows\":[\"b\"]}")?)
+    thermite.replay_delta(mut packed, jv.parse(jv.Json.write(delta))?)?
+    assert jv.Json.canonical(packed) == jv.Json.canonical(after)
+    let noop = thermite.state_delta(packed, after)
+    assert jv.Json.eq(noop, jv.parse("{\"set\":{},\"remove\":[],\"rows\":{},\"deleteRows\":[]}")?)
+}
+
+test "journal replay rejects conflicting, malformed and out-of-schema edits atomically" {
+    let base = jv.parse("{\"serial\":7,\"rows\":{\"a\":{\"key\":\"a\"}}}")?
+    for text in [
+        "{\"set\":{\"rows\":{}},\"remove\":[],\"rows\":{},\"deleteRows\":[]}",
+        "{\"set\":{\"lock\":null},\"remove\":[],\"rows\":{},\"deleteRows\":[]}",
+        "{\"set\":{},\"remove\":[],\"rows\":{\"a\":{\"key\":\"b\"}},\"deleteRows\":[]}",
+        "{\"set\":{},\"remove\":[],\"rows\":{\"a\":{\"key\":\"a\"}},\"deleteRows\":[\"a\"]}",
+        "{\"set\":{\"serial\":8},\"remove\":[],\"rows\":{},\"deleteRows\":[\"a\",\"a\"]}",
+        "{\"set\":{},\"remove\":[],\"rows\":{},\"deleteRows\":[false]}",
+        "{\"set\":{},\"remove\":[],\"rows\":{},\"deleteRows\":[],\"extra\":0}",
+    ] {
+        let packed = base.clone()
+        let delta = jv.parse(text)?
+        let rejected = try { thermite.replay_delta(mut packed, delta)?; false } catch { thermite.StoreError { .. } => true }
+        assert rejected && jv.Json.eq(packed, base)
+    }
+}
+
+priv fn thermite_delta_test_cfg() -> thermite.Objects {
+    thermite.Objects { root: "", project: "p", remote: .None }
+}
+
+test "journal shares nested Worker strings across plans and state and escapes literal tag objects" {
+    provide { std.sys.Host, tls.NativeAes, thermite.JournalMemory } {
+        let cfg = thermite_delta_test_cfg()
+        let generation = std.text.repeat("a", 32)
+        let source = jv.s(std.text.repeat("x", 65534))
+        let text = jv.Json.write(source)
+        let digest = thermite.sha256_hex(text)
+        thermite.JournalCache.remember(thermite_object_path(generation, "blobs", digest)?, text)
+
+        let part = jv.obj()
+        jv.Json.set(mut part, "content", source)
+        let doc = jv.parse("{\"tags\":[{\"$$inline\":{\"$$blob\":\"literal\"}},{\"$$tree\":\"literal\"}]}")?
+        jv.Json.set(mut doc, "modules", jv.list([part]))
+        let plan = thermite.pack_document(cfg, generation, doc)?
+        assert jv.Json.write(plan).len < 256
+        assert jv.Json.eq(thermite.unpack_document(cfg, generation, plan)?, doc)
+
+        let state = thermite.State.new("p", ".", "dev")
+        state.serial = 1
+        state.generation = generation.clone()
+        jv.Json.set(mut state.uses, "producer@dev", jv.strs(["url"]))
+        jv.Json.set(mut state.use_generations, "producer@dev", jv.s(generation))
+        let row = thermite_store_no_row()
+        row.key = "worker"
+        row.inputs = doc.clone()
+        thermite.State.put_row(mut state, row)
+        let packed = thermite.pack_state(cfg, state)?
+        assert jv.Json.eq(jv.Json.dig(packed, ["rows", "worker", "inputs"]), plan)
+        assert !jv.Json.has(packed, "generation")
+        let restored = thermite.unpack_state(cfg, generation, packed)?
+        assert restored.generation == generation && jv.Json.eq(restored.use_generations, state.use_generations)
+        assert jv.Json.eq(thermite.State.json(restored), thermite.State.json(state))
+    }
+}
+
+test "journal isolates aggregate outputs and rejects nested tree references" {
+    provide { std.sys.Host, tls.NativeAes, thermite.JournalMemory } {
+        let cfg = thermite_delta_test_cfg()
+        let generation = std.text.repeat("a", 32)
+        let state = thermite.State.new("p", ".", "dev")
+        state.serial = 1
+        state.generation = generation.clone()
+        for name in ["a", "b"] { jv.Json.set(mut state.outputs, name, jv.s(std.text.repeat("z", 32768))) }
+        let text = jv.Json.write(state.outputs)
+        let digest = thermite.sha256_hex(text)
+        thermite.JournalCache.remember(thermite_object_path(generation, "blobs", digest)?, text)
+        let packed = thermite.pack_state(cfg, state)?
+        assert jv.Json.dig(packed, ["outputs", "$$tree"]).text() == digest
+        let restored = thermite.unpack_state(cfg, generation, packed)?
+        assert jv.Json.eq(restored.outputs, state.outputs)
+        let nested = jv.list([jv.Json.get(packed, "outputs")])
+        let rejected = try { let _ = thermite.unpack_document(cfg, generation, nested)?; false } catch { thermite.StoreError { .. } => true }
+        assert rejected
+    }
+}

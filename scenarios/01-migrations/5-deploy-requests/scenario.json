@@ -1,0 +1,92 @@
+{
+  "id": "01-5",
+  "title": "PlanetScale deploy requests: gated cutover, revert",
+  "source": "01-migrations.md, scenario 5",
+  "verdict": "passes",
+  "notes": "No approval in code (D7): deploy N opens the request and waits until it is ready, deploy N+1 adds the Cutover, and removing it is the revert, which the plugin refuses with a typed error once the window closed. The request's state is read back by the driver's waiter, not by the program.",
+  "issues": [
+    "I6"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "planetscale-anomaly"
+  },
+  "steps": [
+    {
+      "name": "deploy N: branch and request",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "deploy N+1 plan: the cutover alone",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.planetscale.Cutover:split-name": "create"
+        }
+      }
+    },
+    {
+      "name": "cut over",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "name": "revert after the window closed",
+      "use": "v3",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "delete",
+                "key": "fake.planetscale.Cutover:split-name"
+              },
+              "fail": {
+                "tag": "fake.planetscale.RevertWindowClosed",
+                "message": "the 30-minute revert window closed"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.planetscale.Cutover:split-name": "fake.planetscale.RevertWindowClosed"
+        },
+        "live": 6
+      }
+    },
+    {
+      "name": "keep the cutover",
+      "use": "v2",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "destroy is refused: the database is protected",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ],
+        "live": 6
+      }
+    }
+  ]
+}

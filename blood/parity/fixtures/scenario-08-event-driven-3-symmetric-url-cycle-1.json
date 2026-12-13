@@ -1,0 +1,47 @@
+{
+ "about": "scenarios/08-event-driven/3-symmetric-url-cycle as its runner leaves it before step 1 (the naive program fails at plan, at the line that reads a URL too early).",
+ "scenario": "08-event-driven/3-symmetric-url-cycle",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/08-event-driven/3-symmetric-url-cycle/naive",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

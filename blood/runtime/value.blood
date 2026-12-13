@@ -1,0 +1,112 @@
+namespace rt;
+
+/// A set of labels, sorted and without duplicates: psychoscript's `Labels`. A label is opaque text to the VM;
+/// thermite's are `pending:<ref>`, `from:<key>` and `secret:<id>`.
+struct rt.Labels {
+    items: Vec<str>
+}
+
+/// A labeled part of text: `[start, end)` in UTF-16 code units of the text, with the labels of that part
+/// (psychoscript's `LabeledPart`, #329). Parts are in order and apart; the text between them is plain.
+struct rt.Part {
+    start: u64
+    end: u64
+    labels: rt.Labels
+}
+
+/// A value crossing between a VM and its host: psychoscript's `HostValue`, the subset thermite uses. A value with
+/// labels is `Labeled`, wherever it is in a tree, and never nested in another `Labeled`.
+enum rt.Value {
+    Undefined,
+    Null,
+    Bool { value: bool },
+    /// A JavaScript number. The bits are exact: a pending number's placeholder is a number of its own (4.2…e-300).
+    Number { value: f64 },
+    /// Text. `utf16` is set only when the text holds an unpaired surrogate, which `value` can't (`value` then has
+    /// U+FFFD in its place).
+    Str { value: str, utf16: Vec<u16> },
+    /// An array; `Hole` items are holes.
+    Array { items: Vec<rt.Value> },
+    Hole,
+    /// An object's own enumerable data properties, in the order the VM enumerates them.
+    Object { keys: Vec<str>, values: Vec<rt.Value> },
+    Map { keys: Vec<rt.Value>, values: Vec<rt.Value> },
+    Set { items: Vec<rt.Value> },
+    /// A value with labels, and for text where its labeled parts are (#329).
+    Labeled { value: rt.Value, labels: rt.Labels, parts: Vec<rt.Part> },
+    /// A function, copied out: psychoscript's `FunctionMarker`.
+    Function,
+    /// An error: its name, message and stack (`"Error: m\n    at file:line:col"`).
+    Error { name: str, message: str, stack: str },
+    /// Bytes: a typed array or an ArrayBuffer, copied out.
+    Bytes { data: Vec<u8> },
+}
+
+fn rt.labels(items: Vec<str>) -> rt.Labels {
+    let sorted: Vec<str> = items.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for item in sorted {
+        if out.len() == 0 || out[out.len() - 1] != item { out.push(item.clone()) }
+    }
+    rt.Labels { items: out }
+}
+
+fn rt.no_labels() -> rt.Labels { rt.Labels { items: [] } }
+
+fn rt.Labels.contains(l: rt.Labels, label: str) -> bool {
+    for item in l.items { if item == label { return true } }
+    false
+}
+
+/// Whether one of the labels starts with `prefix` (psychoscript's `any_prefixed`).
+fn rt.Labels.any_prefixed(l: rt.Labels, prefix: str) -> bool {
+    for item in l.items { if item.starts_with(prefix) { return true } }
+    false
+}
+
+fn rt.Labels.union(a: rt.Labels, b: rt.Labels) -> rt.Labels {
+    let all: Vec<str> = a.items.clone()
+    for item in b.items { all.push(item.clone()) }
+    rt.labels(all)
+}
+
+fn rt.str(text: str) -> rt.Value { rt.Value.Str { value: text.clone(), utf16: [] } }
+
+fn rt.num(value: f64) -> rt.Value { rt.Value.Number { value } }
+
+/// `value` with `labels` (psychoscript's `HostValue::labeled`): a value that has labels gets the union.
+fn rt.labeled(move value: rt.Value, move labels: rt.Labels) -> rt.Value {
+    match value {
+        rt.Value.Labeled { value: inner, labels: own, parts } => rt.Value.Labeled { value: inner.clone(), labels: rt.Labels.union(own, labels), parts: parts.clone() },
+        other => rt.Value.Labeled { value: other.clone(), labels, parts: [] },
+    }
+}
+
+/// The value without its own labels (psychoscript's `unlabeled`).
+fn rt.Value.unlabeled(v: rt.Value) -> rt.Value {
+    match v {
+        rt.Value.Labeled { value, .. } => value.clone(),
+        other => other.clone(),
+    }
+}
+
+/// The text of a string value, labeled or not.
+fn rt.Value.text(v: rt.Value) -> Option<str> {
+    match v {
+        rt.Value.Str { value, .. } => .Some(value.clone()),
+        rt.Value.Labeled { value, .. } => rt.Value.text(value),
+        _ => .None,
+    }
+}
+
+test "labels are a sorted set" {
+    let l = rt.labels(["pending:b", "from:a", "pending:b"])
+    assert l.items.len() == 2
+    assert l.items[0] == "from:a"
+    assert rt.Labels.any_prefixed(l, "pending:")
+    assert !rt.Labels.contains(l, "secret:x")
+    let v = rt.labeled(rt.labeled(rt.str("x"), rt.labels(["a"])), rt.labels(["b"]))
+    let both = match v { rt.Value.Labeled { labels, .. } => labels.items.len(), _ => 0 }
+    assert both == 2
+}

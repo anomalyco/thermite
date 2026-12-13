@@ -1,0 +1,154 @@
+namespace thermite;
+
+// The store identifies the project. Keep the stack and stage together even when
+// creation is deferred until a driver produces the first secret.
+struct thermite.KeyScope {
+    store: thermite.Store
+    stack: str
+    stage: str
+}
+
+fn thermite.key_scope(o: thermite.Opened) -> thermite.KeyScope {
+    thermite.KeyScope { store: o.store.clone(), stack: o.stack.clone(), stage: o.stage.clone() }
+}
+
+// Pin the incarnation once, including for deferred plan keys and secret reads.
+fn thermite.pin_vault(mut store: thermite.Store, stack: str, stage: str) needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    if store.remote is .Some(cfg) {
+        let found = try { thermite_remote_head(cfg, thermite_remote_path(stack, stage))? } catch { e => fail thermite.store_failed(e) }
+        if found is .Some(r) {
+            store.vault_generation = r.state.generation.clone()
+            return
+        }
+    } else if thermite_stage_exists(store, stack, stage)? { return }
+    fail thermite.stage_unknown(store, stack, stage)?
+}
+
+priv fn thermite_vault_stage(cfg: thermite.S3, stack: str, stage: str, generation: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let r = thermite_remote_meta(cfg, stack, stage)?
+    if r.state.generation != generation {
+        fail thermite.StoreError { text: "$stack@$stage: stage was recreated; retry against the current stage" }
+    }
+    r
+}
+
+// A delayed PUT can land after stage rm swept this generation. Remove only
+// our own version, and only on a confirmed removal or replacement.
+priv fn thermite_vault_put(cfg: thermite.S3, state: thermite.State, path: str, content: str, condition: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let etag = thermite.s3_put(cfg, path, content, condition)? ?? { return false }
+    if thermite_remote_head(cfg, thermite_remote_path(state.stack, state.stage))? is .Some(current) {
+        if current.state.generation == state.generation { return true }
+    }
+    let _ = thermite.s3_delete(cfg, path, etag)?
+    fail thermite.StoreError { text: "$path: stage removed during vault write; inspect the current stage" }
+}
+
+priv fn thermite_key_error(e: thermite.StoreError) -> thermite.Diag {
+    thermite.diag("E_STATE_KEY", e.text, "restore access to the original encryption key for this stack and stage")
+}
+
+priv fn thermite_key_bound(value: jv.Json) -> bool {
+    if jv.Json.has(value, "$$sealed") { return true }
+    // An imported handle and its plan pin belong to the producer. A consumer
+    // may legitimately save them before creating a data key of its own.
+    if thermite.as_secret(value) is .Some(id) {
+        if id.starts_with("stack:") { return false }
+    }
+    if thermite.as_secret(value).is_some() || jv.Json.has(value, "by") || jv.Json.has(value, "pin") {
+        if (jv.Json.get(value, "fingerprint").as_str() ?? "").starts_with("fp:") { return true }
+    }
+    for i in 0..value.items.len() {
+        let child = value.items[i]
+        if jv.Json.is_obj(value) && value.keys[i].starts_with("stack:") && jv.Json.has(child, "pin") && jv.Json.has(child, "uses") { continue }
+        if thermite_key_bound(child) { return true }
+    }
+    false
+}
+
+priv fn thermite_key_check_file(path: str) needs { std.sys.Host } fails { thermite.StoreError } {
+    thermite_key_check_text(path, thermite.store_read_text(path)? ?? "")?
+}
+
+priv fn thermite_key_check_text(path: str, text: str) fails { thermite.StoreError } {
+    if !text.contains("\"$$sealed\"") && !text.contains("\"fp:") { return }
+    let doc = try { jv.parse(text)? } catch { jv.Bad { .. } => fail thermite.StoreError { text: "$path cannot be checked for sealed values" } }
+    if thermite_key_bound(doc) { fail thermite.StoreError { text: "the encryption key is missing but $path still references it" } }
+}
+
+priv fn thermite_key_check_local(scope: thermite.KeyScope) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let path = thermite.Store.state_path(scope.store, scope.stack, scope.stage)
+    for file in [path.clone(), "$path.bak"] {
+        let text = thermite.store_read_text(file)? ?? { continue }
+        if text.contains("\"journal\"") {
+            let state = thermite.local_state(scope.store, file, text)?
+            if thermite_key_bound(thermite.State.json(state)) {
+                fail thermite.StoreError { text: "the encryption key is missing but $file still references it" }
+            }
+        } else { thermite_key_check_text(file, text)? }
+    }
+    let dir = thermite_store_plans(scope.store, scope.stack, scope.stage)
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => {
+            if e.kind is std.sys.IoKind.NotFound { return }
+            fail thermite_store_io(dir, e)
+        },
+    }
+    for entry in entries {
+        if entry.name.ends_with(".json") { thermite_key_check_file(thermite.join(dir, entry.name))? }
+    }
+}
+
+priv fn thermite_key_obtain(scope: thermite.KeyScope, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if scope.store.remote is .Some(cfg) {
+        let generation = scope.store.vault_generation.clone()
+        // Lookup is scoped by the pinned incarnation, including when reading
+        // a producer. Revalidate the live head before creating anything.
+        if !thermite_remote_hex(generation, 32) { fail thermite.StoreError { text: "missing stage generation for key lookup" } }
+        let identity = thermite.State.new(cfg.project, scope.stack, scope.stage)
+        identity.generation = generation.clone()
+        let key = thermite.s3_stage_key(cfg, identity, false)?
+        if key.is_some() { return key }
+        if thermite.s3_get(cfg, thermite_secret_path(scope.stack, scope.stage, generation))?.is_some() {
+            fail thermite.StoreError { text: "the wrapped data key for ${scope.stack}@${scope.stage} is missing but its secrets still exist" }
+        }
+        if !create { return .None }
+        let remote = thermite_vault_stage(cfg, scope.stack, scope.stage, generation)?
+        let prefix = thermite_remote_plans(remote)
+        for path in thermite.s3_list(cfg, prefix)? {
+            if !path.starts_with(prefix) || !path.ends_with(".json") { continue }
+            if thermite.s3_get(cfg, path)? is .Some(plan) { thermite_key_check_text(path, plan.content)? }
+        }
+        let loaded = thermite_remote_stage(cfg, scope.stack, scope.stage)?
+        if loaded.state.generation != generation { fail thermite.StoreError { text: "stage was recreated during key lookup; retry" } }
+        if thermite_key_bound(thermite.State.json(loaded.state)) {
+            fail thermite.StoreError { text: "the wrapped data key for ${scope.stack}@${scope.stage} is missing but its state still references it" }
+        }
+        return thermite.s3_stage_key(cfg, remote.state, true)?
+    }
+    let local = thermite.local_vault_store(scope.store, scope.stack, scope.stage)
+    let path = thermite.join(local.root, "key")
+    // Serialize readers with first publication. A winner isn't usable until its directory is durable.
+    let guard = thermite_store_guard(path)?
+    defer std.sys.close_quiet(move guard)
+    if thermite.store_read_text(path)? is .Some(content) {
+        return .Some(thermite_store_parse_key(path, content)?)
+    }
+    if thermite.store_read_text(thermite.join(local.root, "secrets.json"))?.is_some() {
+        fail thermite.StoreError { text: "$path is missing but the secret store already exists" }
+    }
+    if !create { return .None }
+    thermite_key_check_local(scope)?
+    .Some(thermite.Store.key(local)?)
+}
+
+fn thermite.existing_key(scope: thermite.KeyScope) -> Option<Vec<u8>> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    try { thermite_key_obtain(scope, false)? } catch { e => fail thermite_key_error(e) }
+}
+
+fn thermite.project_key(scope: thermite.KeyScope) -> Vec<u8> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let result = try { thermite_key_obtain(scope, true)? } catch { e => fail thermite_key_error(e) }
+    match result {
+        .Some(key) => key,
+        .None => fail thermite.diag("E_STATE_KEY", "the backend did not return a data key", "check key access"),
+    }
+}

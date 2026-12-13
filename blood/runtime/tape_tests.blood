@@ -1,0 +1,268 @@
+namespace rt;
+
+layer rt.NoTransport: rt.Transport {
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+// The replay, on runs made here: a host that answers as the recording did, and one that doesn't.
+
+priv fn rt_tt_failure() -> rt.Failure { rt.failure("E_UNKNOWN_TYPE", "no such type") }
+
+priv fn rt_tt_place() -> rt.Place { rt.Place { module: .Some("thermite.js"), line: 3u32, column: 5u32, known: true } }
+
+priv fn rt_tt_record(id: str) -> rt.Value {
+    rt.Value.Object { keys: ["id"], values: [rt.str(id)] }
+}
+
+priv fn rt_tt_pending() -> rt.Value { rt.labeled(rt.str("p0"), rt.labels(["pending:a.B:x.y"])) }
+
+/// A program pass: a module, a host call, a namespace path, a decision and a derivation.
+priv fn rt_tt_program() -> rt.TapeRun {
+    let spec: rt.RunSpec = rt_tt_program_spec()
+    let script = rt.Script { name: "<program>", code: "__thermite_boot()" }
+    rt.TapeRun {
+        key: rt.tape_key(spec, script),
+        script: script.clone(),
+        spec: spec.clone(),
+        events: [
+            rt.Event.Module { name: "thermite:prelude", source: rt.ModuleSource.Code { name: "thermite:prelude", code: "return {}" } },
+            rt.Event.Call { name: "__h_plugin", args: [rt.str("thermite:x")], ret: rt.Return.Value { value: rt_tt_record("x~1") } },
+            rt.Event.Resolve { ns: "__thermite_ns", path: ["x~1", "T"], resolved: rt.Resolved.Bind { global: "__t", member: "declare", leading: [rt.str("x~1"), rt.str("x.T")] } },
+            rt.Event.Resolve { ns: "__thermite_ns", path: ["x~1", "U"], resolved: rt.Resolved.Missing { failure: rt_tt_failure() } },
+            rt.Event.Decide {
+                decision: rt.Decision { kind: rt.DecisionKind.Branch, labels: rt.labels(["pending:a.B:x.y"]), at: rt_tt_place(), detail: .None, value: .Some(rt_tt_pending()), origin: .None },
+                verdict: rt.Verdict.Take { answer: true },
+            },
+            rt.Event.Derive {
+                derivation: rt.Derivation { op: "typeof", labels: rt.labels(["pending:a.B:x.y"]), inputs: [rt_tt_pending()], result: rt.str("string"), at: rt_tt_place() },
+                derived: rt.Derived.Give { value: rt.str("string") },
+            },
+        ],
+        outcome: rt.Outcome { result: rt.RunResult.Done { value: rt.num(7.0) }, logs: ["hi"] },
+        want: rt.tape_want(spec),
+    }
+}
+
+priv fn rt_tt_program_spec() -> rt.RunSpec {
+    rt.RunSpec {
+        purpose: rt.Purpose.Program,
+        mode: rt.Mode.Plan { no_clock: "no clock", no_random: "no random" },
+        labels: true,
+        derive_prefixes: ["pending:", "secret:"],
+        globals: [rt.Global.Namespace { name: "__thermite_ns" }, rt.Global.HostFn { name: "__h_plugin" }],
+        bindings: [],
+        limits: rt.Limits { timeout_ms: .Some(20000), slice_ms: .None, max_array_length: .None, max_source_bytes: .None, max_value_depth: .None },
+        std: .None,
+    }
+}
+
+/// The host as the recording answered.
+layer rt.TapeTestRight: rt.Host {
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return { rt.Return.Value { value: rt_tt_record("x~1") } }
+    fn decide(d: rt.Decision) -> rt.Verdict { rt.Verdict.Take { answer: true } }
+    fn derive(d: rt.Derivation) -> rt.Derived { rt.Derived.Give { value: rt.str("string") } }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved {
+        if path[1] == "T" { return rt.Resolved.Bind { global: "__t", member: "declare", leading: [rt.str("x~1"), rt.str("x.T")] } }
+        rt.Resolved.Missing { failure: rt_tt_failure() }
+    }
+    fn module(name: str) -> rt.ModuleSource { rt.ModuleSource.Code { name: name.clone(), code: "return {}" } }
+}
+
+/// A host whose plugin instance has another ID.
+layer rt.TapeTestWrong: rt.Host {
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return { rt.Return.Value { value: rt_tt_record("x~2") } }
+    fn decide(d: rt.Decision) -> rt.Verdict { rt.Verdict.Take { answer: true } }
+    fn derive(d: rt.Derivation) -> rt.Derived { rt.Derived.Give { value: rt.str("string") } }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved { rt.Resolved.Missing { failure: rt_tt_failure() } }
+    fn module(name: str) -> rt.ModuleSource { rt.ModuleSource.Code { name: name.clone(), code: "return {}" } }
+}
+
+/// A driver's handles: one secret, "hunter2", whose token has the tag ffffffffffff.
+layer rt.TapeTestSecrets: rt.Secrets {
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>> {
+        let text: str = std.text.from_utf8_lossy(data.view_of())
+        if text != "Bearer __sffffffffffff_0__" { return .None }
+        .Some([rt.Piece.Text { bytes: std.bytes.of_str("Bearer ") }, rt.Piece.Secret { bytes: std.bytes.of_str("hunter2"), json: 0 }])
+    }
+    fn seal(bytes: Vec<u8>) -> str { "__sffffffffffff_0__" }
+}
+
+/// A driver call: it seals what it got and sends it back out, and returns the token.
+priv fn rt_tt_driver(nonce: str) -> rt.TapeRun {
+    let spec: rt.RunSpec = rt_tt_driver_spec(nonce)
+    let script = rt.Script { name: "<program>", code: "__boot()" }
+    let secret: Vec<u8> = std.bytes.of_str("hunter2")
+    let digest: [u8; 32] = std.crypto.sha256(secret.view_of())
+    rt.TapeRun {
+        key: rt.tape_key(spec, script),
+        script: script.clone(),
+        spec: spec.clone(),
+        events: [
+            rt.Event.Seal { bytes: std.bytes.of_str("hunter2"), token: "__s0123456789ab_0__" },
+            rt.Event.Split {
+                data: std.bytes.of_str("Bearer __s0123456789ab_0__"),
+                pieces: .Some([rt.TapePiece.Text { bytes: std.bytes.of_str("Bearer ") }, rt.TapePiece.Secret { digest: "sha256:${rt.tape_hex(digest)}", length: 7, json: 0 }]),
+            },
+        ],
+        outcome: rt.Outcome { result: rt.RunResult.Done { value: rt.Value.Object { keys: ["ok"], values: [rt.str("__s0123456789ab_0__")] } }, logs: [] },
+        want: rt.tape_want(spec),
+    }
+}
+
+priv fn rt_tt_driver_spec(nonce: str) -> rt.RunSpec {
+    let input = rt.Value.Object { keys: ["op", "nonce"], values: [rt.str("create"), rt.str(nonce)] }
+    rt.RunSpec {
+        purpose: rt.Purpose.Driver,
+        mode: rt.Mode.World,
+        labels: false,
+        derive_prefixes: [],
+        globals: [],
+        bindings: [
+            rt.Global.Value { name: "__file", value: rt.str("driver.js") },
+            rt.Global.Value { name: "__name", value: rt.str("apply") },
+            rt.Global.Value { name: "__input", value: input },
+        ],
+        limits: rt.Limits { timeout_ms: .Some(7200000), slice_ms: .Some(30000), max_array_length: .Some(1073741824), max_source_bytes: .None, max_value_depth: .None },
+        std: .Some(rt.Std { cwd: "/somewhere", user_agent: "thermite/0.0.0" }),
+    }
+}
+
+priv fn rt_tt_done(o: rt.Outcome) -> str {
+    match o.result {
+        rt.RunResult.Done { value } => jv.Json.write(rt.tape_value(value)),
+        rt.RunResult.Failed { error } => "failed ${error.kind}: ${error.message}",
+    }
+}
+
+priv fn rt_tt_kind(o: rt.Outcome) -> str {
+    match o.result {
+        rt.RunResult.Done { .. } => "done",
+        rt.RunResult.Failed { error } => error.kind.clone(),
+    }
+}
+
+test "an empty tape still selects replay, never a live VM" {
+    provide { std.sys.ProcSys, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.TapeTestSecrets } {
+        assert rt.Engine.kind() is rt.BackendKind.Psychoscript
+        rt.tape_load("")
+        assert rt.Engine.kind() is rt.BackendKind.Tape
+        let script = rt.Script { name: "entry.js", code: "return 1" }
+        assert rt_tt_kind(rt.run(rt_tt_program_spec(), script)) == "TapeDiverged"
+        assert ps.CodeStore.get(false, true, script.name, script.code).is_none()
+    }
+}
+
+test "a host that answers as the recording did ends the run as it ended" {
+    let run: rt.TapeRun = rt_tt_program()
+    provide { std.sys.ProcSys, rt.NoTransport, rt.CommandBackend, ps.NoCodeStore, std.sys.Host } {
+        rt.Engine.load([run.clone()])
+        provide { rt.TapeTestRight, rt.TapeTestSecrets } {
+            let o: rt.Outcome = rt.run(run.spec, run.script)
+            assert rt_tt_done(o) == "7"
+            assert o.logs.len() == 1 && o.logs[0] == "hi"
+        }
+        assert rt.Engine.divergences().len() == 0
+    }
+}
+
+test "a host that answers otherwise ends the run with TapeDiverged, naming the event" {
+    let run: rt.TapeRun = rt_tt_program()
+    provide { std.sys.ProcSys, rt.NoTransport, rt.CommandBackend, ps.NoCodeStore, std.sys.Host } {
+        rt.Engine.load([run.clone()])
+        provide { rt.TapeTestWrong, rt.TapeTestSecrets } {
+            let o: rt.Outcome = rt.run(run.spec, run.script)
+            assert rt_tt_kind(o) == "TapeDiverged"
+            let message: str = rt_tt_done(o)
+            assert message.contains("event 1 of run Program <program>, the call of __h_plugin")
+            assert message.contains("x~2") && message.contains("x~1")
+        }
+        let d: Vec<str> = rt.Engine.divergences()
+        assert d.len() == 1 && d[0].contains("__h_plugin")
+    }
+}
+
+test "a run is replayed once, and a spec that differs diverges" {
+    let run: rt.TapeRun = rt_tt_program()
+    provide { std.sys.ProcSys, rt.NoTransport, rt.CommandBackend, ps.NoCodeStore, std.sys.Host } {
+        rt.Engine.load([run.clone()])
+        provide { rt.TapeTestRight, rt.TapeTestSecrets } {
+            let other: rt.RunSpec = rt.RunSpec { labels: false, ..run.spec.clone() }
+            assert rt_tt_kind(rt.run(other, run.script)) == "TapeDiverged"
+            assert rt_tt_kind(rt.run(run.spec, run.script)) == "TapeDiverged"
+        }
+        assert rt.Engine.divergences().len() == 2
+    }
+}
+
+test "a driver's secrets are made again under the Blood run's tag, and its nonce doesn't count" {
+    let run: rt.TapeRun = rt_tt_driver("6f0c8e7e-1111-4222-8333-444455556666")
+    provide { std.sys.ProcSys, rt.NoTransport, rt.CommandBackend, ps.NoCodeStore, std.sys.Host } {
+        rt.Engine.load([run.clone()])
+        provide { rt.TapeTestRight, rt.TapeTestSecrets } {
+            let o: rt.Outcome = rt.run(rt_tt_driver_spec("0b5a6c1d-2222-4333-9444-555566667777"), run.script)
+            assert rt_tt_done(o) == "{\"object\":[[\"ok\",\"__sffffffffffff_0__\"]]}"
+        }
+        assert rt.Engine.divergences().len() == 0
+    }
+}
+
+test "a token's tag is found and masked" {
+    assert rt.tape_tag("x __s0123456789ab_12j__ y") == "0123456789ab"
+    assert rt.tape_mask_text("a __s0123456789ab_1__ b __sffffffffffff_2__") == "a __s<tag>_1__ b __s<tag>_2__"
+    assert rt.tape_tag("__sXYZ") == ""
+}
+
+test "values read from a tape are written back as they were" {
+    let lines: Vec<str> = [
+        "[1,-2,9007199254740992,{\"num\":\"8000000000000000\"},{\"num\":\"3ff8000000000000\"},{\"num\":\"7ff8000000000000\"}]",
+        "[{\"undefined\":true},null,true,\"t\",{\"hole\":true},{\"function\":true},{\"bytes\":\"00ff\"}]",
+        "{\"utf16\":[104,55296,105]}",
+        "{\"object\":[[\"b\",1],[\"a\",{\"set\":[1]}],[\"m\",{\"map\":[[1,2]]}]]}",
+        "{\"labeled\":\"x-p0-y\",\"labels\":[\"pending:a\"],\"parts\":[[2,4,[\"pending:a\"]]]}",
+        "{\"error\":{\"name\":\"Error\",\"message\":\"m\",\"stack\":\"Error: m\\n    at x.js:1:2\"}}",
+    ]
+    for line in lines {
+        let v: rt.Value = rt.tape_read_value(jv.parse(line)?)?
+        assert jv.Json.write(rt.tape_value(v)) == line
+    }
+    let odd: rt.Value = rt.tape_read_value(jv.parse("{\"utf16\":[104,55296,105]}")?)?
+    assert (rt.Value.text(odd) ?? "") == "h\u{FFFD}i"
+}
+
+priv fn rt_tt_read(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+test "a tape the Rust engine recorded parses, run by run" {
+    let text: str = ""
+    provide { std.sys.Host } {
+        text = rt_tt_read("runtime/testdata/hello-plan.jsonl")
+        if text.len == 0 { text = rt_tt_read("testdata/hello-plan.jsonl") }
+        if text.len == 0 { text = rt_tt_read("blood/runtime/testdata/hello-plan.jsonl") }
+    }
+    assert text.len > 0
+    let runs: Vec<rt.TapeRun> = []
+    for line in std.text.lines(text) {
+        if line.len > 0 { runs.push(rt.tape_parse(line)?) }
+    }
+    assert runs.len() == 3
+    assert runs[0].key == "Plan plan.js#plan" && runs[1].key == "Plan plan.js#plan"
+    assert runs[2].key == "Program <program>"
+    assert runs[2].spec.labels && runs[2].events.len() > 10
+    assert rt.tape_key(runs[0].spec, runs[0].script) == runs[0].key
+    assert rt.tape_key(runs[2].spec, runs[2].script) == runs[2].key
+    let calls: u64 = 0
+    for e in runs[2].events { if e is rt.Event.Call { .. } { calls += 1 } }
+    assert calls == 5
+    // Read and written back, each line's spec is what the Rust engine wrote.
+    let first: jv.Json = jv.parse(std.text.lines(text)[2])?
+    assert jv.Json.write(rt.tape_spec(runs[2].spec, false)) == jv.Json.write(jv.Json.get(first, "spec"))
+}
+test "token numbers are matched by the order they appear in" {
+    assert rt.tape_renumber("a __s<tag>_7__ b __s<tag>_2__ c __s<tag>_7__") == "a __s<tag>_1__ b __s<tag>_2__ c __s<tag>_1__"
+    let rust: Vec<str> = rt.tape_tokens("x __s0123456789ab_7__ y __s0123456789ab_2__ __s0123456789ab_7__")
+    assert rust.len() == 2
+    assert rust[0] == "__s0123456789ab_7__"
+    let blood: Vec<str> = ["__sffffffffffff_1__", "__sffffffffffff_3__"]
+    assert rt.tape_swap("send __s0123456789ab_2__ and __s0123456789ab_9__", rust, blood, "ffffffffffff") == "send __sffffffffffff_3__ and __sffffffffffff_9__"
+}

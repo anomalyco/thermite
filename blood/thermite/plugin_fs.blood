@@ -1,0 +1,153 @@
+namespace thermite;
+
+// A plugin folder on disk: its content hash, copying it, and what goes wrong reading it. Rust: plugin.rs
+// (`hash_folder`, `hash_files`, `collect_files`, `copy_folder`, `PluginError`).
+
+/// What goes wrong loading or reading a plugin (Rust: `PluginError`). `kind` is "read", "parse" or "schema"; the text
+/// is `path: message`, and for a schema `path: name message`.
+struct thermite.PluginError {
+    kind: str
+    path: str
+    name: str
+    message: str
+}
+
+fn thermite.plugin_read_error(path: str, message: str) -> thermite.PluginError {
+    thermite.PluginError { kind: "read", path: path.clone(), name: "", message: message.clone() }
+}
+
+fn thermite.plugin_parse_error(path: str, message: str) -> thermite.PluginError {
+    thermite.PluginError { kind: "parse", path: path.clone(), name: "", message: message.clone() }
+}
+
+fn thermite.plugin_schema_error(path: str, name: str, message: str) -> thermite.PluginError {
+    thermite.PluginError { kind: "schema", path: path.clone(), name: name.clone(), message: message.clone() }
+}
+
+/// The error as Rust's `Display` writes it.
+fn thermite.PluginError.text(e: thermite.PluginError) -> str {
+    if e.kind == "schema" { return "${e.path}: ${e.name} ${e.message}" }
+    "${e.path}: ${e.message}"
+}
+
+/// The diagnostic Rust's callers make of a plugin error where they make it from `Plugin::load` or `hash_folder`
+/// directly (project.rs's `resolve`, for a folder the program names): `E_PLUGIN_LOAD`, with the error as its message.
+/// Other callers word it their own way (`pinned_plugins`: `E_PROVIDER_UNLOCKED`, "the pack of plugin source ... can't
+/// be loaded: <error>"); they call the `_raw` functions and make their diagnostic from `PluginError.text`.
+fn thermite.PluginError.diag(e: thermite.PluginError) -> thermite.Diag {
+    thermite.diag("E_PLUGIN_LOAD", thermite.PluginError.text(e), "fix the plugin folder")
+}
+
+/// A file system error as Rust's `io::Error` prints it, for the kinds Blood tells apart.
+fn thermite.io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        std.sys.IoKind.NotFound => "No such file or directory (os error 2)",
+        std.sys.IoKind.Denied => "Permission denied (os error 13)",
+        std.sys.IoKind.Exists => "File exists (os error 17)",
+        std.sys.IoKind.NotDir => "Not a directory (os error 20)",
+        std.sys.IoKind.IsDir => "Is a directory (os error 21)",
+        std.sys.IoKind.NotEmpty => "Directory not empty (os error 39)",
+        std.sys.IoKind.Invalid => "Invalid argument (os error 22)",
+        std.sys.IoKind.TimedOut => "Connection timed out (os error 110)",
+        std.sys.IoKind.BrokenPipe => "Broken pipe (os error 32)",
+        std.sys.IoKind.Other { code } => "os error ${code}",
+    }
+}
+
+fn thermite.io_not_found(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.NotFound }
+
+/// A file of a plugin's folder: its path in the folder, and its bytes.
+struct thermite.PackFile {
+    path: str
+    content: Vec<u8>
+}
+
+/// The content hash of a set of files, by their paths in a folder: each path, a zero, the length as eight bytes
+/// big-endian and the bytes, in path order (Rust: `hash_files`).
+fn thermite.hash_files(files: Vec<thermite.PackFile>) -> str {
+    let paths: Vec<str> = []
+    for f in files { paths.push(f.path.clone()) }
+    let bytes = std.bytes.Bytes.new()
+    for i in thermite.sorted_order(paths) {
+        let f: thermite.PackFile = files[i].clone()
+        bytes.push_str(f.path)
+        bytes.push_byte(0u8)
+        let len: u64 = f.content.len()
+        for k in 0..8 { bytes.push_byte(((len >> ((7 - k) * 8)) & 255).to_u8()) }
+        bytes.push_bytes(f.content)
+    }
+    "sha256:${thermite.sha256_hex(bytes.view_of())}"
+}
+
+priv fn plugin_is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if kind is std.sys.FileKind.Dir { return true }
+    if kind is std.sys.FileKind.Symlink {
+        // `Path::is_dir` follows the link.
+        let dir: bool = false
+        try {
+            let target: str = std.sys.Fs.resolve(path)?
+            let st: std.sys.Stat = std.sys.Fs.stat(target)?
+            dir = st.kind is std.sys.FileKind.Dir
+        } catch { std.sys.IoError { .. } => () }
+        return dir
+    }
+    false
+}
+
+priv fn plugin_collect(root: str, folder: str, mut out: Vec<thermite.PackFile>) needs { std.sys.Fs } fails { thermite.PluginError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(folder)? } catch {
+        std.sys.IoError { kind, path } => fail thermite.plugin_read_error(folder, thermite.io_text(std.sys.IoError { kind, path })),
+    }
+    for entry in entries {
+        let path: str = thermite.join(folder, entry.name)
+        if plugin_is_dir(path, entry.kind) {
+            plugin_collect(root, path, mut out)?
+        } else {
+            let relative: str = path.clone()
+            match thermite.strip_prefix(path, root) { .Some(r) => relative = r.clone(), .None => () }
+            let content: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { kind, path } => fail thermite.plugin_read_error(folder, thermite.io_text(std.sys.IoError { kind, path })),
+            }
+            out.push(thermite.PackFile { path: relative, content })
+        }
+    }
+}
+
+/// Every file under a folder, by its path in it (Rust: `collect_files`).
+fn thermite.plugin_files(folder: str) -> Vec<thermite.PackFile> needs { std.sys.Fs } fails { thermite.PluginError } {
+    let out: Vec<thermite.PackFile> = []
+    plugin_collect(folder, folder, mut out)?
+    out
+}
+
+/// The hash of a plugin folder: every file's path and bytes, in path order (Rust: `hash_folder`, with its
+/// `PluginError`).
+fn thermite.hash_folder_raw(folder: str) -> str needs { std.sys.Host } fails { thermite.PluginError } {
+    thermite.hash_files(thermite.plugin_files(folder)?)
+}
+
+/// The hash of a plugin folder, as a diagnostic when it can't be read (`E_PLUGIN_LOAD`, as `project.rs` words it).
+fn thermite.hash_folder(folder: str) -> str needs { std.sys.Host } fails { thermite.Diag } {
+    try { thermite.hash_folder_raw(folder)? } catch {
+        thermite.PluginError { kind, path, name, message } => fail thermite.PluginError.diag(thermite.PluginError { kind, path, name, message }),
+    }
+}
+
+/// Writes files under a folder, making its parents (the way `copy_folder` and a built-in's `unpack` do).
+fn thermite.plugin_write_files(to: str, files: Vec<thermite.PackFile>) needs { std.sys.Fs } fails { thermite.PluginError } {
+    for f in files {
+        let target: str = thermite.join(to, f.path)
+        try {
+            let parent: str = thermite.parent(target)
+            if parent.len > 0 { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.write(target, f.content.clone())?
+        } catch {
+            std.sys.IoError { kind, path } => fail thermite.plugin_read_error(target, thermite.io_text(std.sys.IoError { kind, path })),
+        }
+    }
+}
+
+/// Copies a plugin folder into the pack store (Rust: `copy_folder`).
+fn thermite.copy_folder(from: str, to: str) needs { std.sys.Host } fails { thermite.PluginError } {
+    thermite.plugin_write_files(to, thermite.plugin_files(from)?)?
+}

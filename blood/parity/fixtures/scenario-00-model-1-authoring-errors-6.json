@@ -1,0 +1,98 @@
+{
+ "about": "scenarios/00-model/1-authoring-errors as its runner leaves it before step 6 (a prop of the wrong type).",
+ "scenario": "00-model/1-authoring-errors",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "dev",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "dev",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/1-authoring-errors/syntax",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "lock",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/1-authoring-errors/unknown-type",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/1-authoring-errors/unknown-prop",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/1-authoring-errors/missing-prop",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/00-model/1-authoring-errors/prop-type",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

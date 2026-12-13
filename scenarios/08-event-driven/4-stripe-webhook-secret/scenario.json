@@ -1,0 +1,100 @@
+{
+  "id": "08-4",
+  "title": "Third-party webhook: Stripe registration and signing secret",
+  "source": "08-event-driven-cycles.md, scenario 4",
+  "verdict": "passes",
+  "notes": "The endpoint is a resource with a secret output, so the signing secret has a sanctioned path: a handle in the program, bytes only in the plugin call that sets the handler's environment, ciphertext in state and in the stack's outputs. A kill -9 after the registration doesn't register twice. A domain change is a create-first replace: the new endpoint exists and the handler has its secret before the old one is deleted. v2's handler-needs-secret, registration-needs-handler cycle is broken the same way as 08-3.",
+  "issues": [
+    "I19"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "stripe-anomaly"
+  },
+  "seed": {
+    "secrets": [
+      {
+        "id": "stripe/api",
+        "version": "v1",
+        "fields": {
+          "secretKey": "sk_live_PLANTED_51Hxyz"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 6
+        },
+        "outputs": {
+          "signingSecret": "$secret"
+        },
+        "deps": {
+          "fake.stripe.WebhookEndpoint:billing": [
+            "fake.apigateway.Route:stripe"
+          ]
+        }
+      }
+    },
+    {
+      "name": "killed right after Stripe registered the endpoint",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.stripe.WebhookEndpoint:billing"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "apply again: one endpoint",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "name": "the domain changes: a replace, and the handler's secret follows it",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.apigateway.Api:hooks": "update",
+          "fake.stripe.WebhookEndpoint:billing": "replace",
+          "fake.lambda.FunctionEnvironment:stripe-handler-env": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

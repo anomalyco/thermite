@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/04-frontends-edge/5-link-canary-rollback as its runner leaves it before step 1 (first deploy).",
+ "scenario": "04-frontends-edge/5-link-canary-rollback",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

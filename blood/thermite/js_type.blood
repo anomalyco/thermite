@@ -1,0 +1,689 @@
+namespace thermite;
+
+// TypeScript's types, read for where they end (erasing one is blanking its span, typescript.blood) and for oxc's
+// errors on what isn't one: oxc's type grammar (oxc_parser's ts/types.rs), as far as a type is a span. The context
+// "conditional types not allowed here" is `thermite.Js.no_cond`.
+
+/// `: type` from the colon, erased. `ret`: a return type, which may be a predicate (`x is T`, `asserts x`).
+fn thermite.js_annotation(mut p: thermite.Js, ret: bool) fails { thermite.JsErr } {
+    let start: u64 = p.ts0
+    thermite.js_next(mut p)?
+    if ret {
+        let was: bool = p.no_cond
+        p.no_cond = false
+        thermite_js_type_or_predicate(mut p)?
+        p.no_cond = was
+    } else {
+        thermite.js_type(mut p)?
+    }
+    thermite.js_blank(mut p, start, p.prev_end)
+}
+
+/// A type, or a predicate on a parameter (`x is T`, `asserts x is T`, `this is T`).
+priv fn thermite_js_type_or_predicate(mut p: thermite.Js) fails { thermite.JsErr } {
+    if p.tk == thermite.JT_IDENT && !thermite.js_reserved(p.tt) {
+        let n = thermite.js_peek(mut p)?
+        if n.tk == thermite.JT_IDENT && n.tt == "is" && !n.nl {
+            thermite.js_next(mut p)?
+            thermite.js_next(mut p)?
+        }
+    } else {
+        if thermite.js_word(p, "this") {
+            let n = thermite.js_peek(mut p)?
+            if n.tk == thermite.JT_IDENT && n.tt == "is" && !n.nl {
+                thermite.js_next(mut p)?
+                thermite.js_next(mut p)?
+            }
+        }
+    }
+    thermite.js_type(mut p)?
+}
+
+/// `<T extends A = B, ..>` of a declaration, erased.
+fn thermite.js_type_params(mut p: thermite.Js) fails { thermite.JsErr } {
+    let start: u64 = p.ts0
+    thermite.js_expect(mut p, "<")?
+    let count: u64 = 0
+    if !thermite.js_is(p, ">") && p.tk != thermite.JT_EOF {
+        loop {
+            while (thermite.js_word(p, "const") || thermite.js_word(p, "in") || thermite.js_word(p, "out")) && (thermite.js_peek(mut p)?).tk == thermite.JT_IDENT {
+                thermite.js_next(mut p)?
+            }
+            let _b: u64 = thermite.js_binding(mut p)?
+            if thermite.js_word(p, "extends") {
+                thermite.js_next(mut p)?
+                thermite.js_type(mut p)?
+            }
+            if thermite.js_eat(mut p, "=")? { thermite.js_type(mut p)? }
+            count += 1
+            if !thermite.js_list_sep(mut p, ">")? { break }
+        }
+    }
+    thermite.js_expect(mut p, ">")?
+    if count == 0 { fail thermite.js_err("Type parameter list cannot be empty.", start) }
+    thermite.js_blank(mut p, start, p.prev_end)
+}
+
+/// `<A, B>` of a reference or a call, read (the caller erases them).
+fn thermite.js_type_args(mut p: thermite.Js) fails { thermite.JsErr } {
+    let start: u64 = p.ts0
+    thermite.js_expect(mut p, "<")?
+    let was: bool = p.no_cond
+    p.no_cond = false
+    let count: u64 = 0
+    if !thermite.js_is(p, ">") && p.tk != thermite.JT_EOF {
+        loop {
+            thermite.js_type(mut p)?
+            count += 1
+            if !thermite.js_list_sep(mut p, ">")? { break }
+        }
+    }
+    p.no_cond = was
+    thermite.js_expect(mut p, ">")?
+    if count == 0 && !p.args_may_be_empty { fail thermite.js_err("Type argument list cannot be empty.", start) }
+}
+
+/// From an opening `(`, `[` or `{` to past the one that closes it, templates and all (what an `enum`, a
+/// namespace and import attributes are skipped with).
+fn thermite.js_skip_balanced(mut p: thermite.Js) fails { thermite.JsErr } {
+    let depth: u64 = 0
+    loop {
+        if p.tk == thermite.JT_EOF { fail thermite.js_err("Unexpected end of file", p.ts0) }
+        if p.tk == thermite.JT_PUNCT && (p.tt == "(" || p.tt == "[" || p.tt == "{") { depth += 1 }
+        if p.tk == thermite.JT_PUNCT && (p.tt == ")" || p.tt == "]" || p.tt == "}") {
+            if depth == 0 { fail thermite.js_unexpected(p) }
+            depth -= 1
+            if depth == 0 {
+                thermite.js_next(mut p)?
+                return
+            }
+        }
+        if p.tk == thermite.JT_HEAD {
+            thermite_js_skip_template(mut p)?
+            continue
+        }
+        thermite.js_next(mut p)?
+    }
+}
+
+/// From a template's head to past its tail.
+priv fn thermite_js_skip_template(mut p: thermite.Js) fails { thermite.JsErr } {
+    loop {
+        thermite.js_next(mut p)?
+        let inner: u64 = 0
+        loop {
+            if p.tk == thermite.JT_EOF { fail thermite.js_err("Unexpected end of file", p.ts0) }
+            if p.tk == thermite.JT_PUNCT && (p.tt == "(" || p.tt == "[" || p.tt == "{") { inner += 1 }
+            if p.tk == thermite.JT_PUNCT && (p.tt == ")" || p.tt == "]" || p.tt == "}") {
+                if inner == 0 { break }
+                inner -= 1
+            }
+            if p.tk == thermite.JT_HEAD {
+                thermite_js_skip_template(mut p)?
+                continue
+            }
+            thermite.js_next(mut p)?
+        }
+        thermite.js_template_continue(mut p)?
+        if p.tk == thermite.JT_TAIL { break }
+    }
+    thermite.js_next(mut p)?
+}
+
+/// A type (oxc's parse_ts_type).
+fn thermite.js_type(mut p: thermite.Js) fails { thermite.JsErr } {
+    if thermite_js_type_function_start(mut p)? {
+        thermite_js_type_function(mut p)?
+        return
+    }
+    thermite_js_type_union(mut p)?
+    thermite_js_type_conditional(mut p)?
+}
+
+priv fn thermite_js_type_conditional(mut p: thermite.Js) fails { thermite.JsErr } {
+    if p.no_cond || p.nl || !thermite.js_word(p, "extends") { return }
+    thermite.js_next(mut p)?
+    let was: bool = p.no_cond
+    p.no_cond = true
+    thermite.js_type(mut p)?
+    p.no_cond = false
+    thermite.js_expect(mut p, "?")?
+    thermite.js_type(mut p)?
+    if !thermite.js_is(p, ":") { fail thermite.js_err("Expected `:` but found `${thermite.js_found(p)}`", p.ts0) }
+    thermite.js_next(mut p)?
+    thermite.js_type(mut p)?
+    p.no_cond = was
+}
+
+/// Whether a function or a constructor type starts here.
+priv fn thermite_js_type_function_start(mut p: thermite.Js) -> bool fails { thermite.JsErr } {
+    if thermite.js_is(p, "<") || thermite.js_word(p, "new") { return true }
+    if thermite.js_word(p, "abstract") { return (thermite.js_peek(mut p)?).tt == "new" }
+    if !thermite.js_is(p, "(") { return false }
+    let s = thermite.js_save(p)
+    thermite.js_next(mut p)?
+    let out = false
+    if thermite.js_is(p, ")") || thermite.js_is(p, "...") {
+        out = true
+    } else {
+        let started: bool = try { thermite_js_skip_parameter_start(mut p)? } catch { _ => false }
+        if started {
+            if thermite.js_is(p, ":") || thermite.js_is(p, ",") || thermite.js_is(p, "?") || thermite.js_is(p, "=") {
+                out = true
+            } else {
+                if thermite.js_is(p, ")") {
+                    thermite.js_next(mut p)?
+                    out = thermite.js_is(p, "=>")
+                }
+            }
+        }
+    }
+    thermite.js_restore(mut p, s)
+    out
+}
+
+priv fn thermite_js_skip_parameter_start(mut p: thermite.Js) -> bool fails { thermite.JsErr } {
+    while thermite_js_type_modifier_word(p) && (thermite.js_peek(mut p)?).tk == thermite.JT_IDENT { thermite.js_next(mut p)? }
+    if (p.tk == thermite.JT_IDENT && (!thermite.js_reserved(p.tt) || p.tt == "this")) {
+        thermite.js_next(mut p)?
+        return true
+    }
+    if thermite.js_is(p, "[") || thermite.js_is(p, "{") {
+        let _b: u64 = thermite.js_binding(mut p)?
+        return true
+    }
+    false
+}
+
+priv fn thermite_js_type_modifier_word(p: thermite.Js) -> bool {
+    p.tk == thermite.JT_IDENT && (p.tt == "public" || p.tt == "private" || p.tt == "protected" || p.tt == "readonly"
+        || p.tt == "override" || p.tt == "static" || p.tt == "abstract" || p.tt == "declare" || p.tt == "accessor")
+}
+
+/// `(params) => type`, `new (params) => type`, `<T>(params) => type`.
+priv fn thermite_js_type_function(mut p: thermite.Js) fails { thermite.JsErr } {
+    if thermite.js_word(p, "abstract") { thermite.js_next(mut p)? }
+    if thermite.js_word(p, "new") { thermite.js_next(mut p)? }
+    if thermite.js_is(p, "<") { thermite.js_type_params(mut p)? }
+    let was: bool = p.no_cond
+    p.no_cond = false
+    let _params: Vec<u64> = thermite.js_params(mut p)?
+    thermite.js_expect(mut p, "=>")?
+    thermite_js_type_or_predicate(mut p)?
+    p.no_cond = was
+}
+
+priv fn thermite_js_type_union(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite.js_eat(mut p, "|")?
+    thermite_js_type_intersection(mut p)?
+    while thermite.js_eat(mut p, "|")? { thermite_js_type_intersection(mut p)? }
+}
+
+priv fn thermite_js_type_intersection(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite.js_eat(mut p, "&")?
+    let _k: u8 = thermite_js_type_operator(mut p)?
+    while thermite.js_eat(mut p, "&")? { let _j: u8 = thermite_js_type_operator(mut p)? }
+}
+
+/// A type with its operators (`keyof`, `unique`, `readonly`, `infer`): 1 when it is an array or a tuple.
+priv fn thermite_js_type_operator(mut p: thermite.Js) -> u8 fails { thermite.JsErr } {
+    if thermite.js_word(p, "keyof") || thermite.js_word(p, "unique") || thermite.js_word(p, "readonly") {
+        let at: u64 = p.ts0
+        let readonly: bool = p.tt == "readonly"
+        thermite.js_next(mut p)?
+        let kind: u8 = thermite_js_type_operator(mut p)?
+        if readonly && kind != 1u8 { fail thermite.js_err("'readonly' type modifier is only permitted on array and tuple literal types.", at) }
+        return 0u8
+    }
+    if thermite.js_word(p, "infer") {
+        thermite.js_next(mut p)?
+        let _b: u64 = thermite.js_binding(mut p)?
+        if thermite.js_word(p, "extends") {
+            if p.no_cond {
+                thermite.js_next(mut p)?
+                thermite.js_type(mut p)?
+            } else {
+                let s = thermite.js_save(p)
+                thermite.js_next(mut p)?
+                p.no_cond = true
+                thermite.js_type(mut p)?
+                p.no_cond = false
+                if thermite.js_is(p, "?") { thermite.js_restore(mut p, s) }
+            }
+        }
+        return 0u8
+    }
+    let was: bool = p.no_cond
+    p.no_cond = false
+    let shape: u8 = thermite_js_type_postfix(mut p)?
+    p.no_cond = was
+    shape
+}
+
+/// A type and what follows it on its line: `[]`, `[index]`, JSDoc's `!` and `?`.
+priv fn thermite_js_type_postfix(mut p: thermite.Js) -> u8 fails { thermite.JsErr } {
+    let shape: u8 = thermite_js_type_non_array(mut p)?
+    while !p.nl {
+        if thermite.js_is(p, "!") {
+            thermite.js_next(mut p)?
+            shape = 0u8
+            continue
+        }
+        if thermite.js_is(p, "?") {
+            let s = thermite.js_save(p)
+            thermite.js_next(mut p)?
+            let starts: bool = thermite_js_type_starts(mut p, false)?
+            thermite.js_restore(mut p, s)
+            if starts { return shape }
+            thermite.js_next(mut p)?
+            shape = 0u8
+            continue
+        }
+        if thermite.js_is(p, "[") {
+            thermite.js_next(mut p)?
+            if thermite_js_type_starts(mut p, false)? {
+                thermite.js_type(mut p)?
+                thermite.js_expect(mut p, "]")?
+                shape = 0u8
+            } else {
+                thermite.js_expect(mut p, "]")?
+                shape = 1u8
+            }
+            continue
+        }
+        break
+    }
+    shape
+}
+
+/// Whether a type can start here (oxc's is_start_of_type).
+priv fn thermite_js_type_starts(mut p: thermite.Js, in_param: bool) -> bool fails { thermite.JsErr } {
+    let k: u8 = p.tk
+    if k == thermite.JT_NUM || k == thermite.JT_STR || k == thermite.JT_TPL || k == thermite.JT_HEAD { return true }
+    if k == thermite.JT_IDENT {
+        if p.tt == "function" { return !in_param }
+        let w: str = p.tt.clone()
+        if w == "void" || w == "null" || w == "this" || w == "typeof" || w == "new" || w == "true" || w == "false" || w == "import" {
+            return true
+        }
+        return !thermite.js_reserved(w)
+    }
+    if k != thermite.JT_PUNCT { return false }
+    let t: str = p.tt.clone()
+    if t == "{" || t == "[" || t == "<" || t == "|" || t == "&" || t == "*" || t == "?" || t == "!" || t == "..." { return true }
+    if t == "-" { return !in_param && (thermite.js_peek(mut p)?).tk == thermite.JT_NUM }
+    if t == "(" {
+        if in_param { return false }
+        let s = thermite.js_save(p)
+        thermite.js_next(mut p)?
+        let out: bool = thermite.js_is(p, ")") || thermite.js_is(p, "...") || thermite.js_is(p, "@")
+            || p.tk == thermite.JT_IDENT || p.tk == thermite.JT_PRIV || thermite.js_is(p, "[") || thermite.js_is(p, "{")
+            || thermite_js_type_starts(mut p, true)?
+        thermite.js_restore(mut p, s)
+        return out
+    }
+    false
+}
+
+/// A type that isn't an array type: 1 when it is a tuple.
+priv fn thermite_js_type_non_array(mut p: thermite.Js) -> u8 fails { thermite.JsErr } {
+    let k: u8 = p.tk
+    if k == thermite.JT_STR || k == thermite.JT_NUM || k == thermite.JT_TPL {
+        thermite.js_next(mut p)?
+        return 0u8
+    }
+    if k == thermite.JT_HEAD {
+        thermite_js_type_template(mut p)?
+        return 0u8
+    }
+    if thermite.js_is(p, "?") || thermite.js_is(p, "!") {
+        // JSDoc's `?T` and `!T`.
+        thermite.js_next(mut p)?
+        if thermite_js_type_starts(mut p, false)? { thermite.js_type(mut p)? }
+        return 0u8
+    }
+    if thermite.js_is(p, "-") {
+        if (thermite.js_peek(mut p)?).tk == thermite.JT_NUM {
+            thermite.js_next(mut p)?
+            thermite.js_next(mut p)?
+            return 0u8
+        }
+        thermite_js_type_reference(mut p)?
+        return 0u8
+    }
+    if thermite.js_is(p, "{") {
+        thermite.js_next(mut p)?
+        if thermite_js_type_mapped_start(mut p)? { thermite_js_type_mapped(mut p)? } else { thermite_js_type_literal(mut p)? }
+        return 0u8
+    }
+    if thermite.js_is(p, "[") {
+        thermite_js_type_tuple(mut p)?
+        return 1u8
+    }
+    if thermite.js_is(p, "(") {
+        thermite.js_next(mut p)?
+        thermite.js_type(mut p)?
+        thermite.js_expect(mut p, ")")?
+        return 0u8
+    }
+    if k == thermite.JT_IDENT {
+        let w: str = p.tt.clone()
+        if w == "true" || w == "false" || w == "void" {
+            thermite.js_next(mut p)?
+            return 0u8
+        }
+        if w == "this" {
+            thermite.js_next(mut p)?
+            if thermite.js_word(p, "is") && !p.nl {
+                thermite.js_next(mut p)?
+                thermite.js_type(mut p)?
+            }
+            return 0u8
+        }
+        if w == "typeof" {
+            thermite.js_next(mut p)?
+            if thermite.js_word(p, "import") {
+                thermite_js_type_import(mut p)?
+            } else {
+                thermite_js_type_name(mut p)?
+                if !p.nl && thermite.js_is(p, "<") { thermite.js_type_args(mut p)? }
+            }
+            return 0u8
+        }
+        if w == "import" {
+            thermite_js_type_import(mut p)?
+            return 0u8
+        }
+        if w == "asserts" {
+            let n = thermite.js_peek(mut p)?
+            if n.tk == thermite.JT_IDENT && !n.nl {
+                thermite.js_next(mut p)?
+                thermite.js_next(mut p)?
+                if thermite.js_eat_word(mut p, "is")? { thermite.js_type(mut p)? }
+                return 0u8
+            }
+        }
+    }
+    thermite_js_type_reference(mut p)?
+    0u8
+}
+
+fn thermite.js_eat_word(mut p: thermite.Js, w: str) -> bool fails { thermite.JsErr } {
+    if thermite.js_word(p, w) {
+        thermite.js_next(mut p)?
+        return true
+    }
+    false
+}
+
+/// A name, `A.B.C`, and its type arguments (on the same line).
+priv fn thermite_js_type_reference(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite_js_type_name(mut p)?
+    if !p.nl && thermite.js_is(p, "<") { thermite.js_type_args(mut p)? }
+}
+
+priv fn thermite_js_type_name(mut p: thermite.Js) fails { thermite.JsErr } {
+    if p.tk != thermite.JT_IDENT { fail thermite.js_unexpected(p) }
+    thermite.js_next(mut p)?
+    while thermite.js_eat(mut p, ".")? {
+        if p.tk != thermite.JT_IDENT { fail thermite.js_unexpected(p) }
+        thermite.js_next(mut p)?
+    }
+}
+
+/// `import("x")`, `.A.B` and type arguments.
+priv fn thermite_js_type_import(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite.js_next(mut p)?
+    thermite.js_expect(mut p, "(")?
+    if p.tk != thermite.JT_STR { fail thermite.js_unexpected(p) }
+    thermite.js_next(mut p)?
+    if thermite.js_eat(mut p, ",")? {
+        if !thermite.js_is(p, ")") { thermite.js_skip_balanced(mut p)? }
+        thermite.js_eat(mut p, ",")?
+    }
+    thermite.js_expect(mut p, ")")?
+    while thermite.js_eat(mut p, ".")? {
+        if p.tk != thermite.JT_IDENT { fail thermite.js_unexpected(p) }
+        thermite.js_next(mut p)?
+    }
+    if !p.nl && thermite.js_is(p, "<") { thermite.js_type_args(mut p)? }
+}
+
+/// A template literal type from its head: its `${type}`s.
+priv fn thermite_js_type_template(mut p: thermite.Js) fails { thermite.JsErr } {
+    loop {
+        thermite.js_next(mut p)?
+        thermite.js_type(mut p)?
+        if !thermite.js_is(p, "}") { fail thermite.js_err("Expected `}` but found `${thermite.js_found(p)}`", p.ts0) }
+        thermite.js_template_continue(mut p)?
+        if p.tk == thermite.JT_TAIL { break }
+    }
+    thermite.js_next(mut p)?
+}
+
+/// After `{`: whether a mapped type (`{ [K in T]: U }`) starts here.
+priv fn thermite_js_type_mapped_start(mut p: thermite.Js) -> bool fails { thermite.JsErr } {
+    if p.tk == thermite.JT_IDENT && p.tt != "readonly" { return false }
+    let s = thermite.js_save(p)
+    let out = false
+    if thermite.js_is(p, "+") || thermite.js_is(p, "-") {
+        thermite.js_next(mut p)?
+        out = thermite.js_word(p, "readonly")
+    } else {
+        if thermite.js_word(p, "readonly") { thermite.js_next(mut p)? }
+        if thermite.js_eat(mut p, "[")? {
+            thermite.js_next(mut p)?
+            out = thermite.js_word(p, "in")
+        } else {
+            if p.tk != thermite.JT_IDENT {
+                thermite.js_next(mut p)?
+                out = thermite.js_word(p, "in")
+            }
+        }
+    }
+    thermite.js_restore(mut p, s)
+    out
+}
+
+priv fn thermite_js_type_mapped(mut p: thermite.Js) fails { thermite.JsErr } {
+    if thermite.js_word(p, "readonly") {
+        thermite.js_next(mut p)?
+    } else {
+        if thermite.js_is(p, "+") || thermite.js_is(p, "-") {
+            thermite.js_next(mut p)?
+            thermite.js_eat_word(mut p, "readonly")?
+        }
+    }
+    thermite.js_expect(mut p, "[")?
+    if p.tk != thermite.JT_IDENT { fail thermite.js_unexpected(p) }
+    thermite.js_next(mut p)?
+    if !thermite.js_word(p, "in") { fail thermite.js_err("Expected `in` but found `${thermite.js_found(p)}`", p.ts0) }
+    thermite.js_next(mut p)?
+    thermite.js_type(mut p)?
+    if thermite.js_eat_word(mut p, "as")? { thermite.js_type(mut p)? }
+    thermite.js_expect(mut p, "]")?
+    if thermite.js_is(p, "?") {
+        thermite.js_next(mut p)?
+    } else {
+        if thermite.js_is(p, "+") || thermite.js_is(p, "-") {
+            thermite.js_next(mut p)?
+            thermite.js_expect(mut p, "?")?
+        }
+    }
+    if thermite.js_eat(mut p, ":")? { thermite.js_type(mut p)? }
+    thermite.js_eat(mut p, ";")?
+    thermite.js_expect(mut p, "}")?
+}
+
+/// An object type's members, after its `{`, and its `}`.
+priv fn thermite_js_type_literal(mut p: thermite.Js) fails { thermite.JsErr } {
+    while !thermite.js_is(p, "}") && p.tk != thermite.JT_EOF { thermite.js_type_member(mut p)? }
+    thermite.js_expect(mut p, "}")?
+}
+
+/// An interface's body, from its `{`.
+fn thermite.js_type_body(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite.js_expect(mut p, "{")?
+    thermite_js_type_literal(mut p)?
+}
+
+/// One member of an object type or an interface (oxc's parse_ts_type_signature).
+fn thermite.js_type_member(mut p: thermite.Js) fails { thermite.JsErr } {
+    if thermite.js_is(p, "(") || thermite.js_is(p, "<") {
+        thermite_js_type_signature(mut p)?
+        return
+    }
+    if thermite.js_word(p, "new") {
+        let n = thermite.js_peek(mut p)?
+        if n.tk == thermite.JT_PUNCT && (n.tt == "(" || n.tt == "<") {
+            thermite.js_next(mut p)?
+            thermite_js_type_signature(mut p)?
+            return
+        }
+    }
+    let bad: str = ""
+    let bad_at: u64 = 0
+    while thermite_js_type_member_modifier(mut p)? {
+        if p.tt != "readonly" && bad.len == 0 {
+            bad = p.tt.clone()
+            bad_at = p.ts0
+        }
+        thermite.js_next(mut p)?
+    }
+    let index: bool = thermite.js_is(p, "[") && thermite_js_type_index_start(mut p)?
+    if bad.len > 0 {
+        let what: str = if index { "an index signature" } else { "a type member" }
+        fail thermite.js_err("'$bad' modifier cannot appear on $what.", bad_at)
+    }
+    if index {
+        thermite.js_next(mut p)?
+        if !thermite.js_is(p, "]") {
+            loop {
+                if p.tk != thermite.JT_IDENT { fail thermite.js_unexpected(p) }
+                thermite.js_next(mut p)?
+                if !thermite.js_is(p, ":") { fail thermite.js_unexpected(p) }
+                thermite.js_next(mut p)?
+                thermite.js_type(mut p)?
+                if thermite.js_is(p, "]") { break }
+                if !thermite.js_is(p, ",") { fail thermite.js_err("Expected `,` or `]` but found `${thermite.js_found(p)}`", p.ts0) }
+                thermite.js_next(mut p)?
+                if thermite.js_is(p, "]") { break }
+            }
+        }
+        thermite.js_expect(mut p, "]")?
+        if !thermite.js_is(p, ":") { fail thermite.js_err("An index signature must have a type annotation.", p.ts0) }
+        thermite.js_next(mut p)?
+        thermite.js_type(mut p)?
+        thermite_js_type_member_semi(mut p)?
+        return
+    }
+    if (thermite.js_word(p, "get") || thermite.js_word(p, "set")) {
+        let n = thermite.js_peek(mut p)?
+        let key: bool = n.tk == thermite.JT_IDENT || n.tk == thermite.JT_STR || n.tk == thermite.JT_NUM || n.tk == thermite.JT_PRIV
+            || (n.tk == thermite.JT_PUNCT && n.tt == "[")
+        if key && !n.nl {
+            thermite.js_next(mut p)?
+            let _k: u64 = thermite.js_prop_key(mut p)?
+            let _params: Vec<u64> = thermite.js_params(mut p)?
+            if thermite.js_is(p, ":") { thermite.js_annotation(mut p, true)? }
+            thermite_js_type_member_semi(mut p)?
+            return
+        }
+    }
+    let _key: u64 = thermite.js_prop_key(mut p)?
+    thermite.js_eat(mut p, "?")?
+    if thermite.js_is(p, "(") || thermite.js_is(p, "<") {
+        thermite_js_type_signature(mut p)?
+        return
+    }
+    if thermite.js_is(p, ":") {
+        thermite.js_next(mut p)?
+        thermite.js_type(mut p)?
+    }
+    thermite_js_type_member_semi(mut p)?
+}
+
+/// `<T>(params): R` of a call, a construct or a method signature, and its separator.
+priv fn thermite_js_type_signature(mut p: thermite.Js) fails { thermite.JsErr } {
+    if thermite.js_is(p, "<") { thermite.js_type_params(mut p)? }
+    let _params: Vec<u64> = thermite.js_params(mut p)?
+    if thermite.js_is(p, ":") { thermite.js_annotation(mut p, true)? }
+    thermite_js_type_member_semi(mut p)?
+}
+
+/// A comma, or a semicolon that is there or can be inserted.
+priv fn thermite_js_type_member_semi(mut p: thermite.Js) fails { thermite.JsErr } {
+    if thermite.js_eat(mut p, ",")? { return }
+    thermite.js_semi(mut p)?
+}
+
+priv fn thermite_js_type_member_modifier(mut p: thermite.Js) -> bool fails { thermite.JsErr } {
+    if p.tk != thermite.JT_IDENT { return false }
+    let w: str = p.tt.clone()
+    let known: bool = w == "readonly" || w == "public" || w == "private" || w == "protected" || w == "static"
+        || w == "abstract" || w == "declare" || w == "override" || w == "accessor" || w == "async" || w == "export"
+        || w == "const" || w == "default" || w == "in" || w == "out"
+    if !known { return false }
+    let n = thermite.js_peek(mut p)?
+    if n.nl { return false }
+    n.tk == thermite.JT_IDENT || n.tk == thermite.JT_STR || n.tk == thermite.JT_NUM || n.tk == thermite.JT_PRIV
+        || (n.tk == thermite.JT_PUNCT && (n.tt == "[" || n.tt == "{" || n.tt == "*" || n.tt == "..."))
+}
+
+/// After `[` in a type member: an index signature (`[key: string]: T`), not a computed name.
+priv fn thermite_js_type_index_start(mut p: thermite.Js) -> bool fails { thermite.JsErr } {
+    let s = thermite.js_save(p)
+    thermite.js_next(mut p)?
+    let out = false
+    if thermite.js_is(p, "...") || thermite.js_is(p, "]") {
+        out = true
+    } else {
+        if p.tk == thermite.JT_IDENT {
+            thermite.js_next(mut p)?
+            out = thermite.js_is(p, ":") || thermite.js_is(p, ",")
+            if thermite.js_is(p, "?") {
+                thermite.js_next(mut p)?
+                out = thermite.js_is(p, ":") || thermite.js_is(p, ",") || thermite.js_is(p, "]")
+            }
+        }
+    }
+    thermite.js_restore(mut p, s)
+    out
+}
+
+/// `[A, b?: B, ...C]`.
+priv fn thermite_js_type_tuple(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite.js_next(mut p)?
+    if !thermite.js_is(p, "]") && p.tk != thermite.JT_EOF {
+        loop {
+            thermite_js_type_tuple_element(mut p)?
+            if !thermite.js_list_sep(mut p, "]")? { break }
+        }
+    }
+    thermite.js_expect(mut p, "]")?
+}
+
+priv fn thermite_js_type_tuple_element(mut p: thermite.Js) fails { thermite.JsErr } {
+    thermite.js_eat(mut p, "...")?
+    if p.tk == thermite.JT_IDENT {
+        let n = thermite.js_peek(mut p)?
+        let label: bool = n.tk == thermite.JT_PUNCT && n.tt == ":"
+        let optional_label = false
+        if n.tk == thermite.JT_PUNCT && n.tt == "?" {
+            let s = thermite.js_save(p)
+            thermite.js_next(mut p)?
+            thermite.js_next(mut p)?
+            optional_label = thermite.js_is(p, ":")
+            thermite.js_restore(mut p, s)
+        }
+        if label || optional_label {
+            thermite.js_next(mut p)?
+            thermite.js_eat(mut p, "?")?
+            thermite.js_expect(mut p, ":")?
+            thermite.js_eat(mut p, "...")?
+            thermite.js_type(mut p)?
+            return
+        }
+    }
+    thermite.js_type(mut p)?
+}

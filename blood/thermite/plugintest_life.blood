@@ -1,0 +1,103 @@
+namespace thermite;
+
+// A case's life, and the checks of plugin test beside it (Rust: plugintest/life.rs): what runs in which order, and on
+// what. The life is the case's program through plan, apply, a plan that has to be empty, a refresh that has to find
+// nothing, its update and a destroy, in a project of its own. The checks that look at what the life made (schema, plan
+// purity, replace, adopt, drift) run after its first apply; the ones that need resources of their own (crash, twice)
+// run after the destroy, in projects with the case's lock.
+
+/// The address the fake of this run is at. On a tape it is the Rust run's, as the driver's config and environment
+/// carry it into what the Rust runs were given; else a port of this machine.
+fn thermite.pt_fake_address() -> str needs { std.sys.Host } {
+    match thermite.env("THERMITE_RUNTIME_TAPE") {
+        .Some(tape) => match (thermite.store_read_text(tape) ?? .None) {
+            .Some(text) => match thermite.find_from(text, "http://127.0.0.1:", 0) {
+                .Some(at) => {
+                    let end: u64 = at + 17
+                    while end < text.len && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+                    if end > at + 17 { return text[at..end].clone() }
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match (try thermite.fake_listen()) {
+        .Ok(l) => {
+            let (fd, address) = l
+            std.sys.Net.close(move fd) ?? ()
+            address
+        },
+        .Err(_) => "http://127.0.0.1:0",
+    }
+}
+
+/// Runs one case, in a scratch folder of its own (Rust: `run_case`).
+fn thermite.pt_run_case(ctx: thermite.PtCtx, program: str, scratch: str) -> Vec<thermite.Step> needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let steps: Vec<thermite.Step> = []
+    // Every case starts from a fake that holds nothing, so that its runs can be compared with each other.
+    if ctx.fake.is_some() { thermite.pt_fake_reset() }
+    thermite.Crash.revive()
+    let update: Option<str> = thermite.pt_update_of(program)
+    let project: thermite.PtProject = match thermite.pt_make(thermite.pt_dir_of(scratch, "case"), ctx, program, .None) {
+        .Ok(p) => {
+            let _ = thermite.pt_take(mut steps, "lock", .Ok(()))
+            p
+        },
+        .Err(why) => {
+            let _ = thermite.pt_take(mut steps, "lock", .Err(why))
+            return steps
+        },
+    }
+    // Whatever a step finds, what was made is destroyed at the end.
+    let first: Result<jv.Json, str> = thermite.pt_planned(project, true)
+    let ok: bool = thermite.pt_take(mut steps, "plan", thermite.pt_unit(first))
+    let plan: Option<jv.Json> = match first { .Ok(j) => .Some(j.clone()), .Err(_) => .None }
+    // The resources the first apply starts, with the writes the API carried out by then.
+    let _ = thermite.PtLog.take()
+    let _ = thermite.PtLog.take_starts()
+    if ok { ok = thermite.pt_take(mut steps, "apply", thermite.pt_unit(thermite.pt_converged(thermite.pt_apply_plain(project)))) }
+    let starts: Vec<(str, u64)> = thermite.PtLog.take_starts()
+    let writes: u64 = if ctx.fake.is_some() { thermite.pt_fake_writes() } else { 0 }
+    let points: Vec<(u64, str)> = thermite.pt_points(starts, writes)
+    let reference: thermite.State = thermite.pt_state(project)
+    if ok { ok = thermite.pt_take(mut steps, "plan again", thermite.pt_unit(thermite.pt_planned(project, false))) }
+    if ok { ok = thermite.pt_take(mut steps, "refresh", thermite.pt_clean(project)) }
+    let hardened: bool = ok && !ctx.quick
+    if hardened {
+        steps.push(thermite.pt_schema(ctx, project, plan, "schema"))
+        steps.push(thermite.pt_purity(ctx, project))
+        steps.push(thermite.pt_replace(ctx, project))
+        steps.push(thermite.pt_adopt(ctx, project))
+        steps.push(thermite.pt_drift(ctx, project, program, update))
+    }
+    match update {
+        .Some(up) => if ok {
+            ok = thermite.pt_take(mut steps, "edit", thermite.pt_program(project, up))
+            if ok { ok = thermite.pt_take(mut steps, "plan the update", thermite.pt_unit(thermite.pt_planned(project, true))) }
+            if ok { ok = thermite.pt_take(mut steps, "apply the update", thermite.pt_unit(thermite.pt_converged(thermite.pt_apply_plain(project)))) }
+            if ok { ok = thermite.pt_take(mut steps, "plan after the update", thermite.pt_unit(thermite.pt_planned(project, false))) }
+            if ok { ok = thermite.pt_take(mut steps, "refresh after the update", thermite.pt_clean(project)) }
+            if ok && hardened { steps.push(thermite.pt_schema(ctx, project, .None, "schema after the update")) }
+        },
+        .None => (),
+    }
+    let _ = thermite.pt_take(mut steps, "destroy", thermite.pt_unit(thermite.pt_converged(thermite.pt_destroy(project))))
+    if hardened {
+        steps.push(thermite.pt_crash(ctx, scratch, program, project, reference, points))
+        steps.push(thermite.pt_twice(ctx, scratch, program, update, project))
+    }
+    if ctx.planted {
+        // Every project of the case: the life's, and the ones its checks made.
+        let leaked: bool = false
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(scratch)? } catch { _ => [] }
+        for e in entries {
+            if thermite.has_text(thermite.pt_written(thermite.join(thermite.join(scratch, e.name), thermite.PT_PROJECT)), thermite.PT_PLANTED) { leaked = true }
+        }
+        let _ = thermite.pt_take(mut steps, "secrets", if leaked {
+            .Err("the credential is in what the run wrote to .thermite: a plan, a state file or their backups")
+        } else { .Ok(()) })
+    }
+    steps
+}

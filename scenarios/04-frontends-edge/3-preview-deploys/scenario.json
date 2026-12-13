@@ -1,0 +1,162 @@
+{
+  "id": "04-3",
+  "title": "Preview deployments at scale",
+  "source": "04-frontends-edge.md, scenario 3",
+  "verdict": "passes",
+  "notes": "thermite.outputs is the primitive v2 lacked: each preview stage reads core@prod and pins only the outputs it uses, creates its resources inside infrastructure core owns, and is destroyed on its own. Core can't be destroyed while a preview reads it (E_HAS_CONSUMERS). A second push to the same PR waits behind the stack lock (E_APPLY_IN_PROGRESS). A slow Neon branch is the retry option. Abandoned previews need a sweep, and stage TTLs are out of v1 (D18).",
+  "issues": [],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly,neon-anomaly"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-example",
+          "name": "example.com"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "core",
+      "dir": "core",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 3
+      }
+    },
+    {
+      "name": "PR 101; Neon is rate-limited at first",
+      "dir": "preview",
+      "stage": "pr-101",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "type": "fake.neon.Branch"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.neon.RateLimited",
+                "message": "429",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "retry"
+        ],
+        "live": 12
+      }
+    },
+    {
+      "name": "the plan pins only what the preview used",
+      "dir": "preview",
+      "stage": "pr-102",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 9
+        },
+        "includes": [
+          "previewBucketName",
+          "hostedZoneId"
+        ]
+      }
+    },
+    {
+      "name": "PR 102, slowly",
+      "dir": "preview",
+      "stage": "pr-102",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "type": "fake.neon.Branch"
+              },
+              "latencyMs": 900
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "background": true
+    },
+    {
+      "name": "a second push to PR 102 meanwhile",
+      "dir": "preview",
+      "stage": "pr-102",
+      "sleepMs": 400,
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_APPLY_IN_PROGRESS"
+        ]
+      }
+    },
+    {
+      "name": "PR 102 lands",
+      "dir": "preview",
+      "stage": "pr-102",
+      "join": "PR 102, slowly",
+      "run": "apply",
+      "expect": {
+        "exit": 0,
+        "outcome": "converged",
+        "live": 21
+      }
+    },
+    {
+      "name": "core can't be destroyed under its previews",
+      "dir": "core",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "name": "PR 101 merges",
+      "dir": "preview",
+      "stage": "pr-101",
+      "run": "teardown",
+      "expect": {
+        "live": 12
+      }
+    },
+    {
+      "name": "PR 102 closes",
+      "dir": "preview",
+      "stage": "pr-102",
+      "run": "teardown",
+      "expect": {
+        "live": 3
+      }
+    },
+    {
+      "name": "now core can go",
+      "dir": "core",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

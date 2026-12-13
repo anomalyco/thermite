@@ -1,0 +1,118 @@
+{
+  "id": "10-3",
+  "title": "Long creates and throttling at scale",
+  "source": "10-operations-failure.md, scenario 3",
+  "verdict": "passes",
+  "notes": "299 resources in one plan, applied in parallel by their dependencies while every seventh create is throttled and the database fails twice for capacity before it succeeds. A kill -9 mid-way is recovered with no duplicates. Slow creates hold up only what depends on them. The friction: throttling is the API's behaviour, not the resource's, and the only place the design gives retries is a per-resource option, so the program threads the same option through every call. The design says nothing about rate budgets or a plugin-level retry policy.",
+  "issues": [
+    "I12"
+  ],
+  "stage": "prod",
+  "seed": {
+    "data": {
+      "azs": [
+        {
+          "name": "a",
+          "state": "available"
+        },
+        {
+          "name": "b",
+          "state": "available"
+        },
+        {
+          "name": "c",
+          "state": "available"
+        },
+        {
+          "name": "d",
+          "state": "available"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "one plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 299
+        },
+        "mutations": 0
+      }
+    },
+    {
+      "name": "apply under throttling; killed mid-way",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create"
+              },
+              "every": 7,
+              "times": -1,
+              "fail": {
+                "tag": "fake.Throttled",
+                "message": "Rate exceeded",
+                "transient": true
+              }
+            },
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.rds.Instance:main"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.rds.InsufficientCapacity",
+                "message": "InsufficientDBInstanceCapacity",
+                "transient": true
+              }
+            },
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.cloudfront.Distribution:cdn"
+              },
+              "latencyMs": 300
+            },
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.ec2.RouteTableAssociation:b-17"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "apply again: everything exists once",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 299,
+        "rows": 299
+      }
+    },
+    {
+      "cloud": [
+        {
+          "chaos": []
+        }
+      ],
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

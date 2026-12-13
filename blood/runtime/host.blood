@@ -1,0 +1,67 @@
+namespace rt;
+
+/// What a host function gives back (psychoscript's `HostResult`).
+enum rt.Return {
+    /// The call returns this value.
+    Value { value: rt.Value },
+    /// The call throws this value where the program made it; the program may catch it.
+    Throw { value: rt.Value },
+    /// The call throws the failure (an error whose name is its kind); the program may catch it.
+    Fail { failure: rt.Failure },
+    /// The run stops here (psychoscript's `HostValue::Interrupt`): no `catch` or `finally` of the program runs. The
+    /// host has kept why.
+    Interrupt,
+}
+
+/// What a path under a namespace global is (psychoscript's `Resolved`).
+enum rt.Resolved {
+    /// A function that calls `globalThis[global][member]` with `leading` before the arguments it is given, and
+    /// returns what that returns: thermite's `instance.service.Type(...)` is `__t.declare(instance, type, ...)`.
+    Bind { global: str, member: str, leading: Vec<rt.Value> },
+    /// The failure, thrown where the program calls the path.
+    Missing { failure: rt.Failure },
+}
+
+/// The source of a module the run asks for by name (`__ps_module(name)`).
+enum rt.ModuleSource {
+    /// The code to compile as the module `name` (errors and stacks say `name:line:col`). Its completion value, or
+    /// what its top-level `return` gives, is what `__ps_module` returns.
+    Code { name: str, code: str },
+    /// The failure, thrown where `__ps_module` was called.
+    Missing { failure: rt.Failure },
+}
+
+/// What the host answers for a run: psychoscript's host functions, its hooks, its namespaces and its module
+/// loader, as one service the VM calls. thermite provides a layer of it per run (`provide { Host } { rt.run(..) }`).
+service rt.Host {
+    /// A call of the host function the run's globals name `name` (`rt.Global.HostFn`), with its arguments as the
+    /// VM copies them out: labeled values as `Labeled`, wherever they are, text with its parts.
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return;
+    /// A labeled value is about to decide control flow (only with `spec.labels`).
+    fn decide(d: rt.Decision) -> rt.Verdict;
+    /// An operation derived a value from one with a label `spec.derive_prefixes` picks.
+    fn derive(d: rt.Derivation) -> rt.Derived;
+    /// A path the program calls under a namespace global (`rt.Global.Namespace`): `ns.a.b(...)` asks for `["a", "b"]`.
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved;
+    /// The source of the module `name`, the first time the run asks for it.
+    fn module(name: str) -> rt.ModuleSource;
+}
+
+/// A piece of what a driver sends out: text as it is, or a secret's bytes, encoded as the text around it takes
+/// them (psychoscript-std's `Piece`).
+enum rt.Piece {
+    Text { bytes: Vec<u8> },
+    /// `json` is how many JSON strings the secret stands inside: its bytes are escaped as a JSON string's content
+    /// that many times.
+    Secret { bytes: Vec<u8>, json: u64 },
+}
+
+/// The host's secret handles, as psychoscript-std asks for them in a driver (its `Secrets` trait): what a driver
+/// holds for a secret is a token, and the library asks the host for the bytes where something leaves the process,
+/// and for a token where it seals what comes in.
+service rt.Secrets {
+    /// `data` cut at the tokens it holds, each token's bytes in its place. None for a token this run never gave out.
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>>;
+    /// A new handle for `bytes`, as the token a driver holds.
+    fn seal(bytes: Vec<u8>) -> str;
+}

@@ -1,0 +1,71 @@
+{
+  "id": "04-4",
+  "title": "Cloudflare Workers and Durable Objects migrations",
+  "source": "04-frontends-edge.md, scenario 4",
+  "verdict": "passes",
+  "notes": "Dropping a class that holds data is refused at plan, with a fix an agent can follow: the plugin's plan() returns a refusal, and the plan reports it as E_PLUGIN_REFUSED with the plugin's message and fix (D29). Nothing is silently converted. Retiring the class instead is an ordinary reviewed update, and the two-deploy choreography is two plans.",
+  "issues": [
+    "I8"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNT": "cf-anomaly"
+  },
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "an edit drops the Hits class",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLUGIN_REFUSED"
+        ],
+        "at": "thermite.js:4"
+      }
+    },
+    {
+      "name": "retire it instead: deploy 1 of 2",
+      "use": "v3",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.workers.DurableNamespace:counter": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "deploy 2 of 2: a retired class may go",
+      "use": "v2",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "destroy: the Worker is protected",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Blood 0.0.2 passes the final object list in a response file. Leave compilation alone.
+set -eu
+for arg do
+  case "$arg" in
+    @*.rsp) exec clang "$@" -static-pie -O2 -fPIE "$(dirname "$0")/resolver.c" ;;
+  esac
+done
+exec clang "$@"

@@ -1,0 +1,38 @@
+{
+  "name": "fake",
+  "contract": 1,
+  "config": {
+    "account": {
+      "type": "string",
+      "class": "target",
+      "verify": "account"
+    },
+    "region": {
+      "type": "string",
+      "class": "target",
+      "required": true
+    },
+    "cluster": {
+      "type": "string",
+      "class": "target"
+    },
+    "role": {
+      "type": "string",
+      "class": "access"
+    },
+    "token": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    },
+    "profile": {
+      "type": "string",
+      "class": "machine",
+      "env": "FAKE_PROFILE"
+    }
+  },
+  "ctx": "fake:{account}/{region}",
+  "auth": {
+    "whoami": "callerIdentity"
+  }
+}

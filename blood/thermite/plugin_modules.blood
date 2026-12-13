@@ -1,0 +1,64 @@
+namespace thermite;
+
+// What a plugin's code is checked for when it loads (Rust: `plugin::load_modules`): driver.js and plan.js, and every
+// file they import, are prepared as modules (source.blood) and compiled by psychoscript's Blood runtime (rt.compile_error,
+// with the limit of a plugin's file). A diagnostic of the preparation (an `E_IMPORT`, and in what plan.js reaches,
+// what plan mode refuses), an import that leaves the folder or isn't in it, and a file that doesn't compile fail the
+// load, at the first file that has one, in the order Rust's walk takes them.
+
+/// The most source a plugin's file may have (Rust: `driver::MAX_PLUGIN_SOURCE_BYTES`).
+const thermite.MAX_PLUGIN_SOURCE_BYTES: u64 = 8388608
+
+priv fn plugin_modules_has(list: Vec<str>, s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+/// Checks the code of the plugin `name` in `folder` as `load_modules` does.
+fn thermite.plugin_load_modules(folder: str, name: str) needs { std.sys.Host } fails { thermite.PluginError } {
+    let compiled: Vec<str> = []
+    let pure: Vec<str> = []
+    // A stack, as Rust's Vec: the last one pushed is taken first.
+    let wanted: Vec<str> = []
+    let wanted_pure: Vec<bool> = []
+    for root in [("driver.js", false), ("plan.js", true)] {
+        if plugin_is_file(thermite.join(folder, root.0)) {
+            wanted.push(root.0.clone())
+            wanted_pure.push(root.1)
+        }
+    }
+    while wanted.len() > 0 {
+        let path: str = wanted.pop() ?? ""
+        let is_pure: bool = wanted_pure.pop() ?? false
+        if plugin_modules_has(compiled, path) && (!is_pure || plugin_modules_has(pure, path)) { continue }
+        let full: str = thermite.join(folder, path)
+        let source: str = match plugin_read(full)? {
+            .Some(s) => s.clone(),
+            .None => fail thermite.plugin_parse_error(full, "it is imported, and it is not in the plugin's folder"),
+        }
+        let module: str = "plugin:$name/$path"
+        let prepared: thermite.Prepared = thermite.prepare(source, module, thermite.FileKind.Module)
+        let wrong: Vec<str> = []
+        for d in prepared.diagnostics {
+            if is_pure || d.code != "E_NONDETERMINISTIC" { wrong.push(thermite.Diag.text(d)) }
+        }
+        if wrong.len() > 0 { fail thermite.plugin_parse_error(full, std.text.join(wrong, "; ")) }
+        if is_pure && !plugin_modules_has(pure, path) { pure.push(path.clone()) }
+        let code: str = prepared.code.clone()
+        let folder_of: str = thermite.parent(path)
+        for specifier in prepared.imports {
+            let target: str = thermite.tidy(thermite.join(folder_of, specifier))
+            if target.starts_with("..") {
+                fail thermite.plugin_parse_error(full, "the import $specifier leaves the plugin's folder")
+            }
+            code = code.replace("__t.im(${jv.quote(specifier)})", "__t.im(${jv.quote(target)})")
+            wanted.push(target.clone())
+            wanted_pure.push(is_pure)
+        }
+        match rt.compile_error(code, module, .Some(thermite.MAX_PLUGIN_SOURCE_BYTES)) {
+            .Some(message) => fail thermite.plugin_parse_error(full, message),
+            .None => (),
+        }
+        if !plugin_modules_has(compiled, path) { compiled.push(path.clone()) }
+    }
+}

@@ -1,0 +1,1360 @@
+[
+ {
+  "name": "no manifest",
+  "files": {},
+  "result": "<dir>/manifest.json: a plugin folder needs a manifest.json"
+ },
+ {
+  "name": "empty manifest",
+  "files": {
+   "manifest.json": ""
+  },
+  "result": "<dir>/manifest.json: EOF while parsing a value at line 1 column 0"
+ },
+ {
+  "name": "syntax",
+  "files": {
+   "manifest.json": "{"
+  },
+  "result": "<dir>/manifest.json: EOF while parsing an object at line 1 column 1"
+ },
+ {
+  "name": "array",
+  "files": {
+   "manifest.json": "[]"
+  },
+  "result": "<dir>/manifest.json: invalid length 0, expected struct Manifest with 5 elements at line 1 column 2"
+ },
+ {
+  "name": "array1",
+  "files": {
+   "manifest.json": "[1]"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `1`, expected a string at line 1 column 2"
+ },
+ {
+  "name": "string",
+  "files": {
+   "manifest.json": "\"x\""
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"x\", expected struct Manifest at line 1 column 3"
+ },
+ {
+  "name": "string ws",
+  "files": {
+   "manifest.json": "  \"x\" "
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"x\", expected struct Manifest at line 1 column 5"
+ },
+ {
+  "name": "null",
+  "files": {
+   "manifest.json": "null"
+  },
+  "result": "<dir>/manifest.json: invalid type: null, expected struct Manifest at line 1 column 4"
+ },
+ {
+  "name": "number",
+  "files": {
+   "manifest.json": "5"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `5`, expected struct Manifest at line 1 column 1"
+ },
+ {
+  "name": "float",
+  "files": {
+   "manifest.json": "1.5"
+  },
+  "result": "<dir>/manifest.json: invalid type: floating point `1.5`, expected struct Manifest at line 1 column 3"
+ },
+ {
+  "name": "neg",
+  "files": {
+   "manifest.json": "-3"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `-3`, expected struct Manifest at line 1 column 2"
+ },
+ {
+  "name": "bool",
+  "files": {
+   "manifest.json": "true"
+  },
+  "result": "<dir>/manifest.json: invalid type: boolean `true`, expected struct Manifest at line 1 column 4"
+ },
+ {
+  "name": "empty obj",
+  "files": {
+   "manifest.json": "{}"
+  },
+  "result": "<dir>/manifest.json: missing field `name` at line 1 column 2"
+ },
+ {
+  "name": "empty obj nl",
+  "files": {
+   "manifest.json": "{\n}"
+  },
+  "result": "<dir>/manifest.json: missing field `name` at line 2 column 1"
+ },
+ {
+  "name": "name number",
+  "files": {
+   "manifest.json": "{\"name\": 5}"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `5`, expected a string at line 1 column 10"
+ },
+ {
+  "name": "name null",
+  "files": {
+   "manifest.json": "{\"name\": null}"
+  },
+  "result": "<dir>/manifest.json: invalid type: null, expected a string at line 1 column 13"
+ },
+ {
+  "name": "name arr",
+  "files": {
+   "manifest.json": "{\"name\": [1]}"
+  },
+  "result": "<dir>/manifest.json: invalid type: sequence, expected a string at line 1 column 9"
+ },
+ {
+  "name": "name obj",
+  "files": {
+   "manifest.json": "{\"name\": {}}"
+  },
+  "result": "<dir>/manifest.json: invalid type: map, expected a string at line 1 column 9"
+ },
+ {
+  "name": "name bool",
+  "files": {
+   "manifest.json": "{\"name\": true}"
+  },
+  "result": "<dir>/manifest.json: invalid type: boolean `true`, expected a string at line 1 column 13"
+ },
+ {
+  "name": "name float",
+  "files": {
+   "manifest.json": "{\"name\": 1.5}"
+  },
+  "result": "<dir>/manifest.json: invalid type: floating point `1.5`, expected a string at line 1 column 12"
+ },
+ {
+  "name": "name neg",
+  "files": {
+   "manifest.json": "{\"name\": -2}"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `-2`, expected a string at line 1 column 11"
+ },
+ {
+  "name": "unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"bogus\":1}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 1 column 19"
+ },
+ {
+  "name": "unknown ws",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"bogus\"   :1}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 1 column 22"
+ },
+ {
+  "name": "unknown nl",
+  "files": {
+   "manifest.json": "{\n  \"name\": \"x\",\n  \"bogus\": 1\n}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 3 column 9"
+ },
+ {
+  "name": "unknown first",
+  "files": {
+   "manifest.json": "{\"bogus\":1,\"name\":5}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 1 column 8"
+ },
+ {
+  "name": "type first",
+  "files": {
+   "manifest.json": "{\"name\":5,\"bogus\":1}"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `5`, expected a string at line 1 column 9"
+ },
+ {
+  "name": "contract str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":\"1\"}"
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"1\", expected u32 at line 1 column 26"
+ },
+ {
+  "name": "contract neg",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":-1}"
+  },
+  "result": "<dir>/manifest.json: invalid value: integer `-1`, expected u32 at line 1 column 25"
+ },
+ {
+  "name": "contract big",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":5000000000}"
+  },
+  "result": "<dir>/manifest.json: invalid value: integer `5000000000`, expected u32 at line 1 column 33"
+ },
+ {
+  "name": "contract float",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":1.5}"
+  },
+  "result": "<dir>/manifest.json: invalid type: floating point `1.5`, expected u32 at line 1 column 26"
+ },
+ {
+  "name": "contract null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":null}"
+  },
+  "result": "<dir>/manifest.json: invalid type: null, expected u32 at line 1 column 27"
+ },
+ {
+  "name": "contract exp",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":1e2}"
+  },
+  "result": "<dir>/manifest.json: invalid type: floating point `100.0`, expected u32 at line 1 column 26"
+ },
+ {
+  "name": "contract arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":[1]}"
+  },
+  "result": "<dir>/manifest.json: invalid type: sequence, expected u32 at line 1 column 23"
+ },
+ {
+  "name": "contract obj",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":{\"a\":1}}"
+  },
+  "result": "<dir>/manifest.json: invalid type: map, expected u32 at line 1 column 23"
+ },
+ {
+  "name": "contract bool",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"contract\":true}"
+  },
+  "result": "<dir>/manifest.json: invalid type: boolean `true`, expected u32 at line 1 column 27"
+ },
+ {
+  "name": "config arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":[]}"
+  },
+  "result": "<dir>/manifest.json: invalid type: sequence, expected a map at line 1 column 21"
+ },
+ {
+  "name": "config str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":\"a\"}"
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"a\", expected a map at line 1 column 24"
+ },
+ {
+  "name": "config null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":null}"
+  },
+  "result": "<dir>/manifest.json: invalid type: null, expected a map at line 1 column 25"
+ },
+ {
+  "name": "config entry str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":\"string\"}}"
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"string\", expected struct ConfigField at line 1 column 34"
+ },
+ {
+  "name": "config entry empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{}}}"
+  },
+  "result": "<dir>/manifest.json: missing field `type` at line 1 column 28"
+ },
+ {
+  "name": "config entry no class",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\"}}}"
+  },
+  "result": "<dir>/manifest.json: missing field `class` at line 1 column 43"
+ },
+ {
+  "name": "config entry no type",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"class\":\"target\"}}}"
+  },
+  "result": "<dir>/manifest.json: missing field `type` at line 1 column 44"
+ },
+ {
+  "name": "config entry bad class",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":\"other\"}}}"
+  },
+  "result": "<dir>/manifest.json: unknown variant `other`, expected one of `target`, `access`, `machine` at line 1 column 58"
+ },
+ {
+  "name": "config entry class num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":5}}}"
+  },
+  "result": "<dir>/manifest.json: expected value at line 1 column 52"
+ },
+ {
+  "name": "config entry class obj",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":{}}}}"
+  },
+  "result": "<dir>/manifest.json: expected value at line 1 column 53"
+ },
+ {
+  "name": "config entry class null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":null}}}"
+  },
+  "result": "<dir>/manifest.json: expected value at line 1 column 52"
+ },
+ {
+  "name": "config entry unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":\"target\",\"bogus\":1}}}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `type`, `class`, `required`, `secret`, `verify`, `env` at line 1 column 67"
+ },
+ {
+  "name": "config entry required str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":\"target\",\"required\":\"yes\"}}}"
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"yes\", expected a boolean at line 1 column 76"
+ },
+ {
+  "name": "config entry verify num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":\"target\",\"verify\":5}}}"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `5`, expected a string at line 1 column 70"
+ },
+ {
+  "name": "config entry env null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":\"target\",\"env\":null}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "config ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"config\":{\"a\":{\"type\":\"string\",\"class\":\"access\",\"secret\":true,\"env\":\"A\",\"verify\":\"v\"}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "ctx num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"ctx\":5}"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `5`, expected a string at line 1 column 19"
+ },
+ {
+  "name": "auth str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"auth\":\"a\"}"
+  },
+  "result": "<dir>/manifest.json: invalid type: string \"a\", expected struct Auth at line 1 column 22"
+ },
+ {
+  "name": "auth empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"auth\":{}}"
+  },
+  "result": "<dir>/manifest.json: missing field `whoami` at line 1 column 21"
+ },
+ {
+  "name": "auth unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"auth\":{\"whoami\":\"a\",\"b\":1}}"
+  },
+  "result": "<dir>/manifest.json: unknown field `b`, expected `whoami` at line 1 column 36"
+ },
+ {
+  "name": "auth num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"auth\":{\"whoami\":1}}"
+  },
+  "result": "<dir>/manifest.json: invalid type: integer `1`, expected a string at line 1 column 30"
+ },
+ {
+  "name": "auth null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"auth\":null}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "dup key",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"name\":\"y\"}"
+  },
+  "result": "<dir>/manifest.json: duplicate field `name` at line 1 column 18"
+ },
+ {
+  "name": "trailing comma",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",}"
+  },
+  "result": "<dir>/manifest.json: trailing comma at line 1 column 13"
+ },
+ {
+  "name": "bom",
+  "files": {
+   "manifest.json": "﻿{\"name\":\"x\"}"
+  },
+  "result": "<dir>/manifest.json: expected value at line 1 column 1"
+ },
+ {
+  "name": "unicode name",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"ünï\":1}"
+  },
+  "result": "<dir>/manifest.json: unknown field `ünï`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 1 column 19"
+ },
+ {
+  "name": "unknown escape",
+  "files": {
+   "manifest.json": "{\"name\":\"x\",\"a\\\"b\":1}"
+  },
+  "result": "<dir>/manifest.json: unknown field `a\"b`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 1 column 18"
+ },
+ {
+  "name": "crlf",
+  "files": {
+   "manifest.json": "{\r\n\"name\":\"x\",\r\n\"bogus\":1}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 3 column 7"
+ },
+ {
+  "name": "multibyte before",
+  "files": {
+   "manifest.json": "{\"name\":\"é\",\"bogus\":1}"
+  },
+  "result": "<dir>/manifest.json: unknown field `bogus`, expected one of `name`, `contract`, `config`, `ctx`, `auth` at line 1 column 20"
+ },
+ {
+  "name": "types syntax",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{"
+  },
+  "result": "<dir>/types.json: EOF while parsing an object at line 1 column 1"
+ },
+ {
+  "name": "types array",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "[]"
+  },
+  "result": "<dir>/types.json: invalid type: sequence, expected a map at line 1 column 0"
+ },
+ {
+  "name": "types string",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "\"x\""
+  },
+  "result": "<dir>/types.json: invalid type: string \"x\", expected a map at line 1 column 3"
+ },
+ {
+  "name": "types null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "null"
+  },
+  "result": "<dir>/types.json: invalid type: null, expected a map at line 1 column 4"
+ },
+ {
+  "name": "types empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": ""
+  },
+  "result": "<dir>/types.json: EOF while parsing a value at line 1 column 0"
+ },
+ {
+  "name": "types empty obj",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types entry no props",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{}}"
+  },
+  "result": "<dir>/types.json: a.T declares no props: a type declares its props, as {} when it has none"
+ },
+ {
+  "name": "types entry str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":\"x\"}"
+  },
+  "result": "<dir>/types.json: a.T declares no props: a type declares its props, as {} when it has none"
+ },
+ {
+  "name": "types entry num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":5}"
+  },
+  "result": "<dir>/types.json: a.T declares no props: a type declares its props, as {} when it has none"
+ },
+ {
+  "name": "types entry null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":null}"
+  },
+  "result": "<dir>/types.json: a.T declares no props: a type declares its props, as {} when it has none"
+ },
+ {
+  "name": "types entry arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":[]}"
+  },
+  "result": "<dir>/types.json: a.T declares no props: a type declares its props, as {} when it has none"
+ },
+ {
+  "name": "types no outputs",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no outputs: a type declares its outputs, itself or through $defaults"
+ },
+ {
+  "name": "types ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types unknown field",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"bogus\":1}}"
+  },
+  "result": "<dir>/types.json: a.T: unknown field `bogus`, expected one of `props`, `outputs`, `replace`, `errors`, `delete`, `recovery`, `effect`, `stateful`, `nameMax`, `plan`, `timeouts`, `driver`"
+ },
+ {
+  "name": "types props arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":[],\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: sequence, expected a map"
+ },
+ {
+  "name": "types props str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":\"x\",\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected a map"
+ },
+ {
+  "name": "types props null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":null,\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: null, expected a map"
+ },
+ {
+  "name": "types prop num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":5},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: invalid type: integer `5`, expected struct PropFull"
+ },
+ {
+  "name": "types prop null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":null},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: invalid type: null, expected struct PropFull"
+ },
+ {
+  "name": "types prop arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":[\"string\"]},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types prop arr empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":[]},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no type for its prop p"
+ },
+ {
+  "name": "types prop bool",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":true},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: invalid type: boolean `true`, expected struct PropFull"
+ },
+ {
+  "name": "types prop empty obj",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no type for its prop p"
+ },
+ {
+  "name": "types prop empty str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":\"\"},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no type for its prop p"
+ },
+ {
+  "name": "types prop bad str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":\"text\"},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: \"text\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types prop unknown field",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"bogus\":1}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: unknown field `bogus`, expected one of `type`, `required`, `replace`, `secret`, `writeOnly`"
+ },
+ {
+  "name": "types prop required str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"required\":\"x\"}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: invalid type: string \"x\", expected a boolean"
+ },
+ {
+  "name": "types prop required num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"required\":1}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: invalid type: integer `1`, expected a boolean"
+ },
+ {
+  "name": "types prop secret bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"secret\":\"maybe\"}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: secret is true, false or \"allowed\", not \"maybe\""
+ },
+ {
+  "name": "types prop secret num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"secret\":1}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: secret is true, false or \"allowed\", not 1"
+ },
+ {
+  "name": "types prop secret allowed",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"secret\":\"allowed\"}},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types prop writeOnly",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"writeOnly\":\"x\"}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop p that is not { type, required, replace, secret, writeOnly }: invalid type: string \"x\", expected a boolean"
+ },
+ {
+  "name": "types prop type obj bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"list\":\"string\",\"more\":1}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: a list type has no more"
+ },
+ {
+  "name": "types output num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":5}}}"
+  },
+  "result": "<dir>/types.json: a.T has an output o that is not { type, echo, stable, secret, nullable, restore }: invalid type: integer `5`, expected struct OutputFull"
+ },
+ {
+  "name": "types output empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":{}}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no type for its output o"
+ },
+ {
+  "name": "types output unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":{\"type\":\"string\",\"bogus\":1}}}}"
+  },
+  "result": "<dir>/types.json: a.T has an output o that is not { type, echo, stable, secret, nullable, restore }: unknown field `bogus`, expected one of `restore`, `type`, `echo`, `stable`, `secret`, `nullable`, `driver`"
+ },
+ {
+  "name": "types output echo num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":{\"type\":\"string\",\"echo\":1}}}}"
+  },
+  "result": "<dir>/types.json: a.T has an output o that is not { type, echo, stable, secret, nullable, restore }: invalid type: integer `1`, expected a string"
+ },
+ {
+  "name": "types output bad type",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":\"zzz\"}}}"
+  },
+  "result": "<dir>/types.json: a.T output o: \"zzz\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types output null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":null}}}"
+  },
+  "result": "<dir>/types.json: a.T has an output o that is not { type, echo, stable, secret, nullable, restore }: invalid type: null, expected struct OutputFull"
+ },
+ {
+  "name": "types replace bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"replace\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: unknown variant `x`, expected `create-first` or `destroy-first`"
+ },
+ {
+  "name": "types replace num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"replace\":1}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: integer `1`, expected string or map"
+ },
+ {
+  "name": "types replace null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"replace\":null}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types replace ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"replace\":\"destroy-first\"}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types errors str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"errors\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected a sequence"
+ },
+ {
+  "name": "types errors bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"errors\":[1]}}"
+  },
+  "result": "<dir>/types.json: a.T: data did not match any variant of untagged enum ErrorRaw"
+ },
+ {
+  "name": "types errors obj bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"errors\":[{\"tag\":\"x\",\"bogus\":1}]}}"
+  },
+  "result": "<dir>/types.json: a.T: data did not match any variant of untagged enum ErrorRaw"
+ },
+ {
+  "name": "types errors obj missing",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"errors\":[{\"transient\":true}]}}"
+  },
+  "result": "<dir>/types.json: a.T: data did not match any variant of untagged enum ErrorRaw"
+ },
+ {
+  "name": "types errors ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"errors\":[\"a\",{\"tag\":\"b\",\"transient\":true}]}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types delete str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"delete\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected struct DeleteDef"
+ },
+ {
+  "name": "types delete unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"delete\":{\"bogus\":1}}}"
+  },
+  "result": "<dir>/types.json: a.T: unknown field `bogus`, expected `kind` or `refuse`"
+ },
+ {
+  "name": "types delete kind num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"delete\":{\"kind\":1}}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: integer `1`, expected a string"
+ },
+ {
+  "name": "types recovery num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"recovery\":1}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: integer `1`, expected a string"
+ },
+ {
+  "name": "types effect str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"effect\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected a boolean"
+ },
+ {
+  "name": "types nameMax neg",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"nameMax\":-1}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid value: integer `-1`, expected usize"
+ },
+ {
+  "name": "types nameMax str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"nameMax\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected usize"
+ },
+ {
+  "name": "types nameMax float",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"nameMax\":1.5}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: floating point `1.5`, expected usize"
+ },
+ {
+  "name": "types nameMax big",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"nameMax\":99999999999999999999}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: floating point `1e+20`, expected usize"
+ },
+ {
+  "name": "types plan num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"plan\":1}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: integer `1`, expected a boolean"
+ },
+ {
+  "name": "types timeouts bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"timeouts\":{\"create\":\"soon\"}}}"
+  },
+  "result": "<dir>/types.json: a.T timeouts.create is \"soon\", which is not a duration such as \"30m\" or \"1h30m\""
+ },
+ {
+  "name": "types timeouts unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"timeouts\":{\"bogus\":\"1m\"}}}"
+  },
+  "result": "<dir>/types.json: a.T: unknown field `bogus`, expected one of `create`, `update`, `delete`"
+ },
+ {
+  "name": "types timeouts num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"timeouts\":{\"create\":5}}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: integer `5`, expected a string"
+ },
+ {
+  "name": "types timeouts str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"timeouts\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected struct Timeouts"
+ },
+ {
+  "name": "types timeouts ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"timeouts\":{\"create\":\"1h30m\"}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types driver any",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{},\"driver\":5}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types kind num",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":5,\"props\":{},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types kind weird",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"zzz\",\"props\":{},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types kind read no args",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\"}}"
+  },
+  "result": "<dir>/types.json: a.T declares no args: a read declares its args and its result"
+ },
+ {
+  "name": "types kind read no result",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no result: a read declares its args and its result"
+ },
+ {
+  "name": "types kind read ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":\"any\"}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types read arg bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{\"a\":5},\"result\":\"any\"}}"
+  },
+  "result": "<dir>/types.json: a.T has argument a that is not { type, required, replace, secret, writeOnly }: invalid type: integer `5`, expected struct PropFull"
+ },
+ {
+  "name": "types read arg empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{\"a\":\"\"},\"result\":\"any\"}}"
+  },
+  "result": "<dir>/types.json: a.T declares no type for its argument a"
+ },
+ {
+  "name": "types read result bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":\"zzz\"}}"
+  },
+  "result": "<dir>/types.json: a.T result: \"zzz\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types read unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":\"any\",\"bogus\":1}}"
+  },
+  "result": "<dir>/types.json: a.T: unknown field `bogus`, expected one of `args`, `result`, `ephemeral`, `secret`, `driver`"
+ },
+ {
+  "name": "types read props",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":\"any\",\"props\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T: unknown field `props`, expected one of `args`, `result`, `ephemeral`, `secret`, `driver`"
+ },
+ {
+  "name": "types read ephemeral str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":\"any\",\"ephemeral\":\"x\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: string \"x\", expected a boolean"
+ },
+ {
+  "name": "types read driver",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":\"any\",\"driver\":{\"x\":1}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types read args arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":[],\"result\":\"any\"}}"
+  },
+  "result": "<dir>/types.json: a.T: invalid type: sequence, expected a map"
+ },
+ {
+  "name": "types read null result",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"kind\":\"read\",\"args\":{},\"result\":null}}"
+  },
+  "result": "<dir>/types.json: a.T result: null is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "defaults str",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":\"x\"}"
+  },
+  "result": "<dir>/types.json: $defaults: invalid type: string \"x\", expected struct ResourceRaw"
+ },
+ {
+  "name": "defaults null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":null}"
+  },
+  "result": "<dir>/types.json: $defaults: invalid type: null, expected struct ResourceRaw"
+ },
+ {
+  "name": "defaults arr",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":[]}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "defaults empty",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "defaults unknown",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"bogus\":1}}"
+  },
+  "result": "<dir>/types.json: $defaults: unknown field `bogus`, expected one of `props`, `outputs`, `replace`, `errors`, `delete`, `recovery`, `effect`, `stateful`, `nameMax`, `plan`, `timeouts`, `driver`"
+ },
+ {
+  "name": "defaults prop bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"props\":{\"p\":5}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "defaults output ok",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"outputs\":{\"id\":\"string\"}},\"a.T\":{\"props\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "defaults output bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"outputs\":{\"id\":\"zz\"}},\"a.T\":{\"props\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T output id: \"zz\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "defaults timeouts bad",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"timeouts\":{\"create\":\"x\"},\"outputs\":{\"a\":\"string\"}},\"a.T\":{\"props\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T timeouts.create is \"x\", which is not a duration such as \"30m\" or \"1h30m\""
+ },
+ {
+  "name": "defaults timeouts bad2",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"timeouts\":{\"delete\":\"1x\"},\"outputs\":{\"a\":\"string\"}},\"a.T\":{\"props\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T timeouts.delete is \"1x\", which is not a duration such as \"30m\" or \"1h30m\""
+ },
+ {
+  "name": "defaults effect",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"$defaults\":{\"effect\":5},\"a.T\":{\"props\":{},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: $defaults: invalid type: integer `5`, expected a boolean"
+ },
+ {
+  "name": "duplicate type key",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{}},\"a.T\":{\"props\":{},\"outputs\":{\"x\":\"string\"}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types key order",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"b.T\":{\"props\":{\"z\":{\"type\":\"string\",\"required\":true},\"a\":\"number\"},\"outputs\":{\"y\":{\"type\":\"string\",\"echo\":\"z\"}}},\"a.T\":{\"props\":{},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types prop in list",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":\"string[]\",\"q\":\"object\",\"r\":\"list\",\"s\":{\"enum\":[\"a\"]}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T has prop s that is not { type, required, replace, secret, writeOnly }: unknown field `enum`, expected one of `type`, `required`, `replace`, `secret`, `writeOnly`"
+ },
+ {
+  "name": "types spec errors 1",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"object\":{\"f\":{\"type\":\"string\",\"bogus\":1}}}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: f: a field says its type, required and secret, not bogus"
+ },
+ {
+  "name": "types spec errors 2",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"object\":{\"f\":{\"type\":\"string\",\"required\":\"x\"}}}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: f: required is true or false"
+ },
+ {
+  "name": "types spec errors 3",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"union\":{\"x\":\"string\"},\"by\":\"k\"}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: x: the forms of a union with \"by\" are objects, so that each can hold the field k"
+ },
+ {
+  "name": "types spec errors 4",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"union\":{\"x\":{\"object\":{}}},\"by\":5}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: by names a field"
+ },
+ {
+  "name": "types spec errors 5",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"union\":{\"x\":{\"object\":{}}},\"by\":\"a\",\"on\":\"b\"}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: a union is told apart by a field of its own (by) or by one beside it (on), not both"
+ },
+ {
+  "name": "types spec errors 6",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"enum\":[1]}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: an enum type lists its values, as strings: { \"enum\": [\"a\", \"b\"] }"
+ },
+ {
+  "name": "types spec errors 7",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"nothing\":1}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: {\"nothing\":1} is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types spec errors 8",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":5}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: 5 is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types spec errors 9",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"object\":5}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: an object type lists its fields: { \"object\": { field: type } }"
+ },
+ {
+  "name": "types spec errors 10",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"list\":\"nope[]\"}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: \"nope\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types spec errors 11",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"list\":\"x\",\"map\":\"y\"}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: a list type has no map"
+ },
+ {
+  "name": "types spec errors 12",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"union\":{}}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: a union type names its forms: { \"union\": { name: type } }"
+ },
+ {
+  "name": "types spec errors 13",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"union\":{\"a\":\"zz\"}}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: a: \"zz\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types spec errors 14",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"object\":{\"f\":{\"type\":\"string\",\"secret\":\"no\"}}}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: f: secret is true, false or \"allowed\", not \"no\""
+ },
+ {
+  "name": "types spec errors 15",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"object\":{\"f\":{\"type\":\"zz\"}}}}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: f: \"zz\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "types spec errors 16",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":{\"object\":{\"f\":{\"type\":\"string\",\"required\":true,\"secret\":true}}}}},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types prop secret false",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"secret\":false}},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types prop secret null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"secret\":null}},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types prop type null",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":null}},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T declares no type for its prop p"
+ },
+ {
+  "name": "types output restore",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{},\"outputs\":{\"o\":{\"type\":\"string\",\"restore\":true,\"driver\":{\"a\":[1,2.5]}}}}}"
+  },
+  "result": "ok x"
+ },
+ {
+  "name": "types spec string neg",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":\"[]\"},\"outputs\":{}}}"
+  },
+  "result": "<dir>/types.json: a.T prop p: \"\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+ },
+ {
+  "name": "write-only",
+  "files": {
+   "manifest.json": "{\"name\":\"x\"}",
+   "types.json": "{\"a.T\":{\"props\":{\"p\":{\"type\":\"string\",\"writeOnly\":true}},\"outputs\":{}}}"
+  },
+  "result": "ok x"
+ }
+]

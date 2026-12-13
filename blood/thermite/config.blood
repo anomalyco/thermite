@@ -1,0 +1,42 @@
+namespace thermite;
+
+/// What the composition root reads once and hands in (Rust: `engine::Machine`, `crates/thermite/src/config.rs`): how
+/// long a stack's lock lasts and how many plugin calls run at once. The environment is `std.sys.Env` and the clock
+/// `std.sys.Time`, which the root provides (a test provides its own). Blood can't list the environment, only read a
+/// variable by name (BLOOD-FINDINGS.md), which is all thermite does with it.
+struct thermite.Machine {
+    /// How long a stack's lock lasts without being renewed: THERMITE_LOCK_LEASE_MS, else 60 s.
+    lock_lease_ms: u64
+    /// How many plugin calls an apply or a destroy makes at once (Rust: `apply::PARALLEL`).
+    parallel: u64
+    /// An apply makes its plugin calls on this thread, one after the other, with the runtime backend this thread has:
+    /// plugin test's, whose fake answers a driver's requests in this process (plugintest_box.blood). Every command
+    /// but plugin test against a fake has its calls made by the pool's workers.
+    inline: bool
+}
+
+/// How long a stack's lock lasts without being renewed, unless THERMITE_LOCK_LEASE_MS says otherwise.
+const thermite.DEFAULT_LOCK_LEASE_MS: u64 = 60000
+
+/// How many plugin calls an apply or a destroy makes at once.
+const thermite.PARALLEL: u64 = 16
+
+/// This machine (Rust: `config::machine`).
+fn thermite.machine() -> thermite.Machine needs { std.sys.Env } {
+    let lease: u64 = thermite.DEFAULT_LOCK_LEASE_MS
+    match thermite.env("THERMITE_LOCK_LEASE_MS") {
+        .Some(text) => { lease = std.num.parse_u64(text) ?? thermite.DEFAULT_LOCK_LEASE_MS },
+        .None => (),
+    }
+    thermite.Machine { lock_lease_ms: lease, parallel: thermite.PARALLEL, inline: false }
+}
+
+/// An environment variable, as the root provides the environment.
+fn thermite.env(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
+
+/// Unix milliseconds, from the clock the root provides.
+fn thermite.now_ms() -> u64 needs { std.sys.Time } {
+    let ns: i64 = std.time.wall_ns()
+    if ns < 0 { return 0 }
+    ns.to_u64() / 1000000
+}

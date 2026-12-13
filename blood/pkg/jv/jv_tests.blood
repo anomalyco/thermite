@@ -1,0 +1,161 @@
+namespace jv;
+
+/// What serde_json 1.0.157 printed for each (a Rust program, Dec 11).
+test "floats print as serde_json prints them" {
+    let cases: Vec<str> = [
+        "0.1", "1.0", "-0.0", "0.0", "1e+16", "1000000000000000.0", "1.2345678901234568e+17", "1e-7", "0.00001",
+        "1e-6", "0.0001", "0.00001234", "1.5e+300", "5e-324", "2.2250738585072014e-308", "1.7976931348623157e+308",
+        "123.456", "1e+21", "4.20000000000077e-300", "0.30000000000000004", "100.0", "1234567.0",
+        "9007199254740992.0", "0.00003", "1.2345678901234568e+16", "1e+17", "2.5", "-1.5e-10", "1.234e-6",
+        "9.999999999999999e-6",
+    ]
+    for text in cases {
+        let v = jv.parse(text)?
+        assert v.kind is jv.Kind.Float
+        assert jv.Json.write(v) == text
+    }
+}
+
+test "strings escape as serde_json escapes them" {
+    let s: str = ""
+    let b = std.bytes.Bytes.new()
+    for c in 0..32 { b.push_byte(c.to_u8()) }
+    b.push_str("\"\\/")
+    b.push_byte(127u8)
+    b.push_str("é😀")
+    s = std.text.from_utf8_lossy(b.view_of())
+    let want: str = "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\/"
+    let got: str = jv.quote(s)
+    assert got.starts_with(want)
+    assert jv.parse(got)?.text() == s
+}
+
+test "pretty and compact are serde_json's" {
+    let v = jv.parse("{\"b\": [1, {\"c\": []}, {}], \"a\": {\"x\": null, \"y\": true}, \"e\": [], \"n\": -5, \"u\": 18446744073709551615}")?
+    assert jv.Json.write(v) == "{\"b\":[1,{\"c\":[]},{}],\"a\":{\"x\":null,\"y\":true},\"e\":[],\"n\":-5,\"u\":18446744073709551615}"
+    let pretty: str = "{\n  \"b\": [\n    1,\n    {\n      \"c\": []\n    },\n    {}\n  ],\n  \"a\": {\n    \"x\": null,\n    \"y\": true\n  },\n  \"e\": [],\n  \"n\": -5,\n  \"u\": 18446744073709551615\n}"
+    assert jv.Json.pretty(v) == pretty
+}
+
+test "numbers read as serde_json reads them" {
+    let v = jv.parse("{\"a\":1,\"b\":2,\"a\":3, \"f\": 1.50, \"g\": 1e2, \"h\": -0, \"i\": 18446744073709551616, \"j\": -9223372036854775809, \"k\": 12345678901234567890, \"m\": -9223372036854775808}")?
+    assert jv.Json.write(v) == "{\"a\":3,\"b\":2,\"f\":1.5,\"g\":100.0,\"h\":-0.0,\"i\":1.8446744073709552e+19,\"j\":-9.223372036854776e+18,\"k\":12345678901234567890,\"m\":-9223372036854775808}"
+    assert jv.Json.get(v, "a").as_u64() == .Some(3u64)
+    assert jv.Json.get(v, "m").as_i64() == .Some(-9223372036854775807 - 1)
+}
+
+/// Each bad document and serde_json's error for it.
+test "errors are serde_json's" {
+    let cases: Vec<str> = [
+        "", "EOF while parsing a value at line 1 column 0",
+        " ", "EOF while parsing a value at line 1 column 1",
+        "{", "EOF while parsing an object at line 1 column 1",
+        "[", "EOF while parsing a list at line 1 column 1",
+        "[1,", "EOF while parsing a value at line 1 column 3",
+        "{\"a\"", "EOF while parsing an object at line 1 column 4",
+        "{\"a\":", "EOF while parsing a value at line 1 column 5",
+        "{\"a\":1", "EOF while parsing an object at line 1 column 6",
+        "{\"a\":1,}", "trailing comma at line 1 column 8",
+        "[1,]", "trailing comma at line 1 column 4",
+        "{a:1}", "key must be a string at line 1 column 2",
+        "tru", "EOF while parsing a value at line 1 column 3",
+        "01", "invalid number at line 1 column 2",
+        "1.", "EOF while parsing a value at line 1 column 2",
+        "-", "EOF while parsing a value at line 1 column 1",
+        "1e", "EOF while parsing a value at line 1 column 2",
+        "\"abc", "EOF while parsing a string at line 1 column 4",
+        "\"a\\x\"", "invalid escape at line 1 column 4",
+        "\"\\ud800\"", "unexpected end of hex escape at line 1 column 8",
+        "1 2", "trailing characters at line 1 column 3",
+        "{}x", "trailing characters at line 1 column 3",
+        "[1}", "expected `,` or `]` at line 1 column 3",
+        "{\"a\" 1}", "expected `:` at line 1 column 6",
+        "\n\n  [1,\n  2,,]", "expected value at line 4 column 5",
+        "{\"a\":1}\n}", "trailing characters at line 2 column 1",
+        "1e400", "number out of range at line 1 column 5",
+        "-1e400", "number out of range at line 1 column 6",
+        "\"\\u12\"", "EOF while parsing a string at line 1 column 6",
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        let got: str = try { jv.parse(cases[i])?; "ok" } catch { b => jv.Bad.text(b) }
+        assert got == cases[i + 1]
+        i += 2
+    }
+    let deep: str = ""
+    for _k in 0..130 { deep.push("[") }
+    let got: str = try { jv.parse(deep)?; "ok" } catch { b => jv.Bad.text(b) }
+    assert got == "recursion limit exceeded at line 1 column 128"
+}
+
+test "an object keeps its order and sets in place" {
+    let v = jv.obj()
+    jv.Json.set(mut v, "z", jv.i(1))
+    jv.Json.set(mut v, "a", jv.s("x"))
+    jv.Json.set(mut v, "z", jv.b(true))
+    assert jv.Json.write(v) == "{\"z\":true,\"a\":\"x\"}"
+    assert jv.Json.canonical(v) == "{\"a\":\"x\",\"z\":true}"
+    let removed = jv.Json.remove(mut v, "z")
+    assert removed.is_some()
+    assert jv.Json.write(v) == "{\"a\":\"x\"}"
+    assert jv.Json.eq(jv.parse("{\"a\":1,\"b\":[2]}")?, jv.parse("{\"b\":[2],\"a\":1}")?)
+    assert !jv.Json.eq(jv.parse("1")?, jv.parse("1.0")?)
+    let n = jv.number(5.0)
+    assert jv.Json.write(n) == "5"
+    assert jv.Json.write(jv.number(0.5)) == "0.5"
+    assert jv.Json.write(jv.number(-0.0)) == "0"
+}
+
+test "wide objects keep the first position and last value for decoded duplicate keys" {
+    let text: str = "{"
+    for i in 0..80 { text.push("\"k$i\":$i,") }
+    text.push("\"\\u006b0\":-0,\"k31\":42,\"k32\":true,\"k79\":null}")
+    let v = jv.parse(text)?
+    assert v.keys.len() == 80
+    for i in 0..80 { assert v.keys[i] == "k$i" }
+    assert jv.Json.write(v.items[0]) == "-0.0"
+    assert jv.Json.write(v.items[31]) == "42"
+    assert jv.Json.write(v.items[32]) == "true"
+    assert jv.Json.is_null(v.items[79])
+    let removed = jv.Json.remove(mut v, "k31")
+    assert removed.is_some()
+    assert v.keys[31] == "k32"
+    assert jv.Json.is_bool(v.items[31])
+    assert v.keys[78] == "k79"
+    assert jv.Json.is_null(v.items[78])
+    assert !jv.Json.remove(mut v, "absent").is_some()
+}
+
+test "member views and dig preserve null, missing and empty paths" {
+    let v = jv.parse("{\"b\":{\"x\":[1,2]},\"n\":null}")?
+    match jv.Json.field_view(v, "b") {
+        .Some(child) => { assert jv.Json.has(child, "x") },
+        .None => { assert false },
+    }
+    assert jv.Json.field_view(v, "n").is_some()
+    assert !jv.Json.field_view(v, "absent").is_some()
+    assert jv.Json.eq(jv.Json.dig(v, []), v)
+    assert jv.Json.write(jv.Json.dig(v, ["b", "x"])) == "[1,2]"
+    assert jv.Json.is_null(jv.Json.dig(v, ["b", "y"]))
+}
+
+test "canonical order is recursive, leaving the source in insertion order" {
+    let text = "{\"é\":[{\"z\":1,\"a\":2}],\"e\":{\"y\":\"雪\",\"x\":-0.0},\"a\":[]}"
+    let v = jv.parse(text)?
+    let want = "{\"a\":[],\"e\":{\"x\":-0.0,\"y\":\"雪\"},\"é\":[{\"a\":2,\"z\":1}]}"
+    assert jv.Json.canonical(v) == want
+    assert jv.Json.write(jv.Json.sorted(v)) == want
+    assert jv.Json.write(v) == text
+}
+
+test "long strings scan past UTF-8 and escapes without losing byte positions" {
+    let prefix: str = ""
+    for _i in 0..40 { prefix.push("é雪") }
+    let text = "\"${prefix}\\n${prefix}\\ud83d\\ude00\""
+    let v = jv.parse(text)?
+    assert jv.Json.text(v) == "${prefix}\n${prefix}😀"
+    assert jv.Json.write(v) == "\"${prefix}\\n${prefix}😀\""
+    let bad = "[\n  \"${prefix}\\x\"]"
+    let got = try { jv.parse(bad)?; "ok" } catch { b => jv.Bad.text(b) }
+    assert got == "invalid escape at line 2 column 205"
+}

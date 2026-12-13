@@ -1,0 +1,269 @@
+namespace thermite;
+
+// Checking a declaration's values against the specs of its type (D30). Rust: the second half of spec.rs.
+
+/// Something wrong with a declaration (Rust's `Problem`, `(code, message, fix)`).
+struct thermite.Problem {
+    code: str
+    message: str
+    fix: str
+}
+
+fn thermite.problem(code: str, message: str, fix: str) -> thermite.Problem {
+    thermite.Problem { code: code.clone(), message: message.clone(), fix: fix.clone() }
+}
+
+/// What a check is of, for its messages: the props of a type ("prop"), or the arguments of a read ("argument"), and
+/// the type's or the read's name.
+struct thermite.Checked {
+    what: str
+    of: str
+}
+
+/// What a value holds that matters to a check (Rust: `value::refs_of`, the two facts the checks read).
+struct thermite.SpecRefs {
+    secrets: bool
+    pending: bool
+}
+
+priv fn thermite_spec_pending(v: jv.Json) -> bool {
+    if !(v.kind is jv.Kind.Obj) { return false }
+    jv.Json.get(v, "$$pending").is_str()
+}
+
+priv fn thermite_spec_secret(v: jv.Json) -> bool {
+    if !(v.kind is jv.Kind.Obj) { return false }
+    jv.Json.get(v, "$$secret").is_str()
+}
+
+priv fn thermite_spec_note(v: jv.Json, mut refs: thermite.SpecRefs) {
+    if thermite_spec_pending(v) { refs.pending = true }
+    if thermite_spec_secret(v) { refs.secrets = true }
+}
+
+priv fn thermite_spec_collect(v: jv.Json, mut refs: thermite.SpecRefs) {
+    if v.kind is jv.Kind.Arr {
+        for item in v.items { thermite_spec_collect(item, mut refs) }
+        return
+    }
+    if v.kind is jv.Kind.Obj {
+        thermite_spec_note(v, mut refs)
+        let parts: jv.Json = jv.Json.get(v, "$$join")
+        if parts.kind is jv.Kind.Arr {
+            for part in parts.items { thermite_spec_note(part, mut refs) }
+            return
+        }
+        for item in v.items { thermite_spec_collect(item, mut refs) }
+    }
+}
+
+/// Whether a value holds a secret handle or a pending value, at any depth (a join's parts included).
+fn thermite.spec_refs(v: jv.Json) -> thermite.SpecRefs {
+    let refs = thermite.SpecRefs { secrets: false, pending: false }
+    thermite_spec_collect(v, mut refs)
+    refs
+}
+
+/// An object with a key starting with "$": a marker of the engine's (a pending value, a handle, a join, an asset).
+fn thermite.is_marker(v: jv.Json) -> bool {
+    if !(v.kind is jv.Kind.Obj) { return false }
+    for k in v.keys { if k.starts_with("$$") { return true } }
+    false
+}
+
+priv fn thermite_spec_under(path: str, name: str) -> str {
+    if path.len == 0 { return name.clone() }
+    "$path.$name"
+}
+
+priv fn thermite_spec_names(forms: Vec<str>) -> str { std.text.join(forms, ", ") }
+
+fn thermite.Checked.wrong(c: thermite.Checked, path: str, spec: thermite.Spec, value: jv.Json) -> thermite.Problem {
+    let takes: str = thermite.Spec.described(spec)
+    let fix: str = ""
+    if spec.kind is thermite.SpecKind.Enum && value.kind is jv.Kind.Str {
+        fix = "use one of: ${std.text.join(thermite.nearest(value.s, spec.values), ", ")}"
+    } else if value.kind is jv.Kind.Obj && jv.Json.has(value, "$$join") {
+        fix = "pass $takes. A template or a + with text makes a string, also around a number"
+    } else {
+        fix = "pass $takes"
+    }
+    thermite.problem("E_PROP_TYPE", "${c.what} $path of ${c.of} takes $takes", fix)
+}
+
+fn thermite.Checked.leak(c: thermite.Checked, path: str) -> thermite.Problem {
+    thermite.problem("E_SECRET_LEAK", "${c.what} $path of ${c.of} doesn't accept secrets, and it holds a handle", "use a ${c.what} that accepts secrets")
+}
+
+/// Checks the fields a record was given against the ones it declares: `names` (sorted) and `fields` are the
+/// declared ones, `given` the object. `implied` is the field that says which form of a union the record is: the union
+/// declares it, not the form. `rule` is what the record's own value takes (Rust: `Checked::fields`).
+fn thermite.Checked.fields(c: thermite.Checked, names: Vec<str>, fields: Vec<thermite.Field>, given: jv.Json, path: str, rule: thermite.SecretRule, implied: Option<str>, mut out: Vec<thermite.Problem>) {
+    for gi in 0..given.keys.len() {
+        let name: str = given.keys[gi]
+        let value: jv.Json = given.items[gi]
+        if implied == .Some(name.clone()) { continue }
+        let found: Option<u64> = thermite.sorted_find(names, name)
+        if found.is_none() {
+            let near: Vec<str> = thermite.nearest(name, names)
+            let message: str = if path.len == 0 { "${c.of} has no ${c.what} $name" } else { "${c.what} $path of ${c.of} has no field $name" }
+            let fix: str = if near.len() == 0 { "remove $name" } else { "use one of: ${std.text.join(near, ", ")}" }
+            out.push(thermite.problem("E_UNKNOWN_PROP", message, fix))
+            continue
+        }
+        let field: thermite.Field = fields[found ?? 0]
+        let at: str = thermite_spec_under(path, name)
+        let inner: thermite.SecretRule = rule
+        match field.secret {
+            .Some(r) => inner = r,
+            .None => inner = thermite.SecretRule.inherited(rule),
+        }
+        let required_secret: bool = match field.secret { .Some(r) => r is thermite.SecretRule.Required, .None => false }
+        if required_secret {
+            let refs = thermite.spec_refs(value)
+            if !refs.secrets && !refs.pending {
+                out.push(thermite.problem("E_SECRET_LITERAL", "${c.what} $at of ${c.of} requires a secret handle, and it holds a literal", "read the value from a secret store. Never write a secret in a program"))
+                continue
+            }
+        }
+        thermite.Checked.value(c, field.spec, value, at, inner, given, mut out)
+    }
+    for i in 0..names.len() {
+        if fields[i].required && !jv.Json.has(given, names[i]) {
+            let message: str = if path.len == 0 { "${c.of} needs the ${c.what} ${names[i]}" } else { "${c.what} $path of ${c.of} needs the field ${names[i]}" }
+            out.push(thermite.problem("E_MISSING_PROP", message, "add ${names[i]}"))
+        }
+    }
+}
+
+/// Checks one value against its spec. `beside` is the record that holds it, or null when none does (Rust:
+/// `Checked::value`).
+fn thermite.Checked.value(c: thermite.Checked, spec: thermite.Spec, value: jv.Json, path: str, rule: thermite.SecretRule, beside: jv.Json, mut out: Vec<thermite.Problem>) {
+    // A value that isn't known yet fits anything: it is checked in the pass that knows it.
+    if thermite_spec_pending(value) { return }
+    let joined: bool = value.kind is jv.Kind.Obj && jv.Json.has(value, "$$join")
+    if thermite_spec_secret(value) || joined {
+        let refs: thermite.SpecRefs = thermite.spec_refs(value)
+        if refs.secrets && rule is thermite.SecretRule.No {
+            out.push(thermite.Checked.leak(c, path))
+            return
+        }
+        // A string built from parts is a string. A handle stands for bytes nobody can look at: it goes wherever a
+        // value goes.
+        let text: bool = spec.kind is thermite.SpecKind.Any || spec.kind is thermite.SpecKind.Str || spec.kind is thermite.SpecKind.Enum
+        if joined && !text { out.push(thermite.Checked.wrong(c, path, spec, value)) }
+        return
+    }
+    // An asset, or any other marker of the engine's: not a value a schema describes.
+    if thermite.is_marker(value) { return }
+    match spec.kind {
+        thermite.SpecKind.Any => {
+            if rule is thermite.SecretRule.No && thermite.spec_refs(value).secrets { out.push(thermite.Checked.leak(c, path)) }
+        },
+        thermite.SpecKind.Str => { if !jv.Json.is_str(value) { out.push(thermite.Checked.wrong(c, path, spec, value)) } },
+        thermite.SpecKind.Num => { if !jv.Json.is_num(value) { out.push(thermite.Checked.wrong(c, path, spec, value)) } },
+        thermite.SpecKind.Bool => { if !jv.Json.is_bool(value) { out.push(thermite.Checked.wrong(c, path, spec, value)) } },
+        thermite.SpecKind.Enum => {
+            let ok: bool = false
+            if value.kind is jv.Kind.Str { for v in spec.values { if v == value.s { ok = true } } }
+            if !ok { out.push(thermite.Checked.wrong(c, path, spec, value)) }
+        },
+        thermite.SpecKind.List => {
+            if value.kind is jv.Kind.Arr {
+                for i in 0..value.items.len() {
+                    thermite.Checked.value(c, spec.item[0], value.items[i], "$path[$i]", rule, jv.null(), mut out)
+                }
+            } else {
+                out.push(thermite.Checked.wrong(c, path, spec, value))
+            }
+        },
+        thermite.SpecKind.Map => {
+            if value.kind is jv.Kind.Obj {
+                for i in 0..value.keys.len() {
+                    thermite.Checked.value(c, spec.item[0], value.items[i], thermite_spec_under(path, value.keys[i]), rule, jv.null(), mut out)
+                }
+            } else {
+                out.push(thermite.Checked.wrong(c, path, spec, value))
+            }
+        },
+        thermite.SpecKind.Object => {
+            if value.kind is jv.Kind.Obj {
+                thermite.Checked.fields(c, spec.names, spec.fields, value, path, rule, .None, mut out)
+            } else {
+                out.push(thermite.Checked.wrong(c, path, spec, value))
+            }
+        },
+        thermite.SpecKind.Union => thermite.Checked.union(c, spec, value, path, rule, beside, mut out),
+    }
+}
+
+fn thermite.Checked.union(c: thermite.Checked, spec: thermite.Spec, value: jv.Json, path: str, rule: thermite.SecretRule, beside: jv.Json, mut out: Vec<thermite.Problem>) {
+    let names: str = thermite_spec_names(spec.names)
+    let field: str = spec.tag.clone()
+    if spec.tag_kind is thermite.TagKind.Own {
+        if !(value.kind is jv.Kind.Obj) {
+            out.push(thermite.problem("E_PROP_TYPE", "${c.what} $path of ${c.of} takes an object", "pass an object with a $field: one of $names"))
+            return
+        }
+        match jv.Json.field(value, field) {
+            .None => out.push(thermite.problem("E_MISSING_PROP", "${c.what} $path of ${c.of} needs the field $field, which says what it is", "add $field: one of $names")),
+            .Some(tag) => {
+                if tag.kind is jv.Kind.Str {
+                    match thermite.sorted_find(spec.names, tag.s) {
+                        .Some(i) => {
+                            let form: thermite.Spec = spec.forms[i].clone()
+                            if form.kind is thermite.SpecKind.Object {
+                                thermite.Checked.fields(c, form.names, form.fields, value, path, rule, .Some(field.clone()), mut out)
+                            } else {
+                                thermite.Checked.value(c, form, value, path, rule, beside, mut out)
+                            }
+                        },
+                        .None => out.push(thermite.problem("E_PROP_TYPE", "${c.what} ${thermite_spec_under(path, field)} of ${c.of} is \"${tag.s}\", and it takes one of: $names", "use one of: ${std.text.join(thermite.nearest(tag.s, spec.names), ", ")}")),
+                    }
+                } else if thermite.is_marker(tag) {
+                    // Not known yet: the pass that knows it checks the rest.
+                    ()
+                } else {
+                    out.push(thermite.problem("E_PROP_TYPE", "${c.what} ${thermite_spec_under(path, field)} of ${c.of} takes one of: $names", "pass one of: $names"))
+                }
+            },
+        }
+        return
+    }
+    if spec.tag_kind is thermite.TagKind.Beside {
+        // When the field that says which form this is isn't known, or isn't there, there is nothing to check against.
+        let tag: jv.Json = jv.Json.get(beside, field)
+        if !(tag.kind is jv.Kind.Str) { return }
+        match thermite.sorted_find(spec.names, tag.s) {
+            .Some(i) => thermite.Checked.value(c, spec.forms[i], value, path, rule, beside, mut out),
+            .None => {
+                let leaf: str = path.clone()
+                let cut: Option<u64> = .None
+                for k in 0..path.len { if path.byte(k) == '.' { cut = .Some(k) } }
+                match cut { .Some(k) => leaf = path[(k + 1)..path.len].clone(), .None => () }
+                out.push(thermite.problem("E_PROP_TYPE", "${c.what} $path of ${c.of} is not taken when $field is \"${tag.s}\": it goes with $field $names", "remove $leaf, or set $field to one of: $names"))
+            },
+        }
+        return
+    }
+    let best: Vec<thermite.Problem> = []
+    let have: bool = false
+    for form in spec.forms {
+        let found: Vec<thermite.Problem> = []
+        thermite.Checked.value(c, form, value, path, rule, beside, mut found)
+        if found.len() == 0 { return }
+        if !have || found.len() < best.len() {
+            best = found
+            have = true
+        }
+    }
+    // What is wrong with the form the value is closest to.
+    for p in best { out.push(p.clone()) }
+}
+
+/// Checks one value against a spec, at the top (path "", not under a record).
+fn thermite.Checked.check(c: thermite.Checked, spec: thermite.Spec, value: jv.Json, rule: thermite.SecretRule) -> Vec<thermite.Problem> {
+    let out: Vec<thermite.Problem> = []
+    thermite.Checked.value(c, spec, value, "", rule, jv.null(), mut out)
+    out
+}

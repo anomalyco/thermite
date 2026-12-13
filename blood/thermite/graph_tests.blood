@@ -1,0 +1,107 @@
+namespace thermite;
+
+test "graph indexes agree with a sorted list and last declaration wins" {
+    let planned: Vec<thermite.PlannedEntry> = []
+    let reads: Vec<thermite.ReadEntry> = []
+    let names: Vec<thermite.NamesEntry> = []
+    let deps: Vec<str> = []
+    let keys: Vec<str> = ["m", "a.b", "z", "a", "é", "a[0]", "a.b", "m", "a", "é"]
+    let expected: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !thermite.has_str(expected, key) { expected.push(key.clone()) }
+        expected.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+
+        let p = thermite.planned_none()
+        p.cause = .Some("$i")
+        thermite.planned_put(mut planned, key, p)
+        let r = thermite.read_result_empty()
+        r.hash = "$i"
+        thermite.reads_put(mut reads, key, r)
+        thermite.names_add(mut names, key, "z")
+        thermite.names_add(mut names, key, "a")
+        thermite.set_insert(mut deps, key)
+
+        assert deps == expected
+        assert planned.len() == expected.len()
+        assert reads.len() == expected.len()
+        assert names.len() == expected.len()
+        for j in 0..expected.len() {
+            assert thermite.planned_index(planned, expected[j]) == .Some(j)
+            assert names[j].id == expected[j]
+            assert names[j].names == ["a", "z"]
+            assert reads[j].id == expected[j]
+        }
+        assert (thermite.planned_get(planned, key) ?? thermite.planned_none()).cause == .Some("$i")
+        assert (thermite.reads_get(reads, key) ?? thermite.read_result_empty()).hash == "$i"
+        for missing in ["", "a.c", "界"] {
+            assert thermite.planned_index(planned, missing).is_none()
+            assert thermite.reads_get(reads, missing).is_none()
+        }
+    }
+}
+
+priv fn thermite_graph_scan(s: thermite.PassState, reference: str) -> Vec<str> {
+    for d in s.deferred { if d.id == reference { return d.names.clone() } }
+    for d in s.deferred { if thermite.is_under(reference, d.id) { return d.names.clone() } }
+    let best: Vec<str> = []
+    for e in s.planned {
+        if thermite.is_under(reference, e.key) && (best.len() == 0 || e.key.len > best[0].len) {
+            best = [e.key.clone()]
+        }
+    }
+    best
+}
+
+test "graph producer prefixes agree with scanning all keys" {
+    let s = thermite.pass_state_empty()
+    let keys: Vec<str> = ["a.b[0]", "a", "a.b", "a.b[0].c", "a.", "界.é", "界", "read:r", "read:r.field"]
+    for key in keys { thermite.planned_put(mut s.planned, key, thermite.planned_none()) }
+    thermite.names_add(mut s.deferred, "read:r", "outer")
+    thermite.names_add(mut s.deferred, "read:r.field", "inner")
+    // Exact deferred reads win, then the first deferred ancestor, then the longest planned ancestor.
+    assert thermite.PassState.producers(s, "read:r.field") == ["inner"]
+    assert thermite.PassState.producers(s, "read:r.field[0]") == ["outer"]
+    assert thermite.PassState.producers(s, "a.b") == ["a"]
+    assert thermite.PassState.producers(s, "a").len() == 0
+    for key in keys {
+        for suffix in ["", ".", "[", ".x", "[2].界", ".é[1].x", "x.more", "..x", "]"] {
+            let reference = "$key$suffix"
+            assert thermite.PassState.producers(s, reference) == thermite_graph_scan(s, reference)
+        }
+    }
+}
+
+test "graph lookup skips siblings and agrees with scanning overlapping paths" {
+    let s = thermite.pass_state_empty()
+    let keys: Vec<str> = ["a", "a.b", "a.b!", "a.b[0]", "a.b[1]", "a.b[2].x", "a.d", "a..", "é", "é😀", "界.é"]
+    for key in keys { thermite.planned_put(mut s.planned, key, thermite.planned_none()) }
+    assert thermite.PassState.producers(s, "a.b[2].other") == ["a.b"]
+    assert thermite.PassState.producers(s, "a.b[2].x") == ["a.b"]
+    assert thermite.PassState.producers(s, "a.b[2].x.y") == ["a.b[2].x"]
+    let seed: u64 = 42
+    let parts: Vec<str> = [".", "[", ".b", ".x", "[0]", "[2]", "!", "é", "😀", "x"]
+    for _i in 0..1000 {
+        seed = (seed * 48271) % 2147483647
+        let reference = keys[seed % keys.len()].clone()
+        for _j in 0..(seed % 7) {
+            seed = (seed * 48271) % 2147483647
+            reference.push(parts[seed % parts.len()])
+        }
+        assert thermite.PassState.producers(s, reference) == thermite_graph_scan(s, reference)
+    }
+}
+
+test "graph keys sort in UTF-8 byte order across word boundaries" {
+    let sorted: Vec<str> = ["", "A", "Z", "a", "a\u{0}", "a.", "a[", "é", "界", "😀"]
+    for prefix in ["", "1234567", "12345678", "123456789012345", "1234567890123456", "stack/界.é.component"] {
+        for i in 0..sorted.len() {
+            for j in 0..sorted.len() {
+                let order = thermite.cmp_str("$prefix${sorted[i]}", "$prefix${sorted[j]}")
+                if i < j { assert order is Ordering.Less }
+                if i == j { assert order is Ordering.Equal }
+                if i > j { assert order is Ordering.Greater }
+            }
+        }
+    }
+}

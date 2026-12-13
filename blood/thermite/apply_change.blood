@@ -1,0 +1,585 @@
+namespace thermite;
+
+// One change, carried out (Rust: apply/change.rs `run_change`): the write-ahead intent, the plugin call, the row. A
+// change runs in two steps here: what Rust's job does before its call, when the change is dispatched (the recipes, a
+// rename, an adoption's row, the intent), and the call and the row, when it lands (apply_drive.blood says when).
+
+/// The longest physical name, unless the type says otherwise.
+const thermite.DEFAULT_NAME_MAX: u64 = 63
+
+/// A resource's physical name (Rust: `physical_name`): the project, the stage, the component path and the ID, then a
+/// suffix that differs per project, stack, stage, key and generation.
+fn thermite.physical_name(o: thermite.Opened, key: str, generation: u64, max: Option<u64>) -> str {
+    let logical: str = match thermite.find_from(key, ":", 0) { .Some(i) => key[(i + 1)..key.len].clone(), .None => key.clone() }
+    let source: str = "${o.lock.name}-${o.stage}-$logical"
+    let readable: str = ""
+    let i: u64 = 0
+    while i < source.len {
+        let c: u8 = source.byte(i)
+        if c < 128u8 {
+            if c >= 'A' && c <= 'Z' { readable.push(std.text.from_utf8_lossy([c + 32u8])) }
+            else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { readable.push(std.text.from_utf8_lossy([c])) }
+            else { readable.push("-") }
+            i += 1
+        } else {
+            // A character that isn't ASCII is one "-", whatever its length in bytes.
+            readable.push("-")
+            i += 1
+            while i < source.len && (source.byte(i) & 192u8) == 128u8 { i += 1 }
+        }
+    }
+    let seed: str = "${o.lock.id}|${o.stack}|${o.stage}|$key|$generation"
+    let suffix: str = thermite.sha256_hex(seed)[0..6].clone()
+    let limit: u64 = max ?? thermite.DEFAULT_NAME_MAX
+    let room: u64 = if limit > suffix.len + 1 { limit - (suffix.len + 1) } else { 0 }
+    if room < 1 { room = 1 }
+    let head: str = if readable.len > room { readable[0..room].clone() } else { readable.clone() }
+    while head.ends_with("-") { head = head[0..(head.len - 1)].clone() }
+    "$head-$suffix"
+}
+
+/// A new nonce for a create (D45): 16 random bytes, written as a version 4 UUID.
+fn thermite.fresh_nonce() -> str needs { std.sys.Random } fails { thermite.VaultError } {
+    let bytes: Vec<u8> = thermite.random(16)?
+    bytes[6] = (bytes[6] & 15u8) | 64u8
+    bytes[8] = (bytes[8] & 63u8) | 128u8
+    let hex: str = thermite.hex(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// Bytes as the content of a JSON string, as psychoscript-std's `Encoding::Json` writes them. None when they aren't
+/// text.
+priv fn thermite_json_content(bytes: [u8]) -> Option<Vec<u8>> {
+    if !bytes.is_valid_utf8() { return .None }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let out = std.bytes.Bytes.new()
+    let digits: str = "0123456789abcdef"
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(digits.byte((c >> 4).to_u64()))
+            out.push_byte(digits.byte((c & 15u8).to_u64()))
+        } else { out.push_byte(c) }
+    }
+    .Some(out.into_vec())
+}
+
+/// The bytes a handle, a string built around handles or a plain string stands for (Rust: `Run::assemble`). None when a
+/// handle's bytes can't be had.
+fn thermite.run_assemble(run: thermite.Run, value: jv.Json) -> Option<Vec<u8>> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let parts: Vec<jv.Json> = if jv.Json.has(value, "$$join") && jv.Json.is_arr(jv.Json.get(value, "$$join")) { jv.Json.get(value, "$$join").items.clone() } else { [value.clone()] }
+    let out = std.bytes.Bytes.new()
+    for part in parts {
+        match thermite.as_secret(part) {
+            .Some(id) => {
+                let _ = thermite.run_ensure_secret(run, id)
+                let written: Vec<u8> = match thermite.HandleStore.value(id) { .Some(b) => b, .None => return .None }
+                // A handle a program wrote into a JSON string is that string's content here too.
+                for _l in 0..thermite.json_layers(part) {
+                    written = match thermite_json_content(written) { .Some(w) => w, .None => return .None }
+                }
+                out.push_bytes(written)
+            },
+            .None => match part.as_str() {
+                .Some(literal) => out.push_str(literal),
+                .None => return .None,
+            },
+        }
+    }
+    .Some(out.into_vec())
+}
+
+priv fn thermite_sealed_of(bytes: [u8]) -> jv.Json needs { thermite.HandleStore } {
+    let copy: Vec<u8> = []
+    for i in 0..bytes.len { copy.push(bytes[i]) }
+    thermite.sealed(thermite.HandleStore.seal(copy), thermite.HandleStore.fingerprint(copy))
+}
+
+/// A value for state: every handle in it sealed, with its fingerprint (Rust: `Run::seal`).
+fn thermite.run_seal(run: thermite.Run, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let refs: thermite.Refs = thermite.refs_of(value)
+    if refs.secrets.len() > 0 && (thermite.as_secret(value).is_some() || jv.Json.has(value, "$$join")) {
+        // A handle, or a string built around one: the bytes are put together here, in the host, and sealed.
+        return match thermite.run_assemble(run, value) {
+            .Some(bytes) => thermite_sealed_of(bytes),
+            .None => fail thermite_unresolved_output(),
+        }
+    }
+    if jv.Json.is_arr(value) {
+        let out = jv.arr()
+        for item in value.items { out.items.push(thermite.run_seal(run, item)?) }
+        return out
+    }
+    if jv.Json.is_obj(value) && (refs.secrets.len() > 0 || thermite.as_pending(value).is_none()) {
+        let out = jv.obj()
+        for i in 0..value.keys.len() { jv.Json.set(mut out, value.keys[i], thermite.run_seal(run, value.items[i])?) }
+        return out
+    }
+    value.clone()
+}
+
+/// Keeps what a driver returned for a secret output under the output's handle, and returns what the row stores of it:
+/// ciphertext and a fingerprint (Rust: `Run::keep_secret`).
+fn thermite.run_keep_secret(run: thermite.Run, handle: str, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    if jv.Json.is_null(value) { return jv.null() }
+    let id: str = match thermite.as_secret(value) { .Some(i) => if thermite.json_layers(value) == 0 { i } else { "" }, .None => "" }
+    if id.starts_with("sealed:") {
+        // What the library sealed for the driver becomes the output.
+        thermite.HandleStore.rename(id, handle)
+    } else if id.len > 0 && id == handle {
+        // The output's own handle, handed back unchanged: the bytes are the row's.
+        let _ = thermite.run_ensure_secret(run, handle)
+    } else {
+        match thermite.run_assemble(run, value) {
+            .Some(bytes) => {
+                let pin = jv.obj()
+                jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+                let _ = thermite.HandleStore.put(handle, bytes, pin)
+            },
+            .None => fail thermite_unresolved_output(),
+        }
+    }
+    match thermite.HandleStore.value(handle) {
+        .Some(bytes) => thermite_sealed_of(bytes),
+        .None => fail thermite_unresolved_output(),
+    }
+}
+
+priv fn thermite_unresolved_output() -> thermite.Diag {
+    thermite.diag("E_STATE_KEY", "cannot resolve a secret output for encryption", "restore access to the source secret and its stack key, then retry apply")
+}
+
+/// One change to carry out (Rust: `Job`).
+struct thermite.Job {
+    change: thermite.PlanChange
+    decl: Option<thermite.Decl>
+    planned: Option<thermite.Planned>
+    instance: Option<thermite.Instance>
+    /// The keys the program declares, to tell a dependency that is gone from one that is still there.
+    declared: Vec<str>
+    /// What the approved plan showed the change to wait for.
+    waited: Vec<str>
+    /// Only the old physical resources of earlier replaces are deleted: the row itself stays.
+    cleanup: bool
+    /// How the secrets this pass took from reads can be had again, by handle.
+    recipes: Vec<thermite.RecipeEntry>
+}
+
+/// What the first step of a change decided, for its call. A delete's has only its row.
+struct thermite.ChangePrep {
+    delete_row: Option<thermite.Row>
+    op: str
+    physical: str
+    generation: u64
+    nonce: Option<str>
+    deps: Vec<str>
+    prior: jv.Json
+    replace: bool
+    existing: Option<thermite.Row>
+}
+
+/// How a job ended, or what is left of it after its first step.
+struct thermite.JobState {
+    /// The first step is done and the call is still to make.
+    prep: Option<thermite.ChangePrep>
+    /// The job is over: none, or its failure.
+    over: bool
+    failure: Option<thermite.Failed>
+}
+
+priv fn thermite_job_over(failure: Option<thermite.Failed>) -> thermite.JobState {
+    thermite.JobState { prep: .None, over: true, failure: failure.clone() }
+}
+
+priv fn thermite_change_failed(decl: thermite.Decl, tag: str, message: str, transient: bool, fix: Option<str>) -> thermite.Failed {
+    thermite.Failed { key: decl.key.clone(), at: .Some(decl.at.clone()), tag: tag.clone(), message: message.clone(), transient, attempts: 1, fix: fix.clone() }
+}
+
+priv fn thermite_change_store_failed(decl: thermite.Decl, d: thermite.Diag) -> thermite.Failed {
+    thermite_change_failed(decl, d.code, d.message, false, .Some(d.fix.clone()))
+}
+
+/// Recipes added into the journal's, a recipe of a handle it has already taking its place.
+fn thermite.state_add_recipes(mut s: thermite.State, entries: Vec<thermite.RecipeEntry>) {
+    for e in entries {
+        let placed: bool = false
+        for i in 0..s.recipes.len() {
+            if s.recipes[i].id == e.id {
+                s.recipes[i].recipe = e.recipe.clone()
+                placed = true
+            }
+        }
+        if !placed { s.recipes.push(e.clone()) }
+    }
+    s.recipes.sort_by(|a: thermite.RecipeEntry, b: thermite.RecipeEntry| -> Ordering { thermite.cmp_str(a.id, b.id) })
+}
+
+priv fn thermite_change_plugin(instance: thermite.Instance) -> thermite.Plugin needs { thermite.EvalBox } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let p: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)
+    thermite.EvalBox.put(w)
+    p
+}
+
+priv fn thermite_plugin_ref(plugin: thermite.Plugin, instance: thermite.Instance) -> thermite.PluginRef {
+    thermite.PluginRef { name: plugin.name.clone(), hash: plugin.hash.clone(), config: instance.config.clone(), target: instance.target.clone() }
+}
+
+/// The first step of a change: everything before its plugin call (Rust: the start of `run_change`).
+fn thermite.change_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job) -> thermite.JobState needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    let decl: thermite.Decl = match job.decl { .Some(d) => d, .None => return thermite_job_over(.None) }
+    let planned: thermite.Planned = match job.planned { .Some(p) => p, .None => return thermite_job_over(.None) }
+    let instance: thermite.Instance = match job.instance { .Some(i) => i, .None => return thermite_job_over(.None) }
+    let key: str = decl.key.clone()
+    let plugin: thermite.Plugin = thermite_change_plugin(instance)
+    let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, decl.type_name) {
+        .Some(d) => d,
+        .None => return thermite_job_over(.Some(thermite_change_failed(decl, "E_UNKNOWN_TYPE", "there is no resource type ${decl.type_name}", false, .None))),
+    }
+    let plugin_ref: thermite.PluginRef = thermite_plugin_ref(plugin, instance)
+    // How the secrets this change takes from reads can be had again goes into the journal with it.
+    let needed: Vec<thermite.RecipeEntry> = []
+    thermite.recipes_for(instance.config, job.recipes, mut needed)
+    thermite.recipes_for(decl.props, job.recipes, mut needed)
+    if needed.len() > 0 { thermite.state_add_recipes(mut run.state, needed) }
+    // A rename moves the row. It is the same physical resource, so no plugin is called.
+    match planned.renamed_from {
+        .Some(old) => match thermite.State.remove_row(mut run.state, old) {
+            .Some(moved) => {
+                let row: thermite.Row = moved.clone()
+                row.key = key.clone()
+                thermite.State.put_row(mut run.state, row)
+                for i in 0..run.state.rows.len() {
+                    for j in 0..run.state.rows[i].deps.len() {
+                        if run.state.rows[i].deps[j] == old { run.state.rows[i].deps[j] = key.clone() }
+                    }
+                }
+                try { thermite_checkpoint(mut run, mut batch)? } catch { d => return thermite_job_over(.Some(thermite_change_store_failed(decl, d))) }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    // An adoption writes the row from a read of the live resource. It changes nothing (D16).
+    if thermite.actions_have(planned.actions, thermite.Action.Adopt) {
+        let live: jv.Json = match planned.adopted {
+            .Some(l) => l,
+            .None => return thermite_job_over(.Some(thermite_change_failed(decl, "E_ADOPT_PENDING", "the ID to adopt is not known yet", true, .None))),
+        }
+        // The row holds what is live of what the program declares, but a prop the program gives a secret.
+        let found: jv.Json = if jv.Json.has(live, "props") { jv.Json.get(live, "props") } else { jv.obj() }
+        let inputs: jv.Json = found.clone()
+        if jv.Json.is_obj(found) && jv.Json.is_obj(decl.props) {
+            inputs = jv.obj()
+            for i in 0..found.keys.len() {
+                match jv.Json.field(decl.props, found.keys[i]) {
+                    .Some(declared) => if thermite.refs_of(declared).secrets.len() == 0 { jv.Json.set(mut inputs, found.keys[i], found.items[i].clone()) },
+                    .None => (),
+                }
+            }
+            // A write-only prop is the program's (D46): nothing live says otherwise.
+            for p in def.props {
+                if !p.def.write_only { continue }
+                match jv.Json.field(decl.props, p.name) {
+                    .Some(v) => if !jv.Json.is_null(v) { jv.Json.set(mut inputs, p.name, v) },
+                    .None => (),
+                }
+            }
+        }
+        // A secret output that the read gave is sealed for the row, as one that an apply returns is.
+        let outputs: jv.Json = if jv.Json.has(live, "outputs") { jv.Json.get(live, "outputs") } else { jv.obj() }
+        if jv.Json.is_obj(outputs) {
+            for o in def.outputs {
+                if !o.def.secret { continue }
+                match jv.Json.field(outputs, o.name) {
+                    .Some(v) => {
+                        let sealed = try { thermite.run_keep_secret(run, thermite.output_handle(key, o.name), v)? } catch {
+                            d => return thermite_job_over(.Some(thermite_change_store_failed(decl, d))),
+                        }
+                        jv.Json.set(mut outputs, o.name, sealed)
+                    },
+                    .None => (),
+                }
+            }
+        }
+        thermite.State.put_row(mut run.state, thermite.Row {
+            key: key.clone(), type_name: decl.type_name.clone(), plugin: plugin_ref.clone(), instance: instance.id.clone(),
+            ctx: instance.ctx.clone(), physical: jv.Json.get(live, "physical").as_str() ?? "", generation: 1, inputs, outputs,
+            deps: decl.deps.clone(), protect: decl.options.protect, retain: decl.options.retain,
+            timeouts: thermite.store_timeouts(decl.options.timeouts), pending: .None, deferred: [], drift: jv.obj(), replaced: [],
+        })
+        try { thermite_checkpoint(mut run, mut batch)? } catch { d => return thermite_job_over(.Some(thermite_change_store_failed(decl, d))) }
+    }
+    let before: Option<thermite.Row> = thermite.rows_get(run.state.rows, key)
+    let existing: Option<thermite.Row> = match before { .Some(r) => if thermite.Row.is_stub(r) { .None } else { .Some(r.clone()) }, .None => .None }
+    // What the change depends on: its values' sources in this pass, what the approved plan showed it to wait for, and
+    // what the row depended on before, for as long as the program declares it.
+    let deps: Vec<str> = decl.deps.clone()
+    for d in job.waited { if thermite.has_str(job.declared, d) { thermite.set_insert(mut deps, d) } }
+    match existing {
+        .Some(r) => { for d in r.deps { if thermite.has_str(job.declared, d) { thermite.set_insert(mut deps, d) } } },
+        .None => (),
+    }
+    let calls: bool = thermite.actions_have(planned.actions, thermite.Action.Create) || thermite.actions_have(planned.actions, thermite.Action.Update) || thermite.actions_have(planned.actions, thermite.Action.Replace)
+    let options_only: bool = planned.diff.len() > 0
+    for d in planned.diff { if !d.path.starts_with("$$options.") { options_only = false } }
+    if !calls || (options_only && existing.is_some()) {
+        // Only the row changes: a rename, an adoption with nothing to update, or the protect and retain flags.
+        match thermite.State.row_index(run.state, key) {
+            .Some(i) => {
+                run.state.rows[i].protect = decl.options.protect
+                run.state.rows[i].retain = decl.options.retain
+                run.state.rows[i].timeouts = thermite.store_timeouts(decl.options.timeouts)
+                run.state.rows[i].deps = deps
+            },
+            .None => (),
+        }
+        try { thermite_checkpoint(mut run, mut batch)? } catch { d => return thermite_job_over(.Some(thermite_change_store_failed(decl, d))) }
+        return thermite_job_over(.None)
+    }
+    let replace: bool = existing.is_some() && thermite.actions_have(planned.actions, thermite.Action.Replace)
+    let op: str = if existing.is_none() { "create" } else if replace { "replace" } else { "update" }
+    for id in decl.refs.secrets {
+        if !thermite.run_ensure_secret(run, id) {
+            return thermite_job_over(.Some(thermite_change_failed(decl, "E_SECRET_SOURCE", "the value of secret $id can't be fetched", false, .Some("fix access to the store the secret comes from"))))
+        }
+    }
+    // The intent, written before the plugin call. It carries the physical name the call will use.
+    let carried: Option<thermite.Intent> = match before {
+        .Some(r) => match r.pending { .Some(intent) => if intent.op == op { .Some(intent.clone()) } else { .None }, .None => .None },
+        .None => .None,
+    }
+    let generation: u64 = match existing { .Some(r) => if replace { r.generation + 1 } else { r.generation }, .None => 1 }
+    let physical: str = match carried {
+        .Some(intent) => intent.physical.clone(),
+        .None => match existing {
+            .Some(r) => if replace { thermite.physical_name(run.o, key, generation, def.name_max) } else { r.physical.clone() },
+            .None => thermite.physical_name(run.o, key, generation, def.name_max),
+        },
+    }
+    // A create's nonce (D45): the one its intent carries after a crash, else a new one.
+    let nonce: Option<str> = .None
+    if op != "update" {
+        let kept: Option<str> = match carried { .Some(intent) => intent.nonce.clone(), .None => .None }
+        nonce = match kept {
+            .Some(n) => .Some(n),
+            .None => try { .Some(thermite.fresh_nonce()?) } catch {
+                e => return thermite_job_over(.Some(thermite_change_failed(decl, "E_INTERNAL", "the nonce of $key's $op can't be made: ${thermite.VaultError.text(e)}", true, .Some("run the same command again")))),
+            },
+        }
+    }
+    let intent = thermite.Intent { op: op.clone(), plan: run.plan.clone(), run: run.id.clone(), physical: physical.clone(), inputs: decl.props.clone(), nonce: nonce.clone() }
+    let placed: bool = false
+    match thermite.State.row_index(run.state, key) {
+        .Some(i) => if !thermite.Row.is_stub(run.state.rows[i]) {
+            run.state.rows[i].pending = .Some(intent.clone())
+            placed = true
+        },
+        .None => (),
+    }
+    if !placed {
+        thermite.State.put_row(mut run.state, thermite.Row {
+            key: key.clone(), type_name: decl.type_name.clone(), plugin: plugin_ref.clone(), instance: instance.id.clone(),
+            ctx: instance.ctx.clone(), physical: physical.clone(), generation, inputs: jv.null(), outputs: jv.null(),
+            deps: deps.clone(), protect: decl.options.protect, retain: decl.options.retain,
+            timeouts: thermite.store_timeouts(decl.options.timeouts), pending: .Some(intent), deferred: [], drift: jv.obj(), replaced: [],
+        })
+    }
+    try { thermite_checkpoint(mut run, mut batch)? } catch { d => return thermite_job_over(.Some(thermite_change_store_failed(decl, d))) }
+    let prior: jv.Json = match existing { .Some(r) => thermite.row_for_driver(run, key, r.inputs, r.outputs), .None => jv.null() }
+    thermite.JobState { prep: .Some(thermite.ChangePrep { delete_row: .None, op, physical, generation, nonce, deps, prior, replace, existing }), over: false, failure: .None }
+}
+
+/// The plugin answered, and the answer was no (Rust: `settle`). For an update and an effect nothing is in flight any
+/// more, so the intent goes; a create keeps it, unless the driver said this stack made nothing.
+priv fn thermite_settle(mut run: thermite.Run, mut batch: thermite.Checkpoint, decl: thermite.Decl, def: thermite.ResourceDef, op: str, made_nothing: bool) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    if !made_nothing && !def.effect && op != "update" { return }
+    match thermite.State.row_index(run.state, decl.key) {
+        .Some(i) => {
+            if thermite.Row.is_stub(run.state.rows[i]) { let _ = thermite.State.remove_row(mut run.state, decl.key) } else { run.state.rows[i].pending = .None }
+        },
+        .None => (),
+    }
+    try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite_change_store_failed(decl, d) }
+}
+
+/// Build the calls on the coordinator, where the eval world and journal live.
+priv fn thermite_prepare_change(run: thermite.Run, job: thermite.Job, prep: thermite.ChangePrep, mut work: thermite.DriverWork) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    let decl: thermite.Decl = match job.decl { .Some(d) => d, .None => return }
+    let planned: thermite.Planned = match job.planned { .Some(p) => p, .None => return }
+    let instance: thermite.Instance = match job.instance { .Some(i) => i, .None => return }
+    let key: str = decl.key.clone()
+    let plugin: thermite.Plugin = thermite_change_plugin(instance)
+    let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, decl.type_name) { .Some(d) => d, .None => return }
+    match prep.existing {
+        .Some(row) => if prep.replace && planned.replace_order is thermite.ReplaceOrder.DestroyFirst {
+            // The two can't exist at once: the old one goes first. The plan said so.
+            let shown: jv.Json = thermite.row_for_driver(run, key, row.inputs, row.outputs)
+            work.deletes.push(thermite_prepare_delete(run, key, row.type_name, row.plugin, row.physical, shown, thermite.store_timeouts(decl.options.timeouts))?)
+        },
+        .None => (),
+    }
+    let recovering: bool = thermite.has_str(run.recovering, key)
+    // A handle in the instance's config is a credential: the host holds its bytes when the driver sends it.
+    for id in thermite.refs_of(instance.config).secrets { let _ = thermite.run_ensure_secret(run, id) }
+    let config: jv.Json = thermite.driver_config(instance.config, instance.target)
+    // What plan() said is known of the outputs: a driver may hand it back as it is, where only plan() can make it.
+    let promised = jv.obj()
+    for i in 0..planned.outputs.keys.len() {
+        let refs: thermite.Refs = thermite.refs_of(planned.outputs.items[i])
+        if !thermite.Refs.is_pending(refs) && refs.secrets.len() == 0 { jv.Json.set(mut promised, planned.outputs.keys[i], planned.outputs.items[i].clone()) }
+    }
+    // A replace's create is a create: its own timeout bounds it.
+    let operation: str = if prep.op == "update" { "update" } else { "create" }
+    let bound: Option<thermite.Bound> = thermite.timeouts_bound(operation, decl.options.timeouts, def.timeouts)
+    let fields = jv.obj()
+    jv.Json.set(mut fields, "op", jv.s(operation))
+    jv.Json.set(mut fields, "key", jv.s(key))
+    jv.Json.set(mut fields, "physical", jv.s(prep.physical))
+    jv.Json.set(mut fields, "props", decl.props.clone())
+    jv.Json.set(mut fields, "prior", prep.prior.clone())
+    jv.Json.set(mut fields, "planned", promised.clone())
+    jv.Json.set(mut fields, "recovering", jv.b(recovering))
+    jv.Json.set(mut fields, "nonce", match prep.nonce { .Some(n) => jv.s(n), .None => jv.null() })
+    jv.Json.set(mut fields, "config", config.clone())
+    let input: jv.Json = thermite.driver_input(plugin, decl.type_name, fields)
+    work.apply = .Some(thermite.ApplyCall { plugin, input, def, bound, operation, decl: decl.clone(), physical: prep.physical.clone() })
+}
+
+/// Each attempt has its own timeout. Only a declared transient error gets another attempt.
+priv fn thermite_execute_change(cwd: str, call: thermite.ApplyCall, mut answer: thermite.DriverAnswer) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Failed } {
+    let input = call.input.clone()
+    let key = call.decl.key.clone()
+    let ms: Option<u64> = match call.bound { .Some(b) => .Some(b.ms), .None => .None }
+    loop {
+        answer.attempt += 1
+        let attempt = answer.attempt
+        try {
+            answer.result = thermite_bounded_call(call.plugin, cwd, "apply", input, ms)?
+            return
+        } catch {
+            e => match e {
+                thermite.DriverError.Coded { code, message, fix } => {
+                    if code == "E_TIMEOUT" {
+                        // Nobody knows what the call did: the intent stays, whatever the operation, as after a crash.
+                        let f: thermite.Failed = thermite.timed_out(key, .Some(call.decl.at.clone()), call.operation, call.bound)
+                        f.attempts = attempt
+                        fail f
+                    } else {
+                        // The driver found the cloud contradicting what the engine believes. What E_OWNED found is
+                        // somebody else's: this stack made nothing.
+                        answer.settle = true
+                        answer.made_nothing = code == "E_OWNED"
+                        let shown_fix: Option<str> = fix.clone()
+                        if code == "E_RESOURCE_GONE" { shown_fix = .Some("run thermite refresh, then plan again") }
+                        if code == "E_OWNED" && shown_fix.is_none() { shown_fix = .Some("adopt it with the option adopt: \"${call.physical}\", or change the ID") }
+                        let f: thermite.Failed = thermite_change_failed(call.decl, code, message, false, shown_fix)
+                        f.attempts = attempt
+                        fail f
+                    }
+                },
+                thermite.DriverError.Typed { tag, message, .. } => {
+                    let known: Option<bool> = thermite.declared_error(.Some(call.def.clone()), tag)
+                    let transient: bool = known ?? false
+                    if transient && attempt < call.decl.options.attempts {
+                        let ev = jv.obj()
+                        jv.Json.set(mut ev, "key", jv.s(key))
+                        jv.Json.set(mut ev, "tag", jv.s(tag))
+                        jv.Json.set(mut ev, "attempt", jv.u(attempt))
+                        thermite.run_event("retry", ev)
+                        std.time.sleep(std.time.millis((15 * attempt).to_i64()))
+                        jv.Json.set(mut input, "recovering", jv.b(true))
+                    } else {
+                        answer.settle = true
+                        let f: thermite.Failed = match known {
+                            .Some(_) => thermite_change_failed(call.decl, tag, message, transient, .None),
+                            .None => thermite_change_failed(call.decl, "E_PLUGIN_UNDECLARED_ERROR", "${call.decl.type_name} returned $tag, which its error set doesn't declare: $message", false, .Some("patch the plugin's data: an error a plugin didn't declare is a plugin bug")),
+                        }
+                        f.attempts = attempt
+                        fail f
+                    }
+                },
+                thermite.DriverError.Bug { message } => {
+                    fail thermite_change_failed(call.decl, "E_PLUGIN_ERROR", message, false, .Some("patch the plugin"))
+                },
+            },
+        }
+    }
+}
+
+/// Commit against the current journal, never a worker's copy of an earlier pass.
+priv fn thermite_commit_change(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job, prep: thermite.ChangePrep, answer: thermite.DriverAnswer) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    let decl: thermite.Decl = match job.decl { .Some(d) => d, .None => return }
+    let planned: thermite.Planned = match job.planned { .Some(p) => p, .None => return }
+    let instance: thermite.Instance = match job.instance { .Some(i) => i, .None => return }
+    let key: str = decl.key.clone()
+    let plugin: thermite.Plugin = thermite_change_plugin(instance)
+    let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, decl.type_name) { .Some(d) => d, .None => return }
+    let plugin_ref: thermite.PluginRef = thermite_plugin_ref(plugin, instance)
+    if answer.settle { thermite_settle(mut run, mut batch, decl, def, prep.op, answer.made_nothing)? }
+    match answer.failure { .Some(f) => fail f.clone(), .None => () }
+    let result = answer.result.clone()
+    let attempt = answer.attempt
+    let chosen: str = jv.Json.get(result, "physical").as_str() ?? ""
+    let physical: str = if chosen.len > 0 { chosen } else { prep.physical.clone() }
+    // A test may kill the run here, after the API did what the call asked and before the row says so.
+    let left = jv.obj()
+    jv.Json.set(mut left, "physical", jv.s(physical))
+    jv.Json.set(mut left, "outputs", jv.Json.get(result, "outputs"))
+    if thermite.Crash.after(key, prep.op, left) {
+        let d: thermite.Diag = thermite.crashed()
+        fail thermite_change_failed(decl, d.code, d.message, false, .Some(d.fix.clone()))
+    }
+    // What the driver handed back: the outputs, and the physical ID when the cloud chose one.
+    let outputs: jv.Json = jv.Json.get(result, "outputs")
+    if !jv.Json.is_obj(outputs) {
+        fail thermite_change_failed(decl, "E_PLUGIN_ERROR", "apply of ${decl.type_name} returned no outputs: a driver's apply resolves with { outputs }", false, .Some("patch the plugin"))
+    }
+    // What the platform accepted and hasn't applied yet (D23): recorded, so nothing takes it for live.
+    let deferred: Vec<str> = thermite.texts(jv.Json.get(result, "deferred"))
+    // A secret output is sealed for the row, and the host keeps its bytes under the output's handle.
+    let row_outputs = jv.obj()
+    let mismatched: Vec<str> = []
+    for o in def.outputs {
+        let value: jv.Json = jv.Json.get(outputs, o.name)
+        if o.def.secret {
+            let sealed = try { thermite.run_keep_secret(run, thermite.output_handle(key, o.name), value)? } catch {
+                d => fail thermite_change_store_failed(decl, d),
+            }
+            jv.Json.set(mut row_outputs, o.name, sealed)
+            continue
+        }
+        // The engine checks every result against what plan() promised (D10).
+        match jv.Json.field(planned.outputs, o.name) {
+            .Some(p) => if !thermite.Refs.is_pending(thermite.refs_of(p)) && !jv.Json.eq(p, value) { mismatched.push(o.name.clone()) },
+            .None => (),
+        }
+        jv.Json.set(mut row_outputs, o.name, value)
+    }
+    let replaced: Vec<thermite.Replaced> = match prep.existing { .Some(r) => r.replaced.clone(), .None => [] }
+    match prep.existing {
+        .Some(r) => if prep.replace && planned.replace_order is thermite.ReplaceOrder.CreateFirst {
+            // Create-first: the old one stays until its dependents have moved, and is deleted last.
+            replaced.push(thermite.Replaced { physical: r.physical.clone(), plugin: r.plugin.clone(), inputs: r.inputs.clone(), outputs: r.outputs.clone() })
+        },
+        .None => (),
+    }
+    thermite.State.put_row(mut run.state, thermite.Row {
+        key: key.clone(), type_name: decl.type_name.clone(), plugin: plugin_ref, instance: instance.id.clone(),
+        ctx: instance.ctx.clone(), physical, generation: prep.generation, inputs: decl.props.clone(), outputs: row_outputs,
+        deps: prep.deps.clone(), protect: decl.options.protect, retain: decl.options.retain,
+        timeouts: thermite.store_timeouts(decl.options.timeouts), pending: .None, deferred, drift: jv.obj(), replaced,
+    })
+    try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite_change_store_failed(decl, d) }
+    if mismatched.len() > 0 {
+        let f: thermite.Failed = thermite_change_failed(decl, "E_PROVIDER_INCONSISTENT", "the result of $key contradicts what the plugin's plan() promised for: ${std.text.join(mismatched, ", ")}", false, .Some("patch the plugin: an output the plan showed as known has to come back equal"))
+        f.attempts = attempt
+        fail f
+    }
+}

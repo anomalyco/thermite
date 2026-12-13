@@ -1,0 +1,258 @@
+namespace thermite;
+
+// Fetching plugin code (Rust: `fetch.rs`, design.md section 5.3, and psychoscript-std's `download`). Only thermite lock
+// does it (D14): plan and apply load a plugin from the pack store by the hash the lock pinned, and never reach for a
+// source. A source that is fetched is a gzipped tar file over HTTPS:
+//
+// - "github:org/repo//subdir@ref" is the archive GitHub serves of a repository at a ref. The archive says which
+//   commit it is, and the pin keeps it.
+// - "https://host/path.tgz" is an archive anywhere, and "https://host/path.tgz//subdir" a folder of it.
+// - "thermite:<name>@<version>" is the registry: the folder plugins/<name> of thermite's repository at the tag v<version>.
+//
+// What a source's string means is `thermite.project_parse_source` (project.blood): "folder", "registry", "git", "url".
+//
+// The HTTP client is Blood's pkg/http over pkg/tls (vendored in blood/pkg): TLS 1.3 only, the system's root
+// certificates, no proxy (BLOOD-FINDINGS.md). Rust's is ureq over rustls with the web PKI's roots and the proxy of the
+// environment.
+
+/// The repository the registry is: its plugins/ folder at a version's tag.
+const thermite.REGISTRY_REPOSITORY: str = "anomalyco/thermite"
+
+/// The largest archive that is downloaded.
+const thermite.MAX_ARCHIVE: u64 = 67108864
+
+/// The variable that points github: sources at another server that serves archives the same way: a mirror, or a test's.
+const thermite.GITHUB_URL: str = "THERMITE_GITHUB_URL"
+
+/// What a fetch brought: the files of the plugin's folder by their paths in it, and the commit they are at when the
+/// source knows one.
+struct thermite.Fetched {
+    files: Vec<thermite.PackFile>
+    commit: Option<str>
+}
+
+/// What went wrong with a download (psychoscript-std's `DownloadError`).
+enum thermite.DownloadError {
+    Transport { text: str }
+    Status { code: u16 }
+    TooLarge { limit: u64 }
+}
+
+/// The error as psychoscript-std words it.
+fn thermite.DownloadError.text(e: thermite.DownloadError) -> str {
+    match e {
+        thermite.DownloadError.Transport { text } => text.clone(),
+        thermite.DownloadError.Status { code } => "the server answered ${code}",
+        thermite.DownloadError.TooLarge { limit } => "the body is larger than ${limit} bytes",
+    }
+}
+
+/// An OS error as ureq words an I/O failure: "io: <message> (os error N)", for the ones a connection is likely to meet.
+priv fn fetch_io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        std.sys.IoKind.Other { code } => if code == 111 { "Connection refused (os error 111)" }
+            else if code == 104 { "Connection reset by peer (os error 104)" }
+            else if code == 101 { "Network is unreachable (os error 101)" }
+            else if code == 113 { "No route to host (os error 113)" }
+            else { thermite.io_text(e) },
+        _ => thermite.io_text(e),
+    }
+}
+
+/// How a failed fetch of Blood's http reads as ureq's error does, as far as the two say the same.
+priv fn fetch_transport_text(e: http.FetchError) -> str {
+    match e {
+        http.FetchError.NoAddress { .. } => "host not found",
+        http.FetchError.Network { err } => "io: ${fetch_io_text(err)}",
+        http.FetchError.Timeout {} => "timeout: global",
+        http.FetchError.TooManyRedirects { .. } => "too many redirects",
+        http.FetchError.BadUrl { url } => "bad uri: $url",
+        http.FetchError.Short {} => "Peer disconnected",
+        http.FetchError.Tls { err } => {
+            let shown: str = std.text.show(err)
+            // A server that doesn't speak TLS 1.3 answers the hello with an alert: this client speaks nothing older.
+            if shown.contains("ServerHello") { "tls: $shown (this host speaks TLS 1.3 only: if the server doesn't, download the file and name it)" } else { "tls: $shown" }
+        },
+        _ => std.text.show(e),
+    }
+}
+
+/// The variable of the environment that names a proxy, the ones psychoscript-std's download reads: this client has none,
+/// so a download that can't connect says there is one.
+priv fn fetch_proxy_note(e: http.FetchError) -> str needs { std.sys.Env } {
+    let network: bool = match e {
+        http.FetchError.NoAddress { .. } => true,
+        http.FetchError.Network { .. } => true,
+        http.FetchError.Timeout {} => true,
+        http.FetchError.Tls { .. } => true,
+        _ => false,
+    }
+    if !network { return "" }
+    for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        match thermite.env(name) {
+            .Some(v) => if v.len > 0 { return " ($name is set, and the Blood host doesn't use a proxy)" },
+            .None => (),
+        }
+    }
+    ""
+}
+
+/// The value of a header in the lines of a reply's head (the first of that name).
+priv fn fetch_header(head: str, name: str) -> Option<str> {
+    let at: u64 = 0
+    while at < head.len {
+        let end: u64 = std.text.find_byte_in(head, at, head.len, '\n')
+        let colon: u64 = std.text.find_byte_in(head, at, end, ':')
+        if colon < end && head[at..colon].eq_ignore_ascii_case(name) {
+            return .Some(head[(colon + 1)..end].trim().clone())
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// How many redirects a download follows.
+const thermite.MAX_REDIRECTS: u8 = 20
+
+/// Downloads the body of a URL (psychoscript-std's `download`): redirects are followed, as far as twenty, and a header
+/// that authenticates is sent to the first URL only, as ureq does it. "headers" are whole lines, "Name: value\r\n". A
+/// plain HTTP URL is allowed here: what may be fetched over it is the caller's to decide.
+fn thermite.download(url: str, headers: Vec<str>, agent: str, limit: u64) -> Vec<u8> needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.DownloadError } {
+    let at: str = url.clone()
+    let hops: u8 = 0
+    let first: bool = true
+    while true {
+        let lines: str = ""
+        // Credentials go to the first URL and to no other, whatever its origin.
+        for h in headers {
+            if first || !(h.lower().starts_with("authorization:")) { lines.push(h) }
+        }
+        lines.push("User-Agent: $agent\r\n")
+        let req = http.FetchRequest { url: at.clone(), headers: lines, max_bytes: limit, timeout_ms: 600000, max_redirects: 0, allow_http: true, allow_private_ips: true }
+        let roots: tls.TrustStore = if at.starts_with("https://") {
+            try { tls.TrustStore.system()? } catch { e => fail thermite.DownloadError.Transport { text: "tls: no root certificates: ${std.text.show(e)}" } }
+        } else { tls.TrustStore.new() }
+        let reply: http.FetchReply = try { http.fetch(req, roots)? } catch {
+            http.FetchError.TooLarge { .. } => fail thermite.DownloadError.TooLarge { limit },
+            e => fail thermite.DownloadError.Transport { text: "${fetch_transport_text(e)}${fetch_proxy_note(e)}" },
+        }
+        let location: Option<str> = if http.is_redirect(reply.status) { fetch_header(reply.headers, "location") } else { .None }
+        match location {
+            .Some(l) => {
+                if hops >= thermite.MAX_REDIRECTS { fail thermite.DownloadError.Transport { text: "too many redirects" } }
+                let base: http.Url = try { http.parse_url(at)? } catch { http.BadUrl { url } => fail thermite.DownloadError.Transport { text: "bad uri: $url" } }
+                let next: http.Url = try { http.resolve_location(base, l)? } catch { e => fail thermite.DownloadError.Transport { text: fetch_transport_text(e) } }
+                at = http.url_text(next)
+                hops += 1
+                first = false
+            },
+            .None => {
+                if reply.status < 200 || reply.status > 299 { fail thermite.DownloadError.Status { code: reply.status } }
+                let http.FetchReply { body, .. } = reply
+                return body
+            },
+        }
+    }
+    []
+}
+
+priv fn fetch_failed(source: str, url: str, why: str, fix: str) -> thermite.Diag {
+    thermite.diag("E_LOCK_FETCH", "$source can't be fetched from $url: $why", fix)
+}
+
+priv fn fetch_get(source: str, url: str, headers: Vec<str>, fix: str) -> Vec<u8> needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    try { thermite.download(url, headers, "thermite/${thermite.VERSION}", thermite.MAX_ARCHIVE)? } catch {
+        thermite.DownloadError.Status { code } => {
+            if code == 404 { fail fetch_failed(source, url, "there is nothing there (404)", fix) }
+            if code == 401 || code == 403 { fail fetch_failed(source, url, "the server refused the request ($code)", fix) }
+            fail fetch_failed(source, url, thermite.DownloadError.text(thermite.DownloadError.Status { code }), fix)
+        },
+        e => fail fetch_failed(source, url, thermite.DownloadError.text(e), fix),
+    }
+}
+
+priv fn fetch_is_commit(text: str) -> bool {
+    if text.len != 40 { return false }
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+/// A variable of the environment that is set and not empty.
+priv fn fetch_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match thermite.env(name) {
+        .Some(v) => if v.len > 0 { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Fetches a folder of a GitHub repository at a ref: a branch, a tag or a commit.
+fn thermite.fetch_git(source: str, repository: str, subdir: str, reference: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let token: Option<str> = match fetch_env("GITHUB_TOKEN") { .Some(t) => .Some(t.clone()), .None => fetch_env("GH_TOKEN") }
+    let headers: Vec<str> = []
+    match token { .Some(t) => headers.push("authorization: Bearer $t\r\n"), .None => () }
+    // With a credential the archive comes from the API, which is where a private repository's is. A server named in
+    // the environment serves archives as GitHub's own does.
+    let url: str = ""
+    match thermite.env(thermite.GITHUB_URL) {
+        .Some(base) => {
+            let trimmed: str = base.clone()
+            while trimmed.ends_with("/") { trimmed = trimmed[0..(trimmed.len - 1)].clone() }
+            url = "$trimmed/$repository/tar.gz/$reference"
+        },
+        .None => match token {
+            .Some(_) => {
+                headers.push("accept: application/vnd.github+json\r\n")
+                url = "https://api.github.com/repos/$repository/tarball/$reference"
+            },
+            .None => url = "https://codeload.github.com/$repository/tar.gz/$reference",
+        },
+    }
+    let fix: str = "check the repository, the ref and the path. For a private repository, set GITHUB_TOKEN to a token that reads it"
+    let body: Vec<u8> = fetch_get(source, url, headers, fix)?
+    let archive: thermite.Archive = try { thermite.unpack(move body)? } catch { thermite.ArchiveError { text } => fail fetch_failed(source, url, text, fix) }
+    // GitHub puts a repository's files under one folder named after the repository and the commit.
+    let files: Vec<thermite.PackFile> = thermite.archive_folder(archive, 1, subdir)
+    if files.len() == 0 {
+        let what: str = if subdir.len == 0 { "the archive holds no files" } else { "the repository has no folder $subdir at $reference" }
+        fail fetch_failed(source, url, what, fix)
+    }
+    let commit: Option<str> = .None
+    match archive.comment {
+        .Some(c) => if fetch_is_commit(c) { commit = .Some(c.clone()) },
+        .None => (),
+    }
+    if commit.is_none() && fetch_is_commit(reference) { commit = .Some(reference.clone()) }
+    thermite.Fetched { files, commit }
+}
+
+/// Fetches an archive at a URL, and the folder of it a plugin is in.
+fn thermite.fetch_url(source: str, url: str, subdir: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    // Plain HTTP is for a server on this machine. Anything further away could be anyone.
+    if url.starts_with("http://") {
+        let rest: str = url[7..url.len].clone()
+        let local: bool = false
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            if rest.starts_with(host) {
+                let after: str = rest[host.len..rest.len].clone()
+                if after.len == 0 || after.starts_with("/") || after.starts_with(":") { local = true }
+            }
+        }
+        if !local {
+            fail thermite.diag("E_PLUGIN_SOURCE", "$source is fetched over plain HTTP, which anyone on the way could answer", "use an https:// URL")
+        }
+    }
+    let fix: str = "check the URL. A source that is a URL is a gzipped tar file of a plugin's folder"
+    let body: Vec<u8> = fetch_get(source, url, [], fix)?
+    let archive: thermite.Archive = try { thermite.unpack(move body)? } catch { thermite.ArchiveError { text } => fail fetch_failed(source, url, text, fix) }
+    // A folder is named from the top of the archive, or from inside the one folder a release tarball wraps everything in.
+    let files: Vec<thermite.PackFile> = if subdir.len == 0 { [] } else { thermite.archive_folder(archive, 0, subdir) }
+    if files.len() == 0 { files = thermite.archive_folder(archive, thermite.archive_wrapped(archive), subdir) }
+    if files.len() == 0 {
+        let what: str = if subdir.len == 0 { "the archive holds no files" } else { "the archive has no folder $subdir" }
+        fail fetch_failed(source, url, what, fix)
+    }
+    thermite.Fetched { files, commit: .None }
+}

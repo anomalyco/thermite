@@ -1,0 +1,19 @@
+/// `runtime`: thermite's seam to the JavaScript runtime that runs programs, plugins' plan() and drivers, and
+/// fakes. Plain data and two services the host implements (`rt.Host`, `rt.Secrets`); `rt.run` runs a script on
+/// the backend `rt.Backend` names: a tape a test recorded from the Rust engine (`tape.blood`), or psychoscript's
+/// Blood runtime (vendored in pkg/psychoscript, ps_backend.blood), whose compiler also checks plugin files
+/// (`compile.blood`). Its fetch over https is pkg/http over pkg/tls. blood/RUNTIME-ASKS.md is the contract this
+/// package states in code.
+Package {
+    name: "runtime"
+    deps: [
+        Dep { name: "jv", caps: [] },
+        Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
+        Dep { name: "http", caps: [.Net] },
+        Dep { name: "tls", caps: [], allow_ffi: true },
+    ]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+    // Driver entry only: provide the standard library's worker-safe process pipes.
+    ffi: .Some { value: Ffi {} }
+}

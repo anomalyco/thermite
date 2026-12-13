@@ -1,0 +1,70 @@
+{
+ "about": "scenarios/05-environments/3-cross-stack-refs as its runner leaves it before step 5.",
+ "scenario": "05-environments/3-cross-stack-refs",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "core",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "apps",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "apps",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/05-environments/3-cross-stack-refs/core-v2",
+   "to": "core"
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,442 @@
+namespace thermite;
+
+// Secret handles in a driver's VM (Rust: `handles.rs`).
+//
+// A driver holds a handle as a piece of text and hands it to the standard library, which asks the host for the bytes at
+// the moment something leaves the process (rt.Secrets here, psychoscript_std::Secrets in Rust). A driver's VM has no
+// labels: the library finds a handle in what it sends by its text. That text is a token made of letters, digits and
+// underscores: "__s", a tag that is random per run, a number, "__". Such text passes unchanged through what a driver
+// does on the way to a request: a template, a Headers value, JSON.stringify, a URL.
+//
+// A handle a program wrote with JSON.stringify says so in its token ("j" before the closing underscores, once per
+// string it stands inside), and the bytes are escaped as the content of a JSON string where they go in: a piece's
+// `json` is how many times.
+
+const thermite.HANDLE_OPEN: str = "__s"
+const thermite.HANDLE_CLOSE: str = "__"
+
+/// What `parts` finds: text between tokens, or a handle's ID and how many JSON strings it stands inside.
+enum thermite.HandlePart {
+    Text { text: Vec<u8> }
+    Handle { id: str, layers: u64 }
+}
+
+/// A token of this run for a number it never gave out (psychoscript_std's `SecretError::Unknown`).
+struct thermite.HandleUnknown { number: str }
+
+/// The handles of one run as its drivers see them, over the vault that holds the bytes (Rust: `Handles`, whose
+/// vault is shared; here it is part of the handles, and `thermite.HandleStore` shares both).
+struct thermite.Handles {
+    vault: thermite.Vault
+    lazy: Option<thermite.KeyScope>
+    /// "__s<tag>_": what every token of this run starts with.
+    open: str
+    ids: Vec<str>
+    numbers: Map<str, u64>
+}
+
+/// The tag comes from a seed only this run has, so text from outside can't name a handle by accident.
+fn thermite.Handles.new(move vault: thermite.Vault, seed: [u8]) -> thermite.Handles {
+    let digest: Vec<u8> = thermite.sha256(seed)
+    let six: Vec<u8> = []
+    for i in 0..6 { six.push(digest[i]) }
+    let tag: str = thermite.hex(six)
+    thermite.Handles { vault: vault, lazy: .None, open: "${thermite.HANDLE_OPEN}${tag}_", ids: [], numbers: Map.new() }
+}
+
+/// The text a driver holds for a handle that stands inside "layers" JSON strings.
+fn thermite.Handles.token(mut h: thermite.Handles, id: str, layers: u64) -> str {
+    let number: u64 = match h.numbers.lookup(id) {
+        .Some(n) => n,
+        .None => {
+            let n: u64 = h.ids.len()
+            h.ids.push(id.clone())
+            h.numbers.insert(id.clone(), n)
+            n
+        },
+    }
+    let out: str = h.open.clone()
+    out.push_u64(number)
+    for _i in 0..layers { out.push("j") }
+    out.push(thermite.HANDLE_CLOSE)
+    out
+}
+
+/// Where `needle` first occurs in `data` at or after `from`.
+priv fn thermite_handles_find(data: [u8], needle: str, from: u64) -> Option<u64> {
+    let n: u64 = needle.len
+    if n == 0 || data.len < n { return .None }
+    let last: u64 = data.len - n
+    let at: u64 = from
+    while at <= last {
+        let same: bool = true
+        let k: u64 = 0
+        while k < n && same {
+            if data[at + k] != needle.byte(k) { same = false }
+            k += 1
+        }
+        if same { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn thermite_handles_text(data: [u8], from: u64, to: u64) -> thermite.HandlePart {
+    let out: Vec<u8> = []
+    for i in from..to { out.push(data[i]) }
+    thermite.HandlePart.Text { text: out }
+}
+
+/// Splits text into what stands between tokens and the handle IDs of the tokens. A token of another run, or a number
+/// this run never gave out, is an unknown handle.
+fn thermite.Handles.parts(h: thermite.Handles, data: [u8]) -> Vec<thermite.HandlePart> fails { thermite.HandleUnknown } {
+    let parts: Vec<thermite.HandlePart> = []
+    let from: u64 = 0
+    let open: str = h.open.clone()
+    while true {
+        let found: Option<u64> = thermite_handles_find(data, open, from)
+        let .Some(at) = found else { break }
+        let after: u64 = at + open.len
+        let digits: u64 = 0
+        while after + digits < data.len && data[after + digits] >= '0' && data[after + digits] <= '9' { digits += 1 }
+        let layers: u64 = 0
+        while after + digits + layers < data.len && data[after + digits + layers] == 'j' { layers += 1 }
+        let close_at: u64 = after + digits + layers
+        let closed: bool = close_at + thermite.HANDLE_CLOSE.len <= data.len && data[close_at] == '_' && data[close_at + 1] == '_'
+        if digits == 0 || !closed {
+            // Text that only looks like the start of a token.
+            parts.push(thermite_handles_text(data, from, after))
+            from = after
+            continue
+        }
+        let number: str = std.text.from_utf8_lossy(data[after..after + digits])
+        let index: Option<u64> = try { .Some(std.num.parse_u64(number)?) } catch { _ => .None }
+        let id: str = match index {
+            .Some(n) => if n < h.ids.len() { h.ids[n].clone() } else { fail thermite.HandleUnknown { number: number.clone() } },
+            .None => fail thermite.HandleUnknown { number: number.clone() },
+        }
+        if at > from { parts.push(thermite_handles_text(data, from, at)) }
+        parts.push(thermite.HandlePart.Handle { id: id, layers: layers })
+        from = close_at + thermite.HANDLE_CLOSE.len
+    }
+    if from < data.len { parts.push(thermite_handles_text(data, from, data.len)) }
+    parts
+}
+
+/// The ID a handle's marker names: `{ "$secret": id }` (Rust: `value::as_secret`).
+priv fn thermite_handles_secret(v: jv.Json) -> Option<str> {
+    if !jv.Json.is_obj(v) { return .None }
+    jv.Json.get(v, "$$secret").as_str()
+}
+
+/// How many JSON strings a handle's marker says it stands inside (Rust: `value::json_layers`).
+priv fn thermite_handles_layers(marker: jv.Json) -> u64 {
+    jv.Json.get(marker, "json").as_u64() ?? 0
+}
+
+/// A handle that stands inside "layers" JSON strings (Rust: `value::secret_in_json`).
+priv fn thermite_handles_marker(id: str, layers: u64) -> jv.Json {
+    let m = jv.obj()
+    jv.Json.set(mut m, "$$secret", jv.s(id))
+    if layers > 0 { jv.Json.set(mut m, "json", jv.u(layers)) }
+    m
+}
+
+/// A plan-form value as a driver gets it: a handle is its token, and a string built around one is one string again.
+/// A driver only ever sees concrete inputs, so nothing pending is in it.
+fn thermite.Handles.to_driver(mut h: thermite.Handles, value: jv.Json) -> jv.Json {
+    if jv.Json.is_arr(value) {
+        let items: Vec<jv.Json> = []
+        for item in value.items { items.push(thermite.Handles.to_driver(mut h, item)) }
+        return jv.list(items)
+    }
+    if !jv.Json.is_obj(value) { return value.clone() }
+    match thermite_handles_secret(value) {
+        .Some(id) => { return jv.s(thermite.Handles.token(mut h, id, thermite_handles_layers(value))) },
+        .None => (),
+    }
+    let join: jv.Json = jv.Json.get(value, "$$join")
+    if jv.Json.is_arr(join) {
+        let text: str = ""
+        for part in join.items {
+            match thermite_handles_secret(part) {
+                .Some(id) => text.push(thermite.Handles.token(mut h, id, thermite_handles_layers(part))),
+                .None => match part.as_str() { .Some(literal) => text.push(literal), .None => () },
+            }
+        }
+        return jv.s(text)
+    }
+    let out = jv.obj()
+    for i in 0..value.keys.len() {
+        jv.Json.set(mut out, value.keys[i], thermite.Handles.to_driver(mut h, value.items[i]))
+    }
+    out
+}
+
+/// A value a driver returned, in plan form: a token is a handle marker again, and text around one a "$join". A token
+/// this run never gave out stays the text it is.
+fn thermite.Handles.from_driver(h: thermite.Handles, value: jv.Json) -> jv.Json {
+    if jv.Json.is_str(value) {
+        let text: str = value.s.clone()
+        let parts: Vec<thermite.HandlePart> = try { thermite.Handles.parts(h, text)? } catch { thermite.HandleUnknown { .. } => [] }
+        let any: bool = false
+        for part in parts { if part is .Handle { .. } { any = true } }
+        if !any { return value.clone() }
+        let marked: Vec<jv.Json> = []
+        for part in parts {
+            match part {
+                .Handle { id, layers } => marked.push(thermite_handles_marker(id, layers)),
+                .Text { text } => marked.push(jv.s(std.text.from_utf8_lossy(text))),
+            }
+        }
+        if marked.len() == 1 { return marked[0].clone() }
+        let out = jv.obj()
+        jv.Json.set(mut out, "$$join", jv.list(marked))
+        return out
+    }
+    if jv.Json.is_arr(value) {
+        let items: Vec<jv.Json> = []
+        for item in value.items { items.push(thermite.Handles.from_driver(h, item)) }
+        return jv.list(items)
+    }
+    if jv.Json.is_obj(value) {
+        let out = jv.obj()
+        for i in 0..value.keys.len() {
+            jv.Json.set(mut out, value.keys[i], thermite.Handles.from_driver(h, value.items[i]))
+        }
+        return out
+    }
+    value.clone()
+}
+
+/// `data` cut at the tokens it holds, each token's bytes in its place; None for a token this run never gave out, or
+/// whose bytes the vault doesn't hold (Rust: `Secrets::split`).
+fn thermite.Handles.split(h: thermite.Handles, data: [u8]) -> Option<Vec<rt.Piece>> {
+    let parts: Vec<thermite.HandlePart> = try { thermite.Handles.parts(h, data)? } catch { thermite.HandleUnknown { .. } => { return .None } }
+    let out: Vec<rt.Piece> = []
+    for part in parts {
+        match part {
+            .Text { text } => out.push(rt.Piece.Text { bytes: text.clone() }),
+            .Handle { id, layers } => {
+                let .Some(bytes) = thermite.Vault.value(h.vault, id) else { return .None }
+                out.push(rt.Piece.Secret { bytes: bytes, json: layers })
+            },
+        }
+    }
+    .Some(out)
+}
+
+/// A new handle for bytes a driver sealed: the vault holds them under a fresh `sealed:n` ID, and the driver gets its
+/// token (Rust: `Secrets::seal`).
+fn thermite.Handles.seal(mut h: thermite.Handles, bytes: [u8]) -> str {
+    let id: str = thermite.Vault.next_sealed(mut h.vault)
+    let pin = jv.obj()
+    jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+    if h.lazy.is_some() {
+        // rt.Secrets.seal can't fail. Hold the bytes for split() inside this
+        // driver call; fingerprint them at the fallible driver boundary.
+        let value = std.bytes.Bytes.new()
+        value.push_bytes(bytes)
+        h.vault.entries.insert(id.clone(), thermite.VaultEntry { value: .Some(value.into_vec()), pin, fingerprint: .None })
+    } else {
+        let _fingerprint = thermite.Vault.put(mut h.vault, id, bytes, pin)
+    }
+    thermite.Handles.token(mut h, id, 0)
+}
+
+// The handles of a run, held by a layer: Blood can't hand a library a closure to call back, so what Rust shares as an
+// `Arc<Vault>` and an `Arc<Handles>` is a service. The engine provides `thermite.HandleStoreMem` once for a command
+// (`provide { thermite.HandleStoreMem } { thermite.HandleStore.start(key, seed); .. }`) and everything it needs of the
+// vault and the handles goes through `thermite.HandleStore`. `thermite.DriverSecrets` is `rt.Secrets` over it, for
+// `rt.run` of a driver: `provide { thermite.HandleStoreMem, thermite.DriverSecrets } { .. }`.
+service thermite.HandleStore {
+    /// The run's vault is that of the project key (32 bytes), and its tokens are tagged from `seed`. Called once,
+    /// before anything else; what the store held is gone.
+    fn start(key: Vec<u8>, seed: Vec<u8>);
+    fn start_plan(store: thermite.KeyScope, seed: Vec<u8>);
+    fn pending_key() -> Option<thermite.KeyScope>;
+    fn install(key: Vec<u8>);
+    fn token(id: str, layers: u64) -> str;
+    fn to_driver(value: jv.Json) -> jv.Json;
+    fn from_driver(value: jv.Json) -> jv.Json;
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>>;
+    /// `Secrets::seal`: a new handle for bytes a driver sealed, as its token.
+    fn seal_handle(bytes: Vec<u8>) -> str;
+    fn next_sealed() -> str;
+    fn fingerprint(bytes: Vec<u8>) -> str;
+    fn put(id: str, bytes: Vec<u8>, pin: jv.Json) -> str;
+    fn import_output(id: str, bytes: Vec<u8>, fingerprint: str);
+    fn declare(id: str, fingerprint: Option<str>, pin: jv.Json);
+    fn copy_output(from: str, to: str);
+    fn rename(from: str, to: str);
+    fn set_pin(id: str, pin: jv.Json);
+    fn fingerprint_of(id: str) -> Option<str>;
+    fn pin_of(id: str) -> Option<jv.Json>;
+    fn knows(id: str) -> bool;
+    fn has_value(id: str) -> bool;
+    fn value(id: str) -> Option<Vec<u8>>;
+    /// `Vault::seal`: a value for the journal.
+    fn seal(bytes: Vec<u8>) -> str;
+    fn open(sealed: str) -> Vec<u8> fails { thermite.VaultError };
+}
+
+priv fn thermite_handles_empty() -> thermite.Handles {
+    let seed: Vec<u8> = []
+    thermite.Handles.new(thermite.Vault.empty(), seed)
+}
+
+layer thermite.HandleStoreMem(): thermite.HandleStore {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.Handles>> =
+        std.sync.Shared.new_mutex<thermite.Handles>(thermite_handles_empty());
+
+    fn start(key: Vec<u8>, seed: Vec<u8>) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            h = thermite.Handles.new(thermite.Vault.new(key), seed)
+        })
+    }
+    fn start_plan(store: thermite.KeyScope, seed: Vec<u8>) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            h = thermite.Handles.new(thermite.Vault.empty(), seed)
+            h.lazy = .Some(store.clone())
+        })
+    }
+    fn pending_key() -> Option<thermite.KeyScope> {
+        std.sync.Shared.with_mutex<thermite.Handles, Option<thermite.KeyScope>>(state, |mut h: thermite.Handles| -> Option<thermite.KeyScope> {
+            if h.vault.sealed > 0 { h.lazy.clone() } else { .None }
+        })
+    }
+    fn install(key: Vec<u8>) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            let v = thermite.Vault.new(key)
+            h.vault.fingerprints = v.fingerprints
+            h.vault.nonces = v.nonces
+            h.vault.sealing = v.sealing
+            for n in 0..h.vault.sealed {
+                let id: str = "sealed:$n"
+                if h.vault.entries.lookup(id) is .Some(entry) {
+                    let updated = entry.clone()
+                    if updated.value is .Some(bytes) {
+                        updated.fingerprint = .Some(thermite.Vault.fingerprint(h.vault, bytes))
+                    }
+                    h.vault.entries.insert(id, updated)
+                }
+            }
+            h.lazy = .None
+        })
+    }
+    fn token(id: str, layers: u64) -> str {
+        std.sync.Shared.with_mutex<thermite.Handles, str>(state, |mut h: thermite.Handles| -> str {
+            thermite.Handles.token(mut h, id, layers)
+        })
+    }
+    fn to_driver(value: jv.Json) -> jv.Json {
+        std.sync.Shared.with_mutex<thermite.Handles, jv.Json>(state, |mut h: thermite.Handles| -> jv.Json {
+            thermite.Handles.to_driver(mut h, value)
+        })
+    }
+    fn from_driver(value: jv.Json) -> jv.Json {
+        std.sync.Shared.with_mutex<thermite.Handles, jv.Json>(state, |mut h: thermite.Handles| -> jv.Json {
+            thermite.Handles.from_driver(h, value)
+        })
+    }
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>> {
+        std.sync.Shared.with_mutex<thermite.Handles, Option<Vec<rt.Piece>>>(state, |mut h: thermite.Handles| -> Option<Vec<rt.Piece>> {
+            thermite.Handles.split(h, data)
+        })
+    }
+    fn seal_handle(bytes: Vec<u8>) -> str {
+        std.sync.Shared.with_mutex<thermite.Handles, str>(state, |mut h: thermite.Handles| -> str {
+            thermite.Handles.seal(mut h, bytes)
+        })
+    }
+    fn next_sealed() -> str {
+        std.sync.Shared.with_mutex<thermite.Handles, str>(state, |mut h: thermite.Handles| -> str {
+            thermite.Vault.next_sealed(mut h.vault)
+        })
+    }
+    fn fingerprint(bytes: Vec<u8>) -> str {
+        std.sync.Shared.with_mutex<thermite.Handles, str>(state, |mut h: thermite.Handles| -> str {
+            thermite.Vault.fingerprint(h.vault, bytes)
+        })
+    }
+    fn put(id: str, bytes: Vec<u8>, pin: jv.Json) -> str {
+        std.sync.Shared.with_mutex<thermite.Handles, str>(state, |mut h: thermite.Handles| -> str {
+            thermite.Vault.put(mut h.vault, id, bytes, pin)
+        })
+    }
+    // The reference pins the producer's fingerprint. If this value is exported
+    // again, run_seal encrypts and fingerprints it under the consumer's key.
+    fn import_output(id: str, bytes: Vec<u8>, fingerprint: str) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            let pin = jv.obj()
+            jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+            let entry = thermite.VaultEntry { value: .Some(bytes.clone()), fingerprint: .Some(fingerprint.clone()), pin }
+            h.vault.entries.insert(id.clone(), entry)
+        })
+    }
+    fn declare(id: str, fingerprint: Option<str>, pin: jv.Json) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            thermite.Vault.declare(mut h.vault, id, fingerprint, pin)
+        })
+    }
+    fn copy_output(from: str, to: str) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            if h.vault.entries.lookup(from) is .Some(entry) {
+                let copy = entry.clone()
+                h.vault.entries.insert(to.clone(), copy)
+            }
+        })
+    }
+    fn rename(from: str, to: str) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            thermite.Vault.rename(mut h.vault, from, to)
+        })
+    }
+    fn set_pin(id: str, pin: jv.Json) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            thermite.Vault.set_pin(mut h.vault, id, pin)
+        })
+    }
+    fn fingerprint_of(id: str) -> Option<str> {
+        std.sync.Shared.with_mutex<thermite.Handles, Option<str>>(state, |mut h: thermite.Handles| -> Option<str> {
+            thermite.Vault.fingerprint_of(h.vault, id)
+        })
+    }
+    fn pin_of(id: str) -> Option<jv.Json> {
+        std.sync.Shared.with_mutex<thermite.Handles, Option<jv.Json>>(state, |mut h: thermite.Handles| -> Option<jv.Json> {
+            thermite.Vault.pin_of(h.vault, id)
+        })
+    }
+    fn knows(id: str) -> bool {
+        std.sync.Shared.with_mutex<thermite.Handles, bool>(state, |mut h: thermite.Handles| -> bool {
+            thermite.Vault.knows(h.vault, id)
+        })
+    }
+    fn has_value(id: str) -> bool {
+        std.sync.Shared.with_mutex<thermite.Handles, bool>(state, |mut h: thermite.Handles| -> bool {
+            thermite.Vault.has_value(h.vault, id)
+        })
+    }
+    fn value(id: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex<thermite.Handles, Option<Vec<u8>>>(state, |mut h: thermite.Handles| -> Option<Vec<u8>> {
+            thermite.Vault.value(h.vault, id)
+        })
+    }
+    fn seal(bytes: Vec<u8>) -> str {
+        std.sync.Shared.with_mutex<thermite.Handles, str>(state, |mut h: thermite.Handles| -> str {
+            thermite.Vault.seal(h.vault, bytes)
+        })
+    }
+    fn open(sealed: str) -> Vec<u8> fails { thermite.VaultError } {
+        std.sync.Shared.with_mutex<thermite.Handles, Vec<u8>>(state, |mut h: thermite.Handles| -> Vec<u8> {
+            thermite.Vault.open(h.vault, sealed)?
+        })
+    }
+}
+
+/// `rt.Secrets` for a driver's run over the run's handles: what psychoscript-std asks of the host where bytes leave the
+/// process (`split`) and where it seals what comes in (`seal`). Rust: `impl Secrets for Handles`.
+layer thermite.DriverSecrets: rt.Secrets needs { thermite.HandleStore } {
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>> { thermite.HandleStore.split(data) }
+    fn seal(bytes: Vec<u8>) -> str { thermite.HandleStore.seal_handle(bytes) }
+}

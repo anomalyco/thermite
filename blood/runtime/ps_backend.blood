@@ -1,0 +1,125 @@
+namespace rt;
+
+// The backend that runs scripts on psychoscript's Blood runtime (pkg/psychoscript, its native interface in
+// src/api.blood): rt.run passes the command's code store to fresh VMs. ps.Host and ps.Secrets forward to rt.Host and
+// rt.Secrets. HTTPS requests come to rt.Engine.fetch, which this backend answers
+// with pkg/http over pkg/tls; plain http is the runtime's own (with HTTP_PROXY and NO_PROXY).
+//
+// A Blood trap in the runtime or in a host callback ends the process: ps.run has no trap boundary (blood/workers/bridge.md).
+
+/// psychoscript's Blood runtime, in this process. Provided at the root, where the network and TLS are.
+/// Workers rebind only the host-facing services and inherit the command's synchronized code store.
+layer rt.PsBackend: rt.Engine needs { std.sys.Host, http.HostLookup, tls.Aes } {
+    fn kind() -> rt.BackendKind { rt.BackendKind.Psychoscript }
+    fn load(runs: Vec<rt.TapeRun>) { () }
+    fn take(key: str, want: str) -> Option<rt.TapeRun> { .None }
+    fn waiting() -> Option<rt.TapeRun> { .None }
+    fn diverged(what: str) { () }
+    fn divergences() -> Vec<str> { [] }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse { rt.ps_fetch(req) }
+}
+
+/// The runtime's questions, answered by the host of the run.
+layer rt.PsHostOf: ps.Host needs { rt.Host, rt.Backend } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return { rt.ps_return_in(rt.Host.call(name, rt.ps_values_out(args))) }
+    fn decide(d: ps.Decision) -> ps.Verdict { rt.ps_verdict_in(rt.Host.decide(rt.ps_decision_out(d))) }
+    fn derive(d: ps.Derivation) -> ps.Derived { rt.ps_derived_in(rt.Host.derive(rt.ps_derivation_out(d))) }
+    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved { rt.ps_resolved_in(rt.Host.resolve(ns, path)) }
+    fn module(name: str) -> ps.ModuleSource { rt.ps_module_in(rt.Host.module(name)) }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse { rt.Engine.fetch(req) }
+}
+
+/// The run's secret handles, as the host keeps them.
+layer rt.PsSecretsOf: ps.Secrets needs { rt.Secrets } {
+    fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>> {
+        match rt.Secrets.split(data) {
+            .Some(pieces) => .Some(rt.ps_pieces_in(pieces)),
+            .None => .None,
+        }
+    }
+    fn seal(bytes: Vec<u8>) -> str { rt.Secrets.seal(bytes) }
+}
+
+/// The functions Rust's engine gives a run directly (eval/mod.rs, driver.rs), which the seam has as the runtime's own
+/// `__ps_module`, `__ps_items` and `__ps_label` (`__h_label` labels with `pending:<ref>`, as eval/mod.rs does): the prelude and a pass's entry (asked for as "thermite:entry"; the host
+/// answers with the file's own name), a program file, a plugin's loader and a plugin's file. They go before the
+/// script's first line, on that line, so every line of the script keeps its number; a script that names none of them
+/// gets nothing.
+const rt.PS_DIRECT: str = "globalThis.__thermite_boot = function () { const e = __ps_module(\"thermite:prelude\"); globalThis.thermite = e.thermite; globalThis.__t = e.helpers }; globalThis.__h_entry = function () { return __ps_module(\"thermite:entry\") }; globalThis.__h_load = function (path) { return __ps_module(path) }; globalThis.__boot = function () { globalThis.__t = __ps_module(\"thermite:plugin-loader\") }; globalThis.__plugin_module = function (path) { return __ps_module(path) }; if (typeof __ps_items === \"function\") { globalThis.__h_items = __ps_items; globalThis.__h_label = function (value, ref) { return __ps_label(value, \"pending:\" + ref) } }; "
+
+priv fn rt_ps_names_direct(code: str) -> bool {
+    code.contains("__thermite_boot") || code.contains("__h_entry") || code.contains("__h_load") || code.contains("__boot")
+        || code.contains("__plugin_module") || code.contains("__h_items") || code.contains("__h_label")
+}
+
+priv fn rt_ps_script(script: rt.Script) -> ps.Script {
+    let code: str = if rt_ps_names_direct(script.code) { "${rt.PS_DIRECT}${script.code}" } else { script.code.clone() }
+    ps.Script { name: script.name.clone(), code }
+}
+
+priv fn rt_ps_run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Clock, std.sys.Time } {
+    let o: ps.Outcome = provide { rt.PsHostOf, rt.PsSecretsOf } {
+        ps.run_pure_cached(rt.ps_spec_in(spec), rt_ps_script(script))
+    }
+    rt.ps_outcome_out(o)
+}
+
+priv fn rt_ps_run_driver(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    let o: ps.Outcome = provide { rt.PsHostOf, rt.PsSecretsOf } {
+        ps.run_direct_cached(rt.ps_spec_in(spec), rt_ps_script(script))
+    }
+    rt.ps_outcome_out(o)
+}
+
+priv fn rt_ps_method(m: str) -> Option<http.Method> {
+    if m == "GET" { return .Some(http.Method.Get) }
+    if m == "HEAD" { return .Some(http.Method.Head) }
+    if m == "POST" { return .Some(http.Method.Post) }
+    if m == "PUT" { return .Some(http.Method.Put) }
+    if m == "DELETE" { return .Some(http.Method.Delete) }
+    if m == "PATCH" { return .Some(http.Method.Patch) }
+    if m == "OPTIONS" { return .Some(http.Method.Options) }
+    .None
+}
+
+/// The most a response body may be (psychoscript-std's limit on what fetch reads).
+const rt.FETCH_MAX_BYTES: u64 = 268435456
+
+// pkg/http writes Host from the URL and frames the body itself. It rejects
+// duplicates, including the Host a signer used to canonicalize its request.
+priv fn rt_ps_headers(headers: Vec<ps.FetchHeader>) -> str {
+    let lines: str = ""
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("host") || h.name.eq_ignore_ascii_case("content-length") || h.name.eq_ignore_ascii_case("transfer-encoding") { continue }
+        lines.push("${h.name}: ${h.value}\r\n")
+    }
+    lines
+}
+
+/// A request over https, through pkg/http and pkg/tls; plain http is left to the runtime.
+fn rt.ps_fetch(req: ps.FetchRequest) -> ps.FetchResponse needs { std.sys.Host, http.HostLookup, tls.Aes } {
+    if !req.url.starts_with("https://") { return ps.FetchResponse.Unhandled }
+    let method: http.Method = match rt_ps_method(req.method) {
+        .Some(m) => m,
+        .None => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: this client has no method ${req.method}" },
+    }
+    let lines: str = rt_ps_headers(req.headers)
+    let body: http.FetchBody = if req.body.len() == 0 { http.FetchBody.Empty } else { http.FetchBody.Bytes { value: req.body.clone() } }
+    let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch {
+        e => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: tls: no root certificates: ${std.text.show(e)}" },
+    }
+    // Redirects are the runtime's: it follows them as the fetch standard says.
+    let r = http.FetchRequest { url: req.url.clone(), method, headers: lines, body, max_bytes: rt.FETCH_MAX_BYTES, timeout_ms: 600000, max_redirects: 0, allow_http: false, allow_private_ips: true }
+    let reply: http.FetchReply = try { http.fetch(r, roots)? } catch {
+        e => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: ${std.text.show(e)}" },
+    }
+    let headers: Vec<ps.FetchHeader> = []
+    for line in reply.headers.split("\r\n") {
+        let at: u64 = 0
+        while at < line.len && line.byte(at) != ':' { at += 1 }
+        if at < line.len {
+            headers.push(ps.FetchHeader { name: line[0..at].clone().trim(), value: line[(at + 1)..line.len].clone().trim() })
+        }
+    }
+    ps.FetchResponse.Ok { status: reply.status.to_u32(), status_text: "", headers, body: reply.body.clone() }
+}

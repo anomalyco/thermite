@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/01-migrations/3-half-applied-ddl as its runner leaves it before step 1 (first deploy).",
+ "scenario": "01-migrations/3-half-applied-ddl",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

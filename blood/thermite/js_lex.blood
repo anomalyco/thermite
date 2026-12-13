@@ -1,0 +1,737 @@
+namespace thermite;
+
+// A JavaScript (and TypeScript) tokenizer, as much of one as the source tools need (source.blood): what oxc's lexer
+// gives the Rust host, token by token, with byte spans. The parser drives it: it asks for a regular expression or the
+// rest of a template where the grammar says one is (js_parse.blood), and a `>` is always one character, which the
+// parser joins into `>>`, `>=` and the rest where an operator is (as oxc and TypeScript do, for `Map<K, Set<V>>`).
+
+/// Token kinds.
+const thermite.JT_EOF: u8 = 0
+const thermite.JT_IDENT: u8 = 1
+const thermite.JT_PRIV: u8 = 2
+const thermite.JT_NUM: u8 = 3
+const thermite.JT_STR: u8 = 4
+/// A template with no `${`: the whole of it.
+const thermite.JT_TPL: u8 = 5
+/// A template's text up to its first `${`.
+const thermite.JT_HEAD: u8 = 6
+/// From a `}` to the next `${`.
+const thermite.JT_MID: u8 = 7
+/// From a `}` to the closing backquote.
+const thermite.JT_TAIL: u8 = 8
+const thermite.JT_REGEX: u8 = 9
+const thermite.JT_PUNCT: u8 = 10
+
+/// What stops a parse: oxc's message and the offset its label points at.
+struct thermite.JsErr {
+    message: str
+    at: u64
+}
+
+/// The tokenizer's and the parser's state, and the tree it builds (js_parse.blood).
+struct thermite.Js {
+    src: str
+    /// TypeScript: types are parsed, and what erasing them takes is recorded.
+    ts: bool
+    /// The next byte to read.
+    pos: u64
+    /// The current token: its kind, span, whether a line ends before it, its text (an identifier's name, a
+    /// punctuator, a number's kind), its value (a string's or a template part's cooked
+    /// text, and whether a template part has one), and whether an identifier was written with escapes.
+    tk: u8
+    ts0: u64
+    te: u64
+    nl: bool
+    tt: str
+    tc: str
+    tc_ok: bool
+    tesc: bool
+    /// Where the token before the current one ends.
+    prev_end: u64
+    /// The tree (js_parse.blood).
+    nodes: Vec<thermite.JsNode>
+    /// Context: inside a function that is async, or a generator; `in` is not an operator (a for's head).
+    in_async: bool
+    in_gen: bool
+    no_in: bool
+    /// TypeScript: a conditional type can't start here (js_type.blood).
+    no_cond: bool
+    /// An expression's type arguments are being tried: an empty list is told after they are taken.
+    args_may_be_empty: bool
+    /// Inside a declared namespace or module: a statement that is an expression is an error.
+    ambient: u64
+    /// The first statement in an ambient context, told when it closes.
+    ambient_stmt: u64
+    /// The method whose parameters come next is a constructor (parameter properties are allowed).
+    in_ctor: bool
+    /// How many functions (not arrows) and class bodies deep: where `new.target` is allowed.
+    fn_depth: u64
+    /// TypeScript erasure (typescript.blood): ranges to blank, as start and end pairs, and what can't be erased.
+    blanks: Vec<u64>
+    refusals: Vec<thermite.JsRefusal>
+    /// Inside a declaration that is erased whole: nothing in it is recorded.
+    erasing: u64
+}
+
+/// A TypeScript construct that can't be erased, where it starts (typescript.blood words it).
+struct thermite.JsRefusal {
+    what: str
+    fix: str
+    at: u64
+}
+
+/// The state to go back to after a parse that didn't work out.
+struct thermite.JsSave {
+    pos: u64
+    tk: u8
+    ts0: u64
+    te: u64
+    nl: bool
+    tt: str
+    tc: str
+    tc_ok: bool
+    tesc: bool
+    prev_end: u64
+    nodes: u64
+    blanks: u64
+    refusals: u64
+    in_async: bool
+    in_gen: bool
+    no_in: bool
+    no_cond: bool
+    ambient: u64
+    fn_depth: u64
+    erasing: u64
+}
+
+fn thermite.js_new(src: str, ts: bool) -> thermite.Js {
+    thermite.Js {
+        src: src.clone(), ts, pos: 0, tk: thermite.JT_EOF, ts0: 0, te: 0, nl: false, tt: "", tc: "", tc_ok: true,
+        tesc: false, prev_end: 0, nodes: [], in_async: false, in_gen: false, no_in: false, no_cond: false, args_may_be_empty: false, ambient: 0, ambient_stmt: 18446744073709551615, in_ctor: false, fn_depth: 0, blanks: [], refusals: [],
+        erasing: 0,
+    }
+}
+
+fn thermite.js_save(p: thermite.Js) -> thermite.JsSave {
+    thermite.JsSave {
+        pos: p.pos, tk: p.tk, ts0: p.ts0, te: p.te, nl: p.nl, tt: p.tt.clone(), tc: p.tc.clone(), tc_ok: p.tc_ok,
+        tesc: p.tesc, prev_end: p.prev_end, nodes: p.nodes.len(), blanks: p.blanks.len(), refusals: p.refusals.len(),
+        in_async: p.in_async, in_gen: p.in_gen, no_in: p.no_in, no_cond: p.no_cond, ambient: p.ambient, fn_depth: p.fn_depth, erasing: p.erasing,
+    }
+}
+
+fn thermite.js_restore(mut p: thermite.Js, s: thermite.JsSave) {
+    p.pos = s.pos
+    p.tk = s.tk
+    p.ts0 = s.ts0
+    p.te = s.te
+    p.nl = s.nl
+    p.tt = s.tt.clone()
+    p.tc = s.tc.clone()
+    p.tc_ok = s.tc_ok
+    p.tesc = s.tesc
+    p.prev_end = s.prev_end
+    p.nodes.truncate(s.nodes)
+    p.blanks.truncate(s.blanks)
+    p.refusals.truncate(s.refusals)
+    p.in_async = s.in_async
+    p.in_gen = s.in_gen
+    p.no_in = s.no_in
+    p.no_cond = s.no_cond
+    p.ambient = s.ambient
+    p.fn_depth = s.fn_depth
+    p.erasing = s.erasing
+}
+
+fn thermite.js_err(message: str, at: u64) -> thermite.JsErr { thermite.JsErr { message: message.clone(), at } }
+
+/// The byte at `i`, or 0 past the end.
+fn thermite.js_at(p: thermite.Js, i: u64) -> u8 { if i < p.src.len { p.src.byte(i) } else { 0u8 } }
+
+/// The length of a line terminator at `i` (LF, CR, U+2028, U+2029), or 0.
+fn thermite.js_line_end(s: str, i: u64) -> u64 {
+    if i >= s.len { return 0 }
+    let c: u8 = s.byte(i)
+    if c == 10u8 || c == 13u8 { return 1 }
+    if c == 226u8 && i + 2 < s.len && s.byte(i + 1) == 128u8 && (s.byte(i + 2) == 168u8 || s.byte(i + 2) == 169u8) {
+        return 3
+    }
+    0
+}
+
+/// The length of white space that isn't a line terminator at `i`, or 0: ASCII's, and Unicode's spaces (U+00A0,
+/// U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000, U+FEFF).
+fn thermite.js_space(s: str, i: u64) -> u64 {
+    if i >= s.len { return 0 }
+    let c: u8 = s.byte(i)
+    if c == ' ' || c == 9u8 || c == 11u8 || c == 12u8 { return 1 }
+    if c < 128u8 { return 0 }
+    let b1: u8 = if i + 1 < s.len { s.byte(i + 1) } else { 0u8 }
+    let b2: u8 = if i + 2 < s.len { s.byte(i + 2) } else { 0u8 }
+    if c == 194u8 && b1 == 160u8 { return 2 }
+    if c == 225u8 && b1 == 154u8 && b2 == 128u8 { return 3 }
+    if c == 226u8 && b1 == 128u8 && ((b2 >= 128u8 && b2 <= 138u8) || b2 == 175u8) { return 3 }
+    if c == 226u8 && b1 == 129u8 && b2 == 159u8 { return 3 }
+    if c == 227u8 && b1 == 128u8 && b2 == 128u8 { return 3 }
+    if c == 239u8 && b1 == 187u8 && b2 == 191u8 { return 3 }
+    0
+}
+
+fn thermite.js_id_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128u8 }
+
+fn thermite.js_id_part(c: u8) -> bool { thermite.js_id_start(c) || (c >= '0' && c <= '9') }
+
+fn thermite.js_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn thermite.js_hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    99
+}
+
+/// UTF-8 for a code point; a lone surrogate is U+FFFD, as Rust's lossy text has it.
+fn thermite.js_push_cp(mut out: std.bytes.Bytes, cp: u64) {
+    let c: u64 = if cp >= 55296 && cp <= 57343 { 65533 } else { if cp > 1114111 { 65533 } else { cp } }
+    if c < 128 { out.push_byte(c.to_u8()); return }
+    if c < 2048 {
+        out.push_byte((192 | (c >> 6)).to_u8())
+        out.push_byte((128 | (c & 63)).to_u8())
+        return
+    }
+    if c < 65536 {
+        out.push_byte((224 | (c >> 12)).to_u8())
+        out.push_byte((128 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((128 | (c & 63)).to_u8())
+        return
+    }
+    out.push_byte((240 | (c >> 18)).to_u8())
+    out.push_byte((128 | ((c >> 12) & 63)).to_u8())
+    out.push_byte((128 | ((c >> 6) & 63)).to_u8())
+    out.push_byte((128 | (c & 63)).to_u8())
+}
+
+/// Skips white space and comments; whether a line ended in them.
+fn thermite.js_skip(mut p: thermite.Js) -> bool fails { thermite.JsErr } {
+    let nl = false
+    if p.pos == 0 && p.src.len >= 2 && p.src.byte(0) == '#' && p.src.byte(1) == '!' {
+        while p.pos < p.src.len && thermite.js_line_end(p.src, p.pos) == 0 { p.pos += 1 }
+    }
+    while p.pos < p.src.len {
+        let c: u8 = p.src.byte(p.pos)
+        let lt: u64 = thermite.js_line_end(p.src, p.pos)
+        if lt > 0 {
+            nl = true
+            p.pos += lt
+            continue
+        }
+        let sp: u64 = thermite.js_space(p.src, p.pos)
+        if sp > 0 {
+            p.pos += sp
+            continue
+        }
+        if c == '/' && p.pos + 1 < p.src.len {
+            let d: u8 = p.src.byte(p.pos + 1)
+            if d == '/' {
+                p.pos += 2
+                while p.pos < p.src.len && thermite.js_line_end(p.src, p.pos) == 0 { p.pos += 1 }
+                continue
+            }
+            if d == '*' {
+                let start: u64 = p.pos
+                p.pos += 2
+                let closed = false
+                while p.pos < p.src.len {
+                    if p.src.byte(p.pos) == '*' && p.pos + 1 < p.src.len && p.src.byte(p.pos + 1) == '/' {
+                        p.pos += 2
+                        closed = true
+                        break
+                    }
+                    let l2: u64 = thermite.js_line_end(p.src, p.pos)
+                    if l2 > 0 {
+                        nl = true
+                        p.pos += l2
+                    } else {
+                        p.pos += 1
+                    }
+                }
+                if !closed { fail thermite.js_err("Unterminated multiline comment", start) }
+                continue
+            }
+        }
+        return nl
+    }
+    nl
+}
+
+/// The punctuators, longest first within each first character.
+priv fn thermite_js_punct_len(s: str, i: u64) -> u64 {
+    let c: u8 = s.byte(i)
+    let c1: u8 = if i + 1 < s.len { s.byte(i + 1) } else { 0u8 }
+    let c2: u8 = if i + 2 < s.len { s.byte(i + 2) } else { 0u8 }
+    if c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' || c == ';' || c == ',' || c == '~' || c == ':' || c == '@' || c == '>' {
+        return 1
+    }
+    if c == '.' { return if c1 == '.' && c2 == '.' { 3 } else { 1 } }
+    if c == '<' {
+        if c1 == '<' { return if c2 == '=' { 3 } else { 2 } }
+        return if c1 == '=' { 2 } else { 1 }
+    }
+    if c == '=' {
+        if c1 == '=' { return if c2 == '=' { 3 } else { 2 } }
+        return if c1 == '>' { 2 } else { 1 }
+    }
+    if c == '!' {
+        if c1 == '=' { return if c2 == '=' { 3 } else { 2 } }
+        return 1
+    }
+    if c == '+' || c == '-' {
+        if c1 == c || c1 == '=' { return 2 }
+        return 1
+    }
+    if c == '*' {
+        if c1 == '*' { return if c2 == '=' { 3 } else { 2 } }
+        return if c1 == '=' { 2 } else { 1 }
+    }
+    if c == '/' || c == '%' || c == '^' { return if c1 == '=' { 2 } else { 1 } }
+    if c == '&' || c == '|' {
+        if c1 == c { return if c2 == '=' { 3 } else { 2 } }
+        return if c1 == '=' { 2 } else { 1 }
+    }
+    if c == '?' {
+        if c1 == '?' { return if c2 == '=' { 3 } else { 2 } }
+        if c1 == '.' && !thermite.js_digit(c2) { return 2 }
+        return 1
+    }
+    0
+}
+
+/// Reads the next token.
+fn thermite.js_next(mut p: thermite.Js) fails { thermite.JsErr } {
+    p.prev_end = p.te
+    p.nl = thermite.js_skip(mut p)?
+    p.ts0 = p.pos
+    p.tesc = false
+    p.tc_ok = true
+    if p.pos >= p.src.len {
+        p.tk = thermite.JT_EOF
+        p.te = p.pos
+        p.tt = ""
+        return
+    }
+    let c: u8 = p.src.byte(p.pos)
+    if thermite.js_id_start(c) || c == 92u8 {
+        p.tt = thermite_js_ident(mut p)?
+        p.tk = thermite.JT_IDENT
+        p.te = p.pos
+        return
+    }
+    if c == '#' {
+        p.pos += 1
+        let d: u8 = thermite.js_at(p, p.pos)
+        if !(thermite.js_id_start(d) || d == 92u8) || thermite.js_space(p.src, p.pos) > 0 || thermite.js_line_end(p.src, p.pos) > 0 {
+            if p.pos >= p.src.len { fail thermite.js_err("Unexpected end of file", p.pos) }
+            fail thermite.js_err("Invalid Character `${thermite_js_char_at(p.src, p.pos)}`", p.pos)
+        }
+        p.tt = thermite_js_ident(mut p)?
+        p.tk = thermite.JT_PRIV
+        p.te = p.pos
+        return
+    }
+    if thermite.js_digit(c) || (c == '.' && thermite.js_digit(thermite.js_at(p, p.pos + 1))) {
+        thermite_js_number(mut p)?
+        p.tk = thermite.JT_NUM
+        p.te = p.pos
+        return
+    }
+    if c == '"' || c == 39u8 {
+        p.pos += 1
+        thermite_js_quoted(mut p, c)?
+        p.tk = thermite.JT_STR
+        p.te = p.pos
+        p.tt = ""
+        return
+    }
+    if c == '`' {
+        p.pos += 1
+        let head: bool = thermite_js_quoted(mut p, '`')?
+        p.tk = if head { thermite.JT_HEAD } else { thermite.JT_TPL }
+        p.te = p.pos
+        return
+    }
+    let n: u64 = thermite_js_punct_len(p.src, p.pos)
+    if n == 0 {
+        let ch: str = thermite_js_char_at(p.src, p.pos)
+        fail thermite.js_err("Invalid Character `$ch`", p.pos)
+    }
+    p.tt = p.src[p.pos..p.pos + n].clone()
+    p.pos += n
+    p.tk = thermite.JT_PUNCT
+    p.te = p.pos
+}
+
+/// The character at a byte offset, as text.
+priv fn thermite_js_char_at(s: str, i: u64) -> str {
+    let c: u8 = s.byte(i)
+    let n: u64 = if c < 128u8 { 1 } else { if c < 224u8 { 2 } else { if c < 240u8 { 3 } else { 4 } } }
+    let end: u64 = if i + n > s.len { s.len } else { i + n }
+    s[i..end].clone()
+}
+
+/// An identifier's name, its escapes read (`\u0061` is `a`).
+priv fn thermite_js_ident(mut p: thermite.Js) -> str fails { thermite.JsErr } {
+    let start: u64 = p.pos
+    let escaped = false
+    while p.pos < p.src.len {
+        let c: u8 = p.src.byte(p.pos)
+        if c == 92u8 {
+            escaped = true
+            p.pos += 1
+            if thermite.js_at(p, p.pos) != 'u' { fail thermite.js_err("Invalid Unicode escape sequence", p.pos) }
+            p.pos += 1
+            thermite_js_unicode_escape(mut p)?
+            continue
+        }
+        if c >= 128u8 {
+            if thermite.js_space(p.src, p.pos) > 0 || thermite.js_line_end(p.src, p.pos) > 0 { break }
+            p.pos += 1
+            continue
+        }
+        if !thermite.js_id_part(c) { break }
+        p.pos += 1
+    }
+    if !escaped { return p.src[start..p.pos].clone() }
+    p.tesc = true
+    let out = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < p.pos {
+        let c: u8 = p.src.byte(i)
+        if c == 92u8 {
+            let j: u64 = i + 2
+            let cp: u64 = thermite_js_read_unicode(p.src, mut j)
+            thermite.js_push_cp(mut out, cp)
+            i = j
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Past the `\u` of an escape: `XXXX` or `{X..}`, checked.
+priv fn thermite_js_unicode_escape(mut p: thermite.Js) fails { thermite.JsErr } {
+    let at: u64 = p.pos
+    if thermite.js_at(p, p.pos) == '{' {
+        p.pos += 1
+        let n: u64 = 0
+        while thermite.js_hex(thermite.js_at(p, p.pos)) < 16 {
+            p.pos += 1
+            n += 1
+        }
+        if n == 0 || thermite.js_at(p, p.pos) != '}' { fail thermite.js_err("Invalid Unicode escape sequence", at) }
+        p.pos += 1
+        return
+    }
+    for _k in 0..4 {
+        if thermite.js_hex(thermite.js_at(p, p.pos)) >= 16 { fail thermite.js_err("Invalid Unicode escape sequence", at) }
+        p.pos += 1
+    }
+}
+
+/// The code point of a checked escape after `\u`, moving `j` past it.
+priv fn thermite_js_read_unicode(s: str, mut j: u64) -> u64 {
+    let cp: u64 = 0
+    if j < s.len && s.byte(j) == '{' {
+        j += 1
+        while j < s.len && s.byte(j) != '}' {
+            let h: u64 = thermite.js_hex(s.byte(j))
+            if h >= 16 { return 65533 }
+            if cp < 1114112 { cp = cp * 16 + h }
+            j += 1
+        }
+        j += 1
+        return cp
+    }
+    for _k in 0..4 {
+        if j >= s.len { return 65533 }
+        let h: u64 = thermite.js_hex(s.byte(j))
+        if h >= 16 { return 65533 }
+        cp = cp * 16 + h
+        j += 1
+    }
+    cp
+}
+
+/// A number: its kind as oxc names it in an error (`decimal`, `float`, `hex`, ...).
+priv fn thermite_js_number(mut p: thermite.Js) fails { thermite.JsErr } {
+    let c: u8 = p.src.byte(p.pos)
+    let c1: u8 = thermite.js_at(p, p.pos + 1)
+    if c == '0' && (c1 == 'x' || c1 == 'X' || c1 == 'o' || c1 == 'O' || c1 == 'b' || c1 == 'B') {
+        p.pos += 2
+        while p.pos < p.src.len && (thermite.js_hex(p.src.byte(p.pos)) < 16 || p.src.byte(p.pos) == '_') { p.pos += 1 }
+        let name: str = if c1 == 'x' || c1 == 'X' { "hex" } else { if c1 == 'o' || c1 == 'O' { "octal" } else { "binary" } }
+        if thermite.js_at(p, p.pos) == 'n' {
+            p.pos += 1
+            p.tt = "$name bigint"
+        } else {
+            p.tt = name
+        }
+        thermite_js_number_end(mut p)?
+        return
+    }
+    let float = false
+    while p.pos < p.src.len && (thermite.js_digit(p.src.byte(p.pos)) || p.src.byte(p.pos) == '_') { p.pos += 1 }
+    if thermite.js_at(p, p.pos) == '.' {
+        float = true
+        p.pos += 1
+        while p.pos < p.src.len && (thermite.js_digit(p.src.byte(p.pos)) || p.src.byte(p.pos) == '_') { p.pos += 1 }
+    }
+    let e: u8 = thermite.js_at(p, p.pos)
+    if e == 'e' || e == 'E' {
+        let k: u64 = p.pos + 1
+        let s: u8 = thermite.js_at(p, k)
+        if s == '+' || s == '-' { k += 1 }
+        if thermite.js_digit(thermite.js_at(p, k)) {
+            float = true
+            p.pos = k
+            while p.pos < p.src.len && (thermite.js_digit(p.src.byte(p.pos)) || p.src.byte(p.pos) == '_') { p.pos += 1 }
+        }
+    }
+    if !float && thermite.js_at(p, p.pos) == 'n' {
+        p.pos += 1
+        p.tt = "decimal bigint"
+    } else {
+        p.tt = if float { "float" } else { "decimal" }
+    }
+    thermite_js_number_end(mut p)?
+}
+
+priv fn thermite_js_number_end(mut p: thermite.Js) fails { thermite.JsErr } {
+    let c: u8 = thermite.js_at(p, p.pos)
+    if p.pos < p.src.len && (thermite.js_id_start(c) || thermite.js_digit(c)) && thermite.js_space(p.src, p.pos) == 0 && thermite.js_line_end(p.src, p.pos) == 0 {
+        fail thermite.js_err("Invalid characters after number", p.pos)
+    }
+}
+
+/// One escape after a backslash at `p.pos` (which points past the backslash), its value pushed to `out`. Whether it
+/// is valid here (templates disallow octal, and both reject malformed `\x` or `\u`).
+priv fn thermite_js_escape(mut p: thermite.Js, mut out: std.bytes.Bytes, template: bool, mut unicode: bool) -> bool {
+    let c: u8 = thermite.js_at(p, p.pos)
+    let lt: u64 = thermite.js_line_end(p.src, p.pos)
+    if lt > 0 {
+        p.pos += lt
+        if c == 13u8 && thermite.js_at(p, p.pos) == 10u8 { p.pos += 1 }
+        return true
+    }
+    p.pos += 1
+    if c == 'n' { out.push_byte(10u8); return true }
+    if c == 't' { out.push_byte(9u8); return true }
+    if c == 'r' { out.push_byte(13u8); return true }
+    if c == 'b' { out.push_byte(8u8); return true }
+    if c == 'f' { out.push_byte(12u8); return true }
+    if c == 'v' { out.push_byte(11u8); return true }
+    if thermite.js_digit(c) {
+        if c == '0' && !thermite.js_digit(thermite.js_at(p, p.pos)) { out.push_byte(0u8); return true }
+        // oxc cooks legacy octal in quoted strings, but never in templates.
+        if template { return false }
+        if c > '7' { out.push_byte(c); return true }
+        let value: u64 = (c - '0').to_u64()
+        let more: u64 = if c <= '3' { 2 } else { 1 }
+        for _i in 0..more {
+            let d: u8 = thermite.js_at(p, p.pos)
+            if d < '0' || d > '7' { break }
+            value = value * 8 + (d - '0').to_u64()
+            p.pos += 1
+        }
+        thermite.js_push_cp(mut out, value)
+        return true
+    }
+    if c == 'x' {
+        let h1: u64 = thermite.js_hex(thermite.js_at(p, p.pos))
+        let h2: u64 = thermite.js_hex(thermite.js_at(p, p.pos + 1))
+        if h1 >= 16 || h2 >= 16 { return false }
+        p.pos += 2
+        thermite.js_push_cp(mut out, h1 * 16 + h2)
+        return true
+    }
+    if c == 'u' {
+        let save: u64 = p.pos
+        let ok: bool = try { thermite_js_unicode_escape(mut p)?; true } catch { thermite.JsErr { .. } => false }
+        if !ok {
+            p.pos = save
+            return false
+        }
+        let j: u64 = save
+        let cp: u64 = thermite_js_read_unicode(p.src, mut j)
+        // A surrogate pair written as two escapes is one character.
+        if cp >= 55296 && cp <= 56319 && thermite.js_at(p, p.pos) == 92u8 && thermite.js_at(p, p.pos + 1) == 'u' {
+            let k: u64 = p.pos + 2
+            let low: u64 = thermite_js_read_unicode(p.src, mut k)
+            if low >= 56320 && low <= 57343 && k <= p.src.len && (p.src.byte(p.pos + 2) != '{' || p.src.byte(k - 1) == '}') {
+                p.pos = k
+                thermite.js_push_cp(mut out, 65536 + ((cp - 55296) << 10) + (low - 56320))
+                return true
+            }
+        }
+        if cp > 1114111 { return false }
+        // Rust reads a literal containing a lone surrogate as an empty string (as_str().unwrap_or_default()).
+        if cp >= 55296 && cp <= 57343 { unicode = false }
+        thermite.js_push_cp(mut out, cp)
+        return true
+    }
+    // Any other character stands for itself (a multi-byte one whole).
+    out.push_byte(c)
+    if c >= 128u8 {
+        while p.pos < p.src.len && p.src.byte(p.pos) >= 128u8 && p.src.byte(p.pos) < 192u8 {
+            out.push_byte(p.src.byte(p.pos))
+            p.pos += 1
+        }
+    }
+    true
+}
+
+/// Read from just after a quote or template delimiter. Only build cooked bytes for escapes
+/// or CR normalization. A template ends at either a substitution (true) or its closing quote.
+priv fn thermite_js_quoted(mut p: thermite.Js, quote: u8) -> bool fails { thermite.JsErr } {
+    let template: bool = quote == '`'
+    let start: u64 = p.pos
+    let at: u64 = if template { start } else { start - 1 }
+    let from: u64 = start
+    let out = std.bytes.Bytes.new()
+    let unicode = true
+    let head = false
+    while p.pos < p.src.len {
+        let c: u8 = p.src.byte(p.pos)
+        if quote == c { break }
+        if template && c == '$' && thermite.js_at(p, p.pos + 1) == '{' {
+            head = true
+            break
+        }
+        if !template && (c == 10u8 || c == 13u8) { fail thermite.js_err("Unterminated string", at) }
+        if c != 92u8 && c != 13u8 {
+            p.pos += 1
+            continue
+        }
+        out.push_bytes(std.bytes.of_str(p.src[from..p.pos]))
+        let escape: u64 = p.pos
+        p.pos += 1
+        if c == 13u8 {
+            if thermite.js_at(p, p.pos) == 10u8 { p.pos += 1 }
+            out.push_byte(10u8)
+        } else {
+            if p.pos == p.src.len { fail thermite.js_err("Unterminated string", at) }
+            if !thermite_js_escape(mut p, mut out, template, mut unicode) {
+                if !template { fail thermite.js_err("Invalid escape sequence", escape) }
+                p.tc_ok = false
+            }
+        }
+        from = p.pos
+    }
+    if p.pos >= p.src.len { fail thermite.js_err("Unterminated string", at) }
+    p.tt = ""
+    if !unicode || !p.tc_ok {
+        p.tc = ""
+    } else {
+        if from == start {
+            p.tc = p.src[start..p.pos].clone()
+        } else {
+            out.push_bytes(std.bytes.of_str(p.src[from..p.pos]))
+            p.tc = std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+    p.pos += if head { 2 } else { 1 }
+    head
+}
+
+/// The rest of a template after the `}` that closes a `${`: the current token is that `}`.
+fn thermite.js_template_continue(mut p: thermite.Js) fails { thermite.JsErr } {
+    p.pos = p.ts0 + 1
+    p.tc_ok = true
+    let head: bool = thermite_js_quoted(mut p, '`')?
+    p.tk = if head { thermite.JT_MID } else { thermite.JT_TAIL }
+    p.te = p.pos
+}
+
+/// A regular expression where the current token is `/` or `/=`.
+fn thermite.js_regex(mut p: thermite.Js) fails { thermite.JsErr } {
+    p.pos = p.ts0 + 1
+    let class = false
+    loop {
+        if p.pos >= p.src.len || thermite.js_line_end(p.src, p.pos) > 0 {
+            fail thermite.js_err("Unterminated regular expression", p.ts0)
+        }
+        let c: u8 = p.src.byte(p.pos)
+        if c == 92u8 {
+            p.pos += 1
+            if p.pos >= p.src.len || thermite.js_line_end(p.src, p.pos) > 0 {
+                fail thermite.js_err("Unterminated regular expression", p.ts0)
+            }
+            p.pos += 1
+            continue
+        }
+        if c == '[' { class = true }
+        if c == ']' { class = false }
+        p.pos += 1
+        if c == '/' && !class { break }
+    }
+    while p.pos < p.src.len && thermite.js_id_part(p.src.byte(p.pos)) && p.src.byte(p.pos) < 128u8 {
+        let f: u8 = p.src.byte(p.pos)
+        if f != 'd' && f != 'g' && f != 'i' && f != 'm' && f != 's' && f != 'u' && f != 'v' && f != 'y' {
+            fail thermite.js_err("Unexpected flag ${thermite_js_char_at(p.src, p.pos)} in regular expression literal", p.pos)
+        }
+        p.pos += 1
+    }
+    p.tk = thermite.JT_REGEX
+    p.te = p.pos
+    p.tt = ""
+}
+
+/// A `>` joined with what follows it into the operator it starts: `>>`, `>>>`, `>=`, `>>=`, `>>>=`.
+fn thermite.js_rescan_gt(mut p: thermite.Js) {
+    if p.tk != thermite.JT_PUNCT || p.tt != ">" { return }
+    let i: u64 = p.ts0 + 1
+    let c1: u8 = thermite.js_at(p, i)
+    let c2: u8 = thermite.js_at(p, i + 1)
+    let c3: u8 = thermite.js_at(p, i + 2)
+    let n: u64 = 1
+    if c1 == '=' { n = 2 }
+    if c1 == '>' {
+        if c2 == '>' { n = if c3 == '=' { 4 } else { 3 } } else { n = if c2 == '=' { 3 } else { 2 } }
+    }
+    p.pos = p.ts0 + n
+    p.te = p.pos
+    p.tt = p.src[p.ts0..p.pos].clone()
+}
+
+/// The token as oxc names it in "Expected `x` but found `y`".
+fn thermite.js_found(p: thermite.Js) -> str {
+    let k: u8 = p.tk
+    if k == thermite.JT_EOF { return "EOF" }
+    if k == thermite.JT_IDENT { return if thermite.js_keyword(p.tt) && !p.tesc { p.tt.clone() } else { "Identifier" } }
+    if k == thermite.JT_PRIV { return "#identifier" }
+    if k == thermite.JT_NUM { return p.tt.clone() }
+    if k == thermite.JT_STR { return "string" }
+    if k == thermite.JT_TPL { return "$${}" }
+    if k == thermite.JT_HEAD { return "$${" }
+    if k == thermite.JT_MID { return "$${expr}" }
+    if k == thermite.JT_TAIL { return "}" }
+    if k == thermite.JT_REGEX { return "/regexp/" }
+    p.tt.clone()
+}
+
+/// The words oxc's lexer gives a kind of their own (and names by their text).
+fn thermite.js_keyword(w: str) -> bool {
+    let all: Vec<str> = [
+        "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+        "else", "enum", "export", "extends", "finally", "for", "function", "using", "if", "import", "in",
+        "instanceof", "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while",
+        "with", "as", "async", "from", "get", "meta", "of", "set", "asserts", "accessor", "abstract", "readonly",
+        "declare", "override", "type", "target", "source", "defer", "implements", "interface", "package", "private",
+        "protected", "public", "static", "let", "yield", "null", "true", "false", "assert", "any", "boolean",
+        "constructor", "infer", "intrinsic", "is", "keyof", "module", "namespace", "never", "out", "require",
+        "number", "object", "satisfies", "symbol", "undefined", "unique", "unknown", "global", "bigint", "string",
+    ]
+    for k in all { if k == w { return true } }
+    false
+}

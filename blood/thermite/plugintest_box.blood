@@ -1,0 +1,400 @@
+namespace thermite;
+
+// What the runs of one plugin test share, as services its cases' runs reach: the fake and what it holds, the switch
+// that kills a run, where an apply's events go, and the environment that points the driver at the fake.
+//
+// On a tape the fake answers no request: the driver's requests were the Rust run's, and the replay of a driver call
+// answers what the Rust driver was answered. The fake's runs are on the tape all the same, each before the driver run
+// that made its requests, with the request and the state the Rust fake held. `thermite.pt_pump` answers them in the
+// tape's order as the Rust fake did, through the Blood fake's harness (its state, its count of writes, the write a
+// crash comes after, the answer to lose): the replay finds each run by the request and the state the Blood fake
+// holds, so a state that went otherwise is a divergence. A run is pumped where plugin test looks at the fake and where
+// an apply asks the switch whether it is dead: the moments the Rust fake's thread had answered by.
+
+/// What a plugin test's fake is.
+struct thermite.FakeSlot {
+    present: bool
+    code: thermite.FakeCode
+    held: thermite.FakeHeld
+    /// A run of the tape the Blood fake can't answer as the Rust one did: nothing more is pumped.
+    stuck: bool
+    /// On the runtime, a request answered the write a crash comes right after: the run that made it dies.
+    killed: bool
+    /// Where the driver is told the fake is.
+    address: str
+}
+
+/// The fake of a plugin test run (Rust: `Fake`).
+service thermite.FakeBox {
+    fn start(code: thermite.FakeCode, address: str);
+    fn address() -> str;
+    fn present() -> bool;
+    fn code() -> thermite.FakeCode;
+    fn stuck() -> bool;
+    fn set_stuck();
+    /// What the harness holds, taken out while a request is answered, and put back.
+    fn take() -> thermite.FakeHeld;
+    fn put(held: thermite.FakeHeld);
+    /// A request the fake answered on the runtime was the write a crash comes right after.
+    fn mark_killed();
+    /// Whether one was, since this was last asked.
+    fn take_killed() -> bool;
+}
+
+layer thermite.FakeMem: thermite.FakeBox {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.FakeSlot>> = std.sync.Shared.new_mutex<thermite.FakeSlot>(
+        thermite.FakeSlot { present: false, code: thermite.FakeCode { program: "" }, held: thermite.fake_held(), stuck: false, killed: false, address: "" })
+    fn address() -> str { std.sync.Shared.with_mutex<thermite.FakeSlot, str>(state, |mut s: thermite.FakeSlot| -> str { s.address.clone() }) }
+    fn start(code: thermite.FakeCode, address: str) {
+        std.sync.Shared.with_mutex<thermite.FakeSlot, ()>(state, |mut s: thermite.FakeSlot| {
+            s.present = true
+            s.address = address.clone()
+            s.code = code.clone()
+            s.held = thermite.fake_held()
+        })
+    }
+    fn present() -> bool { std.sync.Shared.with_mutex<thermite.FakeSlot, bool>(state, |mut s: thermite.FakeSlot| -> bool { s.present }) }
+    fn code() -> thermite.FakeCode {
+        std.sync.Shared.with_mutex<thermite.FakeSlot, thermite.FakeCode>(state, |mut s: thermite.FakeSlot| -> thermite.FakeCode { s.code.clone() })
+    }
+    fn stuck() -> bool { std.sync.Shared.with_mutex<thermite.FakeSlot, bool>(state, |mut s: thermite.FakeSlot| -> bool { s.stuck }) }
+    fn set_stuck() { std.sync.Shared.with_mutex<thermite.FakeSlot, ()>(state, |mut s: thermite.FakeSlot| { s.stuck = true }) }
+    fn take() -> thermite.FakeHeld {
+        std.sync.Shared.with_mutex<thermite.FakeSlot, thermite.FakeHeld>(state, |mut s: thermite.FakeSlot| -> thermite.FakeHeld { s.held.clone() })
+    }
+    fn put(held: thermite.FakeHeld) {
+        std.sync.Shared.with_mutex<thermite.FakeSlot, ()>(state, |mut s: thermite.FakeSlot| { s.held = held.clone() })
+    }
+    fn mark_killed() { std.sync.Shared.with_mutex<thermite.FakeSlot, ()>(state, |mut s: thermite.FakeSlot| { s.killed = true }) }
+    fn take_killed() -> bool {
+        std.sync.Shared.with_mutex<thermite.FakeSlot, bool>(state, |mut s: thermite.FakeSlot| -> bool {
+            let k: bool = s.killed
+            s.killed = false
+            k
+        })
+    }
+}
+
+/// The value of a binding of a recorded run.
+priv fn pt_binding(spec: rt.RunSpec, name: str) -> Option<rt.Value> {
+    for b in spec.bindings {
+        match b {
+            rt.Global.Value { name: n, value } => if n == name { return .Some(value.clone()) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Answers the fake's runs that wait at the front of the tape, in its order. True when one of them was the write a
+/// crash comes after: the run that made it dies.
+fn thermite.pt_pump() -> bool needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    if !thermite.FakeBox.present() { return false }
+    // A request the fake answered on the runtime (thermite.PtFakeBackend) may have been the write to die after.
+    let killed: bool = thermite.FakeBox.take_killed()
+    if thermite.FakeBox.stuck() { return killed }
+    loop {
+        let run: rt.TapeRun = match rt.Engine.waiting() { .Some(r) => r, .None => break }
+        if !run.key.starts_with("Fake ") { break }
+        let request: jv.Json = match pt_binding(run.spec, "__request") { .Some(v) => thermite.vm_data(v), .None => jv.null() }
+        let held: thermite.FakeHeld = thermite.FakeBox.take()
+        // The Rust fake answered this request holding the run's state: the Blood one has to hold the same.
+        if rt.tape_want(thermite.fake_spec(request, held.state)) != run.want {
+            rt.Engine.diverged("the fake holds otherwise than the Rust fake did when it answered ${jv.Json.get(request, "method").text()} ${jv.Json.get(request, "path").text()}: Blood ${jv.Json.write(held.state)}, Rust ${match pt_binding(run.spec, "__state") { .Some(v) => jv.Json.write(thermite.vm_data(v)), .None => "" }}")
+            thermite.FakeBox.set_stuck()
+            thermite.FakeBox.put(held)
+            break
+        }
+        let before: bool = held.hit.is_some()
+        let own: Option<(u64, jv.Json)> = thermite.fake_own(request, mut held)
+        if own.is_none() { let _ = thermite.fake_handle(thermite.FakeBox.code(), mut held, request) }
+        if !before && held.hit.is_some() { killed = true }
+        thermite.FakeBox.put(held)
+    }
+    killed
+}
+
+/// The fake as it was before its first request: nothing held, nothing counted, nothing armed (Rust: `Fake::reset`).
+fn thermite.pt_fake_reset() needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    let _ = thermite.pt_pump()
+    thermite.FakeBox.put(thermite.fake_held())
+}
+
+/// What the fake holds from now on (Rust: `Fake::set_state`).
+fn thermite.pt_fake_set_state(s: jv.Json) needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    let _ = thermite.pt_pump()
+    let held: thermite.FakeHeld = thermite.FakeBox.take()
+    held.state = s.clone()
+    thermite.FakeBox.put(held)
+}
+
+/// The writes the API carried out since the last reset (Rust: `Fake::writes`).
+fn thermite.pt_fake_writes() -> u64 needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    let _ = thermite.pt_pump()
+    thermite.FakeBox.take().writes
+}
+
+/// Kills the run that makes the write of this number, counted since the last reset (Rust: `Fake::crash_after`).
+fn thermite.pt_fake_crash_after(write: u64) needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    let _ = thermite.pt_pump()
+    let held: thermite.FakeHeld = thermite.FakeBox.take()
+    held.point = .Some(write)
+    held.hit = .None
+    thermite.FakeBox.put(held)
+}
+
+/// Whether the crash came: the state right after its write, and the write. Disarms it either way.
+fn thermite.pt_fake_crashed() -> Option<(jv.Json, str)> needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    let _ = thermite.pt_pump()
+    let held: thermite.FakeHeld = thermite.FakeBox.take()
+    let hit: Option<(jv.Json, str)> = held.hit.clone()
+    held.point = .None
+    held.hit = .None
+    thermite.FakeBox.put(held)
+    hit
+}
+
+/// The switch plugin test kills its runs with (crash.blood's `CrashSwitch`), which pumps the fake first: a write the
+/// Rust fake killed a run after has to have killed it here by the moment the run asks.
+layer thermite.PtCrash: thermite.Crash needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.CrashState>> = std.sync.Shared.new_mutex<thermite.CrashState>(thermite.crash_new())
+    fn dead() -> bool {
+        let killed: bool = thermite.pt_pump()
+        std.sync.Shared.with_mutex<thermite.CrashState, bool>(state, |mut c: thermite.CrashState| -> bool {
+            if killed { c.dead = true }
+            c.dead
+        })
+    }
+    fn after(key: str, op: str, result: jv.Json) -> bool {
+        let killed: bool = thermite.pt_pump()
+        std.sync.Shared.with_mutex<thermite.CrashState, bool>(state, |mut c: thermite.CrashState| -> bool {
+            if killed { c.dead = true }
+            thermite.CrashState.after(mut c, key, op, result)
+        })
+    }
+    fn arm(past: thermite.Past) {
+        std.sync.Shared.with_mutex<thermite.CrashState, ()>(state, |mut c: thermite.CrashState| { c.armed = .Some(past.clone()) })
+    }
+    fn kill() {
+        std.sync.Shared.with_mutex<thermite.CrashState, ()>(state, |mut c: thermite.CrashState| { c.dead = true })
+    }
+    fn died() -> Option<thermite.Died> {
+        std.sync.Shared.with_mutex<thermite.CrashState, Option<thermite.Died>>(state, |mut c: thermite.CrashState| -> Option<thermite.Died> { c.died.clone() })
+    }
+    fn revive() {
+        std.sync.Shared.with_mutex<thermite.CrashState, ()>(state, |mut c: thermite.CrashState| {
+            c.dead = false
+            c.armed = .None
+            c.died = .None
+        })
+    }
+}
+
+/// The events of an apply or a destroy as they came, and the resources the apply started with how many writes the
+/// fake had carried out by then (Rust: `case::Events` and life.rs's `started`).
+struct thermite.PtEventLog {
+    events: Vec<jv.Json>
+    starts: Vec<(str, u64)>
+}
+
+service thermite.PtLog {
+    fn push(e: jv.Json, start: Option<(str, u64)>);
+    /// Every event so far, and none kept.
+    fn take() -> Vec<jv.Json>;
+    /// Every start so far, and none kept.
+    fn take_starts() -> Vec<(str, u64)>;
+}
+
+layer thermite.PtLogMem: thermite.PtLog {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.PtEventLog>> = std.sync.Shared.new_mutex<thermite.PtEventLog>(thermite.PtEventLog { events: [], starts: [] })
+    fn push(e: jv.Json, start: Option<(str, u64)>) {
+        std.sync.Shared.with_mutex<thermite.PtEventLog, ()>(state, |mut l: thermite.PtEventLog| {
+            l.events.push(e.clone())
+            match start { .Some(s) => l.starts.push(s.clone()), .None => () }
+        })
+    }
+    fn take() -> Vec<jv.Json> {
+        std.sync.Shared.with_mutex<thermite.PtEventLog, Vec<jv.Json>>(state, |mut l: thermite.PtEventLog| -> Vec<jv.Json> {
+            let out: Vec<jv.Json> = l.events.clone()
+            l.events = []
+            out
+        })
+    }
+    fn take_starts() -> Vec<(str, u64)> {
+        std.sync.Shared.with_mutex<thermite.PtEventLog, Vec<(str, u64)>>(state, |mut l: thermite.PtEventLog| -> Vec<(str, u64)> {
+            let out: Vec<(str, u64)> = l.starts.clone()
+            l.starts = []
+            out
+        })
+    }
+}
+
+/// Where the runs of plugin test send their events: kept, each start with the fake's writes at that moment.
+// It reads the fake's count as it stands: the switch's checks before a dispatch have pumped what was due. It needs
+// nothing of the machine, as an apply's workers send their events through it (std.os.Argv isn't shareable).
+layer thermite.PtEvents: thermite.Events needs { thermite.PtLog, thermite.FakeBox } {
+    fn event(e: jv.Json) {
+        let start: Option<(str, u64)> = .None
+        if jv.Json.get(e, "event").as_str() == .Some("start") && thermite.FakeBox.present() {
+            match jv.Json.get(e, "key").as_str() {
+                .Some(key) => start = .Some((key, thermite.FakeBox.take().writes)),
+                .None => (),
+            }
+        }
+        thermite.PtLog.push(e, start)
+    }
+}
+
+/// The variables a plugin test's runs see in place of the machine's.
+service thermite.PtEnvBox {
+    fn set(vars: jv.Json);
+    fn var(name: str) -> Option<str>;
+}
+
+layer thermite.PtEnvMem: thermite.PtEnvBox {
+    let state: std.sync.Shared<std.sync.Mutex<jv.Json>> = std.sync.Shared.new_mutex<jv.Json>(jv.obj())
+    fn set(vars: jv.Json) { std.sync.Shared.with_mutex<jv.Json, ()>(state, |mut v: jv.Json| { v = vars.clone() }) }
+    fn var(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex<jv.Json, Option<str>>(state, |mut v: jv.Json| -> Option<str> { jv.Json.get(v, name).as_str() })
+    }
+}
+
+/// The machine's environment with plugin test's variables over it: the fake's address, the planted credential and
+/// what tests/test.json sets.
+layer thermite.PtEnv: std.sys.Env needs { thermite.PtEnvBox, thermite.MachineEnv } {
+    fn var(name: str) -> Option<str> {
+        match thermite.PtEnvBox.var(name) {
+            .Some(v) => .Some(v),
+            .None => thermite.MachineEnv.var(name),
+        }
+    }
+    // A run of plugin test reads no argument and no host name: none reaches a worker's thread (std.os.Argv isn't
+    // shareable).
+    fn arg(i: u64) -> Option<str> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+/// The machine's environment as the layers around plugin test's give it, for `thermite.PtEnv` to fall back on: provided
+/// outside it, so its `std.sys.Env` is the machine's.
+service thermite.MachineEnv {
+    fn var(name: str) -> Option<str>;
+}
+
+layer thermite.MachineEnvOf: thermite.MachineEnv needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { std.sys.Env.var(name) }
+}
+
+/// The plugins plugin test's projects pin, loaded once by their hash and shared by every open of them: a plugin's type
+/// data is a shared box, and loading it again for every project opened would make one more each time.
+service thermite.PtPlugins {
+    fn find(hash: str) -> Option<thermite.Plugin>;
+    fn keep(plugin: thermite.Plugin);
+}
+
+layer thermite.PtPluginsMem: thermite.PtPlugins {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<thermite.Plugin>>> = std.sync.Shared.new_mutex<Vec<thermite.Plugin>>([])
+    fn find(hash: str) -> Option<thermite.Plugin> {
+        std.sync.Shared.with_mutex<Vec<thermite.Plugin>, Option<thermite.Plugin>>(state, |mut v: Vec<thermite.Plugin>| -> Option<thermite.Plugin> {
+            for p in v { if p.hash == hash { return .Some(p.clone()) } }
+            .None
+        })
+    }
+    fn keep(plugin: thermite.Plugin) {
+        std.sync.Shared.with_mutex<Vec<thermite.Plugin>, ()>(state, |mut v: Vec<thermite.Plugin>| { v.push(plugin.clone()) })
+    }
+}
+
+// ---- the fake on psychoscript's runtime --------------------------------------------------------------------------
+
+/// The value of a request header the driver sent, if it sent it.
+priv fn pt_header(req: ps.FetchRequest, name: str) -> Option<str> {
+    for h in req.headers { if thermite.lower_ascii(h.name) == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// Whether a driver's request is the fake's: to its address, or through it as a proxy (as the http plugin sends
+/// everything through HTTP_PROXY).
+fn thermite.pt_for_fake(url: str, address: str) -> bool needs { std.sys.Env } {
+    if url == address || url.starts_with("$address/") || url.starts_with("$address?") { return true }
+    for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        let proxy: str = std.sys.Env.var(name) ?? ""
+        while proxy.ends_with("/") { proxy = proxy[0..(proxy.len - 1)].clone() }
+        if proxy == address { return true }
+    }
+    false
+}
+
+/// A request as the fake's handle() gets it, from what the driver's fetch asked: its request line and head as Rust's
+/// client sends them (accept-encoding, user-agent, a default accept, host, the driver's own headers in order,
+/// content-length), read as the harness reads a request (thermite.fake_request).
+fn thermite.pt_fake_request_of(req: ps.FetchRequest) -> Option<jv.Json> {
+    let rest: str = if req.url.starts_with("http://") { req.url[7..req.url.len].clone() } else if req.url.starts_with("https://") { req.url[8..req.url.len].clone() } else { req.url.clone() }
+    let slash: u64 = match thermite.find_from(rest, "/", 0) { .Some(i) => i, .None => rest.len }
+    let mark: u64 = match thermite.find_from(rest, "?", 0) { .Some(i) => i, .None => rest.len }
+    let at: u64 = if mark < slash { mark } else { slash }
+    let authority: str = rest[0..at].clone()
+    let host: str = if authority.ends_with(":80") && req.url.starts_with("http://") { authority[0..(authority.len - 3)].clone() }
+        else if authority.ends_with(":443") && req.url.starts_with("https://") { authority[0..(authority.len - 4)].clone() } else { authority }
+    let lines: Vec<str> = []
+    lines.push("accept-encoding: gzip\r\n")
+    lines.push("user-agent: ${pt_header(req, "user-agent") ?? "thermite/${thermite.VERSION}"}\r\n")
+    if pt_header(req, "accept").is_none() { lines.push("accept: */*\r\n") }
+    lines.push("host: $host\r\n")
+    for h in req.headers {
+        let name: str = thermite.lower_ascii(h.name)
+        if name == "user-agent" || name == "host" || name == "accept-encoding" || name == "content-length" { continue }
+        lines.push("$name: ${h.value}\r\n")
+    }
+    if req.body.len() > 0 { lines.push("content-length: ${req.body.len()}\r\n") }
+    lines.push("\r\n")
+    thermite.fake_request("${req.method} ${req.url} HTTP/1.1\r\n", lines, req.body)
+}
+
+/// The fake's answer as the driver's fetch gets it: what thermite.fake_response writes, read back.
+fn thermite.pt_fake_response_of(status: u64, headers: Option<jv.Json>, body: jv.Json) -> ps.FetchResponse {
+    let text: str = thermite.fake_response(status, headers, body)
+    let head_end: u64 = thermite.find_from(text, "\r\n\r\n", 0) ?? text.len
+    let out: Vec<ps.FetchHeader> = []
+    let lines: Vec<str> = text[0..head_end].clone().split("\r\n")
+    for i in 1..lines.len() {
+        match thermite.find_from(lines[i], ":", 0) {
+            .Some(c) => out.push(ps.FetchHeader { name: lines[i][0..c].clone(), value: thermite.trim_ws(lines[i][(c + 1)..lines[i].len].clone()) }),
+            .None => (),
+        }
+    }
+    let body_text: str = if head_end + 4 <= text.len { text[(head_end + 4)..text.len].clone() } else { "" }
+    ps.FetchResponse.Ok { status: status.to_u32(), status_text: "Fake", headers: out, body: thermite.pt_bytes(body_text) }
+}
+
+/// psychoscript's runtime with plugin test's fake in front of the network: a driver's request to the fake (or through
+/// it as a proxy) is answered by tests/fake.js in this process, as the Rust harness answers it on its port, and any other
+/// request of a run against the fake is refused, so that nothing of a fake's case leaves the machine. The fake's own run
+/// is a run of the runtime under it.
+layer thermite.PtFakeBackend: rt.Engine needs { std.sys.ProcSys, ps.CodeStore, thermite.FakeBox, std.sys.Host, http.HostLookup, tls.Aes } {
+    fn kind() -> rt.BackendKind { rt.BackendKind.Psychoscript }
+    fn load(runs: Vec<rt.TapeRun>) { () }
+    fn take(key: str, want: str) -> Option<rt.TapeRun> { .None }
+    fn waiting() -> Option<rt.TapeRun> { .None }
+    fn diverged(what: str) { () }
+    fn divergences() -> Vec<str> { [] }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        let address: str = thermite.FakeBox.address()
+        if address.len == 0 || !thermite.pt_for_fake(req.url, address) {
+            return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: plugin test runs against the fake at $address, and ${req.url} is not it: a request of a fake's case doesn't leave this machine" }
+        }
+        let request: jv.Json = match thermite.pt_fake_request_of(req) {
+            .Some(r) => r,
+            .None => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: the request to the fake doesn't read" },
+        }
+        let held: thermite.FakeHeld = thermite.FakeBox.take()
+        let before: bool = held.hit.is_some()
+        let answer: thermite.FakeAnswer = match thermite.fake_own(request, mut held) {
+            .Some(own) => thermite.FakeAnswer { status: own.0, headers: .None, body: own.1.clone(), lost: false },
+            .None => provide { rt.PsBackend } { thermite.fake_handle(thermite.FakeBox.code(), mut held, request) },
+        }
+        if !before && held.hit.is_some() { thermite.FakeBox.mark_killed() }
+        thermite.FakeBox.put(held)
+        if answer.lost { return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: connection closed before message completed" } }
+        thermite.pt_fake_response_of(answer.status, answer.headers, answer.body)
+    }
+}

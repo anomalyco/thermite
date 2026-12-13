@@ -1,0 +1,209 @@
+namespace thermite;
+
+// How long one operation of a resource may take (D40): what its type declares for each operation, and what the
+// program's option `timeouts` says in its place. A duration is written as Terraform and Pulumi write one: numbers
+// each with a unit, as in "90s", "30m" or "1h30m". Rust: timeouts.rs.
+
+/// The longest a create, an update and a delete may take, each as written. One left out has no bound of its own.
+struct thermite.Timeouts {
+    create: Option<str>
+    update: Option<str>
+    delete: Option<str>
+}
+
+/// The bound of one operation, and what set it.
+struct thermite.Bound {
+    ms: u64
+    /// As it was written.
+    text: str
+    /// "program" for the option, "type" for what the plugin declares.
+    set_by: str
+}
+
+/// The operations a timeout is given for, in the order Rust lists them.
+fn thermite.operations() -> Vec<str> { ["create", "update", "delete"] }
+
+fn thermite.timeouts_none() -> thermite.Timeouts {
+    thermite.Timeouts { create: .None, update: .None, delete: .None }
+}
+
+fn thermite.Timeouts.is_empty(t: thermite.Timeouts) -> bool {
+    t.create.is_none() && t.update.is_none() && t.delete.is_none()
+}
+
+fn thermite.Timeouts.of(t: thermite.Timeouts, operation: str) -> Option<str> {
+    if operation == "create" { return t.create.clone() }
+    if operation == "update" { return t.update.clone() }
+    if operation == "delete" { return t.delete.clone() }
+    .None
+}
+
+/// These, with each operation they leave out taken from `defaults` (Rust: `Timeouts::or`).
+fn thermite.Timeouts.or_defaults(t: thermite.Timeouts, defaults: thermite.Timeouts) -> thermite.Timeouts {
+    thermite.Timeouts {
+        create: if t.create.is_some() { t.create.clone() } else { defaults.create.clone() },
+        update: if t.update.is_some() { t.update.clone() } else { defaults.update.clone() },
+        delete: if t.delete.is_some() { t.delete.clone() } else { defaults.delete.clone() },
+    }
+}
+
+/// The first value that isn't a duration, with the operation it is for (Rust: `Timeouts::invalid`).
+fn thermite.Timeouts.invalid(t: thermite.Timeouts) -> Option<(str, str)> {
+    for operation in thermite.operations() {
+        match thermite.Timeouts.of(t, operation) {
+            .Some(text) => if thermite.duration_parse(text).is_none() { return .Some((operation.clone(), text.clone())) },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// The bound of one operation: what the program says for it, or else what the type declares. None when neither
+/// says, and the engine's own limit on one call is all there is (Rust: `Timeouts::bound`).
+fn thermite.timeouts_bound(operation: str, own: thermite.Timeouts, declared: thermite.Timeouts) -> Option<thermite.Bound> {
+    let text: str = ""
+    let set_by: str = ""
+    match thermite.Timeouts.of(own, operation) {
+        .Some(t) => { text = t.clone(); set_by = "program" },
+        .None => match thermite.Timeouts.of(declared, operation) {
+            .Some(t) => { text = t.clone(); set_by = "type" },
+            .None => return .None,
+        },
+    }
+    match thermite.duration_parse(text) {
+        .Some(ms) => .Some(thermite.Bound { ms, text: text.clone(), set_by: set_by.clone() }),
+        .None => .None,
+    }
+}
+
+/// As serde writes it: each operation that is set, in the order create, update, delete.
+fn thermite.Timeouts.json(t: thermite.Timeouts) -> jv.Json {
+    let out = jv.obj()
+    match t.create { .Some(s) => jv.Json.set(mut out, "create", jv.s(s)), .None => () }
+    match t.update { .Some(s) => jv.Json.set(mut out, "update", jv.s(s)), .None => () }
+    match t.delete { .Some(s) => jv.Json.set(mut out, "delete", jv.s(s)), .None => () }
+    out
+}
+
+/// Reads the option's or the type's `timeouts` as serde does (`deny_unknown_fields`, each a string or null).
+fn thermite.timeouts_from_json(v: jv.Json) -> thermite.Timeouts fails { thermite.SerdeError } {
+    let o: jv.Json = thermite.serde_struct(v, "Timeouts", ["create", "update", "delete"])?
+    let out: thermite.Timeouts = thermite.timeouts_none()
+    for i in 0..o.keys.len() {
+        let key: str = o.keys[i]
+        if key == "create" { out.create = thermite.serde_opt_string(o.items[i])? }
+        else if key == "update" { out.update = thermite.serde_opt_string(o.items[i])? }
+        else if key == "delete" { out.delete = thermite.serde_opt_string(o.items[i])? }
+        else { fail thermite.serde_unknown_field(key, ["create", "update", "delete"]) }
+    }
+    out
+}
+
+const thermite.U64_MAX: u64 = 18446744073709551615
+
+priv fn thermite_dur_space(c: u8) -> bool { c == ' ' || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8 }
+
+/// A duration as Terraform and Pulumi write one: numbers each followed by a unit, `h`, `m`, `s` or `ms`, as in
+/// "500ms", "90s", "1h30m". None for anything else, and for zero (Rust: `timeouts::parse`).
+fn thermite.duration_parse(text: str) -> Option<u64> {
+    let start: u64 = 0
+    let end: u64 = text.len
+    while start < end && thermite_dur_space(text.byte(start)) { start += 1 }
+    while end > start && thermite_dur_space(text.byte(end - 1)) { end -= 1 }
+    if start == end { return .None }
+    let total: u64 = 0
+    let i: u64 = start
+    while i < end {
+        let first: u64 = i
+        let n: u64 = 0
+        while i < end && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            let d: u64 = (text.byte(i) - '0').to_u64()
+            if n > (thermite.U64_MAX - d) / 10 { return .None }
+            n = n * 10 + d
+            i += 1
+        }
+        if i == first { return .None }
+        let scale: u64 = 0
+        if i + 1 < end && text.byte(i) == 'm' && text.byte(i + 1) == 's' { scale = 1; i += 2 }
+        else if i < end && text.byte(i) == 'h' { scale = 3600000; i += 1 }
+        else if i < end && text.byte(i) == 'm' { scale = 60000; i += 1 }
+        else if i < end && text.byte(i) == 's' { scale = 1000; i += 1 }
+        else { return .None }
+        if n > thermite.U64_MAX / scale { return .None }
+        let add: u64 = n * scale
+        if total > thermite.U64_MAX - add { return .None }
+        total += add
+    }
+    if total > 0 { return .Some(total) }
+    .None
+}
+
+/// A duration written the way `duration_parse` reads it: "90s" comes back as "1m30s" (Rust: `timeouts::render`).
+fn thermite.duration_render(ms: u64) -> str {
+    let out: str = ""
+    let rest: u64 = ms
+    let units: Vec<str> = ["h", "m", "s", "ms"]
+    let scales: Vec<u64> = [3600000, 60000, 1000, 1]
+    for i in 0..4 {
+        if rest >= scales[i] {
+            out.push("${rest / scales[i]}${units[i]}")
+            rest = rest % scales[i]
+        }
+    }
+    if out.len == 0 { out.push("0s") }
+    out
+}
+
+test "a duration is written as terraform and pulumi write one" {
+    assert thermite.duration_parse("500ms") == .Some(500)
+    assert thermite.duration_parse("90s") == .Some(90000)
+    assert thermite.duration_parse("30m") == .Some(1800000)
+    assert thermite.duration_parse("1h30m") == .Some(5400000)
+    assert thermite.duration_parse("2h") == .Some(7200000)
+    for wrong in ["", "30", "m", "1.5h", "30 minutes", "0s", "-1m", "1d", "99999999999999999999s", "18446744073709551615h"] {
+        assert thermite.duration_parse(wrong).is_none()
+    }
+    let times: Vec<u64> = [500, 90000, 1800000, 5400000, 7200000, 3723004]
+    for ms in times {
+        assert thermite.duration_parse(thermite.duration_render(ms)) == .Some(ms)
+    }
+    assert thermite.duration_render(5400000) == "1h30m"
+    assert thermite.duration_render(90000) == "1m30s"
+    assert thermite.duration_render(0) == "0s"
+}
+
+test "the programs bound goes over the types" {
+    let declared = thermite.Timeouts { create: .Some("30m"), update: .None, delete: .Some("10m") }
+    let own = thermite.Timeouts { create: .Some("2h"), update: .None, delete: .None }
+    let b = thermite.timeouts_bound("create", own, declared)
+    assert b.is_some()
+    let first: thermite.Bound = b.get()?
+    assert first.ms == 7200000
+    assert first.text == "2h"
+    assert first.set_by == "program"
+    let d: thermite.Bound = thermite.timeouts_bound("delete", own, declared).get()?
+    assert d.ms == 600000
+    assert d.set_by == "type"
+    assert thermite.timeouts_bound("update", own, declared).is_none()
+    let merged = thermite.Timeouts.or_defaults(own, declared)
+    assert merged.create == .Some("2h")
+    assert merged.update.is_none()
+    assert merged.delete == .Some("10m")
+    let soon = thermite.Timeouts { create: .None, update: .Some("soon"), delete: .None }
+    let bad = thermite.Timeouts.invalid(soon)
+    assert bad.is_some()
+    let pair: (str, str) = bad.get()?
+    assert pair.0 == "update"
+    assert pair.1 == "soon"
+}
+
+test "timeouts read and write as serde does" {
+    let t = thermite.timeouts_from_json(jv.parse("{\"delete\":\"1m\",\"create\":null,\"update\":\"2h\"}")?)?
+    assert jv.Json.write(thermite.Timeouts.json(t)) == "{\"update\":\"2h\",\"delete\":\"1m\"}"
+    let j1 = jv.parse("{\"bogus\":\"1m\"}")?
+    let e = try { thermite.timeouts_from_json(j1)?; "" } catch { thermite.SerdeError { message, .. } => message }
+    assert e == "unknown field `bogus`, expected one of `create`, `update`, `delete`"
+    let j2 = jv.parse("{\"create\":5}")?
+    let e2 = try { thermite.timeouts_from_json(j2)?; "" } catch { thermite.SerdeError { message, .. } => message }
+    assert e2 == "invalid type: integer `5`, expected a string"
+}

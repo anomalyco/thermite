@@ -1,0 +1,193 @@
+{
+  "plugin": "http",
+  "source": "./plugins/http",
+  "hash": "sha256:c2986230351625dab8c8b1374a1df3f49e2231e718c7148edb542cdeb49bc330",
+  "config": {
+    "token": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    }
+  },
+  "types": {
+    "http.Request": {
+      "kind": "resource",
+      "props": {
+        "body": {
+          "type": "string",
+          "secret": "allowed"
+        },
+        "destroy": {
+          "type": {
+            "object": {
+              "body": "string",
+              "expect": {
+                "object": {
+                  "status": {
+                    "union": {
+                      "one": "number",
+                      "several": {
+                        "list": "number"
+                      }
+                    }
+                  }
+                }
+              },
+              "headers": {
+                "map": "string"
+              },
+              "json": "any",
+              "method": {
+                "enum": [
+                  "GET",
+                  "HEAD",
+                  "POST",
+                  "PUT",
+                  "PATCH",
+                  "DELETE"
+                ]
+              },
+              "timeoutMs": "number",
+              "url": {
+                "type": "string",
+                "required": true
+              }
+            }
+          },
+          "secret": "allowed"
+        },
+        "expect": {
+          "type": {
+            "object": {
+              "status": {
+                "union": {
+                  "one": "number",
+                  "several": {
+                    "list": "number"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "headers": {
+          "type": {
+            "map": "string"
+          },
+          "secret": "allowed"
+        },
+        "json": {
+          "type": "any",
+          "secret": "allowed"
+        },
+        "method": {
+          "type": {
+            "enum": [
+              "GET",
+              "HEAD",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ]
+          }
+        },
+        "timeoutMs": {
+          "type": "number"
+        },
+        "triggers": {
+          "type": "any"
+        },
+        "url": {
+          "type": "string",
+          "required": true,
+          "secret": "allowed"
+        }
+      },
+      "outputs": {
+        "body": {
+          "type": "string"
+        },
+        "headers": {
+          "type": {
+            "map": "string"
+          }
+        },
+        "status": {
+          "type": "number"
+        }
+      },
+      "replace": "create-first",
+      "errors": [
+        {
+          "tag": "http.Failed",
+          "transient": false
+        },
+        {
+          "tag": "http.Unreachable",
+          "transient": true
+        },
+        {
+          "tag": "http.TimedOut",
+          "transient": true
+        }
+      ],
+      "delete": "delete",
+      "effect": true,
+      "stateful": false
+    },
+    "http.find": {
+      "kind": "read",
+      "args": {
+        "headers": {
+          "type": {
+            "map": "string"
+          }
+        },
+        "url": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "result": {
+        "object": {
+          "body": "string",
+          "headers": {
+            "map": "string"
+          },
+          "json": "any",
+          "status": "number"
+        }
+      },
+      "secret": false,
+      "ephemeral": false
+    },
+    "http.get": {
+      "kind": "read",
+      "args": {
+        "headers": {
+          "type": {
+            "map": "string"
+          }
+        },
+        "url": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "result": {
+        "object": {
+          "body": "string",
+          "headers": {
+            "map": "string"
+          },
+          "json": "any",
+          "status": "number"
+        }
+      },
+      "secret": false,
+      "ephemeral": false
+    }
+  },
+  "components": []
+}

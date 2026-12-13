@@ -1,0 +1,67 @@
+{
+ "about": "scenarios/04-frontends-edge/2-nextjs-opennext as its runner leaves it before step 4 (killed after the alias moved).",
+ "scenario": "04-frontends-edge/2-nextjs-opennext",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/04-frontends-edge/2-nextjs-opennext/v2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "update",
+       "key": "fake.lambda.Alias:web/live"
+      },
+      "crash": "after"
+     }
+    ]
+   }
+  }
+ ]
+}

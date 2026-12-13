@@ -1,0 +1,44 @@
+namespace thermite;
+
+// Only tests still write the full pre-journal envelope.
+priv fn thermite_remote_encode(r: thermite.RemoteStage) -> str {
+    let v = thermite.State.json(r.state)
+    jv.Json.set(mut v, "generation", jv.s(r.state.generation))
+    jv.Json.set(mut v, "useGenerations", thermite.store_sorted_keys(r.state.use_generations))
+    jv.Json.set(mut v, "lock", match r.lock { .Some(h) => thermite.LockRecord.json(h), .None => jv.null() })
+    jv.Json.set(mut v, "abort", jv.b(r.abort))
+    jv.Json.write(v)
+}
+
+test "journal heads reject ambiguous ownership and cannot masquerade as legacy state" {
+    let state = thermite.State.new("p", ".", "dev")
+    state.generation = "00000000000000000000000000000001"
+    state.serial = 2
+    let lock = thermite.LockRecord { holder: "owner", pid: 10, expires: 20 }
+    let r = thermite.RemoteStage {
+        path: "state/_root/dev.json", etag: "a", state, lock: .Some(lock), abort: true,
+    }
+    let legacy = thermite.S3Object { content: thermite_remote_encode(r), etag: "a" }
+    assert thermite_remote_decode("p", r.path, legacy)?.snapshot == ""
+    let head = RemoteHead {
+        stage: r.clone(), snapshot: thermite.sha256_hex("snapshot"), deltas: [thermite.sha256_hex("delta")], active: jv.null(),
+    }
+    let text = thermite_remote_document(head, "12345678901234567890123456789012")
+    let old_rejected = try { let _ = thermite.State.parse(text)?; false } catch { thermite.StoreBad { .. } => true }
+    assert old_rejected
+    let decoded = thermite_remote_decode("p", r.path, thermite.S3Object { content: text.clone(), etag: "b" })?
+    assert decoded.stage.abort && decoded.stage.etag == "b"
+    assert decoded.deltas.len() == 1 && decoded.deltas[0] == head.deltas[0]
+    let malformed: Vec<str> = [
+        text.replace("\"holder\":", "\"holder\":\"other\",\"holder\":"),
+        text.replace("\"abort\":", "\"abort\":false,\"abort\":"),
+        text.replace("\"serial\":2", "\"serial\":1"),
+        text.replace(head.snapshot, "../bad"),
+        text.replace("\"journal\":1", "\"journal\":2"),
+    ]
+    for content in malformed {
+        let object = thermite.S3Object { content: content.clone(), etag: "c" }
+        let refused = try { let _ = thermite_remote_decode("p", r.path, object)?; false } catch { thermite.StoreError { .. } => true }
+        assert refused
+    }
+}

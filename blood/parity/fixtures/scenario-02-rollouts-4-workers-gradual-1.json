@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/02-rollouts/4-workers-gradual as its runner leaves it before step 1 (upload and 5%).",
+ "scenario": "02-rollouts/4-workers-gradual",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

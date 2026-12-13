@@ -1,0 +1,52 @@
+{
+ "about": "scenarios/09-saas/4-sso-two-phase as its runner leaves it before step 4.",
+ "scenario": "09-saas/4-sso-two-phase",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "live": {
+     "key": "fake.workos.SsoConnection:acme-saml",
+     "set": {
+      "state": "linked"
+     }
+    }
+   }
+  }
+ ]
+}

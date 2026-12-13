@@ -1,0 +1,8 @@
+{
+ "about": "A TypeScript program with types to erase, a constant source and a module it imports (source.blood, typescript.blood).",
+ "files": {
+  "thermite.ts": "import { type Shape, describe } from \"./lib/shape.ts\"\n\ninterface Config {\n  byteLength: number\n}\n\nconst source = \"thermite:random\" as const\nconst random = thermite.plugin(source, {})\nconst config: Config = { byteLength: 4 }\nconst id = random.Id(\"a\", config satisfies Config)\nreturn { id: id.hex as string, shape: describe({ name: \"a\" } as Shape) }\n",
+  "lib/shape.ts": "export interface Shape { name: string }\nexport const describe = (shape: Shape): string => `shape ${shape.name}`\n",
+  "thermite.lock": "{\n  \"id\": \"prj_5ce0a7e1\",\n  \"name\": \"source-ts\",\n  \"thermite\": \"0.0.0\",\n  \"backend\": \"local\",\n  \"plugins\": {}\n}\n"
+ }
+}

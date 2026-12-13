@@ -1,0 +1,65 @@
+{
+ "about": "scenarios/07-stateful-data/4-restore-from-backup as its runner leaves it before step 2 (apply again: the restore in flight is found).",
+ "scenario": "07-stateful-data/4-restore-from-backup",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.rds.ClusterFromSnapshot:main-restore"
+      },
+      "crash": "after"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  }
+ ]
+}

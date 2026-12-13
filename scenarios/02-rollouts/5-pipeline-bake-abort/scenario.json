@@ -1,0 +1,109 @@
+{
+  "id": "02-5",
+  "title": "Promotion gate, 4-hour bake, mid-bake release, abort, crash",
+  "source": "02-rollouts.md, S5",
+  "verdict": "out-of-v1",
+  "notes": "Out of v1 by decision (D24): thermite never waits for a rollout to finish, keeps no record of one in progress, and serializing deploys is CI's job. The steps show what that means. With a waiter that returns while the platform bakes, a commit that lands mid-bake plans as a routine update over the canary. With one that waits, the apply holds the stack's lock for the whole bake, a second apply is E_APPLY_IN_PROGRESS, and abort stops dispatching without ending the wait. A check for a rollout in progress can come later without changing the API.",
+  "issues": [
+    "I2"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "baseline",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "the candidate at 10%; the bake is the platform's and outlives the apply",
+      "use": "v2",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.lambda.Alias:live"
+              },
+              "live": {
+                "rollout": "IN_PROGRESS"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "a commit lands mid-bake: the plan is a routine update, nothing says a bake is running",
+      "use": "v3",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "diagnostics": [],
+        "changes": {
+          "fake.lambda.Function:api": "update",
+          "fake.cloudwatch.Alarm:canary-errors": "update",
+          "fake.lambda.Alias:live": "update"
+        }
+      }
+    },
+    {
+      "name": "the other reading: the waiter waits, so the apply holds the lock",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.lambda.Alias:live"
+              },
+              "latencyMs": 1200
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "background": true
+    },
+    {
+      "name": "a second apply meanwhile",
+      "sleepMs": 500,
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_APPLY_IN_PROGRESS"
+        ]
+      }
+    },
+    {
+      "name": "abort stops dispatching; it can't end the wait",
+      "run": "abort",
+      "expect": {
+        "exit": 0
+      }
+    },
+    {
+      "name": "the waiting apply finishes on its own",
+      "join": "the other reading: the waiter waits, so the apply holds the lock",
+      "run": "apply",
+      "expect": {
+        "exit": 0,
+        "outcome": "converged"
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

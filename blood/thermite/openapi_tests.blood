@@ -1,0 +1,94 @@
+namespace thermite;
+
+// The tests of openapi.rs, ported: what a description's resources are made of.
+
+priv fn oa_test_description() -> jv.Json fails { jv.Bad } {
+    jv.parse("{\"openapi\":\"3.0.3\",\"servers\":[{\"url\":\"https://api.example.com/v1\"}],\"components\":{\"securitySchemes\":{\"key\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"X-Api-Key\"}},\"schemas\":{\"Widget\":{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\",\"readOnly\":true},\"name\":{\"type\":\"string\"},\"size\":{\"type\":\"string\",\"enum\":[\"small\",\"large\"]},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limits\":{\"type\":\"object\",\"properties\":{\"cpu\":{\"type\":\"integer\"}},\"required\":[\"cpu\"]},\"labels\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"created_at\":{\"type\":\"string\"},\"parent\":{\"$$ref\":\"#/components/schemas/Widget\"}}},\"NewWidget\":{\"allOf\":[{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"region\":{\"type\":\"string\"},\"key\":{\"type\":\"string\",\"format\":\"password\"}}},{\"type\":\"object\",\"properties\":{\"size\":{\"type\":\"string\",\"enum\":[\"small\",\"large\"]},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limits\":{\"$$ref\":\"#/components/schemas/Widget/properties/limits\"}}}]}}},\"paths\":{\"/widgets\":{\"get\":{\"responses\":{\"200\":{\"description\":\"ok\"}}},\"post\":{\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/NewWidget\"}}}},\"responses\":{\"201\":{\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Widget\"}}}}}}},\"/widgets/{widget_id}\":{\"get\":{\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Widget\"}}}}}},\"patch\":{\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"size\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\"}}}}}},\"responses\":{}},\"delete\":{\"responses\":{}}},\"/projects/{project}/policies/{name}\":{\"get\":{\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"},\"version\":{\"type\":\"integer\"}}}}}}}},\"put\":{\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"required\":[\"rule\"],\"properties\":{\"rule\":{\"type\":\"string\"}}}}}},\"responses\":{}}},\"/status\":{\"get\":{\"responses\":{}}}}}")?
+}
+
+test "a collection with a post and an item with a get is a resource" {
+    let root = oa_test_description()?
+    assert thermite.oa_server(root) == .Some("https://api.example.com/v1")
+    let auth = thermite.oa_auth(root)
+    assert auth.0 == "x-api-key"
+    assert auth.1 == ""
+    let resources = thermite.oa_resources(root, [])
+    assert resources.len() == 2
+    assert resources[0].name == "Policy"
+    assert resources[1].name == "Widget"
+    let widget = resources[1].clone()
+    assert widget.create.method == "POST"
+    assert widget.create.path == "/widgets"
+    assert widget.update.is_some()
+    assert widget.delete.is_some()
+    assert widget.list.is_some()
+    assert widget.id_param == "widget_id"
+    assert widget.id_field == "id"
+    // What the update takes changes in place. What only the create takes replaces, and a password is a secret.
+    assert jv.Json.write(widget.props) == "{\"name\":{\"type\":\"string\",\"required\":true},\"region\":{\"type\":\"string\",\"replace\":true},\"key\":{\"type\":\"string\",\"replace\":true,\"secret\":true},\"size\":{\"type\":{\"enum\":[\"small\",\"large\"]}},\"tags\":{\"type\":{\"list\":\"string\"}},\"limits\":{\"type\":{\"object\":{\"cpu\":{\"type\":\"number\",\"required\":true}}},\"replace\":true}}"
+    assert jv.Json.write(jv.Json.get(widget.outputs, "id")) == "{\"type\":\"string\",\"stable\":true}"
+    assert jv.Json.write(jv.Json.get(widget.outputs, "labels")) == "{\"type\":{\"map\":\"string\"}}"
+    assert jv.Json.write(jv.Json.get(widget.outputs, "created_at")) == "{\"type\":\"string\"}"
+    assert jv.Json.dig(widget.outputs, ["parent", "type", "object", "parent"]).is_obj()
+    assert !jv.Json.has(widget.outputs, "name")
+    assert jv.Json.write(widget.sample) == "{\"name\":\"thermite-test-name\"}"
+    assert widget.has_changed
+    assert widget.changed_prop == "name"
+    assert jv.Json.write(widget.changed_value) == "\"thermite-test-name-changed\""
+
+    // An item the client names: its PUT makes it and changes it, and its name and what it is under are props.
+    let policy = resources[0].clone()
+    assert policy.create.method == "PUT"
+    assert policy.create.path == "/projects/{project}/policies/{name}"
+    assert policy.params.len() == 1
+    assert policy.params[0] == "project"
+    assert policy.id_param == "name"
+    assert policy.id_field == "name"
+    assert jv.Json.write(jv.Json.get(policy.props, "name")) == "{\"type\":\"string\",\"required\":true,\"replace\":true}"
+    assert jv.Json.write(jv.Json.get(policy.props, "rule")) == "{\"type\":\"string\",\"required\":true}"
+    assert jv.Json.write(policy.outputs) == "{\"version\":{\"type\":\"number\"}}"
+    assert policy.delete.is_none()
+    assert policy.list.is_none()
+    assert thermite.oa_resources(root, ["/projects"]).len() == 1
+}
+
+test "a field takes what any form of it takes and an example is used when it fits" {
+    let root = jv.parse("{\"openapi\":\"3.0.3\",\"paths\":{\"/rules\":{\"post\":{\"requestBody\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"required\":[\"actions\",\"enabled\",\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"example\":\"my-rule\"},\"enabled\":{\"type\":\"boolean\",\"example\":\"false\"},\"actions\":{\"type\":\"array\",\"example\":[{\"id\":\"cache\",\"value\":60}],\"items\":{\"oneOf\":[{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"enum\":[\"https\"]},\"value\":{\"type\":\"string\",\"enum\":[\"on\",\"off\"]}}},{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"enum\":[\"cache\"]},\"value\":{\"type\":\"integer\"}}}]}}}}}}},\"responses\":{}}},\"/rules/{rule_id}\":{\"get\":{\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}}}}}}}}")?
+    let rule = thermite.oa_resources(root, [])[0].clone()
+    // The forms of a "oneOf" say different things of one field: the field takes what any of them takes, and never less
+    // than the API does.
+    assert jv.Json.write(jv.Json.dig(rule.props, ["actions", "type"])) == "{\"list\":{\"object\":{\"id\":{\"type\":{\"enum\":[\"https\",\"cache\"]},\"required\":true},\"value\":\"any\"}}}"
+    // An example that is of its schema is what a test declares. "false" is no boolean, so one is made up.
+    assert jv.Json.eq(rule.sample, jv.parse("{\"actions\":[{\"id\":\"cache\",\"value\":60}],\"enabled\":true,\"name\":\"my-rule\"}")?)
+}
+
+test "what is not an openapi 3 description is refused" {
+    assert thermite.oa_check(jv.parse("{\"swagger\":\"2.0\",\"paths\":{}}")?) == .Some("it is a Swagger 2 description, and thermite reads OpenAPI 3")
+    assert thermite.oa_check(jv.parse("{\"paths\":{}}")?).is_some()
+    assert thermite.oa_check(jv.parse("{\"openapi\":\"3.1.0\"}")?) == .Some("it has no paths")
+    assert thermite.oa_check(jv.parse("[]")?).is_some()
+    assert thermite.oa_check(jv.parse("{\"openapi\":\"3.1.0\",\"paths\":{}}")?).is_none()
+    assert thermite.oa_singular("policies") == "policy"
+    assert thermite.oa_singular("addresses") == "address"
+    assert thermite.oa_singular("status") == "status"
+    assert thermite.oa_singular("labels") == "label"
+    assert thermite.oa_singular("boxes") == "box"
+    assert thermite.oa_singular("s") == "s"
+    assert thermite.oa_pascal("dns_records") == "DnsRecords"
+    assert thermite.oa_pascal("--a-b9c--") == "AB9c"
+}
+
+test "a pointer into a description is followed as serde_json follows it" {
+    let root = jv.parse("{\"a\":{\"b/c\":[{\"d~e\":1},2]},\"l\":{\"$$ref\":\"#/a/b~1c/0\"},\"m\":{\"$$ref\":\"#/a/b~1c/01\"},\"n\":{\"$$ref\":\"other.json#/x\"}}")?
+    let node = oa_resolve(root, oa_node(jv.Json.get(root, "l"), "/l"))
+    assert jv.Json.write(node.v) == "{\"d~e\":1}"
+    assert node.at == "/a/b~1c/0"
+    assert oa_resolve(root, oa_node(jv.Json.get(root, "m"), "/m")).v.is_null()
+    assert oa_resolve(root, oa_node(jv.Json.get(root, "n"), "/n")).v.is_null()
+}
+
+test "the text of a name and of an io error is Rust's" {
+    assert sc_debug("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+    assert sc_debug("\x01") == "\"\\u{1}\""
+    assert sc_io_text(std.sys.IoKind.NotFound) == "No such file or directory (os error 2)"
+}

@@ -1,0 +1,130 @@
+{
+  "id": "01-1",
+  "title": "ORM migration, then deploy",
+  "source": "01-migrations.md, scenario 1",
+  "verdict": "passes",
+  "notes": "The migration is a command resource with the migrations directory's hash as its trigger; the handler waits for it with dependsOn. A failed migration is a typed error that blocks the handler and nothing else. An effect a crash interrupted runs again on the next apply (D28): nobody knows whether it ran, so a migration has to be safe to run twice. The v2 marker-table read with refresh at apply is gone: reads are pinned at plan (D2).",
+  "issues": [
+    "I7"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "first plan",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "summary": {
+          "create": 6
+        },
+        "outputs": {
+          "apiUrl": "$pending"
+        },
+        "mutations": 0,
+        "effects": 0
+      }
+    },
+    {
+      "name": "first deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1,
+        "live": 6
+      }
+    },
+    {
+      "name": "new migration, new code",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.command.Command:api/migrate": "update",
+          "fake.lambda.Function:api/handler": "update",
+          "fake.sqs.Queue:emails": "update"
+        }
+      }
+    },
+    {
+      "name": "the migration fails",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect"
+              },
+              "fail": {
+                "tag": "fake.command.Failed",
+                "message": "P3009: migration 0002_orders failed",
+                "after": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.command.Command:api/migrate": "fake.command.Failed"
+        },
+        "blocked": [
+          "fake.lambda.Function:api/handler"
+        ],
+        "applied": [
+          "fake.sqs.Queue:emails"
+        ],
+        "effects": 1
+      }
+    },
+    {
+      "name": "fixed, applied again",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "killed after the migration ran, before the row was written",
+      "use": "v3",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "effects": 1
+      }
+    },
+    {
+      "name": "apply again: the interrupted migration runs again",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "name": "destroy keeps the database",
+      "run": "teardown",
+      "expect": {
+        "live": 1,
+        "rows": 0
+      }
+    }
+  ]
+}

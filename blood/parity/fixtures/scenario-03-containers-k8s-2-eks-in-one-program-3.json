@@ -1,0 +1,45 @@
+{
+ "about": "scenarios/03-containers-k8s/2-eks-in-one-program as its runner leaves it before step 3 (destroy without the program).",
+ "scenario": "03-containers-k8s/2-eks-in-one-program",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "rm",
+   "path": "thermite.js"
+  }
+ ]
+}

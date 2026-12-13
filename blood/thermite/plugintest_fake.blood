@@ -1,0 +1,499 @@
+namespace thermite;
+
+// A plugin's fake of its API, served on a port of this machine (Rust: plugintest/fake.rs): tests/fake.js, a pure
+// handle(request, state) in one file, and what the harness around it adds to every fake alike. An answer may say
+// { write: false } of a request that changed nothing though it isn't a GET.
+//
+// The harness keeps the fake's state between requests. handle() runs in plan mode: no clock and no random numbers.
+// The harness is a proxy too: a CONNECT is answered, and the request that comes through the tunnel is handled.
+//
+// Served by "thermite plugin fake", the harness answers on paths of its own, which no API has:
+//
+// GET  /__thermite/state   what the fake holds
+// PUT  /__thermite/state   what it holds from now on: an out-of-band change
+// GET  /__thermite/log     every request it answered, as "METHOD /path status"
+// POST /__thermite/lose    { "write": n }: the n-th write from now is carried out and its answer is lost
+//
+// Requests are served one at a time, as the Rust harness's one thread serves them.
+
+/// The longest the fake may take over one request.
+const thermite.FAKE_TIMEOUT_MS: u64 = 5000
+/// Where the harness answers for itself.
+const thermite.FAKE_OWN: str = "/__thermite/"
+
+/// A fake ready to serve: the program each request runs.
+struct thermite.FakeCode {
+    program: str
+}
+
+/// What the harness keeps between requests.
+struct thermite.FakeHeld {
+    state: jv.Json
+    log: Vec<str>
+    /// The writes the API carried out since the last reset.
+    writes: u64
+    /// The write whose answer is lost.
+    lose: Option<u64>
+    /// The write a crash is to come right after, counted since the last reset (plugin test's crash check).
+    point: Option<u64>
+    /// The state right after that write, and the write, once it came.
+    hit: Option<(jv.Json, str)>
+}
+
+fn thermite.fake_held() -> thermite.FakeHeld {
+    thermite.FakeHeld { state: jv.obj(), log: [], writes: 0, lose: .None, point: .None, hit: .None }
+}
+
+/// What the harness answers a request: the status, the fake's headers, the body, and whether the answer is lost.
+struct thermite.FakeAnswer {
+    status: u64
+    headers: Option<jv.Json>
+    body: jv.Json
+    lost: bool
+}
+
+/// A fake's run asks the host for nothing: no host functions, no namespaces, no modules.
+layer thermite.FakeHost: rt.Host {
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return { rt.Return.Interrupt }
+    fn decide(d: rt.Decision) -> rt.Verdict { rt.Verdict.Allow }
+    fn derive(d: rt.Derivation) -> rt.Derived { rt.Derived.Allow }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved {
+        rt.Resolved.Missing { failure: rt.failure("Error", "there is no namespace $ns") }
+    }
+    fn module(name: str) -> rt.ModuleSource {
+        rt.ModuleSource.Missing { failure: rt.failure("Error", "a fake is kept in one file: there is no module $name") }
+    }
+}
+
+/// A run without secrets: a fake's.
+layer thermite.NoSecrets: rt.Secrets {
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>> { .None }
+    fn seal(bytes: Vec<u8>) -> str { "" }
+}
+
+/// Reads tests/fake.js and makes it one program with the call (Rust: `Fake::start` before it serves).
+fn thermite.fake_code(file: str, plugin: str) -> thermite.FakeCode needs { std.sys.Host } fails { thermite.Diag } {
+    let fix: str = "a fake is one file that exports function handle(request, state) and returns { status, body, state }"
+    let source: str = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => fail thermite.diag("E_PLUGIN_TEST", "$file: ${thermite.io_text(std.sys.io(kind, ""))}", fix),
+        _ => fail thermite.diag("E_PLUGIN_TEST", "$file: stream did not contain valid UTF-8", fix),
+    }
+    let prepared: thermite.Prepared = thermite.prepare(source, "plugin:$plugin/tests/fake.js", thermite.FileKind.Module)
+    if prepared.diagnostics.len() > 0 {
+        fail thermite.diag("E_PLUGIN_TEST", "$file: ${thermite.Diag.text(prepared.diagnostics[0])}", fix)
+    }
+    if prepared.imports.len() > 0 {
+        fail thermite.diag("E_PLUGIN_TEST", "$file: it imports ${std.text.join(prepared.imports, ", ")}, and a fake is kept in one file", fix)
+    }
+    let handles: bool = false
+    for e in prepared.exports { if e == "handle" { handles = true } }
+    if !handles { fail thermite.diag("E_PLUGIN_TEST", "$file: it exports no function handle", fix) }
+    thermite.FakeCode { program: "const __fake = (() => {\n${prepared.code}\n})();\nreturn __fake.handle(__request, __state);" }
+}
+
+/// Whether a request asks the API to change something: what a crash can come right after.
+fn thermite.fake_is_write(method: str) -> bool { !(method == "GET" || method == "HEAD" || method == "OPTIONS") }
+
+/// What the harness answers on its own paths, or None for a path that is the fake's.
+fn thermite.fake_own(request: jv.Json, mut held: thermite.FakeHeld) -> Option<(u64, jv.Json)> {
+    let full: str = jv.Json.get(request, "path").as_str() ?? return .None
+    if !full.starts_with(thermite.FAKE_OWN) { return .None }
+    let path: str = full[thermite.FAKE_OWN.len..full.len].clone()
+    let method: str = jv.Json.get(request, "method").text()
+    let body: jv.Json = jv.Json.get(request, "body")
+    if method == "GET" && path == "state" { return .Some((200, held.state.clone())) }
+    if method == "PUT" && path == "state" && body.is_obj() {
+        held.state = body.clone()
+        return .Some((200, held.state.clone()))
+    }
+    if method == "GET" && path == "log" { return .Some((200, jv.strs(held.log))) }
+    if method == "POST" && path == "lose" {
+        match jv.Json.get(body, "write").as_u64() {
+            .Some(n) => if n > 0 {
+                let at: u64 = held.writes + n
+                held.lose = .Some(at)
+                let out = jv.obj()
+                jv.Json.set(mut out, "lose", jv.u(at))
+                return .Some((200, out))
+            },
+            .None => (),
+        }
+        let out = jv.obj()
+        jv.Json.set(mut out, "message", jv.s("POST /__thermite/lose takes { \"write\": n }, n from 1"))
+        return .Some((400, out))
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "message", jv.s("the harness answers GET and PUT /__thermite/state, GET /__thermite/log and POST /__thermite/lose"))
+    .Some((404, out))
+}
+
+/// The spec of one answer of the fake: plan mode, no labels, the request and the state as bindings.
+fn thermite.fake_spec(request: jv.Json, state: jv.Json) -> rt.RunSpec {
+    let limits = thermite.no_limits()
+    limits.timeout_ms = .Some(thermite.FAKE_TIMEOUT_MS)
+    limits.max_source_bytes = .Some(thermite.MAX_PLUGIN_SOURCE_BYTES)
+    rt.RunSpec {
+        purpose: rt.Purpose.Fake,
+        mode: thermite.plan_mode(),
+        labels: false,
+        derive_prefixes: [],
+        globals: [],
+        bindings: [
+            rt.Global.Value { name: "__request", value: thermite.vm_of_json(request) },
+            rt.Global.Value { name: "__state", value: thermite.vm_of_json(state) },
+        ],
+        limits,
+        std: .None,
+    }
+}
+
+/// Answers one request that isn't the harness's own: runs handle(), keeps the state it gives, logs the request,
+/// counts a write and loses the answer that is to be lost.
+fn thermite.fake_handle(code: thermite.FakeCode, mut held: thermite.FakeHeld, request: jv.Json) -> thermite.FakeAnswer needs { rt.Backend, std.sys.Host } {
+    let method: str = jv.Json.get(request, "method").text()
+    let path: str = jv.Json.get(request, "path").text()
+    let spec: rt.RunSpec = thermite.fake_spec(request, held.state)
+    let script = rt.Script { name: "<program>", code: code.program.clone() }
+    let outcome: rt.Outcome = provide { thermite.FakeHost, thermite.NoSecrets } { rt.run_pure(spec, script) }
+    let status: u64 = 500
+    let headers: Option<jv.Json> = .None
+    let body: jv.Json = jv.null()
+    let write: Option<bool> = .None
+    match outcome.result {
+        rt.RunResult.Done { value } => {
+            let answer: jv.Json = thermite.vm_data(value)
+            match jv.Json.field(answer, "state") {
+                .Some(next) => if next.is_obj() { held.state = next.clone() },
+                .None => (),
+            }
+            // Rust: `as_u64().unwrap_or(200) as u16`.
+            status = (jv.Json.get(answer, "status").as_u64() ?? 200) & 65535
+            headers = jv.Json.field(answer, "headers")
+            body = jv.Json.field(answer, "body") ?? jv.null()
+            write = jv.Json.get(answer, "write").as_bool()
+        },
+        rt.RunResult.Failed { error } => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "message", jv.s("the fake failed: ${error.message}"))
+            body = out
+        },
+    }
+    held.log.push("$method $path $status")
+    let lost: bool = false
+    let writes: bool = match write { .Some(w) => w, .None => thermite.fake_is_write(method) }
+    if writes && status >= 200 && status < 300 {
+        held.writes += 1
+        if held.point == .Some(held.writes) {
+            // The API did the work, and the caller dies before it hears so.
+            held.hit = .Some((held.state.clone(), "$method $path"))
+        }
+        if held.lose == .Some(held.writes) {
+            held.lose = .None
+            lost = true
+        }
+    }
+    thermite.FakeAnswer { status, headers, body, lost }
+}
+
+/// The bytes of an answer as the Rust harness writes them.
+fn thermite.fake_response(status: u64, headers: Option<jv.Json>, body: jv.Json) -> str {
+    let text: str = if body.kind is jv.Kind.Null { "" } else if body.kind is jv.Kind.Str { body.s.clone() } else { jv.Json.write(body) }
+    let own: str = ""
+    let typed: bool = false
+    match headers {
+        .Some(h) => if h.is_obj() {
+            for i in 0..h.keys.len() {
+                let name: str = h.keys[i].clone()
+                if thermite.lower_ascii(name) == "content-type" { typed = true }
+                match h.items[i].as_str() {
+                    .Some(value) => {
+                        let bad: bool = thermite.has_text(name, ":") || thermite.has_text(name, "\r") || thermite.has_text(name, "\n")
+                            || thermite.has_text(value, "\r") || thermite.has_text(value, "\n")
+                        if !bad { own.push("$name: $value\r\n") }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let kind: str = if typed { "" } else { "content-type: application/json\r\n" }
+    "HTTP/1.1 $status Fake\r\n$kind${own}content-length: ${text.len}\r\nconnection: close\r\n\r\n$text"
+}
+
+/// The bytes of text.
+fn thermite.pt_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len { out.push(s.byte(i)) }
+    out
+}
+
+/// Text in ASCII lowercase.
+fn thermite.lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pt_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+/// Percent-decoding as the Rust harness does it, `+` a space (`u8::from_str_radix` takes a leading `+` too).
+fn thermite.percent_decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len {
+        let c: u8 = text.byte(at)
+        let decoded: Option<u8> = .None
+        if c == '%' && at + 3 <= text.len {
+            let a: u8 = text.byte(at + 1)
+            let b: u8 = text.byte(at + 2)
+            match (pt_hex(a), pt_hex(b)) {
+                (.Some(x), .Some(y)) => decoded = .Some(x * 16u8 + y),
+                _ => if a == '+' { decoded = pt_hex(b) },
+            }
+        }
+        match decoded {
+            .Some(byte) => {
+                out.push_byte(byte)
+                at += 3
+            },
+            .None => {
+                if c == '+' { out.push_byte(' ') } else { out.push_byte(c) }
+                at += 1
+            },
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pt_space(c: u8) -> bool { c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 }
+
+/// The words of a line, as `split_whitespace` gives them.
+fn thermite.words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len {
+        while i < line.len && pt_space(line.byte(i)) { i += 1 }
+        let start: u64 = i
+        while i < line.len && !pt_space(line.byte(i)) { i += 1 }
+        if i > start { out.push(line[start..i].clone()) }
+    }
+    out
+}
+
+/// A request's head and body as the fake's handle() gets it, from its request line, its header lines and its body.
+fn thermite.fake_request(line: str, header_lines: Vec<str>, body_bytes: Vec<u8>) -> Option<jv.Json> {
+    let parts: Vec<str> = thermite.words(line)
+    if parts.len() < 2 { return .None }
+    let method: str = parts[0].clone()
+    let target: str = parts[1].clone()
+    // A request a proxy is sent names the whole URL: what the API sees is its path.
+    let rest: Option<str> = if target.starts_with("http://") { .Some(target[7..target.len].clone()) }
+        else if target.starts_with("https://") { .Some(target[8..target.len].clone()) } else { .None }
+    match rest {
+        .Some(r) => target = match thermite.find_from(r, "/", 0) { .Some(at) => r[at..r.len].clone(), .None => "/" },
+        .None => (),
+    }
+    let path: str = target.clone()
+    let query: str = ""
+    match thermite.find_from(target, "?", 0) {
+        .Some(at) => {
+            path = target[0..at].clone()
+            query = target[(at + 1)..target.len].clone()
+        },
+        .None => (),
+    }
+    let headers = jv.obj()
+    for h in header_lines {
+        let trimmed: str = thermite.trim_end_ws(h)
+        match thermite.find_from(trimmed, ":", 0) {
+            .Some(at) => jv.Json.set(mut headers, thermite.lower_ascii(trimmed[0..at].clone()), jv.s(thermite.trim_ws(trimmed[(at + 1)..trimmed.len].clone()))),
+            .None => break,
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(body_bytes.view_of())
+    let parsed: jv.Json = try { jv.parse(text)? } catch { jv.Bad { .. } => if text.len == 0 { jv.null() } else { jv.s(text) } }
+    let q = jv.obj()
+    for pair in std.text.split(query, "&") {
+        if pair.len == 0 { continue }
+        match thermite.find_from(pair, "=", 0) {
+            .Some(at) => jv.Json.set(mut q, thermite.percent_decoded(pair[0..at].clone()), jv.s(thermite.percent_decoded(pair[(at + 1)..pair.len].clone()))),
+            .None => jv.Json.set(mut q, thermite.percent_decoded(pair), jv.s("")),
+        }
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "method", jv.s(method))
+    jv.Json.set(mut out, "path", jv.s(path))
+    jv.Json.set(mut out, "query", q)
+    jv.Json.set(mut out, "headers", headers)
+    jv.Json.set(mut out, "body", parsed)
+    .Some(out)
+}
+
+/// A request's content-length, as the Rust harness reads it: 0 when there is none or it isn't a number.
+fn thermite.fake_length(request_headers: jv.Json) -> u64 {
+    let text: str = jv.Json.get(request_headers, "content-length").as_str() ?? return 0
+    let t: str = if text.starts_with("+") { text[1..text.len].clone() } else { text.clone() }
+    if t.len == 0 || t.len > 19 { return 0 }
+    let n: u64 = 0
+    for i in 0..t.len {
+        let c: u8 = t.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn pt_ws(c: u8) -> bool { c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8 }
+
+fn thermite.trim_end_ws(s: str) -> str {
+    let end: u64 = s.len
+    while end > 0 && pt_ws(s.byte(end - 1)) { end -= 1 }
+    s[0..end].clone()
+}
+
+fn thermite.trim_ws(s: str) -> str {
+    let t: str = thermite.trim_end_ws(s)
+    let start: u64 = 0
+    while start < t.len && pt_ws(t.byte(start)) { start += 1 }
+    t[start..t.len].clone()
+}
+
+test "a request reads as the Rust harness reads it" {
+    let r: jv.Json = thermite.fake_request("GET http://api.test/a/b?x=1%202&y=a+b&z HTTP/1.1\r\n", ["Host: api.test\r\n", "X-Thing:  v \r\n", "\r\n"], []) ?? jv.null()
+    assert jv.Json.write(r) == "{\"method\":\"GET\",\"path\":\"/a/b\",\"query\":{\"x\":\"1 2\",\"y\":\"a b\",\"z\":\"\"},\"headers\":{\"host\":\"api.test\",\"x-thing\":\"v\"},\"body\":null}"
+    let p: jv.Json = thermite.fake_request("POST /x HTTP/1.1", [], thermite.pt_bytes("{\"a\":1}")) ?? jv.null()
+    assert jv.Json.write(jv.Json.get(p, "body")) == "{\"a\":1}"
+    assert thermite.percent_decoded("%zz%4") == "%zz%4"
+    assert thermite.percent_decoded("%+f") == "\u{f}"
+}
+
+test "an answer is written as the Rust harness writes it" {
+    let h = jv.obj()
+    jv.Json.set(mut h, "Content-Type", jv.s("text/plain"))
+    jv.Json.set(mut h, "bad:name", jv.s("x"))
+    assert thermite.fake_response(201, .Some(h), jv.s("hi")) == "HTTP/1.1 201 Fake\r\nContent-Type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi"
+    assert thermite.fake_response(200, .None, jv.null()) == "HTTP/1.1 200 Fake\r\ncontent-type: application/json\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+}
+
+// ---- serving -----------------------------------------------------------------------------------------------------
+
+/// What has been read off a connection and not used yet.
+struct thermite.FakeReader {
+    buf: std.bytes.Bytes
+    at: u64
+    ended: bool
+}
+
+/// Reads more of a connection: false when it ended.
+priv fn pt_fill(fd: std.os.Fd, mut r: thermite.FakeReader) -> bool needs { std.sys.Net } {
+    if r.ended { return false }
+    let n: u64 = try { std.sys.Net.recv(fd, mut r.buf)? } catch { _ => 0 }
+    if n == 0 { r.ended = true }
+    n > 0
+}
+
+/// One line, with its "\n", or what is left when the connection ends first ("" at its end): `read_line`.
+fn thermite.fake_read_line(fd: std.os.Fd, mut r: thermite.FakeReader) -> str needs { std.sys.Net } {
+    loop {
+        let i: u64 = r.at
+        let n: u64 = r.buf.len()
+        while i < n {
+            if r.buf.byte(i) == 10u8 {
+                let line: str = std.text.from_utf8_lossy(r.buf.view_range(r.at, i + 1))
+                r.at = i + 1
+                return line
+            }
+            i += 1
+        }
+        if !pt_fill(fd, mut r) {
+            let line: str = std.text.from_utf8_lossy(r.buf.view_range(r.at, r.buf.len()))
+            r.at = r.buf.len()
+            return line
+        }
+    }
+}
+
+/// One request off a connection, as the fake's handle() gets it (Rust: `read_request`).
+fn thermite.fake_read(fd: std.os.Fd, mut r: thermite.FakeReader) -> Option<jv.Json> needs { std.sys.Net } {
+    let line: str = thermite.fake_read_line(fd, mut r)
+    if thermite.words(line).len() < 2 { return .None }
+    let headers: Vec<str> = []
+    loop {
+        let h: str = thermite.fake_read_line(fd, mut r)
+        let has_colon: bool = thermite.find_from(thermite.trim_end_ws(h), ":", 0).is_some()
+        headers.push(h)
+        if !has_colon { break }
+    }
+    let partial: jv.Json = thermite.fake_request(line, headers, []) ?? return .None
+    let length: u64 = thermite.fake_length(jv.Json.get(partial, "headers"))
+    while r.buf.len() - r.at < length {
+        if !pt_fill(fd, mut r) { return .None }
+    }
+    let body: Vec<u8> = []
+    for i in r.at..(r.at + length) { body.push(r.buf.byte(i)) }
+    r.at += length
+    thermite.fake_request(line, headers, body)
+}
+
+/// Serves one connection: a request, through a tunnel when it asks for one, and its answer.
+fn thermite.fake_serve_one(fd: std.os.Fd, code: thermite.FakeCode, mut held: thermite.FakeHeld) needs { std.sys.Host, rt.Backend } {
+    let r = thermite.FakeReader { buf: std.bytes.Bytes.new(), at: 0, ended: false }
+    let request: jv.Json = thermite.fake_read(fd, mut r) ?? return ()
+    if jv.Json.get(request, "method").text() == "CONNECT" {
+        // A tunnel to whatever the caller asked for: what comes through it is the fake's to answer.
+        thermite_fake_send(fd, "HTTP/1.1 200 Connection established\r\n\r\n")
+        request = thermite.fake_read(fd, mut r) ?? return ()
+    }
+    match thermite.fake_own(request, mut held) {
+        .Some(answer) => {
+            thermite_fake_send(fd, thermite.fake_response(answer.0, .None, answer.1))
+            return ()
+        },
+        .None => (),
+    }
+    let answer: thermite.FakeAnswer = thermite.fake_handle(code, mut held, request)
+    if !answer.lost { thermite_fake_send(fd, thermite.fake_response(answer.status, answer.headers, answer.body)) }
+}
+
+priv fn thermite_fake_send(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    // A client that hung up doesn't want the answer.
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Net.send(fd, bytes.view_of())? } catch { _ => () }
+}
+
+/// A listener on a port of this machine, and its address.
+fn thermite.fake_listen() -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(2130706433u32, 0u16, 128i32)?
+    let port: u16 = match (try std.sys.Net.local_port(fd)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        },
+    }
+    (fd, "http://127.0.0.1:$port")
+}
+
+/// Serves the fake on `listener` until the process is stopped.
+fn thermite.fake_serve_forever(listener: std.os.Fd, code: thermite.FakeCode) needs { std.sys.Host, rt.Backend } {
+    let held: thermite.FakeHeld = thermite.fake_held()
+    let serving: bool = true
+    while serving {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                thermite.fake_serve_one(conn, code, mut held)
+                std.sys.Net.close(move conn) ?? ()
+            },
+            .Err(_) => (),
+        }
+    }
+}

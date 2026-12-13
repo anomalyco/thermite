@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/04-frontends-edge/3-preview-deploys as its runner leaves it before step 1 (core).",
+ "scenario": "04-frontends-edge/3-preview-deploys",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "core",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

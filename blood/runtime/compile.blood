@@ -1,0 +1,28 @@
+namespace rt;
+
+// Compiling a file without running it, on psychoscript's Blood runtime (pkg/psychoscript): its compiler is plain Blood
+// and needs no host, so a plugin's files are checked as Rust's `load_modules` checks them (`Runtime::compile_module`)
+// before any backend can run them.
+
+/// psychoscript's default limit on the source one compile takes (`Limits::default().max_source_bytes`).
+const rt.DEFAULT_MAX_SOURCE_BYTES: u64 = 262144
+
+/// The message psychoscript gives for `code` as the module `name` (its errors say `name:line:column`), or None when it
+/// compiles. `max_source_bytes` is the run's limit; None is psychoscript's default.
+fn rt.compile_error(code: str, name: str, max_source_bytes: Option<u64>) -> Option<str> {
+    let strs: ps.StrTable = ps.str_table_new()
+    let limit: u64 = max_source_bytes ?? rt.DEFAULT_MAX_SOURCE_BYTES
+    // A synchronous module, as Rust's Runtime::compile_module compiles a plugin's file (top-level await refused), with
+    // a parse error worded as Rust's compile_diagnostic words it.
+    let result: ps.CompileResult = ps.comp_compile_module_with(code, name, limit, false, mut strs)
+    if result.ok { return .None }
+    .Some(ps.diag_format_parse_error(result.error, code, name).message.clone())
+}
+
+test "the compiler says what doesn't compile, and takes a file as large as its limit allows" {
+    assert rt.compile_error("return { ok: 1 }", "plugin:x/driver.js", .None).is_none()
+    assert rt.compile_error("export function (", "plugin:x/driver.js", .None).is_some()
+    let big: str = "// ${"x".repeat(300000)}\nreturn 1"
+    assert rt.compile_error(big, "plugin:x/fake.js", .None).is_some()
+    assert rt.compile_error(big, "plugin:x/fake.js", .Some(8388608)).is_none()
+}

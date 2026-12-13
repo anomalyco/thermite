@@ -1,0 +1,149 @@
+namespace thermite;
+
+// What a command does with a row's credentials when no program gives them (Rust: engine.rs `hold_secret`, `hold`,
+// `read_again`, `config_again`, `row_config`, `credential_note`): at destroy and at refresh, a handle a row's config
+// recorded gets its bytes back from where they are kept, or from the read it came from, run again.
+
+/// How deep a chain of recipes may go.
+const thermite.MAX_RECIPE_DEPTH: u64 = 8
+
+priv fn thermite_output_cipher(outputs: jv.Json, name: str) -> Option<str> {
+    match thermite.as_sealed(jv.Json.get(outputs, name)) {
+        .Some(s) => .Some(s.cipher.clone()),
+        .None => .None,
+    }
+}
+
+/// Makes sure the host holds the bytes of a handle that can be had again without running the program: a sealed output
+/// of a row, another stack's sealed output, a value of the local store.
+priv fn thermite_hold_secret(ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, id: str) -> bool needs { thermite.HandleStore, thermite.StoredCipher } {
+    if thermite.HandleStore.has_value(id) { return true }
+    let cipher: Option<str> = .None
+    if id.starts_with("out:") {
+        let rest: str = id[4..id.len].clone()
+        for row in rows {
+            if cipher.is_some() { break }
+            let prefix: str = "${row.key}."
+            if rest.starts_with(prefix) {
+                let name: str = rest[prefix.len..rest.len].clone()
+                cipher = thermite_output_cipher(row.outputs, name)
+            }
+        }
+    } else if id.starts_with("stack:") {
+        let rest: str = id[6..id.len].clone()
+        match thermite.rfind(rest, ".") {
+            .Some(dot) => {
+                let both: str = rest[0..dot].clone()
+                let name: str = rest[(dot + 1)..rest.len].clone()
+                match thermite.rfind(both, "@") {
+                    .Some(at) => {
+                        return thermite.StoredCipher.stack(ctx.store, both[0..at].clone(), both[(at + 1)..both.len].clone(), name, id)
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    } else if id.starts_with("local:") {
+        let name: str = id[6..id.len].clone()
+        cipher = thermite.StoredCipher.local(ctx.store, ctx.stack, ctx.stage, name)
+    }
+    let c: str = match cipher { .Some(c) => c, .None => return false }
+    let bytes: Vec<u8> = try { thermite.HandleStore.open(c)? } catch { _ => return false }
+    let pin = jv.obj()
+    jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+    let _ = thermite.HandleStore.put(id, bytes, pin)
+    true
+}
+
+fn thermite.recipe_key(r: thermite.Recipe) -> str { thermite.digest(thermite.Recipe.json(r)) }
+
+priv fn thermite_recipe_of(recipes: Vec<thermite.RecipeEntry>, id: str) -> Option<thermite.Recipe> {
+    for e in recipes { if e.id == id { return .Some(e.recipe.clone()) } }
+    .None
+}
+
+/// Makes sure the host holds a handle's bytes when they can be had without the program: from where they are kept, or
+/// by running the read it came from again, as its recipe says.
+priv fn thermite_hold(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, id: str, depth: u64) -> bool needs { thermite.StoredCipher, thermite.RecipeRead, thermite.HandleStore } {
+    if thermite_hold_secret(ctx, rows, id) { return true }
+    let recipe: thermite.Recipe = match thermite_recipe_of(recipes, id) { .Some(r) => r, .None => return false }
+    if depth >= thermite.MAX_RECIPE_DEPTH { return false }
+    // One read gives every handle of its result, and a read that failed is not tried for each row again.
+    let key: str = thermite.recipe_key(recipe)
+    let ok: Option<bool> = .None
+    for o in ctx.again { if o.key == key { ok = .Some(o.ok) } }
+    if ok.is_none() {
+        let outcome = thermite.Outcome { key: key.clone(), ok: true, value: jv.null(), diag: thermite.diag("", "", "") }
+        try { thermite_read_again(mut ctx, rows, recipes, recipe, depth)? } catch {
+            d => {
+                outcome.ok = false
+                outcome.diag = d.clone()
+            },
+        }
+        ok = .Some(outcome.ok)
+        ctx.again.push(outcome)
+    }
+    (ok ?? false) && thermite.HandleStore.has_value(id)
+}
+
+/// Runs a recipe's read again, under the instance it ran under, rebuilt the same way.
+priv fn thermite_read_again(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, recipe: thermite.Recipe, depth: u64) needs { thermite.StoredCipher, thermite.RecipeRead, thermite.HandleStore } fails { thermite.Diag } {
+    let pi: u64 = match thermite.ctx_plugin_by_hash(ctx, recipe.plugin.hash) {
+        .Some(i) => i,
+        .None => fail thermite.diag("E_PLUGIN_MISSING", "the pack of plugin ${recipe.plugin.name} (${recipe.plugin.hash}) is not in the store", "restore .thermite/packs"),
+    }
+    let plugin: thermite.Plugin = thermite.ctx_plugin(ctx, pi)
+    let config: jv.Json = thermite_config_again(mut ctx, rows, recipes, recipe.plugin, depth + 1)
+    thermite.RecipeRead.replay(mut ctx, plugin, recipe, config)?
+}
+
+/// A recorded config with the bytes of its handles back in the host. A field whose handle has no bytes to be had is
+/// left out, so that the plugin's own chain looks further.
+priv fn thermite_config_again(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, plugin: thermite.PluginRef, depth: u64) -> jv.Json needs { thermite.StoredCipher, thermite.RecipeRead, thermite.HandleStore } {
+    let out = jv.obj()
+    if !jv.Json.is_obj(plugin.config) { return out }
+    for i in 0..plugin.config.keys.len() {
+        let value: jv.Json = plugin.config.items[i]
+        let all: bool = true
+        for id in thermite.refs_of(value).secrets {
+            if all && !thermite_hold(mut ctx, rows, recipes, id, depth) { all = false }
+        }
+        if all { jv.Json.set(mut out, plugin.config.keys[i], value.clone()) }
+    }
+    out
+}
+
+/// What an error about a row's credentials adds when a read that was to give one failed: where to look.
+fn thermite.credential_note(ctx: thermite.EvalCtx, recipes: Vec<thermite.RecipeEntry>, plugin: thermite.PluginRef) -> str needs { thermite.HandleStore } {
+    let needed: Vec<thermite.RecipeEntry> = []
+    thermite.recipes_for(plugin.config, recipes, mut needed)
+    needed.sort_by(|a: thermite.RecipeEntry, b: thermite.RecipeEntry| -> Ordering { thermite.cmp_str(a.id, b.id) })
+    for e in needed {
+        let key: str = thermite.recipe_key(e.recipe)
+        let why: str = ""
+        for o in ctx.again {
+            if o.key == key {
+                if !o.ok { why = "reading it again failed: ${o.diag.message}" }
+                else if !thermite.HandleStore.has_value(e.id) { why = "reading it again found no such secret" }
+            }
+        }
+        if why.len > 0 { return ". A credential of plugin ${plugin.name} came from ${e.recipe.type_name}, and $why" }
+    }
+    ""
+}
+
+/// Takes the stack's lock for a run that writes (Rust: `Engine::take_lock`).
+fn thermite.take_lock(o: thermite.Opened, holder: str, now: u64, lease: u64) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let held: Option<thermite.LockRecord> = try { thermite.Store.lock(o.store, o.stack, o.stage, holder, now, lease)? } catch {
+        e => fail thermite.store_failed(e),
+    }
+    match held {
+        .Some(h) => {
+            let left: u64 = if h.expires > now { h.expires - now } else { 0 }
+            let d = thermite.diag("E_APPLY_IN_PROGRESS", "another run (${h.holder}) holds the lock of ${o.stack}@${o.stage}", "wait for it, or run thermite abort. The lock expires by itself when its holder is gone")
+            fail thermite.Diag.with(thermite.Diag.with(d, "holder", jv.s(h.holder)), "expiresInMs", jv.u(left))
+        },
+        .None => (),
+    }
+}

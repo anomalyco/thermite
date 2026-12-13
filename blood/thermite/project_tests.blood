@@ -1,0 +1,106 @@
+namespace thermite;
+
+test "a lockfile keeps serde's shape" {
+    let text: str = "{\n  \"id\": \"prj_8f3k2m\",\n  \"name\": \"shop\",\n  \"thermite\": \"0.1.0\",\n  \"backend\": \"local\",\n  \"plugins\": {\n    \"thermite:command\": {\n      \"name\": \"command\",\n      \"version\": \"0.1.0\",\n      \"hash\": \"sha256:51ab\"\n    },\n    \"./plugins/stripe\": {\n      \"name\": \"stripe\",\n      \"hash\": \"sha256:0c9e\"\n    },\n    \"github:acme/web//site@v3\": {\n      \"name\": \"web\",\n      \"hash\": \"sha256:be41\",\n      \"commit\": \"9f2c1e7\"\n    }\n  }\n}"
+    let lock = thermite.Lock.parse(text)?
+    assert lock.plugins.len() == 3
+    assert lock.plugins[0].source == "./plugins/stripe"
+    let written: str = jv.Json.write(thermite.Lock.json(lock))
+    assert written == "{\"id\":\"prj_8f3k2m\",\"name\":\"shop\",\"thermite\":\"0.1.0\",\"backend\":\"local\",\"plugins\":{\"./plugins/stripe\":{\"name\":\"stripe\",\"hash\":\"sha256:0c9e\"},\"github:acme/web//site@v3\":{\"name\":\"web\",\"hash\":\"sha256:be41\",\"commit\":\"9f2c1e7\"},\"thermite:command\":{\"name\":\"command\",\"version\":\"0.1.0\",\"hash\":\"sha256:51ab\"}}}"
+}
+
+test "a lockfile serde refuses says where" {
+    let extra: str = try { let _ = thermite.Lock.parse("{\"id\": \"x\", \"extra\": 1}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert extra == "unknown field `extra`, expected one of `id`, `name`, `thermite`, `backend`, `plugins` at line 1 column 19"
+    let missing: str = try { let _ = thermite.Lock.parse("{\"id\": \"x\"\n}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert missing == "missing field `name` at line 2 column 1"
+    let wrong: str = try { let _ = thermite.Lock.parse("{\"id\": {}}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert wrong == "invalid type: map, expected a string at line 1 column 7"
+    let number: str = try { let _ = thermite.Lock.parse("{\"id\": 5}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert number == "invalid type: integer `5`, expected a string at line 1 column 8"
+    let twice: str = try { let _ = thermite.Lock.parse("{\"id\": \"a\", \"id\": \"b\"}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert twice == "duplicate field `id` at line 1 column 16"
+}
+
+test "a state reads and writes as serde does" {
+    let text: str = "{\"project\":\"p\",\"stack\":\".\",\"stage\":\"dev\",\"serial\":2,\"extra\":true,\"targets\":{\"b\":1,\"a\":2},\"rows\":{\"z\":{\"key\":\"z\",\"type\":\"t.T\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{},\"target\":{}},\"instance\":\"i\",\"ctx\":\"c\",\"physical\":\"p\",\"generation\":1,\"inputs\":{},\"outputs\":null,\"deps\":[],\"pending\":{\"op\":\"create\",\"plan\":\"pl\",\"run\":\"r\",\"physical\":\"p\",\"inputs\":{}}},\"a\":{\"key\":\"a\",\"type\":\"t.T\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{\"k\":{\"$$secret\":\"h1\"}},\"target\":{}},\"instance\":\"i\",\"ctx\":\"c\",\"physical\":\"q\",\"generation\":2,\"inputs\":{},\"outputs\":{\"o\":1},\"deps\":[\"z\"],\"timeouts\":{\"delete\":\"1m\"},\"deferred\":[\"x\"]}},\"outputs\":{\"b\":1,\"a\":2},\"uses\":{},\"recipes\":{\"h2\":{\"type\":\"r.R\",\"args\":{},\"instance\":\"i\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{},\"target\":{}}},\"h1\":{\"type\":\"r.R\",\"args\":{},\"instance\":\"i\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{},\"target\":{}}}}}"
+    let state = thermite.State.parse(text)?
+    assert state.rows.len() == 2
+    assert state.rows[0].key == "a"
+    assert thermite.Row.is_stub(state.rows[1])
+    let written: str = jv.Json.write(thermite.State.json(state))
+    assert written == "{\"project\":\"p\",\"stack\":\".\",\"stage\":\"dev\",\"serial\":2,\"run\":null,\"targets\":{\"a\":2,\"b\":1},\"rows\":{\"a\":{\"key\":\"a\",\"type\":\"t.T\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{\"k\":{\"$$secret\":\"h1\"}},\"target\":{}},\"instance\":\"i\",\"ctx\":\"c\",\"physical\":\"q\",\"generation\":2,\"inputs\":{},\"outputs\":{\"o\":1},\"deps\":[\"z\"],\"protect\":false,\"retain\":false,\"timeouts\":{\"delete\":\"1m\"},\"pending\":null,\"deferred\":[\"x\"]},\"z\":{\"key\":\"z\",\"type\":\"t.T\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{},\"target\":{}},\"instance\":\"i\",\"ctx\":\"c\",\"physical\":\"p\",\"generation\":1,\"inputs\":{},\"outputs\":null,\"deps\":[],\"protect\":false,\"retain\":false,\"pending\":{\"op\":\"create\",\"plan\":\"pl\",\"run\":\"r\",\"physical\":\"p\",\"inputs\":{}}}},\"outputs\":{\"b\":1,\"a\":2},\"uses\":{},\"recipes\":{\"h1\":{\"type\":\"r.R\",\"args\":{},\"instance\":\"i\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{},\"target\":{}}},\"h2\":{\"type\":\"r.R\",\"args\":{},\"instance\":\"i\",\"plugin\":{\"name\":\"n\",\"hash\":\"h\",\"config\":{},\"target\":{}}}}}"
+    // Only the recipe a row's config holds is kept.
+    thermite.State.prune_recipes(mut state)
+    assert state.recipes.len() == 1
+    assert state.recipes[0].id == "h1"
+}
+
+test "a state serde refuses says where" {
+    let bad: str = try { let _ = thermite.State.parse("{\"project\":\"p\",\"stack\":\".\",\"stage\":\"d\",\"serial\":-1}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert bad == "invalid value: integer `-1`, expected u64 at line 1 column 50"
+    let deny: str = try { let _ = thermite.State.parse("{\"rows\":{\"a\":{\"timeouts\":{\"later\":1}}}}")?; "" } catch { thermite.StoreBad { message } => message }
+    assert deny == "unknown field `later`, expected one of `create`, `update`, `delete` at line 1 column 33"
+}
+
+test "the shipped plugins hash as the Rust binary pins them" {
+    for p in thermite.embedded_plugins() {
+        if p.name == "random" { assert thermite.project_embedded_hash(p) == "sha256:3460af1b43329627ad9e4ee1d15d7a1d24eb1cb63dc7918795d0b09199aff35c" }
+        if p.name == "file" { assert thermite.project_embedded_hash(p) == "sha256:88e656622f95ffb28b5101dfdaf50b76011db63564ecdaee7af3e5340bb7262c" }
+    }
+}
+
+test "sources parse and key as fetch.rs and project.rs say" {
+    assert thermite.project_parse_source("./plugins/x").kind == "folder"
+    assert thermite.project_parse_source("thermite:random").kind == "registry"
+    assert thermite.project_parse_source("thermite:aws@2026.12").version == .Some("2026.12")
+    assert thermite.project_parse_source("thermite:a b").kind == ""
+    let git = thermite.project_parse_source("github:acme/web//site@v3")
+    assert git.kind == "git"
+    assert git.repository == "acme/web"
+    assert git.subdir == "site"
+    assert git.reference == .Some("v3")
+    assert thermite.project_parse_source("https://x.dev/a.tar.gz//sub").url == "https://x.dev/a.tar.gz"
+    assert thermite.project_parse_source("shop").kind == ""
+    assert thermite.source_key("app", "../plugins/shop") == "./plugins/shop"
+    assert thermite.source_key("", "./plugins/shop") == "./plugins/shop"
+    assert thermite.source_key("", "../outside") == "../outside"
+    assert thermite.source_key("app", "thermite:random") == "thermite:random"
+    assert thermite.project_relative_path("app", "plugins/shop") == "../plugins/shop"
+    assert thermite.project_relative_path("", "plugins/shop") == "./plugins/shop"
+    assert thermite.project_relative_path("a/b", "a/c") == "../c"
+}
+
+test "paths sort by their components and names print as Debug" {
+    assert thermite.project_cmp_path("a/b.js", "a-b.js") is Ordering.Less
+    assert thermite.cmp_str("a/b.js", "a-b.js") is Ordering.Greater
+    assert thermite.project_debug_str("a b") == "\"a b\""
+    assert thermite.project_debug_str("q\"\n") == "\"q\\\"\\n\""
+}
+
+test "the source stub finds what lock needs" {
+    let found = thermite.prepare("// thermite.plugin(\"./nope\")\nconst s = \"../plugins/shop\"\nconst a = thermite.plugin(s, {})\nconst b = thermite.plugin(\"thermite:random\", {})\nconst c = thermite.plugin(thermite.stage === \"prod\" ? \"thermite:file\" : \"./x\", {})\n", "app/thermite.js", thermite.FileKind.Entry)
+    assert found.plugin_sources.len() == 4
+    assert found.plugin_sources[0] == "../plugins/shop"
+    assert found.plugin_sources[2] == "thermite:file"
+    assert found.diagnostics.len() == 0
+    let bad = thermite.prepare("let s = 1\nthermite.plugin(s, {})\n", "thermite.js", thermite.FileKind.Entry)
+    assert bad.diagnostics.len() == 1
+    assert bad.diagnostics[0].at == .Some("thermite.js:2")
+}
+
+test "outputs show a secret by its handle and fingerprint" {
+    let outputs = jv.parse("{\"url\":\"u\",\"t\":{\"$$sealed\":\"c\",\"fingerprint\":\"fp:1\"},\"l\":[{\"$$sealed\":\"d\",\"fingerprint\":\"fp:2\"}]}")?
+    let shown = thermite.shown_outputs("app@dev", outputs)
+    assert jv.Json.write(shown) == "{\"url\":\"u\",\"t\":{\"$$secret\":\"stack:app@dev.t\",\"fingerprint\":\"fp:1\"},\"l\":[{\"$$secret\":\"stack:app@dev.l\",\"fingerprint\":\"fp:2\"}]}"
+}
+
+test "stage names and stacks" {
+    assert thermite.checked_stage(.Some("dev-1_x"))? == "dev-1_x"
+    let refused: str = try { let _ = thermite.checked_stage(.Some("a.b"))?; "" } catch { thermite.Diag { code, .. } => code }
+    assert refused == "E_NO_STAGE"
+    assert thermite.stack_of("/r/app", "/r") == "app"
+    assert thermite.stack_of("/r", "/r") == "."
+    assert thermite.store_file_name("services/api") == "services__api"
+    assert thermite.store_file_name(".") == "_root"
+}

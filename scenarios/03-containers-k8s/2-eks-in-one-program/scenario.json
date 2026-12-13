@@ -1,0 +1,61 @@
+{
+  "id": "03-2",
+  "title": "EKS cluster, nodegroup and in-cluster resources in one program",
+  "source": "03-containers-k8s.md, S2",
+  "verdict": "passes",
+  "notes": "The Kubernetes instance takes its target and its token from the cluster, so it is pending in the first plan. That is not a cut (the proposed reading of O7): its resources are planned as creates with dependencies on the cluster and are applied in a later round of the same apply. The branch on the server version is a boolean cut; the outcome matches the approved preview and the apply continues. Destroy works with the program deleted, from the config recorded in the rows.",
+  "issues": [
+    "I17"
+  ],
+  "stage": "prod",
+  "seed": {
+    "data": {
+      "k8sVersions": [
+        {
+          "major": 1,
+          "minor": 32
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "one plan shows the cluster and what goes in it",
+      "run": "plan",
+      "expect": {
+        "complete": false,
+        "summary": {
+          "create": 8
+        },
+        "cut": {
+          "kind": "boolean",
+          "previews": 2,
+          "producers": [
+            "fake.eks.Cluster:main"
+          ]
+        }
+      }
+    },
+    {
+      "name": "one apply",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "preview"
+        ],
+        "live": 9
+      }
+    },
+    {
+      "name": "destroy without the program",
+      "remove": [
+        "thermite.js"
+      ],
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+ "about": "examples/hello locked with the stage dev, and a program that throws, with its project key.",
+ "copy": [
+  [
+   "examples/hello",
+   "."
+  ]
+ ],
+ "steps": [
+  [
+   "lock"
+  ],
+  [
+   "stage",
+   "new",
+   "dev"
+  ],
+  [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  {
+   "do": "write",
+   "path": "thermite.js",
+   "text": "const random = thermite.plugin(\"thermite:random\", {})\nconst id = random.Id(\"id\", { byteLength: 4 })\nif (id.hex.length > 3) { throw new Error(\"no\") }\nreturn { id: id.hex }\n"
+  }
+ ]
+}

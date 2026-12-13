@@ -1,0 +1,189 @@
+{
+  "id": "10-1",
+  "title": "Drift detection and reconciliation",
+  "source": "10-operations-failure.md, scenario 1",
+  "verdict": "passes",
+  "notes": "Drift is found by a manual refresh (D23). A plan compares the program with state and never reads the cloud, so console edits leave it empty. thermite refresh reads every resource and reports what differs, with the fields; --check turns that into an exit code for a scheduled run; --write records it in state and touches nothing else. The next plan then shows the drift as ordinary changes: an update that puts a declared value back, and a create for the route table someone deleted. An update that meets a resource that is gone stops with E_RESOURCE_GONE and the fix to refresh: apply doesn't create it again on its own, because the plan showed an update.",
+  "issues": [
+    "I1"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "console edits: the security group opened to the world, the database resized. A plan doesn't look",
+      "cloud": [
+        {
+          "props": {
+            "key": "fake.ec2.SecurityGroup:web",
+            "set": {
+              "ingress": [
+                {
+                  "cidr": "10.0.0.0/8",
+                  "port": 443,
+                  "protocol": "tcp"
+                },
+                {
+                  "cidr": "0.0.0.0/0",
+                  "port": 443,
+                  "protocol": "tcp"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "props": {
+            "key": "fake.rds.Instance:main",
+            "set": {
+              "instanceClass": "db.t4g.xlarge"
+            }
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "diagnostics": [],
+        "summary": {
+          "create": 0,
+          "update": 0,
+          "replace": 0,
+          "delete": 0
+        }
+      }
+    },
+    {
+      "name": "refresh reports the drift and changes nothing",
+      "run": "refresh",
+      "expect": {
+        "exit": 0,
+        "drift": {
+          "fake.ec2.SecurityGroup:web": "changed",
+          "fake.rds.Instance:main": "changed"
+        },
+        "wrote": false,
+        "mutations": 0,
+        "includes": [
+          "db.t4g.xlarge",
+          "0.0.0.0/0"
+        ]
+      }
+    },
+    {
+      "name": "refresh --check says it with the exit code",
+      "run": "refresh",
+      "args": [
+        "--check"
+      ],
+      "expect": {
+        "exit": 2
+      }
+    },
+    {
+      "name": "the route table is deleted by hand; refresh --write records what it found, in state only",
+      "cloud": [
+        {
+          "remove": {
+            "key": "fake.ec2.RouteTable:public"
+          }
+        }
+      ],
+      "run": "refresh",
+      "args": [
+        "--write"
+      ],
+      "expect": {
+        "exit": 0,
+        "drift": {
+          "fake.ec2.SecurityGroup:web": "changed",
+          "fake.rds.Instance:main": "changed",
+          "fake.ec2.RouteTable:public": "gone"
+        },
+        "wrote": true,
+        "mutations": 0,
+        "rows": 4
+      }
+    },
+    {
+      "name": "the next plan shows the drift as ordinary changes",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.ec2.SecurityGroup:web": "update",
+          "fake.rds.Instance:main": "update",
+          "fake.ec2.RouteTable:public": "create"
+        }
+      }
+    },
+    {
+      "name": "an apply puts the declared values back",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    },
+    {
+      "name": "clean again",
+      "run": "refresh",
+      "args": [
+        "--check"
+      ],
+      "expect": {
+        "exit": 0,
+        "drift": {}
+      }
+    },
+    {
+      "name": "an update of a resource that is gone stops with E_RESOURCE_GONE",
+      "use": "v2",
+      "cloud": [
+        {
+          "remove": {
+            "key": "fake.ec2.SecurityGroup:web"
+          }
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.ec2.SecurityGroup:web": "E_RESOURCE_GONE"
+        },
+        "includes": [
+          "run thermite refresh"
+        ]
+      }
+    },
+    {
+      "name": "refresh, and the plan shows a create",
+      "run": "refresh",
+      "args": [
+        "--write"
+      ],
+      "expect": {
+        "drift": {
+          "fake.ec2.SecurityGroup:web": "gone"
+        },
+        "wrote": true
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 5
+      }
+    }
+  ]
+}

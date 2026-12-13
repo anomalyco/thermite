@@ -1,0 +1,232 @@
+namespace jv;
+
+/// What a JSON value is.
+copy enum jv.Kind { Null, Bool, Int, UInt, Float, Str, Arr, Obj }
+
+/// A JSON value: serde_json's `Value`, as a struct so that a tree can be changed in place (`v.items.push(x)`,
+/// `jv.Json.set(mut v, key, x)`): Blood's patterns give views, so an enum's payload can't be changed where it is.
+///
+/// An integer is `Int` when it fits an `i64` and `UInt` above that, a number with a fraction or an exponent is
+/// `Float` (`bits` holds each), as serde_json reads them (`1.50` is 1.5, `1e2` is 100.0, `-0` is -0.0). An array's
+/// items and an object's values are `items`, an object's keys `keys`, in the order they were first set: setting a
+/// key an object has replaces its value in place.
+struct jv.Json {
+    kind: jv.Kind
+    b: bool
+    bits: u64
+    s: str
+    items: Vec<jv.Json>
+    keys: Vec<str>
+}
+
+fn jv.null() -> jv.Json { jv.Json { kind: jv.Kind.Null, b: false, bits: 0, s: "", items: [], keys: [] } }
+fn jv.b(value: bool) -> jv.Json { jv.Json { kind: jv.Kind.Bool, b: value, bits: 0, s: "", items: [], keys: [] } }
+fn jv.i(value: i64) -> jv.Json { jv.Json { kind: jv.Kind.Int, b: false, bits: value.to_u64(), s: "", items: [], keys: [] } }
+fn jv.u(value: u64) -> jv.Json {
+    if value <= 9223372036854775807u64 { return jv.i(value.to_i64()) }
+    jv.Json { kind: jv.Kind.UInt, b: false, bits: value, s: "", items: [], keys: [] }
+}
+fn jv.f(value: f64) -> jv.Json { jv.Json { kind: jv.Kind.Float, b: false, bits: value.to_bits(), s: "", items: [], keys: [] } }
+fn jv.s(value: str) -> jv.Json { jv.Json { kind: jv.Kind.Str, b: false, bits: 0, s: value.clone(), items: [], keys: [] } }
+fn jv.obj() -> jv.Json { jv.Json { kind: jv.Kind.Obj, b: false, bits: 0, s: "", items: [], keys: [] } }
+fn jv.arr() -> jv.Json { jv.Json { kind: jv.Kind.Arr, b: false, bits: 0, s: "", items: [], keys: [] } }
+fn jv.list(move items: Vec<jv.Json>) -> jv.Json { jv.Json { kind: jv.Kind.Arr, b: false, bits: 0, s: "", items, keys: [] } }
+fn jv.strs(items: Vec<str>) -> jv.Json {
+    let out = jv.arr()
+    for item in items { out.items.push(jv.s(item)) }
+    out
+}
+
+/// A JavaScript number as the VM hands it over: an integer when it has no fraction and is below 9e15 (psychoscript's
+/// `HostValue::to_json`), else a float; one that isn't finite is null.
+fn jv.number(x: f64) -> jv.Json {
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return jv.null() }
+    let a: f64 = if x < 0.0 { 0.0 - x } else { x }
+    if a < 9.0e15 && x.to_i64().to_f64() == x { return jv.i(x.to_i64()) }
+    jv.f(x)
+}
+
+fn jv.Json.is_null(v: jv.Json) -> bool { v.kind is jv.Kind.Null }
+fn jv.Json.is_obj(v: jv.Json) -> bool { v.kind is jv.Kind.Obj }
+fn jv.Json.is_arr(v: jv.Json) -> bool { v.kind is jv.Kind.Arr }
+fn jv.Json.is_str(v: jv.Json) -> bool { v.kind is jv.Kind.Str }
+fn jv.Json.is_bool(v: jv.Json) -> bool { v.kind is jv.Kind.Bool }
+fn jv.Json.is_num(v: jv.Json) -> bool {
+    v.kind is jv.Kind.Int || v.kind is jv.Kind.UInt || v.kind is jv.Kind.Float
+}
+
+/// Where `key` is among an object's members.
+fn jv.Json.index(v: jv.Json, key: str) -> Option<u64> {
+    if !(v.kind is jv.Kind.Obj) { return .None }
+    for i in 0..v.keys.len() { if v.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// Borrows a member without copying its subtree. The view lives as long as the object.
+fn jv.Json.field_view(v: jv.Json, key: str) -> Option<view jv.Json> from { v } {
+    match jv.Json.index(v, key) {
+        .Some(i) => v.items.view_at(i),
+        .None => .None,
+    }
+}
+
+/// The member `key` of an object, or null: serde_json's `value["key"]`.
+fn jv.Json.get(v: jv.Json, key: str) -> jv.Json {
+    match jv.Json.index(v, key) {
+        .Some(i) => v.items[i].clone(),
+        .None => jv.null(),
+    }
+}
+
+/// Whether an object has the member `key` (null or not).
+fn jv.Json.has(v: jv.Json, key: str) -> bool { jv.Json.index(v, key).is_some() }
+
+/// The member `key`, when there is one.
+fn jv.Json.field(v: jv.Json, key: str) -> Option<jv.Json> {
+    match jv.Json.index(v, key) {
+        .Some(i) => .Some(v.items[i].clone()),
+        .None => .None,
+    }
+}
+
+/// Item `i` of an array, or null.
+fn jv.Json.at(v: jv.Json, i: u64) -> jv.Json {
+    if v.kind is jv.Kind.Arr && i < v.items.len() { return v.items[i].clone() }
+    jv.null()
+}
+
+/// A path of members: `v.dig(["a", "b"])` is `v["a"]["b"]`.
+fn jv.Json.dig(v: jv.Json, path: Vec<str>) -> jv.Json {
+    jv_dig(v, path, 0)
+}
+
+priv fn jv_dig(v: jv.Json, path: Vec<str>, step: u64) -> jv.Json {
+    if step == path.len() { return v.clone() }
+    match jv.Json.index(v, path[step]) {
+        .Some(i) => jv_dig(v.items[i], path, step + 1),
+        .None => jv.null(),
+    }
+}
+
+fn jv.Json.as_str(v: jv.Json) -> Option<str> {
+    if v.kind is jv.Kind.Str { return .Some(v.s.clone()) }
+    .None
+}
+
+/// The text of a string, or "": serde_json's `as_str().unwrap_or_default()`.
+fn jv.Json.text(v: jv.Json) -> str {
+    if v.kind is jv.Kind.Str { return v.s.clone() }
+    ""
+}
+
+fn jv.Json.as_bool(v: jv.Json) -> Option<bool> {
+    if v.kind is jv.Kind.Bool { return .Some(v.b) }
+    .None
+}
+
+/// The number as a u64 when it is a non-negative integer.
+fn jv.Json.as_u64(v: jv.Json) -> Option<u64> {
+    if v.kind is jv.Kind.Int {
+        let n: i64 = v.bits.to_i64()
+        if n >= 0 { return .Some(n.to_u64()) }
+        return .None
+    }
+    if v.kind is jv.Kind.UInt { return .Some(v.bits) }
+    .None
+}
+
+fn jv.Json.as_i64(v: jv.Json) -> Option<i64> {
+    if v.kind is jv.Kind.Int { return .Some(v.bits.to_i64()) }
+    .None
+}
+
+fn jv.Json.as_f64(v: jv.Json) -> Option<f64> {
+    if v.kind is jv.Kind.Int { return .Some(v.bits.to_i64().to_f64()) }
+    if v.kind is jv.Kind.UInt { return .Some(v.bits.to_f64()) }
+    if v.kind is jv.Kind.Float { return .Some(std.f64.from_bits(v.bits)) }
+    .None
+}
+
+/// How many items an array has, or members an object has; 0 for anything else.
+fn jv.Json.len(v: jv.Json) -> u64 {
+    if v.kind is jv.Kind.Arr || v.kind is jv.Kind.Obj { return v.items.len() }
+    0
+}
+
+/// Sets `key` of an object: a key it has keeps its place. A value that isn't an object becomes one.
+fn jv.Json.set(mut v: jv.Json, key: str, move value: jv.Json) {
+    if !(v.kind is jv.Kind.Obj) { v = jv.obj() }
+    for i in 0..v.keys.len() {
+        if v.keys[i] == key {
+            v.items[i] = value
+            return
+        }
+    }
+    v.keys.push(key.clone())
+    v.items.push(value)
+}
+
+/// Takes `key` out of an object, keeping the order of the rest (serde_json's `shift_remove`).
+fn jv.Json.remove(mut v: jv.Json, key: str) -> Option<jv.Json> {
+    match jv.Json.index(v, key) {
+        .Some(i) => {
+            v.keys.remove(i) ?? ""
+            .Some(v.items.remove(i) ?? jv.null())
+        },
+        .None => .None,
+    }
+}
+
+/// Appends to an array. A value that isn't an array becomes one.
+fn jv.Json.push(mut v: jv.Json, move item: jv.Json) {
+    if !(v.kind is jv.Kind.Arr) { v = jv.arr() }
+    v.items.push(item)
+}
+
+/// serde_json's equality: same kind and value, objects as maps (the order doesn't count), floats by `==`.
+fn jv.Json.eq(a: jv.Json, b: jv.Json) -> bool {
+    if a.kind is jv.Kind.Null { return b.kind is jv.Kind.Null }
+    if a.kind is jv.Kind.Bool { return b.kind is jv.Kind.Bool && a.b == b.b }
+    if a.kind is jv.Kind.Int { return b.kind is jv.Kind.Int && a.bits == b.bits }
+    if a.kind is jv.Kind.UInt { return b.kind is jv.Kind.UInt && a.bits == b.bits }
+    if a.kind is jv.Kind.Float { return b.kind is jv.Kind.Float && std.f64.from_bits(a.bits) == std.f64.from_bits(b.bits) }
+    if a.kind is jv.Kind.Str { return b.kind is jv.Kind.Str && a.s == b.s }
+    if a.kind is jv.Kind.Arr {
+        if !(b.kind is jv.Kind.Arr) || a.items.len() != b.items.len() { return false }
+        for i in 0..a.items.len() { if !jv.Json.eq(a.items[i], b.items[i]) { return false } }
+        return true
+    }
+    if !(b.kind is jv.Kind.Obj) || a.keys.len() != b.keys.len() { return false }
+    for i in 0..a.keys.len() {
+        match jv.Json.index(b, a.keys[i]) {
+            .Some(j) => if !jv.Json.eq(a.items[i], b.items[j]) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+/// The value with every object's keys sorted, recursively (thermite's `util::sorted`).
+fn jv.Json.sorted(v: jv.Json) -> jv.Json {
+    if v.kind is jv.Kind.Arr {
+        let out = jv.arr()
+        for item in v.items { out.items.push(jv.Json.sorted(item)) }
+        return out
+    }
+    if !(v.kind is jv.Kind.Obj) { return v.clone() }
+    let order = jv_order(v)
+    let out = jv.obj()
+    for i in order {
+        out.keys.push(v.keys[i].clone())
+        out.items.push(jv.Json.sorted(v.items[i]))
+    }
+    out
+}
+
+/// Sort indices, so the caller can visit values in key order without looking them up again.
+priv fn jv_order(v: jv.Json) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..v.keys.len() { order.push(i) }
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { std.text.cmp(v.keys[a], v.keys[b]) })
+    order
+}

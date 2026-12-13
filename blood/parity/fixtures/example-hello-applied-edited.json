@@ -1,0 +1,35 @@
+{
+ "about": "examples/hello applied, then its program changed: an update, a delete and a create, with its project key.",
+ "copy": [
+  [
+   "examples/hello",
+   "."
+  ]
+ ],
+ "steps": [
+  [
+   "lock"
+  ],
+  [
+   "stage",
+   "new",
+   "dev"
+  ],
+  [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  [
+   "apply",
+   "--stage",
+   "dev",
+   "--yes"
+  ],
+  {
+   "do": "write",
+   "path": "thermite.js",
+   "text": "const random = thermite.plugin(\"thermite:random\", {})\nconst file = thermite.plugin(\"thermite:file\", {})\nconst pet = random.Id(\"pet\", { byteLength: 4 })\nconst other = file.File(\"other\", { path: \"out/other.txt\", content: `other ${pet.hex}\\n` })\nreturn { other: other.path }\n"
+  }
+ ]
+}

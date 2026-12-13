@@ -1,0 +1,83 @@
+{
+  "id": "08-1",
+  "title": "SQS to Lambda with a dead-letter queue and least privilege",
+  "source": "08-event-driven-cycles.md, scenario 1",
+  "verdict": "passes",
+  "notes": "Six creates in one complete plan; the ARNs flow into a JSON string and a policy document as data. The event source mapping retries the transient errors its type declares; when the retries run out it fails alone, and the next apply finishes it without creating anything twice. A console edit of batchSize would not be seen: there is no drift check (O25).",
+  "issues": [
+    "I1"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "one plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 6
+        },
+        "includes": [
+          "$join"
+        ],
+        "deps": {
+          "fake.lambda.EventSourceMapping:payments-esm": [
+            "fake.lambda.Function:worker",
+            "fake.sqs.Queue:payments"
+          ],
+          "fake.sqs.Queue:payments": [
+            "fake.sqs.Queue:payments-dlq"
+          ]
+        }
+      }
+    },
+    {
+      "name": "the mapping fails while IAM propagates, past its retries",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.lambda.EventSourceMapping:payments-esm"
+              },
+              "times": 6,
+              "fail": {
+                "tag": "fake.lambda.RoleNotAssumable",
+                "message": "the role can't be assumed yet",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.lambda.EventSourceMapping:payments-esm": "fake.lambda.RoleNotAssumable"
+        },
+        "live": 5,
+        "events": [
+          "retry"
+        ]
+      }
+    },
+    {
+      "name": "apply again: only the mapping",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1,
+        "live": 6
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

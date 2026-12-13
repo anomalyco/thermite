@@ -1,0 +1,103 @@
+{
+  "id": "04-6",
+  "title": "Volatile plan-time reads against the determinism guarantee",
+  "source": "04-frontends-edge.md, scenario 6",
+  "verdict": "passes",
+  "notes": "Pins are part of what a plan is computed from, so a saved plan is one fixed thing: applying it later uses the read results it carries and does not ask GitHub again, and a new plan asks again and may differ. Two plans in a row over an unchanged world are the same plan, by ID. v3 has no refresh-at-apply reads; a read has no retry option either, so a health check that needs polling is an http resource.",
+  "issues": [
+    "I13"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "gh-anomalyco"
+  },
+  "seed": {
+    "data": {
+      "pulls": [
+        {
+          "repo": "anomalyco/shop",
+          "number": 482,
+          "branch": "feat",
+          "mergeable": "clean"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 2
+        },
+        "outputs": {
+          "mergeable": "clean"
+        }
+      }
+    },
+    {
+      "name": "plan again, nothing moved: the same plan",
+      "run": "plan",
+      "expect": {
+        "samePlan": true
+      }
+    },
+    {
+      "name": "the PR falls behind; the saved plan is applied as approved",
+      "cloud": [
+        {
+          "data": {
+            "collection": "pulls",
+            "items": [
+              {
+                "repo": "anomalyco/shop",
+                "number": 482,
+                "branch": "feat",
+                "mergeable": "blocked"
+              }
+            ]
+          }
+        }
+      ],
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan"
+      ],
+      "expect": {
+        "exit": 0,
+        "outcome": "converged",
+        "live": 2
+      }
+    },
+    {
+      "name": "a new plan reads again and sees the PR blocked",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "samePlan": false,
+        "changes": {
+          "fake.dns.Record:promoted": "delete"
+        },
+        "outputs": {
+          "mergeable": "blocked"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

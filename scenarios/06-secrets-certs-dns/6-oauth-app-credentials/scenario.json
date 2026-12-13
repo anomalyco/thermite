@@ -1,0 +1,99 @@
+{
+  "id": "06-6",
+  "title": "API-provisioned OAuth app, one-shot secrets, a human step",
+  "source": "06-secrets-certs-dns.md, scenario 6",
+  "verdict": "passes",
+  "notes": "The app's key and client secret are secret outputs, captured at create and never readable again: handles in the program, sealed in state. v2 suspended the apply for the human installation; v3 has nothing to suspend. The first apply creates the app, the read finds no installation, that equals the approved preview and the run converges with one resource. After someone installs the app, the next plan shows the rest. A kill -9 right after the create doesn't make a second app.",
+  "issues": [
+    "I6"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "gh-anomalyco"
+  },
+  "steps": [
+    {
+      "name": "first plan: the branch is a cut, with both answers previewed",
+      "run": "plan",
+      "expect": {
+        "complete": false,
+        "changes": {
+          "fake.github.App:deployer": "create"
+        },
+        "cut": {
+          "kind": "boolean",
+          "previews": 2
+        }
+      }
+    },
+    {
+      "name": "killed right after the app was created",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.github.App:deployer"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "live": 1
+      }
+    },
+    {
+      "name": "apply again: one app, not installed, converged",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 1
+      }
+    },
+    {
+      "name": "someone installs the app",
+      "cloud": [
+        {
+          "data": {
+            "collection": "installations",
+            "items": [
+              {
+                "id": "inst-77",
+                "appId": "app-000001",
+                "org": "anomalyco"
+              }
+            ]
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 5
+        },
+        "cut": null
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "live": 6
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

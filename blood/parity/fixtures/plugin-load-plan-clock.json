@@ -1,0 +1,25 @@
+{
+ "about": "a plugin whose code is: plan-clock (blood/workers/bridge.md)",
+ "steps": [
+  {
+   "do": "write",
+   "path": "p/manifest.json",
+   "text": "{\"name\":\"x\",\"contract\":1,\"config\":{},\"ctx\":\"local\"}"
+  },
+  {
+   "do": "write",
+   "path": "thermite.js",
+   "text": "const x = thermite.plugin(\"./p\", {})\n"
+  },
+  {
+   "do": "write",
+   "path": "p/driver.js",
+   "text": "export const x = 1\n"
+  },
+  {
+   "do": "write",
+   "path": "p/plan.js",
+   "text": "export function plan() { return Date.now() }\n"
+  }
+ ]
+}

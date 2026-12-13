@@ -1,0 +1,567 @@
+namespace thermite;
+
+// Plugin packages (api.md, section 9): a folder with a manifest, type data, a pure plan() and a driver. Plan and apply
+// load a plugin by the hash `thermite lock` pinned, from the packs stored with state, never from the working tree.
+// Rust: plugin.rs (`Plugin::load`, `merge_resource`, `prop_def`, `output_def`, `Plugin::ctx`, `Plugins`).
+//
+// `load_modules` is plugin_modules.blood: driver.js and plan.js, and every file they import, prepared and compiled
+// by psychoscript's Blood runtime. What Rust checks at load that this doesn't yet:
+// - `driver::loader()`, the module that gives those files their imports, is compiled.
+// - components.js is prepared like a program file (a diagnostic of it fails the load as a parse error of
+//   components.js) and its exports are the scan's. Here `components` is the text and `component_names` the names of
+//   a line-by-line scan of `export` (plugin_exports): a stand-in the source scan replaces.
+
+/// A sentence for a schema that is incomplete.
+priv fn plugin_msg(message: str) -> thermite.SpecError { thermite.spec_error(message) }
+
+// ---- reading a value as serde reads a struct ----
+
+/// What a type's `$defaults`, or one type, says, before the two are merged (Rust: `ResourceRaw`).
+struct thermite.ResourceRaw {
+    props: jv.Json
+    outputs: jv.Json
+    replace: Option<thermite.ReplaceOrder>
+    errors: Vec<thermite.ErrorDef>
+    delete: Option<thermite.DeleteDef>
+    recovery: Option<str>
+    effect: Option<bool>
+    stateful: Option<bool>
+    name_max: Option<u64>
+    plan: Option<bool>
+    timeouts: Option<thermite.Timeouts>
+    driver: Option<jv.Json>
+}
+
+fn thermite.resource_raw_empty() -> thermite.ResourceRaw {
+    thermite.ResourceRaw {
+        props: jv.obj(), outputs: jv.obj(), replace: .None, errors: [], delete: .None, recovery: .None, effect: .None,
+        stateful: .None, name_max: .None, plan: .None, timeouts: .None, driver: .None,
+    }
+}
+
+priv fn plugin_resource_fields() -> Vec<str> {
+    ["props", "outputs", "replace", "errors", "delete", "recovery", "effect", "stateful", "nameMax", "plan", "timeouts", "driver"]
+}
+
+priv fn plugin_replace_order(v: jv.Json) -> thermite.ReplaceOrder fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Str {
+        if v.s == "create-first" { return thermite.ReplaceOrder.CreateFirst }
+        if v.s == "destroy-first" { return thermite.ReplaceOrder.DestroyFirst }
+        fail thermite.serde_unknown_variant(v.s, ["create-first", "destroy-first"])
+    }
+    fail thermite.serde_error("invalid type: ${thermite.serde_unexpected(v)}, expected string or map")
+}
+
+priv fn plugin_delete_def(v: jv.Json) -> thermite.DeleteDef fails { thermite.SerdeError } {
+    let o: jv.Json = thermite.serde_struct(v, "DeleteDef", ["kind", "refuse"])?
+    let out = thermite.DeleteDef { kind: "", refuse: .None }
+    for i in 0..o.keys.len() {
+        let key: str = o.keys[i]
+        if key == "kind" { out.kind = thermite.serde_string(o.items[i])? }
+        else if key == "refuse" { out.refuse = thermite.serde_opt_string(o.items[i])? }
+        else { fail thermite.serde_unknown_field(key, ["kind", "refuse"]) }
+    }
+    out
+}
+
+/// One of `errors`: a tag, or `{ tag, transient }`. An item that is neither is serde's untagged enum failure.
+priv fn plugin_error_def(v: jv.Json) -> thermite.ErrorDef fails { thermite.SerdeError } {
+    let none: thermite.SerdeError = thermite.serde_error("data did not match any variant of untagged enum ErrorRaw")
+    if v.kind is jv.Kind.Str { return thermite.ErrorDef { tag: v.s.clone(), transient: false } }
+    if !(v.kind is jv.Kind.Obj) { fail none }
+    let out = thermite.ErrorDef { tag: "", transient: false }
+    let tagged: bool = false
+    for i in 0..v.keys.len() {
+        let key: str = v.keys[i]
+        if key == "tag" {
+            match jv.Json.as_str(v.items[i]) { .Some(s) => { out.tag = s.clone(); tagged = true }, .None => fail none }
+        } else if key == "transient" {
+            match jv.Json.as_bool(v.items[i]) { .Some(b) => out.transient = b, .None => fail none }
+        } else { fail none }
+    }
+    if !tagged { fail none }
+    out
+}
+
+/// Reads one type's (or `$defaults`') data as serde reads a `ResourceRaw`.
+fn thermite.resource_raw(v: jv.Json) -> thermite.ResourceRaw fails { thermite.SerdeError } {
+    if v.kind is jv.Kind.Obj { return plugin_resource_fields_of(v)? }
+    plugin_resource_fields_of(thermite.serde_struct(v, "ResourceRaw", plugin_resource_fields())?)?
+}
+
+priv fn plugin_resource_fields_of(o: jv.Json) -> thermite.ResourceRaw fails { thermite.SerdeError } {
+    let out: thermite.ResourceRaw = thermite.resource_raw_empty()
+    for i in 0..o.keys.len() {
+        let key: str = o.keys[i]
+        let value: jv.Json = o.items[i]
+        if key == "props" { out.props = thermite.serde_map(value)? }
+        else if key == "outputs" { out.outputs = thermite.serde_map(value)? }
+        else if key == "replace" {
+            if !(value.kind is jv.Kind.Null) { out.replace = .Some(plugin_replace_order(value)?) }
+        }
+        else if key == "errors" {
+            let items: jv.Json = thermite.serde_seq(value)?
+            out.errors = []
+            for item in items.items { out.errors.push(plugin_error_def(item)?) }
+        }
+        else if key == "delete" {
+            if !(value.kind is jv.Kind.Null) { out.delete = .Some(plugin_delete_def(value)?) }
+        }
+        else if key == "recovery" { out.recovery = thermite.serde_opt_string(value)? }
+        else if key == "effect" { out.effect = thermite.serde_opt_bool(value)? }
+        else if key == "stateful" { out.stateful = thermite.serde_opt_bool(value)? }
+        else if key == "nameMax" { out.name_max = thermite.serde_opt_uint(value, "usize", thermite.U64_MAX)? }
+        else if key == "plan" { out.plan = thermite.serde_opt_bool(value)? }
+        else if key == "timeouts" {
+            if !(value.kind is jv.Kind.Null) { out.timeouts = .Some(thermite.timeouts_from_json(value)?) }
+        }
+        else if key == "driver" { if !(value.kind is jv.Kind.Null) { out.driver = .Some(value.clone()) } }
+        else { fail thermite.serde_unknown_field(key, plugin_resource_fields()) }
+    }
+    out
+}
+
+/// A read's data as serde reads a `ReadRaw`.
+struct thermite.ReadRaw {
+    args: jv.Json
+    result: jv.Json
+    ephemeral: bool
+    secret: bool
+    driver: Option<jv.Json>
+}
+
+fn thermite.read_raw(v: jv.Json) -> thermite.ReadRaw fails { thermite.SerdeError } {
+    let fields: Vec<str> = ["args", "result", "ephemeral", "secret", "driver"]
+    let o: jv.Json = thermite.serde_struct(v, "ReadRaw", fields)?
+    let out = thermite.ReadRaw { args: jv.obj(), result: jv.null(), ephemeral: false, secret: false, driver: .None }
+    for i in 0..o.keys.len() {
+        let key: str = o.keys[i]
+        let value: jv.Json = o.items[i]
+        if key == "args" { out.args = thermite.serde_map(value)? }
+        else if key == "result" { out.result = value.clone() }
+        else if key == "ephemeral" { out.ephemeral = thermite.serde_bool(value)? }
+        else if key == "secret" { out.secret = thermite.serde_bool(value)? }
+        else if key == "driver" { if !(value.kind is jv.Kind.Null) { out.driver = .Some(value.clone()) } }
+        else { fail thermite.serde_unknown_field(key, fields) }
+    }
+    out
+}
+
+// ---- props and outputs ----
+
+/// A prop as types.json writes it: a type's name, or { type, required, replace, secret, writeOnly } (Rust:
+/// `prop_def`). `what` is "prop x" or "argument x".
+fn thermite.prop_def(raw: jv.Json, what: str) -> thermite.PropDef fails { thermite.SpecError } {
+    let ty: jv.Json = jv.null()
+    let required: bool = false
+    let replace: bool = false
+    let secret: jv.Json = jv.null()
+    let write_only: bool = false
+    if raw.kind is jv.Kind.Str { ty = raw.clone() } else {
+        let fields: Vec<str> = ["type", "required", "replace", "secret", "writeOnly"]
+        try {
+            let o: jv.Json = thermite.serde_struct(raw, "PropFull", fields)?
+            for i in 0..o.keys.len() {
+                let key: str = o.keys[i]
+                if key == "type" { ty = o.items[i].clone() }
+                else if key == "required" { required = thermite.serde_bool(o.items[i])? }
+                else if key == "replace" { replace = thermite.serde_bool(o.items[i])? }
+                else if key == "secret" { secret = o.items[i].clone() }
+                else if key == "writeOnly" { write_only = thermite.serde_bool(o.items[i])? }
+                else { fail thermite.serde_unknown_field(key, fields) }
+            }
+        } catch {
+            thermite.SerdeError { message, .. } => fail plugin_msg("has $what that is not { type, required, replace, secret, writeOnly }: $message"),
+        }
+    }
+    if ty.kind is jv.Kind.Null || (ty.kind is jv.Kind.Str && ty.s.len == 0) {
+        fail plugin_msg("declares no type for its $what")
+    }
+    let spec: thermite.Spec = try { thermite.Spec.parse(ty)? } catch {
+        thermite.SpecError { message } => fail plugin_msg("$what: $message"),
+    }
+    let rule: thermite.SecretRule = thermite.SecretRule.No
+    if !(secret.kind is jv.Kind.Null) {
+        rule = try { thermite.SecretRule.parse(secret)? } catch {
+            thermite.SpecError { message } => fail plugin_msg("$what: $message"),
+        }
+    }
+    thermite.PropDef { spec, required, replace, secret: rule, write_only }
+}
+
+/// An output as types.json writes it: a type's name, or { type, echo, stable, secret, nullable, restore } (Rust:
+/// `output_def`).
+fn thermite.output_def(raw: jv.Json, name: str) -> thermite.OutputDef fails { thermite.SpecError } {
+    let ty: jv.Json = jv.null()
+    let out = thermite.OutputDef { spec: thermite.spec_any(), echo: .None, stable: false, secret: false, nullable: false, restore: false, driver: jv.null() }
+    if raw.kind is jv.Kind.Str { ty = raw.clone() } else {
+        let fields: Vec<str> = ["restore", "type", "echo", "stable", "secret", "nullable", "driver"]
+        try {
+            let o: jv.Json = thermite.serde_struct(raw, "OutputFull", fields)?
+            for i in 0..o.keys.len() {
+                let key: str = o.keys[i]
+                if key == "restore" { out.restore = thermite.serde_bool(o.items[i])? }
+                else if key == "type" { ty = o.items[i].clone() }
+                else if key == "echo" { out.echo = thermite.serde_opt_string(o.items[i])? }
+                else if key == "stable" { out.stable = thermite.serde_bool(o.items[i])? }
+                else if key == "secret" { out.secret = thermite.serde_bool(o.items[i])? }
+                else if key == "nullable" { out.nullable = thermite.serde_bool(o.items[i])? }
+                else if key == "driver" { out.driver = o.items[i].clone() }
+                else { fail thermite.serde_unknown_field(key, fields) }
+            }
+        } catch {
+            thermite.SerdeError { message, .. } => fail plugin_msg("has an output $name that is not { type, echo, stable, secret, nullable, restore }: $message"),
+        }
+    }
+    if ty.kind is jv.Kind.Null { fail plugin_msg("declares no type for its output $name") }
+    out.spec = try { thermite.Spec.parse(ty)? } catch {
+        thermite.SpecError { message } => fail plugin_msg("output $name: $message"),
+    }
+    out
+}
+
+// Parse each source in BTreeMap order, including defaults later overridden by the type:
+// which definition fails first is observable. Within one source all names are unique.
+priv fn plugin_props(mut out: Vec<thermite.PropEntry>, source: jv.Json, inherited: u64) fails { thermite.SpecError } {
+    for i in thermite.sorted_order(source.keys) {
+        let name = source.keys[i]
+        let entry = thermite.PropEntry { name: name.clone(), def: thermite.prop_def(source.items[i], "prop $name")? }
+        let slot: u64 = 0
+        while slot < inherited && out[slot].name != name { slot += 1 }
+        if slot < inherited { out[slot] = entry } else { out.push(entry) }
+    }
+}
+
+priv fn plugin_outputs(mut out: Vec<thermite.OutputEntry>, source: jv.Json, inherited: u64) fails { thermite.SpecError } {
+    for i in thermite.sorted_order(source.keys) {
+        let name = source.keys[i]
+        let entry = thermite.OutputEntry { name: name.clone(), def: thermite.output_def(source.items[i], name)? }
+        let slot: u64 = 0
+        while slot < inherited && out[slot].name != name { slot += 1 }
+        if slot < inherited { out[slot] = entry } else { out.push(entry) }
+    }
+}
+
+/// A type's data over its plugin's `$defaults` (Rust: `merge_resource`). Failures are the sentence that goes after
+/// the type's name.
+fn thermite.merge_resource(defaults: thermite.ResourceRaw, own: thermite.ResourceRaw) -> thermite.ResourceDef fails { thermite.SpecError } {
+    let props = Vec.with_capacity<thermite.PropEntry>(defaults.props.keys.len() + own.props.keys.len())
+    plugin_props(mut props, defaults.props, 0)?
+    plugin_props(mut props, own.props, defaults.props.keys.len())?
+    if defaults.props.keys.len() > 0 && own.props.keys.len() > 0 {
+        props.sort_by(|a: thermite.PropEntry, b: thermite.PropEntry| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    }
+    let outputs = Vec.with_capacity<thermite.OutputEntry>(defaults.outputs.keys.len() + own.outputs.keys.len())
+    plugin_outputs(mut outputs, defaults.outputs, 0)?
+    plugin_outputs(mut outputs, own.outputs, defaults.outputs.keys.len())?
+    if defaults.outputs.keys.len() > 0 && own.outputs.keys.len() > 0 {
+        outputs.sort_by(|a: thermite.OutputEntry, b: thermite.OutputEntry| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    }
+    let errors: Vec<thermite.ErrorDef> = []
+    for e in defaults.errors { errors.push(e.clone()) }
+    for e in own.errors { errors.push(e.clone()) }
+    let own_timeouts: thermite.Timeouts = match own.timeouts { .Some(t) => t.clone(), .None => thermite.timeouts_none() }
+    let default_timeouts: thermite.Timeouts = match defaults.timeouts { .Some(t) => t.clone(), .None => thermite.timeouts_none() }
+    let timeouts: thermite.Timeouts = thermite.Timeouts.or_defaults(own_timeouts, default_timeouts)
+    match thermite.Timeouts.invalid(timeouts) {
+        .Some(bad) => fail plugin_msg("timeouts.${bad.0} is ${thermite.debug_str(bad.1)}, which is not a duration such as \"30m\" or \"1h30m\""),
+        .None => (),
+    }
+    thermite.ResourceDef {
+        props,
+        outputs,
+        replace: match own.replace { .Some(r) => r, .None => match defaults.replace { .Some(r) => r, .None => thermite.ReplaceOrder.CreateFirst } },
+        errors,
+        delete: match own.delete { .Some(d) => d.clone(), .None => match defaults.delete { .Some(d) => d.clone(), .None => thermite.DeleteDef { kind: "", refuse: .None } } },
+        recovery: match own.recovery { .Some(r) => r.clone(), .None => match defaults.recovery { .Some(r) => r.clone(), .None => "read-by-identity" } },
+        effect: match own.effect { .Some(b) => b, .None => match defaults.effect { .Some(b) => b, .None => false } },
+        stateful: match own.stateful { .Some(b) => b, .None => match defaults.stateful { .Some(b) => b, .None => false } },
+        name_max: match own.name_max { .Some(n) => .Some(n), .None => defaults.name_max.clone() },
+        plan: match own.plan { .Some(b) => b, .None => match defaults.plan { .Some(b) => b, .None => false } },
+        timeouts,
+        driver: match own.driver { .Some(d) => d.clone(), .None => match defaults.driver { .Some(d) => d.clone(), .None => jv.null() } },
+    }
+}
+
+// ---- the folder ----
+
+/// The text of a file, or none when it isn't there.
+priv fn plugin_read(path: str) -> Option<str> needs { std.sys.Fs } fails { thermite.PluginError } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail thermite.plugin_read_error(path, thermite.io_text(std.sys.IoError { kind, path: p }))
+        },
+        std.Malformed { .. } => fail thermite.plugin_read_error(path, "stream did not contain valid UTF-8"),
+    }
+}
+
+priv fn plugin_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = false
+    try {
+        let target: str = std.sys.Fs.resolve(path)?
+        let st: std.sys.Stat = std.sys.Fs.stat(target)?
+        ok = st.kind is std.sys.FileKind.File
+    } catch { std.sys.IoError { .. } => () }
+    ok
+}
+
+/// Takes a key out of an object the way serde_json's `Map::remove` does with `preserve_order`: the last member
+/// takes its place (`swap_remove`).
+fn thermite.swap_remove(mut v: jv.Json, key: str) -> Option<jv.Json> {
+    match jv.Json.index(v, key) {
+        .None => .None,
+        .Some(i) => {
+            let found: jv.Json = v.items[i].clone()
+            let last: u64 = v.keys.len() - 1
+            if i != last {
+                v.keys[i] = v.keys[last].clone()
+                v.items[i] = v.items[last].clone()
+            }
+            let _k: str = v.keys.pop() ?? ""
+            let _v: jv.Json = v.items.pop() ?? jv.null()
+            .Some(found)
+        },
+    }
+}
+
+/// The type data as the engine keeps it: every type's data, by name in file order, with `$defaults` taken out.
+priv fn plugin_load_types(path: str, text: str, mut plugin: thermite.Plugin) -> thermite.TypeData fails { thermite.PluginError } {
+    let doc: jv.Json = try { jv.parse(text)? } catch {
+        jv.Bad { message, line, column } => fail thermite.plugin_parse_error(path, thermite.SerdeError.text(thermite.SerdeError { message, line, column })),
+    }
+    if !(doc.kind is jv.Kind.Obj) {
+        let start: u64 = man_ws(text, 0)
+        let whole = thermite.Member { key: "", key_end: start, vstart: start, vend: man_value_end(text, start) }
+        let message: str = thermite.serde_invalid_type(doc, "a map").message
+        let at: u64 = if text.byte(start) == '[' { start } else { whole.vend }
+        let lc: (u64, u64) = thermite.line_column(text, at)
+        fail thermite.plugin_parse_error(path, thermite.SerdeError.text(thermite.SerdeError { message, line: lc.0, column: lc.1 }))
+    }
+    let raw: jv.Json = doc
+    let defaults: thermite.ResourceRaw = thermite.resource_raw_empty()
+    plugin.raw_defaults = jv.null()
+    match thermite.swap_remove(mut raw, "$$defaults") {
+        .Some(value) => {
+            plugin.raw_defaults = value.clone()
+            defaults = try { thermite.resource_raw(value)? } catch {
+                thermite.SerdeError { message, .. } => fail thermite.plugin_parse_error(path, "$$defaults: $message"),
+            }
+        },
+        .None => (),
+    }
+    let entries: Vec<thermite.TypeEntry> = []
+    for n in 0..raw.keys.len() {
+        let name: str = raw.keys[n]
+        let value: jv.Json = raw.items[n]
+        // Removing kind swaps in the last field (serde_json preserve_order). Keep that
+        // diagnostic order without copying the whole schema for ordinary untagged types.
+        let def: thermite.TypeDef = if jv.Json.has(value, "kind") {
+            let body = value.clone()
+            let tag = thermite.swap_remove(mut body, "kind") ?? jv.null()
+            plugin_type_def(path, name, body, tag.text(), value.keys, defaults)?
+        } else {
+            plugin_type_def(path, name, value, "resource", value.keys, defaults)?
+        }
+        entries.push(thermite.TypeEntry { name: name.clone(), def })
+    }
+    entries.sort_by(|a: thermite.TypeEntry, b: thermite.TypeEntry| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    thermite.TypeData { types: move entries, raw_types: move raw }
+}
+
+priv fn plugin_declares(declared: Vec<str>, field: str) -> bool {
+    for d in declared { if d == field { return true } }
+    false
+}
+
+priv fn plugin_type_def(path: str, name: str, body: jv.Json, kind: str, declared: Vec<str>, defaults: thermite.ResourceRaw) -> thermite.TypeDef fails { thermite.PluginError } {
+    if kind == "read" {
+        for field in ["args", "result"] {
+            if !plugin_declares(declared, field) {
+                fail thermite.plugin_schema_error(path, name, "declares no $field: a read declares its args and its result")
+            }
+        }
+        let read: thermite.ReadRaw = try { thermite.read_raw(body)? } catch {
+            thermite.SerdeError { message, .. } => fail thermite.plugin_parse_error(path, "$name: $message"),
+        }
+        let args: Vec<thermite.PropEntry> = []
+        for i in thermite.sorted_order(read.args.keys) {
+            let arg: str = read.args.keys[i]
+            let def: thermite.PropDef = try { thermite.prop_def(read.args.items[i], "argument $arg")? } catch {
+                thermite.SpecError { message } => fail thermite.plugin_schema_error(path, name, message),
+            }
+            args.push(thermite.PropEntry { name: arg.clone(), def })
+        }
+        let result: thermite.Spec = try { thermite.Spec.parse(read.result)? } catch {
+            thermite.SpecError { message } => fail thermite.plugin_schema_error(path, name, "result: $message"),
+        }
+        return thermite.TypeDef.Read(thermite.ReadDef {
+            args, result, ephemeral: read.ephemeral, secret: read.secret,
+            driver: match read.driver { .Some(d) => d.clone(), .None => jv.null() },
+        })
+    }
+    if !plugin_declares(declared, "props") {
+        fail thermite.plugin_schema_error(path, name, "declares no props: a type declares its props, as {} when it has none")
+    }
+    if !plugin_declares(declared, "outputs") && defaults.outputs.keys.len() == 0 {
+        fail thermite.plugin_schema_error(path, name, "declares no outputs: a type declares its outputs, itself or through $$defaults")
+    }
+    let resource: thermite.ResourceRaw = try { thermite.resource_raw(body)? } catch {
+        thermite.SerdeError { message, .. } => fail thermite.plugin_parse_error(path, "$name: $message"),
+    }
+    let merged: thermite.ResourceDef = try { thermite.merge_resource(defaults, resource)? } catch {
+        thermite.SpecError { message } => fail thermite.plugin_schema_error(path, name, message),
+    }
+    thermite.TypeDef.Resource(merged)
+}
+
+/// The names a components.js exports, by a scan of its `export` lines. A stand-in for `source::prepare`'s `exports`
+/// until the source scan is ported: it knows `export function|async function|class|const|let|var name`, `export
+/// default` and `export { a, b as c }` on one line.
+fn thermite.plugin_exports(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in source.split("\n") {
+        let line: str = raw.trim().clone()
+        if !line.starts_with("export ") { continue }
+        let rest: str = line[7..line.len].trim().clone()
+        if rest.starts_with("default") { out.push("default"); continue }
+        if rest.starts_with("{") {
+            let close: u64 = rest.find("}") ?? rest.len
+            let inner: str = rest[1..close].clone()
+            for part in inner.split(",") {
+                let item: str = part.trim().clone()
+                if item.len == 0 { continue }
+                let words: Vec<str> = item.split_whitespace()
+                out.push(words[words.len() - 1].clone())
+            }
+            continue
+        }
+        for word in ["async ", "function*", "function ", "function", "class ", "const ", "let ", "var "] {
+            if rest.starts_with(word) { rest = rest[word.len..rest.len].trim().clone() }
+        }
+        let n: u64 = 0
+        while n < rest.len {
+            let c: u8 = rest.byte(n)
+            let ident: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == 36u8
+            if !ident { break }
+            n += 1
+        }
+        if n > 0 { out.push(rest[0..n].clone()) }
+    }
+    out
+}
+
+/// Loads a plugin from a folder: a pack stored by hash, or a working folder while `thermite lock` pins it (Rust:
+/// `Plugin::load`). A failure is a `PluginError`; `plugin_load` is the one with a diagnostic.
+fn thermite.plugin_load_raw(folder: str, hash: str) -> thermite.Plugin needs { std.sys.Host } fails { thermite.PluginError } {
+    let manifest_path: str = thermite.join(folder, "manifest.json")
+    let manifest_text: str = match plugin_read(manifest_path)? {
+        .Some(t) => t.clone(),
+        .None => fail thermite.plugin_read_error(manifest_path, "a plugin folder needs a manifest.json"),
+    }
+    let manifest: thermite.Manifest = try { thermite.manifest_parse(manifest_text)? } catch {
+        thermite.SerdeError { message, line, column } => fail thermite.plugin_parse_error(manifest_path, thermite.SerdeError.text(thermite.SerdeError { message, line, column })),
+    }
+    let plugin = thermite.Plugin {
+        name: manifest.name.clone(), hash: hash.clone(), manifest: manifest.clone(),
+        raw_defaults: jv.null(), modules: [], components: .None, component_names: [], source: "", folder: folder.clone(), data: 0,
+    }
+    let types_path: str = thermite.join(folder, "types.json")
+    let data: thermite.TypeData = match plugin_read(types_path)? {
+        .Some(text) => plugin_load_types(types_path, text, mut plugin)?,
+        .None => thermite.TypeData { types: [], raw_types: jv.obj() },
+    }
+    thermite.plugin_load_modules(folder, plugin.name)?
+    for file in ["driver.js", "plan.js"] {
+        if plugin_is_file(thermite.join(folder, file)) { plugin.modules.push(file.clone()) }
+    }
+    let components_path: str = thermite.join(folder, "components.js")
+    match plugin_read(components_path)? {
+        .Some(source) => {
+            let prepared: thermite.Prepared = thermite.prepare(source, "plugin:${plugin.name}/components.js", thermite.FileKind.Module)
+            if prepared.diagnostics.len() > 0 {
+                let wrong: Vec<str> = []
+                for d in prepared.diagnostics { wrong.push(thermite.Diag.text(d)) }
+                fail thermite.plugin_parse_error(components_path, std.text.join(wrong, "; "))
+            }
+            plugin.components = .Some(source.clone())
+            plugin.component_names = thermite.plugin_exports(source)
+        },
+        .None => (),
+    }
+    plugin.data = std.hot.box_new_shared<thermite.TypeData>(move data)
+    plugin
+}
+
+/// Loads a plugin from a folder, as a diagnostic when it doesn't load: `E_PLUGIN_LOAD`, whose message is the error,
+/// as `project.rs` words it for a folder a program names (`fix the plugin folder`).
+fn thermite.plugin_load(folder: str, hash: str) -> thermite.Plugin needs { std.sys.Host } fails { thermite.Diag } {
+    try { thermite.plugin_load_raw(folder, hash)? } catch {
+        thermite.PluginError { kind, path, name, message } => fail thermite.PluginError.diag(thermite.PluginError { kind, path, name, message }),
+    }
+}
+
+// ---- the ctx of a target ----
+
+priv fn plugin_pending_note(v: jv.Json, mut names: Vec<str>) {
+    if v.kind is jv.Kind.Obj {
+        let p: jv.Json = jv.Json.get(v, "$$pending")
+        if p.kind is jv.Kind.Str { names.push(p.s.clone()) }
+    }
+}
+
+priv fn plugin_pending_collect(v: jv.Json, mut names: Vec<str>) {
+    if v.kind is jv.Kind.Arr {
+        for item in v.items { plugin_pending_collect(item, mut names) }
+        return
+    }
+    if v.kind is jv.Kind.Obj {
+        plugin_pending_note(v, mut names)
+        let parts: jv.Json = jv.Json.get(v, "$$join")
+        if parts.kind is jv.Kind.Arr {
+            for part in parts.items { plugin_pending_note(part, mut names) }
+            return
+        }
+        for item in v.items { plugin_pending_collect(item, mut names) }
+    }
+}
+
+/// The names of the values a value is waiting for, sorted and without repeats (Rust: `refs_of(v).pending`).
+fn thermite.pending_refs(v: jv.Json) -> Vec<str> {
+    let names: Vec<str> = []
+    plugin_pending_collect(v, mut names)
+    let out: Vec<str> = []
+    for i in thermite.sorted_order(names) {
+        if out.len() == 0 || out[out.len() - 1] != names[i] { out.push(names[i].clone()) }
+    }
+    out
+}
+
+/// The ctx of a target: the manifest's template with the target's fields in it. A field that isn't known yet prints as
+/// "?" (Rust: `Plugin::ctx`).
+fn thermite.Plugin.ctx(p: thermite.Plugin, target: jv.Json) -> str {
+    let out: str = ""
+    let template: str = p.manifest.ctx.clone()
+    let at: u64 = 0
+    while at < template.len {
+        let open: Option<u64> = .None
+        for i in at..template.len { if open.is_none() && template.byte(i) == '{' { open = .Some(i) } }
+        let o: u64 = match open { .Some(i) => i, .None => break }
+        out.push(template[at..o].clone())
+        let close: Option<u64> = .None
+        for i in o..template.len { if close.is_none() && template.byte(i) == '}' { close = .Some(i) } }
+        let c: u64 = match close { .Some(i) => i, .None => { at = template.len; break } }
+        let field: str = template[(o + 1)..c].clone()
+        let v: jv.Json = jv.Json.get(target, field)
+        if v.kind is jv.Kind.Str { out.push(v.s.clone()) }
+        else if v.kind is jv.Kind.Null { out.push("?") }
+        else {
+            let pending: Vec<str> = thermite.pending_refs(v)
+            if pending.len() > 0 { out.push("{${std.text.join(pending, ",")}}") }
+            else { out.push(jv.Json.write(v)) }
+        }
+        at = c + 1
+    }
+    if at < template.len { out.push(template[at..template.len].clone()) }
+    out
+}

@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/02-rollouts/2-ecs-rolling as its runner leaves it before step 1 (first deploy).",
+ "scenario": "02-rollouts/2-ecs-rolling",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

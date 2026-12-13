@@ -1,0 +1,106 @@
+{
+  "id": "00-3",
+  "title": "The plugin contract: components-only plugins, promises, declared errors",
+  "source": "executable model",
+  "verdict": "passes",
+  "notes": "A plugin that only exports components (D21) is loaded without config and its components take instances as arguments; what they declare is keyed under the component's ID and located at the program's line, not the plugin's. Config on such a plugin is E_PLUGIN_NO_CONFIG, and a type of a plugin loaded without config is E_PLUGIN_NEEDS_CONFIG. At apply the engine checks the driver against the plugin's own promises: an output plan() showed as known must come back equal (E_PROVIDER_INCONSISTENT), and an error tag the type didn't declare is a plugin bug (E_PLUGIN_UNDECLARED_ERROR).",
+  "issues": [],
+  "stage": "dev",
+  "steps": [
+    {
+      "name": "components from a plugin: keys are namespaced by the component's ID",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.s3.Bucket:docs/assets": "create",
+          "fake.s3.Sync:docs/files": "create",
+          "fake.cloudfront.Distribution:docs/cdn": "create",
+          "fake.s3.Bucket:blog/assets": "create",
+          "fake.s3.Sync:blog/files": "create",
+          "fake.cloudfront.Distribution:blog/cdn": "create"
+        }
+      }
+    },
+    {
+      "name": "a components-only plugin takes no config",
+      "use": "config-on-components",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLUGIN_NO_CONFIG"
+        ],
+        "at": "thermite.js:3"
+      }
+    },
+    {
+      "name": "a plugin with types needs a config",
+      "use": "no-config",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLUGIN_NEEDS_CONFIG"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "a driver that breaks what plan() promised",
+      "use": "liar",
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.test.Liar:liar": "E_PROVIDER_INCONSISTENT"
+        }
+      }
+    },
+    {
+      "name": "an error the type didn't declare is a plugin bug",
+      "use": "undeclared",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.test.Undeclared:surprise"
+              },
+              "fail": {
+                "tag": "fake.test.Surprise",
+                "message": "nobody declared this"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.test.Undeclared:surprise": "E_PLUGIN_UNDECLARED_ERROR"
+        }
+      }
+    },
+    {
+      "name": "the program again",
+      "use": "base",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

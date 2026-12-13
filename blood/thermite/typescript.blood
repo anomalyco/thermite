@@ -1,0 +1,64 @@
+namespace thermite;
+
+// thermite.ts: a program file with TypeScript's types on it (api.md, section 1.2; Rust: typescript.rs).
+//
+// psychoscript runs JavaScript. A ".ts" file becomes JavaScript by having its types erased and nothing else done to
+// it: every annotation, interface, type alias, type argument, "as" and "!" is replaced by spaces, so that every line
+// and column of what is left is the file's own. Nothing is compiled. Syntax that would need code to be made for it (an
+// enum, a namespace with values, a parameter property, "import x = require()") can't be erased, and is an error that
+// says what to write instead. The parser records what to blank and what it refuses as it reads the file
+// (js_stmt.blood, js_type.blood).
+
+/// Whether a file is TypeScript by its name. A declaration file holds no program.
+fn thermite.is_typescript(file: str) -> bool { file.ends_with(".ts") || file.ends_with(".mts") }
+
+/// What a TypeScript file that can't be erased comes back as: its diagnostics.
+struct thermite.TsRefused {
+    diagnostics: Vec<thermite.Diag>
+}
+
+/// A TypeScript file with its types erased: JavaScript of the same length, with every line where it was. A file that
+/// doesn't parse, or that has syntax which isn't a type, fails with diagnostics.
+fn thermite.erase_types(source: str, file: str) -> str fails { thermite.TsRefused } {
+    let p = thermite.js_new(source, true)
+    thermite_ts_parse(mut p, file)?
+    thermite_ts_erase(p)
+}
+
+priv fn thermite_ts_parse(mut p: thermite.Js, file: str) -> u64 fails { thermite.TsRefused } {
+    let root: u64 = try { thermite.js_program(mut p)? } catch {
+        e => {
+            let d = thermite.Diag.at(
+                thermite.diag("E_SYNTAX", "$file does not parse: ${e.message}", "fix the syntax"),
+                "$file:${thermite.js_line_of(p.src, e.at)}",
+            )
+            fail thermite.TsRefused { diagnostics: [d] }
+        },
+    }
+    if p.refusals.len() > 0 {
+        let out: Vec<thermite.Diag> = []
+        for r in p.refusals {
+            out.push(thermite.Diag.at(
+                thermite.diag("E_TYPESCRIPT", "$file has ${r.what}, which is not a type that can be erased: thermite takes the types off a program and compiles nothing", r.fix),
+                "$file:${thermite.js_line_of(p.src, r.at)}",
+            ))
+        }
+        fail thermite.TsRefused { diagnostics: out }
+    }
+    root
+}
+
+priv fn thermite_ts_erase(p: thermite.Js) -> str {
+    if p.blanks.len() == 0 { return p.src.clone() }
+    let bytes: Vec<u8> = std.text.to_bytes(p.src)
+    let i: u64 = 0
+    while i + 1 < p.blanks.len() {
+        let start: u64 = p.blanks[i]
+        let end: u64 = if p.blanks[i + 1] < bytes.len() { p.blanks[i + 1] } else { bytes.len() }
+        for j in start..end {
+            if bytes[j] != 10u8 && bytes[j] != 13u8 { bytes[j] = ' ' }
+        }
+        i += 2
+    }
+    std.text.from_utf8_lossy(bytes)
+}

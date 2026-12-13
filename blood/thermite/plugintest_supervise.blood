@@ -1,0 +1,120 @@
+namespace thermite;
+
+// plugin test runs its cases in a worker (Rust: main.rs `supervise_plugin_test`): this binary with the same arguments,
+// in a process group of its own, given the supervisor's PID. When the worker is done its scratch is
+// removed, whatever it left there. SIGINT or SIGTERM kills the worker's group first, so that nothing is writing in the
+// scratch while it's removed, and then ends the command as the signal does (128 and its number).
+//
+// Blood's std has no spawn that sets one variable and inherits the rest of the environment, nor one that passes the
+// worker its own stdout: the worker is `env THERMITE_PLUGIN_TEST_PARENT=<pid> <this binary> <args>`, started with
+// `std.sys.spawn_stdin` (its own process group), its stdout and stderr captured in temporary files
+// (BLOOD-FINDINGS.md, 43). Nor is there a wait that a signal can end: the supervisor looks for a signal and for the
+// worker's end in turn.
+
+/// Both processes derive their own scratch path from TMPDIR and this number. Never take a directory
+/// to delete directly from an inherited variable.
+const thermite.PLUGIN_TEST_PARENT: str = "THERMITE_PLUGIN_TEST_PARENT"
+
+fn thermite.pt_parent() -> Option<u64> needs { std.sys.Env } {
+    let pid = std.num.parse_u64(thermite.env(thermite.PLUGIN_TEST_PARENT) ?? "") ?? 0
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+fn thermite.pt_is_worker() -> bool needs { std.sys.Host } { thermite.pt_parent().is_some() }
+
+/// Whether the process `pid` (a child of this one) has ended: it is gone, or a zombie waiting to be reaped.
+fn thermite.pt_ended(pid: u32) -> bool needs { std.sys.Host } {
+    let stat: Option<str> = thermite.store_read_text("/proc/$pid/stat") ?? .None
+    match stat {
+        .Some(text) => {
+            // "pid (comm) S ...": the state is the first field after the last ")".
+            let at: u64 = text.len
+            let i: u64 = text.len
+            while i > 0 {
+                i -= 1
+                if text.byte(i) == ')' { at = i; break }
+            }
+            at + 2 < text.len && text.byte(at + 2) == 'Z'
+        },
+        // Without /proc, a process that a signal of 0 can't reach is gone.
+        .None => match (try std.sys.Process.kill(pid.to_u64(), 0i32)) { .Ok(_) => false, .Err(_) => true },
+    }
+}
+
+/// thermite plugin test as a supervisor: the exit code the command ends with.
+fn thermite.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host } fails { thermite.Diag } {
+    let fix: str = "check that the thermite binary can start itself, and run the command again"
+    let scratch: str = thermite.pt_scratch()
+    let exe: str = try { std.sys.Process.self_path()? } catch {
+        e => fail thermite.diag("E_PLUGIN_TEST", "plugin test can't find its own binary: ${thermite.io_text(e)}", fix),
+    }
+    let w: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+        e => fail thermite.diag("E_PLUGIN_TEST", "plugin test can't watch for SIGINT and SIGTERM: ${thermite.io_text(e)}", fix),
+    }
+    let env_program: str = std.sys.which("env", std.sys.WhichMode.BinaryOnly) ?? "/usr/bin/env"
+    let cmd: std.sys.Command = std.sys.command(env_program)
+    std.sys.arg(mut cmd, "${thermite.PLUGIN_TEST_PARENT}=${std.sys.Process.pid()}")
+    std.sys.arg(mut cmd, exe)
+    for a in raw { std.sys.arg(mut cmd, a) }
+    // What the worker writes goes to files beside its scratch, and is written out when it ends: a spawn can't hand the
+    // worker this process's own stdout (BLOOD-FINDINGS.md, 43), and a pipe nobody drains while the worker runs would stop it.
+    let out_file: str = "$scratch.stdout"
+    let err_file: str = "$scratch.stderr"
+    cmd.stdout = std.sys.Stream.File { path: out_file.clone() }
+    cmd.stderr = std.sys.Stream.File { path: err_file.clone() }
+    let why: str = ""
+    let started: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { e => { why = thermite.io_text(e); .None } }
+    let child: std.sys.PipeChild = match started {
+        .Some(c) => c,
+        .None => {
+            std.sys.Fs.remove(out_file) ?? ()
+            std.sys.Fs.remove(err_file) ?? ()
+            std.sys.Signals.close(move w) ?? ()
+            fail thermite.diag("E_PLUGIN_TEST", "plugin test can't start its worker: $why", fix)
+        },
+    }
+    let group: u32 = std.sys.PipeChild.pid(child)
+    let stopped: i32 = 0i32
+    loop {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
+        match got {
+            .Some(s) => {
+                stopped = std.sys.Signal.number(s)
+                // The worker and everything it started: the whole group.
+                let kill: std.sys.Command = std.sys.command(std.sys.which("kill", std.sys.WhichMode.BinaryOnly) ?? "/bin/kill")
+                std.sys.arg(mut kill, "-KILL")
+                std.sys.arg(mut kill, "-$group")
+                let _ = try std.sys.Process.run_status(kill)
+                break
+            },
+            .None => (),
+        }
+        if thermite.pt_ended(group) { break }
+        std.sys.Sleep.sleep(20000000u64)
+    }
+    let status: std.sys.Exit = match (try std.sys.PipeChild.close(move child)) { .Ok(out) => out.status, .Err(_) => std.sys.Exit.Unknown }
+    std.sys.Signals.close(move w) ?? ()
+    thermite.pt_remove_scratch(scratch)
+    pt_pass_on(out_file, false)
+    pt_pass_on(err_file, true)
+    if stopped != 0i32 { std.sys.Process.exit((128i32 + stopped).to_u8()) }
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => if number < 128u8 { 128u8 + number } else { thermite.EXIT_FAILED },
+        std.sys.Exit.Unknown => thermite.EXIT_FAILED,
+    }
+}
+
+/// Writes what the worker wrote to one of its streams to this process's, and removes the file it went to.
+priv fn pt_pass_on(file: str, err: bool) needs { std.sys.Host } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(file)? } catch { _ => [] }
+    if bytes.len() > 0 {
+        let text: str = std.text.from_utf8_lossy(bytes.view_of())
+        if err {
+            // stderr has a line at a time: the worker's ends in a newline.
+            let body: str = if text.ends_with("\n") { text[0..(text.len - 1)].clone() } else { text.clone() }
+            std.sys.Stdio.eprintln(body)
+        } else { thermite.out(text) }
+    }
+    try { std.sys.Fs.remove(file)? } catch { _ => () }
+}

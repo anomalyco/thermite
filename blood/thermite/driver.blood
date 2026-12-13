@@ -1,0 +1,311 @@
+namespace thermite;
+
+// Running a plugin's code (Rust: driver.rs): the driver, in a run of its own with psychoscript-std, and the pure plan(),
+// in plan mode with no library. A plugin's files are named modules ("plugin:<name>/<path>"), each prepared as a program
+// file is (source.blood) with its imports resolved inside the folder; "thermite:plugin-loader" gives them "__t.im".
+
+/// The longest one call of a driver may take, when neither the program nor the type gives the operation a timeout (D40).
+const thermite.DRIVER_CALL_TIMEOUT_MS: u64 = 7200000
+/// The longest a driver may compute without waiting for anything.
+const thermite.DRIVER_SLICE_MS: u64 = 30000
+/// The longest plan() may compute.
+const thermite.PLAN_TIMEOUT_MS: u64 = 10000
+/// The longest array a driver may make: 1 GiB.
+const thermite.DRIVER_MAX_ARRAY_LENGTH: u64 = 1073741824
+/// The loader's module name.
+const thermite.LOADER_MODULE: str = "thermite:plugin-loader"
+
+/// The module that gives a plugin's files their imports: "__t.im", as a program file's.
+const thermite.LOADER: str = "\nconst modules = new Map()\nfunction im(path) {\n  if (modules.has(path)) {\n    const loaded = modules.get(path)\n    if (loaded === undefined) throw new Error(path + \" is imported while it is still loading: break the import cycle\")\n    return loaded\n  }\n  modules.set(path, undefined)\n  const loaded = __plugin_module(path)\n  modules.set(path, loaded)\n  return loaded\n}\nreturn { im }\n"
+
+/// Calls one export of the plugin's driver and says how it went as data: a thrown error keeps its fields.
+const thermite.CALL: str = "\n__boot();\nconst __exports = __t.im(__file);\nconst __function = __exports[__name] !== undefined || __fallback === null ? __exports[__name] : __exports[__fallback];\nif (typeof __function !== \"function\") return { missing: true };\ntry {\n  return { ok: await __function(__input) };\n} catch (error) {\n  const fields = error !== null && typeof error === \"object\" ? error : {};\n  const text = (value) => (typeof value === \"string\" ? value : null);\n  return {\n    error: {\n      tag: text(fields.tag),\n      code: text(fields.code),\n      fix: text(fields.fix),\n      transient: fields.transient === true,\n      message: text(fields.message) ?? String(error),\n      stack: text(fields.stack),\n    },\n  };\n}\n"
+
+/// How a plugin call failed.
+enum thermite.DriverError {
+    /// The driver threw an error with a tag: a failure the type declares.
+    Typed { tag: str, message: str, transient: bool },
+    /// The driver threw an error with one of the engine's codes, such as E_RESOURCE_GONE or E_OWNED.
+    Coded { code: str, message: str, fix: Option<str> },
+    /// The plugin's own code failed: a bug in the plugin.
+    Bug { message: str },
+}
+
+/// The message of a driver error, whatever it is.
+fn thermite.DriverError.message(e: thermite.DriverError) -> str {
+    match e {
+        thermite.DriverError.Typed { message, .. } => message.clone(),
+        thermite.DriverError.Coded { message, .. } => message.clone(),
+        thermite.DriverError.Bug { message } => message.clone(),
+    }
+}
+
+/// The plugin a run of plugin code is for: what its modules are read from.
+struct thermite.PluginRun {
+    name: str
+    hash: str
+    folder: str
+}
+
+/// What the runs of plugin code share in one command: the plugin of the run being made, and the prepared code of each
+/// file read so far, by plugin hash and path.
+struct thermite.PluginBoxState {
+    current: thermite.PluginRun
+    codes: Map<str, str>
+    plans: Map<str, jv.Json>
+}
+
+/// The plugin of the run being made, as a layer holds it (Blood keeps a layer's state in a mutex): the host of a plugin
+/// run reads its modules through it.
+service thermite.PluginBox {
+    fn set(run: thermite.PluginRun);
+    fn current() -> thermite.PluginRun;
+    fn cached(key: str) -> Option<str>;
+    fn keep(key: str, code: str);
+    fn plan(key: str) -> Option<jv.Json>;
+    fn keep_plan(key: str, value: jv.Json);
+}
+
+layer thermite.PluginBoxMem: thermite.PluginBox {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.PluginBoxState>> =
+        std.sync.Shared.new_mutex<thermite.PluginBoxState>(thermite.PluginBoxState { current: thermite.PluginRun { name: "", hash: "", folder: "" }, codes: Map.new(), plans: Map.new() })
+    fn plan(key: str) -> Option<jv.Json> {
+        std.sync.Shared.with_mutex<thermite.PluginBoxState, Option<jv.Json>>(state, |mut st: thermite.PluginBoxState| -> Option<jv.Json> { st.plans.lookup_str(key) })
+    }
+    fn keep_plan(key: str, value: jv.Json) {
+        std.sync.Shared.with_mutex<thermite.PluginBoxState, ()>(state, |mut st: thermite.PluginBoxState| {
+            if st.plans.len() < 1024 { let _ = st.plans.put(key.clone(), value.clone()) }
+        })
+    }
+    fn set(run: thermite.PluginRun) {
+        std.sync.Shared.with_mutex<thermite.PluginBoxState, ()>(state, |mut st: thermite.PluginBoxState| { st.current = run.clone() })
+    }
+    fn current() -> thermite.PluginRun {
+        std.sync.Shared.with_mutex<thermite.PluginBoxState, thermite.PluginRun>(state, |mut st: thermite.PluginBoxState| -> thermite.PluginRun { st.current.clone() })
+    }
+    fn cached(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex<thermite.PluginBoxState, Option<str>>(state, |mut st: thermite.PluginBoxState| -> Option<str> { st.codes.lookup_str(key) })
+    }
+    fn keep(key: str, code: str) {
+        std.sync.Shared.with_mutex<thermite.PluginBoxState, ()>(state, |mut st: thermite.PluginBoxState| { let _ = st.codes.put(key.clone(), code.clone()) })
+    }
+}
+
+/// The code of a plugin's file as its run compiles it: prepared as a module, every relative import resolved inside the
+/// folder (Rust: `plugin::load_modules`, the code it keeps as `sources`). None when the folder has no such file.
+fn thermite.plugin_module_code(run: thermite.PluginRun, path: str) -> Option<str> needs { thermite.PluginBox, std.sys.Host } {
+    let key: str = "${run.hash}|$path"
+    match thermite.PluginBox.cached(key) {
+        .Some(code) => return .Some(code),
+        .None => (),
+    }
+    let full: str = thermite.join(run.folder, path)
+    let source: str = match thermite.store_read_text(full) ?? .None { .Some(s) => s, .None => return .None }
+    let name: str = "plugin:${run.name}/$path"
+    let prepared: thermite.Prepared = thermite.prepare(source, name, thermite.FileKind.Module)
+    let code: str = prepared.code.clone()
+    let folder_of: str = thermite.parent(path)
+    for specifier in prepared.imports {
+        let target: str = thermite.tidy(thermite.join(folder_of, specifier))
+        code = code.replace("__t.im(${jv.quote(specifier)})", "__t.im(${jv.quote(target)})")
+    }
+    thermite.PluginBox.keep(key, code)
+    .Some(code)
+}
+
+/// What a run of plugin code asks of the host: its modules. It has no host functions, no labels and no namespaces.
+layer thermite.PluginHost: rt.Host needs { thermite.PluginBox, std.sys.Host } {
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return { rt.Return.Interrupt }
+    fn decide(d: rt.Decision) -> rt.Verdict { rt.Verdict.Allow }
+    fn derive(d: rt.Derivation) -> rt.Derived { rt.Derived.Allow }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved {
+        rt.Resolved.Missing { failure: rt.failure("Error", "there is no namespace $ns") }
+    }
+    fn module(name: str) -> rt.ModuleSource { thermite.plugin_module(name) }
+}
+
+/// The source of a module a plugin run asks for: the loader, or a file of the plugin.
+fn thermite.plugin_module(name: str) -> rt.ModuleSource needs { thermite.PluginBox, std.sys.Host } {
+    if name == thermite.LOADER_MODULE { return rt.ModuleSource.Code { name: name.clone(), code: thermite.LOADER } }
+    let run: thermite.PluginRun = thermite.PluginBox.current()
+    let prefix: str = "plugin:${run.name}/"
+    let path: str = if name.starts_with(prefix) { name[prefix.len..name.len].clone() } else { name.clone() }
+    match thermite.plugin_module_code(run, path) {
+        // A file asked for by its path in the folder (psychoscript's runtime) runs as "plugin:<name>/<path>", as Rust names it.
+        .Some(code) => rt.ModuleSource.Code { name: "plugin:${run.name}/$path", code },
+        .None => rt.ModuleSource.Missing { failure: rt.failure("Error", "plugin ${run.name} has no file $path") },
+    }
+}
+
+priv fn thermite_driver_first_line(message: str) -> str {
+    let lines: Vec<str> = thermite.lines_of(message)
+    if lines.len() == 0 { return "" }
+    lines[0].clone()
+}
+
+/// Where an error was thrown: the first frame of its stack that is in a plugin's file.
+priv fn thermite_driver_thrown_at(stack: Option<str>) -> Option<str> {
+    let text: str = match stack { .Some(s) => s, .None => return .None }
+    for line in thermite.lines_of(text) {
+        match thermite.find_from(line, "plugin:", 0) {
+            .Some(at) => {
+                let found: str = line[at..line.len].clone()
+                while found.ends_with(")") { found = found[0..(found.len - 1)].clone() }
+                return .Some(found)
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// The bindings of a call: the file, the function, its fallback and the input.
+fn thermite.driver_bindings(file: str, name: str, fallback: Option<str>, input: jv.Json) -> Vec<rt.Global> {
+    let fb: rt.Value = match fallback { .Some(f) => rt.str(f), .None => rt.Value.Null }
+    [
+        rt.Global.Value { name: "__file", value: rt.str(file) },
+        rt.Global.Value { name: "__name", value: rt.str(name) },
+        rt.Global.Value { name: "__fallback", value: fb },
+        rt.Global.Value { name: "__input", value: thermite.vm_of_json(input) },
+    ]
+}
+
+fn thermite.no_limits() -> rt.Limits {
+    rt.Limits { timeout_ms: .None, slice_ms: .None, max_array_length: .None, max_source_bytes: .None, max_value_depth: .None }
+}
+
+/// Plan mode: no clock and no random numbers.
+fn thermite.plan_mode() -> rt.Mode { rt.Mode.Plan { no_clock: thermite.NO_CLOCK, no_random: thermite.NO_RANDOM } }
+
+/// Calls one export of a plugin's file in a run of its own. None when the file exports no such function.
+fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) -> Option<jv.Json> needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+    thermite.PluginBox.set(thermite.PluginRun { name: plugin.name.clone(), hash: plugin.hash.clone(), folder: plugin.folder.clone() })
+    let script = rt.Script { name: "<program>", code: thermite.CALL }
+    let outcome: rt.Outcome = provide { thermite.PluginHost, thermite.DriverSecrets } { rt.run(spec, script) }
+    // A plan runs drivers serially. Resolve every newly sealed handle before
+    // a read/adoption can pin it, including handles retained across retries.
+    if spec.purpose is rt.Purpose.Driver {
+        if thermite.HandleStore.pending_key() is .Some(store) {
+            let key = try { thermite.project_key(store)? } catch {
+                thermite.Diag { code, message, fix, .. } => fail thermite.DriverError.Coded { code, message, fix: .Some(fix) },
+            }
+            thermite.HandleStore.install(key)
+        }
+    }
+    let result: jv.Json = match outcome.result {
+        rt.RunResult.Done { value } => thermite.vm_data(value),
+        rt.RunResult.Failed { error } => {
+            if error.kind == "TimeoutExceeded" {
+                fail thermite.DriverError.Coded {
+                    code: "E_TIMEOUT",
+                    message: "$file of plugin ${plugin.name} ran past its time: ${thermite_driver_first_line(error.message)}",
+                    fix: .None,
+                }
+            }
+            fail thermite.DriverError.Bug { message: "$file of plugin ${plugin.name}: ${error.kind}: ${thermite_driver_first_line(error.message)}" }
+        },
+    }
+    if jv.Json.has(result, "missing") { return .None }
+    if !jv.Json.has(result, "error") { return .Some(jv.Json.get(result, "ok")) }
+    let error: jv.Json = jv.Json.get(result, "error")
+    let message: str = jv.Json.get(error, "message").as_str() ?? ""
+    match jv.Json.get(error, "code").as_str() {
+        .Some(code) => if code.starts_with("E_") {
+            fail thermite.DriverError.Coded { code, message, fix: jv.Json.get(error, "fix").as_str() }
+        },
+        .None => (),
+    }
+    match jv.Json.get(error, "tag").as_str() {
+        .Some(tag) => fail thermite.DriverError.Typed { tag, message, transient: jv.Json.get(error, "transient").as_bool() == .Some(true) },
+        .None => (),
+    }
+    // An error without a tag is not one the type declares: the plugin's code failed.
+    match thermite_driver_thrown_at(jv.Json.get(error, "stack").as_str()) {
+        .Some(at) => fail thermite.DriverError.Bug { message: "$message (at $at)" },
+        .None => fail thermite.DriverError.Bug { message },
+    }
+}
+
+/// Calls one function of a plugin's driver (Rust: `call_driver`): apply, read, destroy, a read function or the identity
+/// check. The input is in plan form and reaches the driver with its handles as tokens; what comes back is in plan form
+/// again. `cwd` is the stack's directory.
+fn thermite.call_driver(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+    thermite.call_driver_within(plugin, cwd, function, fallback, input, .None)?
+}
+
+/// call_driver for an operation with a timeout of its own (D40), in milliseconds.
+fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json, timeout_ms: Option<u64>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+    if !thermite.Plugin.has_module(plugin, "driver.js") {
+        fail thermite.DriverError.Bug { message: "plugin ${plugin.name} has no driver.js" }
+    }
+    let limits = rt.Limits {
+        timeout_ms: .Some(timeout_ms ?? thermite.DRIVER_CALL_TIMEOUT_MS),
+        slice_ms: .Some(thermite.DRIVER_SLICE_MS),
+        max_array_length: .Some(thermite.DRIVER_MAX_ARRAY_LENGTH),
+        max_source_bytes: .None,
+        max_value_depth: .None,
+    }
+    let given: jv.Json = thermite.HandleStore.to_driver(input)
+    let spec = rt.RunSpec {
+        purpose: rt.Purpose.Driver,
+        mode: rt.Mode.World,
+        labels: false,
+        derive_prefixes: [],
+        globals: [],
+        bindings: thermite.driver_bindings("driver.js", function, fallback, given),
+        limits,
+        std: .Some(rt.Std { cwd: cwd.clone(), user_agent: "thermite/${thermite.VERSION}" }),
+    }
+    match thermite.plugin_call(plugin, spec, "driver.js")? {
+        .Some(value) => thermite.HandleStore.from_driver(value),
+        .None => fail thermite.DriverError.Bug { message: "the driver of plugin ${plugin.name} exports no function $function" },
+    }
+}
+
+/// Calls a plugin's pure plan() (Rust: `call_plan`): no standard library, no I/O, and in plan mode no clock and no
+/// random numbers. Null when the plugin has no plan.js.
+fn thermite.call_plan(plugin: thermite.Plugin, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+    if !thermite.Plugin.has_module(plugin, "plan.js") { return jv.null() }
+    // Only this fixed, unlabeled, pure call is a function of the pinned pack and its JSON input.
+    // Keep object order and signed zero (observable in JS). Tape replay must consume every call.
+    let key: str = ""
+    if rt.Engine.kind() is rt.BackendKind.Psychoscript && plugin.hash.len > 0 {
+        key = "${plugin.hash.len}:${plugin.hash}:${thermite.PLAN_TIMEOUT_MS}:${jv.Json.write(input)}"
+        if key.len <= 4096 {
+            match thermite.PluginBox.plan(key) {
+                .Some(value) => return value,
+                .None => (),
+            }
+        }
+    }
+    let limits = thermite.no_limits()
+    limits.timeout_ms = .Some(thermite.PLAN_TIMEOUT_MS)
+    let spec = rt.RunSpec {
+        purpose: rt.Purpose.Plan,
+        mode: thermite.plan_mode(),
+        labels: false,
+        derive_prefixes: [],
+        globals: [],
+        bindings: thermite.driver_bindings("plan.js", "plan", .None, input),
+        limits,
+        std: .None,
+    }
+    match thermite.plugin_call(plugin, spec, "plan.js")? {
+        .Some(value) => {
+            if key.len > 0 && key.len <= 4096 && jv.Json.write(value).len <= 4096 {
+                thermite.PluginBox.keep_plan(key, value)
+            }
+            value
+        },
+        .None => fail thermite.DriverError.Bug { message: "plan.js of plugin ${plugin.name} exports no function plan" },
+    }
+}
+
+/// An instance's config as its driver gets it: what the program gave, with the resolved target over it.
+fn thermite.driver_config(config: jv.Json, target: jv.Json) -> jv.Json {
+    let out: jv.Json = if jv.Json.is_obj(config) { config.clone() } else { jv.obj() }
+    if jv.Json.is_obj(target) {
+        for i in 0..target.keys.len() { jv.Json.set(mut out, target.keys[i], target.items[i].clone()) }
+    }
+    out
+}

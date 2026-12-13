@@ -1,0 +1,213 @@
+namespace thermite;
+
+// plugin.rs's, builtin.rs's and schema.rs's tests, and the comparison with what the Rust host reads of every plugin
+// folder in the repository (testdata/plugins.json, made by a dumper over thermite-engine and by `thermite schema`)
+// and of 178 malformed plugin folders (testdata/plugin-errors.json: what `Plugin::load` said of each).
+
+priv fn pt_json(path: str) -> jv.Json needs { std.sys.Fs } {
+    try { jv.parse(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { .. } => jv.null(),
+        std.Malformed { .. } => jv.null(),
+        jv.Bad { .. } => jv.null(),
+    }
+}
+
+/// Writes what a test found wrong where `blood test` can't cut it short, then says how many.
+priv fn pt_report(name: str, problems: Vec<str>) -> u64 needs { std.sys.Fs } {
+    if problems.len() == 0 { return 0 }
+    let text: str = std.text.join(problems, "\n")
+    try { std.sys.Fs.write("/tmp/thermite-plugin-test-${name}.txt", std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+    problems.len()
+}
+
+const pt_SCRATCH: str = "/tmp/thermite-blood-plugin-tests"
+
+test "a malformed plugin folder fails to load as Rust says it does" {
+    provide { std.sys.Host } {
+        let cases: jv.Json = pt_json("thermite/testdata/plugin-errors.json")
+        assert cases.items.len() > 100
+        let problems: Vec<str> = []
+        try { std.sys.Fs.remove_tree(pt_SCRATCH)? } catch { std.sys.IoError { .. } => () }
+        for i in 0..cases.items.len() {
+            let c: jv.Json = cases.items[i].clone()
+            let dir: str = "${pt_SCRATCH}/case$i"
+            std.sys.Fs.make_dir_all(dir)?
+            let files: jv.Json = jv.Json.get(c, "files")
+            for k in 0..files.keys.len() {
+                std.sys.Fs.write("$dir/${files.keys[k]}", std.bytes.of_str(files.items[k].s))?
+            }
+            let got: str = try {
+                let hash: str = thermite.hash_folder_raw(dir)?
+                "ok ${thermite.plugin_load_raw(dir, hash)?.name}"
+            } catch {
+                thermite.PluginError { kind, path, name, message } => thermite.PluginError.text(thermite.PluginError { kind, path, name, message }).replace(dir, "<dir>"),
+            }
+            let want: str = jv.Json.get(c, "result").text()
+            if got != want { problems.push("${jv.Json.get(c, "name").text()}\n  got:  $got\n  want: $want") }
+        }
+        try { std.sys.Fs.remove_tree(pt_SCRATCH)? } catch { std.sys.IoError { .. } => () }
+        assert pt_report("errors", problems) == 0
+    }
+}
+
+priv fn pt_load(folder: str, hash: str) -> thermite.Plugin needs { std.sys.Host } fails { thermite.PluginError } {
+    thermite.plugin_load_raw(folder, hash)?
+}
+
+test "every plugin folder of the repository reads as the Rust host reads it" {
+    provide { std.sys.Host } {
+        let golden: jv.Json = pt_json("thermite/testdata/plugins.json")
+        let entries: jv.Json = jv.Json.get(golden, "plugins")
+        assert entries.items.len() == 11
+        let problems: Vec<str> = []
+        let loaded: Vec<thermite.Plugin> = []
+        // A folder changed since the Rust host's readings were recorded is no evidence either way (other sessions edit
+        // the plugins all the time): it is passed over, and what depends on every folder with it.
+        let stale: u64 = 0
+        for e in entries.items {
+            let folder: str = "../${jv.Json.get(e, "folder").text()}"
+            let want_hash: str = jv.Json.get(e, "hash").text()
+            let hash: str = thermite.hash_folder_raw(folder)?
+            if hash != want_hash {
+                stale += 1
+                continue
+            }
+            let plugin: thermite.Plugin = pt_load(folder, hash)?
+            if plugin.name != jv.Json.get(e, "name").text() { problems.push("$folder: name ${plugin.name}") }
+            if thermite.Plugin.type_count(plugin) != (jv.Json.get(e, "types").as_u64() ?? 0) { problems.push("$folder: ${thermite.Plugin.type_count(plugin)} types") }
+            let dump: str = thermite.sha256_hex(jv.Json.write(thermite.plugin_dump(plugin)))
+            if dump != jv.Json.get(e, "dump").text() { problems.push("$folder: the dump differs") }
+            let source: str = jv.Json.get(e, "source").text()
+            let named: thermite.Plugin = thermite.Plugin.with_source(plugin, source)
+            let schema: str = thermite.sha256_hex("${jv.Json.pretty(thermite.schema_json([named.clone()], .Some(named.name.clone()))?)}\n")
+            if schema != jv.Json.get(e, "schema").text() { problems.push("$folder: the schema differs") }
+            loaded.push(named)
+        }
+        if stale > 0 {
+            assert pt_report("plugins", problems) == 0
+            return
+        }
+        let listing: str = thermite.sha256_hex("${jv.Json.pretty(thermite.schema_json(loaded, .None)?)}\n")
+        if listing != jv.Json.get(golden, "list").text() { problems.push("the list of plugins differs") }
+        // What Rust's `thermite schema` said of names the project doesn't have (the lock of all eleven).
+        let nosuch: str = try { jv.Json.write(thermite.schema_json(loaded, .Some("nosuch"))?); "" } catch {
+            thermite.Diag { code, at, message, fix, extra } => "$code|$message|$fix",
+        }
+        let want_nosuch: str = "E_UNKNOWN_TYPE|no plugin the project pins is named nosuch or has a type or a read of that name|use one of: aws, site, build, command, fake"
+        if nosuch != want_nosuch { problems.push("nosuch: $nosuch") }
+        let rand: str = try { jv.Json.write(thermite.schema_json(loaded, .Some("rand"))?); "" } catch {
+            thermite.Diag { code, at, message, fix, extra } => fix,
+        }
+        let want_rand: str = "use one of: aws.cognito.ManagedLoginBranding, cloudflare.brandProtection.Brand, cloudflare.brandProtection.BrandPattern, cloudflare.brandProtection.LetterTemplate, cloudflare.brandProtection.Logo"
+        if rand != want_rand { problems.push("rand: $rand") }
+        assert pt_report("plugins", problems) == 0
+    }
+}
+
+test "thermite schema says what it says for a type, a plugin and a name it doesn't know" {
+    provide { std.sys.Host } {
+        let loaded: Vec<thermite.Plugin> = []
+        let names: Vec<str> = ["build", "command", "fake", "random"]
+        for n in names {
+            let folder: str = if n == "fake" { "../scenarios/plugins/fake" } else { "../plugins/$n" }
+            loaded.push(thermite.Plugin.with_source(pt_load(folder, thermite.hash_folder_raw(folder)?)?, "./plugins/$n"))
+        }
+        let random: str = std.sys.Fs.read_text("thermite/testdata/schema-random.json")?
+        assert "${jv.Json.pretty(thermite.schema_json(loaded, .Some("random"))?)}\n" == random
+        let id: str = std.sys.Fs.read_text("thermite/testdata/schema-random.Id.json")?
+        assert "${jv.Json.pretty(thermite.schema_json(loaded, .Some("random.Id"))?)}\n" == id
+        let command: str = std.sys.Fs.read_text("thermite/testdata/schema-command.json")?
+        assert "${jv.Json.pretty(thermite.schema_json(loaded, .Some("command"))?)}\n" == command
+        let got: str = try { jv.Json.write(thermite.schema_json(loaded, .Some("nosuch"))?); "" } catch {
+            thermite.Diag { code, at, message, fix, extra } => "$code|$message|$fix",
+        }
+        assert got == "E_UNKNOWN_TYPE|no plugin the project pins is named nosuch or has a type or a read of that name|use one of: build, command, fake, random, random.Id"
+        let none: str = try { jv.Json.write(thermite.schema_json([], .Some("x"))?); "" } catch {
+            thermite.Diag { code, at, message, fix, extra } => fix,
+        }
+        assert none == "pin a plugin first: write its thermite.plugin call and run thermite lock"
+    }
+}
+
+test "a built-in plugin is in the binary as it is in its folder" {
+    provide { std.sys.Host } {
+        let shipped: Vec<thermite.EmbeddedPlugin> = thermite.builtins()
+        assert shipped.len() == 5
+        for p in shipped {
+            let folder: str = "../plugins/${p.name}"
+            assert thermite.hash_folder_raw(folder)? == thermite.EmbeddedPlugin.hash(p)
+            let plugin: thermite.Plugin = pt_load(folder, thermite.EmbeddedPlugin.hash(p))?
+            assert plugin.name == p.name
+            assert thermite.Plugin.has_types(plugin)
+            assert thermite.Plugin.has_module(plugin, "driver.js")
+        }
+        assert thermite.builtin_find("random").is_some()
+        assert thermite.builtin_find("aws").is_none()
+    }
+}
+
+test "a pack unpacks to the folder it was made from" {
+    provide { std.sys.Host } {
+        let to: str = "/tmp/thermite-blood-builtin-unpack"
+        try { std.sys.Fs.remove_tree(to)? } catch { std.sys.IoError { .. } => () }
+        let random: thermite.EmbeddedPlugin = thermite.builtin_find("random").get()?
+        thermite.EmbeddedPlugin.unpack(random, to)?
+        assert thermite.hash_folder_raw(to)? == thermite.EmbeddedPlugin.hash(random)
+        let found: thermite.EmbeddedPlugin = thermite.builtin_by_hash(thermite.EmbeddedPlugin.hash(random)).get()?
+        assert found.name == "random"
+        let copy: str = "/tmp/thermite-blood-builtin-copy"
+        try { std.sys.Fs.remove_tree(copy)? } catch { std.sys.IoError { .. } => () }
+        thermite.copy_folder(to, copy)?
+        assert thermite.hash_folder_raw(copy)? == thermite.EmbeddedPlugin.hash(random)
+        try { std.sys.Fs.remove_tree(to)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.remove_tree(copy)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "a plugin's ctx prints its target and what isn't known yet" {
+    provide { std.sys.Host } {
+        let p: thermite.Plugin = pt_load("../scenarios/plugins/fake", thermite.hash_folder_raw("../scenarios/plugins/fake")?)?
+        assert p.manifest.ctx == "fake:{account}/{region}"
+        assert thermite.Plugin.ctx(p, jv.parse("{\"account\":\"1\",\"region\":\"us\"}")?) == "fake:1/us"
+        assert thermite.Plugin.ctx(p, jv.parse("{\"region\":\"us\"}")?) == "fake:?/us"
+        assert thermite.Plugin.ctx(p, jv.parse("{\"account\":{\"$$pending\":\"b.id\"},\"region\":null}")?) == "fake:{b.id}/?"
+        assert thermite.Plugin.ctx(p, jv.parse("{\"account\":7,\"region\":[1]}")?) == "fake:7/[1]"
+    }
+}
+priv fn pt_loads(types: str) -> str needs { std.sys.Host } {
+    let dir: str = "/tmp/thermite-blood-plugin-schema-test"
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    let out: str = ""
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/manifest.json", std.bytes.of_str("{\"name\":\"probe\"}"))?
+        std.sys.Fs.write("$dir/types.json", std.bytes.of_str(types))?
+        out = "ok ${thermite.Plugin.type_count(thermite.plugin_load_raw(dir, "sha256:test")?)}"
+    } catch {
+        thermite.PluginError { kind, path, name, message } => out = thermite.PluginError.text(thermite.PluginError { kind, path, name, message }).replace(dir, "<dir>"),
+        std.sys.IoError { .. } => out = "io",
+    }
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    out
+}
+
+test "a type without its full schema does not load" {
+    provide { std.sys.Host } {
+        let both: str = "{ \"probe.Thing\": { \"props\": { \"size\": \"number\" }, \"outputs\": { \"id\": \"string\" } }, \"probe.getThing\": { \"kind\": \"read\", \"args\": { \"id\": \"string\" }, \"result\": { \"object\": { \"id\": \"string\" } } } }"
+        assert pt_loads(both) == "ok 2"
+        // Outputs every type shares count for each of them.
+        assert pt_loads("{ \"$$defaults\": { \"outputs\": { \"id\": \"string\" } }, \"probe.Thing\": { \"props\": {} } }") == "ok 1"
+        let wrong: Vec<str> = [
+            "{ \"probe.Thing\": { \"outputs\": { \"id\": \"string\" } } }", "<dir>/types.json: probe.Thing declares no props: a type declares its props, as {} when it has none",
+            "{ \"probe.Thing\": { \"props\": {} } }", "<dir>/types.json: probe.Thing declares no outputs: a type declares its outputs, itself or through $$defaults",
+            "{ \"probe.Thing\": { \"props\": { \"size\": {} }, \"outputs\": {} } }", "<dir>/types.json: probe.Thing declares no type for its prop size",
+            "{ \"probe.Thing\": { \"props\": {}, \"outputs\": { \"id\": { \"stable\": true } } } }", "<dir>/types.json: probe.Thing declares no type for its output id",
+            "{ \"probe.getThing\": { \"kind\": \"read\", \"args\": {} } }", "<dir>/types.json: probe.getThing declares no result: a read declares its args and its result",
+        ]
+        let i: u64 = 0
+        while i < wrong.len() {
+            assert pt_loads(wrong[i]) == wrong[i + 1]
+            i += 2
+        }
+    }
+}

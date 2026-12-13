@@ -1,0 +1,51 @@
+{
+ "about": "examples/stacks with both stacks applied: app reads shared's outputs, with its project key.",
+ "copy": [
+  [
+   "examples/stacks",
+   "."
+  ]
+ ],
+ "steps": [
+  [
+   "lock"
+  ],
+  [
+   "stage",
+   "new",
+   "dev",
+   "--dir",
+   "shared"
+  ],
+  [
+   "stage",
+   "new",
+   "dev",
+   "--dir",
+   "app"
+  ],
+  [
+   "status",
+   "--stage",
+   "dev",
+   "--dir",
+   "app"
+  ],
+  [
+   "apply",
+   "--stage",
+   "dev",
+   "--yes",
+   "--dir",
+   "shared"
+  ],
+  [
+   "apply",
+   "--stage",
+   "dev",
+   "--yes",
+   "--dir",
+   "app"
+  ]
+ ]
+}

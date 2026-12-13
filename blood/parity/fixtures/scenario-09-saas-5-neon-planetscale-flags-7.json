@@ -1,0 +1,91 @@
+{
+ "about": "scenarios/09-saas/5-neon-planetscale-flags as its runner leaves it before step 7 (and applying it turns the flag off again, unannounced).",
+ "scenario": "09-saas/5-neon-planetscale-flags",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "data": {
+     "collection": "pulls",
+     "items": [
+      {
+       "repo": "anomalyco/shop",
+       "number": 490,
+       "branch": "fix/seed"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "props": {
+     "key": "fake.launchdarkly.FlagEnvironment:flags/checkout-v2-production",
+     "set": {
+      "on": true
+     }
+    }
+   }
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/09-saas/5-neon-planetscale-flags/targets",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

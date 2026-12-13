@@ -1,0 +1,393 @@
+namespace thermite;
+
+// The types a schema declares (D30): what a prop, an argument, an output or a read's result is made of. A spec is data
+// in a plugin's types.json:
+//
+// - "string", "number", "boolean" or "any";
+// - { "enum": ["a", "b"] }: a string with one of these values;
+// - { "list": spec }: a list. "list" is a list of anything, and "string[]" a list of strings;
+// - { "map": spec }: values under names the program chooses. "object" is a map of anything;
+// - { "object": { field: spec } }: a record with these fields and no others. A field that says more than its type is
+//   written { "type": spec, "required": true, "secret": true };
+// - { "union": { name: spec } }: one of several forms, told apart by "by" (a field of the value), "on" (a field
+//   beside it) or by what fits.
+//
+// Rust: spec.rs. The checks of a value against a spec are in spec_check.blood.
+
+/// Whether a prop or a field takes a secret handle.
+copy enum thermite.SecretRule {
+    /// It rejects handles.
+    No
+    /// It requires a handle and rejects a literal.
+    Required
+    /// It takes either, as an environment map does.
+    Allowed
+}
+
+/// What kind of type a spec is. A spec is a struct and not an enum so that a tree of them can be built in place.
+copy enum thermite.SpecKind { Any, Str, Num, Bool, Enum, List, Map, Object, Union }
+
+/// What says which form of a union a value has.
+copy enum thermite.TagKind {
+    /// Nothing: a value has to fit one of the forms.
+    Fits
+    /// A field of the value itself ("by").
+    Own
+    /// A field beside the value, in the record that holds it ("on").
+    Beside
+}
+
+/// One field of a record. `secret` is none when the field says nothing: it takes what the value around it takes.
+struct thermite.Field {
+    spec: thermite.Spec
+    required: bool
+    secret: Option<thermite.SecretRule>
+}
+
+/// The type of a value, as a schema declares it. Which members are used depends on `kind`:
+/// `values` for an enum; `item` (one spec) for a list and a map; `names` with `fields` for an object and `names` with
+/// `forms` for a union, both sorted by name as a BTreeMap iterates; `tag_kind` and `tag` for a union.
+struct thermite.Spec {
+    kind: thermite.SpecKind
+    values: Vec<str>
+    item: Vec<thermite.Spec>
+    names: Vec<str>
+    fields: Vec<thermite.Field>
+    forms: Vec<thermite.Spec>
+    tag_kind: thermite.TagKind
+    tag: str
+}
+
+/// A type that doesn't parse, with the sentence that says why (Rust's `Err(String)`).
+struct thermite.SpecError {
+    message: str
+}
+
+fn thermite.spec_error(message: str) -> thermite.SpecError { thermite.SpecError { message: message.clone() } }
+
+fn thermite.spec_of(kind: thermite.SpecKind) -> thermite.Spec {
+    thermite.Spec { kind, values: [], item: [], names: [], fields: [], forms: [], tag_kind: thermite.TagKind.Fits, tag: "" }
+}
+
+fn thermite.spec_any() -> thermite.Spec { thermite.spec_of(thermite.SpecKind.Any) }
+fn thermite.spec_string() -> thermite.Spec { thermite.spec_of(thermite.SpecKind.Str) }
+
+fn thermite.spec_list(move item: thermite.Spec) -> thermite.Spec {
+    let out = thermite.spec_of(thermite.SpecKind.List)
+    out.item = Vec.with_capacity<thermite.Spec>(1)
+    out.item.push(item)
+    out
+}
+
+fn thermite.spec_map(move item: thermite.Spec) -> thermite.Spec {
+    let out = thermite.spec_of(thermite.SpecKind.Map)
+    out.item = Vec.with_capacity<thermite.Spec>(1)
+    out.item.push(item)
+    out
+}
+
+const thermite.SPEC_NAMES: str = "string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+
+/// The rule as a schema writes it: true, false or "allowed" (Rust: `SecretRule::parse`).
+fn thermite.SecretRule.parse(raw: jv.Json) -> thermite.SecretRule fails { thermite.SpecError } {
+    if raw.kind is jv.Kind.Bool { return if raw.b { thermite.SecretRule.Required } else { thermite.SecretRule.No } }
+    if raw.kind is jv.Kind.Str && raw.s == "allowed" { return thermite.SecretRule.Allowed }
+    fail thermite.spec_error("secret is true, false or \"allowed\", not ${jv.Json.write(raw)}")
+}
+
+/// The rule as a schema writes it, or none for `No`.
+fn thermite.SecretRule.json(rule: thermite.SecretRule) -> Option<jv.Json> {
+    match rule {
+        thermite.SecretRule.No => .None,
+        thermite.SecretRule.Required => .Some(jv.b(true)),
+        thermite.SecretRule.Allowed => .Some(jv.s("allowed")),
+    }
+}
+
+/// What a field that says nothing about secrets takes, under a value with this rule: handles are welcome anywhere
+/// under a value that takes them.
+fn thermite.SecretRule.inherited(rule: thermite.SecretRule) -> thermite.SecretRule {
+    match rule {
+        thermite.SecretRule.No => thermite.SecretRule.No,
+        thermite.SecretRule.Required => thermite.SecretRule.Allowed,
+        thermite.SecretRule.Allowed => thermite.SecretRule.Allowed,
+    }
+}
+
+/// A rule is the same rule.
+fn thermite.SecretRule.same(a: thermite.SecretRule, b: thermite.SecretRule) -> bool {
+    match a {
+        thermite.SecretRule.No => b is thermite.SecretRule.No,
+        thermite.SecretRule.Required => b is thermite.SecretRule.Required,
+        thermite.SecretRule.Allowed => b is thermite.SecretRule.Allowed,
+    }
+}
+
+priv fn thermite_spec_only(map: jv.Json, allowed: Vec<str>) fails { thermite.SpecError } {
+    for key in map.keys {
+        let ok: bool = false
+        for a in allowed { if a == key { ok = true } }
+        if !ok { fail thermite.spec_error("a ${allowed[0]} type has no $key") }
+    }
+}
+
+/// Puts parsed members into the order a BTreeMap iterates in.
+priv fn thermite_spec_order(names: Vec<str>) -> Vec<u64> { thermite.sorted_order(names) }
+
+fn thermite.Field.parse(raw: jv.Json) -> thermite.Field fails { thermite.SpecError } {
+    if !(raw.kind is jv.Kind.Obj) || !jv.Json.has(raw, "type") {
+        return thermite.Field { spec: thermite.Spec.parse(raw)?, required: false, secret: .None }
+    }
+    let field = thermite.Field { spec: thermite.spec_any(), required: false, secret: .None }
+    for i in 0..raw.keys.len() {
+        let key: str = raw.keys[i]
+        let value: jv.Json = raw.items[i]
+        if key == "type" { field.spec = thermite.Spec.parse(value)? }
+        else if key == "required" {
+            match jv.Json.as_bool(value) {
+                .Some(b) => field.required = b,
+                .None => fail thermite.spec_error("required is true or false"),
+            }
+        }
+        else if key == "secret" { field.secret = .Some(thermite.SecretRule.parse(value)?) }
+        else { fail thermite.spec_error("a field says its type, required and secret, not $key") }
+    }
+    field
+}
+
+/// Reads a spec as types.json writes it (Rust: `Spec::parse`).
+fn thermite.Spec.parse(raw: jv.Json) -> thermite.Spec fails { thermite.SpecError } {
+    if raw.kind is jv.Kind.Str {
+        let name: str = raw.s.clone()
+        if name == "any" { return thermite.spec_any() }
+        if name == "string" { return thermite.spec_string() }
+        if name == "number" { return thermite.spec_of(thermite.SpecKind.Num) }
+        if name == "boolean" { return thermite.spec_of(thermite.SpecKind.Bool) }
+        if name == "object" { return thermite.spec_map(thermite.spec_any()) }
+        if name == "list" { return thermite.spec_list(thermite.spec_any()) }
+        if name.ends_with("[]") {
+            let item: str = name[0..(name.len - 2)].clone()
+            return thermite.spec_list(thermite.Spec.parse(jv.s(item))?)
+        }
+        fail thermite.spec_error("${thermite.debug_str(name)} is not a type: a type is ${thermite.SPEC_NAMES}")
+    }
+    if raw.kind is jv.Kind.Obj {
+        if jv.Json.index(raw, "list") is .Some(idx) {
+            thermite_spec_only(raw, ["list"])?
+            return thermite.spec_list(thermite.Spec.parse(raw.items[idx])?)
+        }
+        if jv.Json.index(raw, "map") is .Some(idx) {
+            thermite_spec_only(raw, ["map"])?
+            return thermite.spec_map(thermite.Spec.parse(raw.items[idx])?)
+        }
+        if jv.Json.index(raw, "object") is .Some(idx) {
+            thermite_spec_only(raw, ["object"])?
+            let fields: jv.Json = raw.items[idx]
+            if !(fields.kind is jv.Kind.Obj) {
+                fail thermite.spec_error("an object type lists its fields: { \"object\": { field: type } }")
+            }
+            let parsed = Vec.with_capacity<thermite.Field>(fields.keys.len())
+            for i in 0..fields.keys.len() {
+                let name: str = fields.keys[i]
+                try { parsed.push(thermite.Field.parse(fields.items[i])?) } catch {
+                    thermite.SpecError { message } => fail thermite.spec_error("$name: $message"),
+                }
+            }
+            let out = thermite.spec_of(thermite.SpecKind.Object)
+            out.fields = Vec.with_capacity<thermite.Field>(fields.keys.len())
+            for k in thermite_spec_order(fields.keys) {
+                out.names.push(fields.keys[k].clone())
+                out.fields.push(parsed[k].clone())
+            }
+            return out
+        }
+        if jv.Json.index(raw, "enum") is .Some(idx) {
+            thermite_spec_only(raw, ["enum"])?
+            let values: jv.Json = raw.items[idx]
+            let out = thermite.spec_of(thermite.SpecKind.Enum)
+            let ok: bool = values.kind is jv.Kind.Arr && values.items.len() > 0
+            if ok {
+                for v in values.items {
+                    match jv.Json.as_str(v) { .Some(s) => out.values.push(s.clone()), .None => ok = false }
+                }
+            }
+            if !ok { fail thermite.spec_error("an enum type lists its values, as strings: { \"enum\": [\"a\", \"b\"] }") }
+            return out
+        }
+        if jv.Json.index(raw, "union") is .Some(idx) {
+            thermite_spec_only(raw, ["union", "by", "on"])?
+            let forms: jv.Json = raw.items[idx]
+            if !(forms.kind is jv.Kind.Obj) || forms.keys.len() == 0 {
+                fail thermite.spec_error("a union type names its forms: { \"union\": { name: type } }")
+            }
+            let parsed: Vec<thermite.Spec> = []
+            for i in 0..forms.keys.len() {
+                let name: str = forms.keys[i]
+                try { parsed.push(thermite.Spec.parse(forms.items[i])?) } catch {
+                    thermite.SpecError { message } => fail thermite.spec_error("$name: $message"),
+                }
+            }
+            let out = thermite.spec_of(thermite.SpecKind.Union)
+            for k in thermite_spec_order(forms.keys) {
+                out.names.push(forms.keys[k].clone())
+                out.forms.push(parsed[k].clone())
+            }
+            let by: Option<str> = thermite_spec_tag_name(raw, "by")?
+            let on: Option<str> = thermite_spec_tag_name(raw, "on")?
+            if by.is_some() && on.is_some() {
+                fail thermite.spec_error("a union is told apart by a field of its own (by) or by one beside it (on), not both")
+            }
+            match by {
+                .Some(field) => {
+                    for i in 0..out.forms.len() {
+                        if !(out.forms[i].kind is thermite.SpecKind.Object) {
+                            fail thermite.spec_error("${out.names[i]}: the forms of a union with \"by\" are objects, so that each can hold the field $field")
+                        }
+                    }
+                    out.tag_kind = thermite.TagKind.Own
+                    out.tag = field.clone()
+                },
+                .None => match on {
+                    .Some(field) => {
+                        out.tag_kind = thermite.TagKind.Beside
+                        out.tag = field.clone()
+                    },
+                    .None => (),
+                },
+            }
+            return out
+        }
+    }
+    fail thermite.spec_error("${jv.Json.write(raw)} is not a type: a type is ${thermite.SPEC_NAMES}")
+}
+
+priv fn thermite_spec_tag_name(map: jv.Json, key: str) -> Option<str> fails { thermite.SpecError } {
+    match jv.Json.field(map, key) {
+        .None => .None,
+        .Some(v) => {
+            if v.kind is jv.Kind.Str { return .Some(v.s.clone()) }
+            fail thermite.spec_error("$key names a field")
+        },
+    }
+}
+
+fn thermite.Field.json(f: thermite.Field) -> jv.Json {
+    if !f.required && f.secret.is_none() { return thermite.Spec.json(f.spec) }
+    let out = jv.obj()
+    jv.Json.set(mut out, "type", thermite.Spec.json(f.spec))
+    if f.required { jv.Json.set(mut out, "required", jv.b(true)) }
+    match f.secret {
+        .Some(rule) => match thermite.SecretRule.json(rule) {
+            .Some(j) => jv.Json.set(mut out, "secret", j),
+            .None => jv.Json.set(mut out, "secret", jv.b(false)),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// The spec in its one written form: what `thermite schema` prints (Rust: `Spec::to_json`).
+fn thermite.Spec.json(s: thermite.Spec) -> jv.Json {
+    match s.kind {
+        thermite.SpecKind.Any => jv.s("any"),
+        thermite.SpecKind.Str => jv.s("string"),
+        thermite.SpecKind.Num => jv.s("number"),
+        thermite.SpecKind.Bool => jv.s("boolean"),
+        thermite.SpecKind.Enum => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "enum", jv.strs(s.values))
+            out
+        },
+        thermite.SpecKind.List => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "list", thermite.Spec.json(s.item[0]))
+            out
+        },
+        thermite.SpecKind.Map => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "map", thermite.Spec.json(s.item[0]))
+            out
+        },
+        thermite.SpecKind.Object => {
+            let fields = jv.obj()
+            for i in 0..s.names.len() { jv.Json.set(mut fields, s.names[i], thermite.Field.json(s.fields[i])) }
+            let out = jv.obj()
+            jv.Json.set(mut out, "object", fields)
+            out
+        },
+        thermite.SpecKind.Union => {
+            let forms = jv.obj()
+            for i in 0..s.names.len() { jv.Json.set(mut forms, s.names[i], thermite.Spec.json(s.forms[i])) }
+            let out = jv.obj()
+            jv.Json.set(mut out, "union", forms)
+            match s.tag_kind {
+                thermite.TagKind.Fits => (),
+                thermite.TagKind.Own => jv.Json.set(mut out, "by", jv.s(s.tag)),
+                thermite.TagKind.Beside => jv.Json.set(mut out, "on", jv.s(s.tag)),
+            }
+            out
+        },
+    }
+}
+
+/// What a value of this type looks like before it exists: the shape a pending value carries, so that a field of a
+/// pending record and an item of a pending list flow. A union's form isn't known before its value is (Rust:
+/// `Spec::shape`).
+fn thermite.Spec.shape(s: thermite.Spec) -> jv.Json {
+    match s.kind {
+        thermite.SpecKind.Any => jv.s("any"),
+        thermite.SpecKind.Union => jv.s("any"),
+        thermite.SpecKind.Str => jv.s("string"),
+        thermite.SpecKind.Enum => jv.s("string"),
+        thermite.SpecKind.Num => jv.s("number"),
+        thermite.SpecKind.Bool => jv.s("boolean"),
+        thermite.SpecKind.List => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "list", thermite.Spec.shape(s.item[0]))
+            out
+        },
+        thermite.SpecKind.Map => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "map", thermite.Spec.shape(s.item[0]))
+            out
+        },
+        thermite.SpecKind.Object => {
+            let fields = jv.obj()
+            for i in 0..s.names.len() { jv.Json.set(mut fields, s.names[i], thermite.Spec.shape(s.fields[i].spec)) }
+            let out = jv.obj()
+            jv.Json.set(mut out, "object", fields)
+            out
+        },
+    }
+}
+
+/// The type in a sentence: "prop x takes a string" (Rust: `Spec::described`).
+fn thermite.Spec.described(s: thermite.Spec) -> str {
+    match s.kind {
+        thermite.SpecKind.Any => "any value",
+        thermite.SpecKind.Str => "a string",
+        thermite.SpecKind.Num => "a number",
+        thermite.SpecKind.Bool => "a boolean",
+        thermite.SpecKind.Enum => "one of: ${std.text.join(s.values, ", ")}",
+        thermite.SpecKind.List => {
+            let item: thermite.Spec = s.item[0].clone()
+            if item.kind is thermite.SpecKind.Str { "a list of strings" }
+            else if item.kind is thermite.SpecKind.Num { "a list of numbers" }
+            else { "a list" }
+        },
+        thermite.SpecKind.Map => "an object",
+        thermite.SpecKind.Object => "an object",
+        thermite.SpecKind.Union => {
+            if s.tag_kind is thermite.TagKind.Own { "an object" }
+            else { "one of these forms: ${std.text.join(s.names, ", ")}" }
+        },
+    }
+}
+
+/// The field of an object spec, by name.
+fn thermite.Spec.field(s: thermite.Spec, name: str) -> Option<thermite.Field> {
+    match thermite.sorted_find(s.names, name) {
+        .Some(i) => .Some(s.fields[i].clone()),
+        .None => .None,
+    }
+}

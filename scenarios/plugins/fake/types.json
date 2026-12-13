@@ -1,0 +1,2804 @@
+{
+  "$defaults": {
+    "outputs": {
+      "id": {
+        "type": "string",
+        "stable": true
+      },
+      "name": {
+        "type": "string",
+        "stable": true
+      },
+      "arn": {
+        "type": "string",
+        "stable": true
+      }
+    },
+    "errors": [
+      {
+        "tag": "fake.Throttled",
+        "transient": true
+      },
+      {
+        "tag": "fake.Unavailable",
+        "transient": true
+      },
+      {
+        "tag": "fake.WaiterTimeout",
+        "transient": true
+      },
+      "fake.InvalidRequest",
+      "fake.QuotaExceeded",
+      "fake.NameInUse",
+      "fake.NotFound",
+      "fake.AccessDenied"
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "read-by-identity"
+  },
+  "fake.ec2.Vpc": {
+    "props": {
+      "cidrBlock": {
+        "type": "string",
+        "replace": true
+      },
+      "tags": "object"
+    }
+  },
+  "fake.ec2.Subnet": {
+    "props": {
+      "vpcId": {
+        "type": "string",
+        "replace": true
+      },
+      "availabilityZone": {
+        "type": "string",
+        "replace": true
+      },
+      "cidrBlock": {
+        "type": "string",
+        "replace": true
+      },
+      "tags": "object"
+    }
+  },
+  "fake.ec2.SecurityGroup": {
+    "props": {
+      "vpcId": {
+        "type": "string",
+        "replace": true
+      },
+      "description": "string",
+      "ingress": "list",
+      "egress": "list"
+    },
+    "errors": [
+      {
+        "tag": "fake.ec2.DependencyViolation",
+        "transient": true
+      }
+    ],
+    "driver": {
+      "deleteRetries": 5
+    }
+  },
+  "fake.ec2.InternetGateway": {
+    "props": {
+      "vpcId": "string"
+    }
+  },
+  "fake.ec2.RouteTable": {
+    "props": {
+      "vpcId": {
+        "type": "string",
+        "replace": true
+      },
+      "routes": "list"
+    }
+  },
+  "fake.ec2.RouteTableAssociation": {
+    "props": {
+      "subnetId": {
+        "type": "string",
+        "required": true
+      },
+      "routeTableId": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "fake.ec2.Eip": {
+    "props": {
+      "tags": "object"
+    },
+    "outputs": {
+      "allocationId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "eipalloc-{id}"
+        }
+      }
+    }
+  },
+  "fake.ec2.NatGateway": {
+    "props": {
+      "subnetId": {
+        "type": "string",
+        "replace": true
+      },
+      "allocationId": {
+        "type": "string",
+        "replace": true
+      }
+    }
+  },
+  "fake.elb.LoadBalancer": {
+    "props": {
+      "subnetIds": "string[]",
+      "securityGroupIds": "string[]",
+      "scheme": "string"
+    },
+    "outputs": {
+      "dnsName": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.elb.{region}.fake.test"
+        }
+      }
+    }
+  },
+  "fake.elb.TargetGroup": {
+    "props": {
+      "vpcId": {
+        "type": "string",
+        "replace": true
+      },
+      "port": "number",
+      "protocol": "string"
+    }
+  },
+  "fake.elb.Listener": {
+    "props": {
+      "loadBalancerArn": {
+        "type": "string",
+        "replace": true
+      },
+      "port": "number",
+      "targetGroupArn": "string"
+    }
+  },
+  "fake.autoscaling.Group": {
+    "props": {
+      "targetGroupArn": "string",
+      "subnetIds": "string[]",
+      "desiredCapacity": "number",
+      "instanceType": "string"
+    },
+    "errors": [
+      {
+        "tag": "fake.ec2.InsufficientInstanceCapacity",
+        "transient": true
+      }
+    ]
+  },
+  "fake.iam.Role": {
+    "props": {
+      "assumeRolePolicy": "any",
+      "managedPolicyArns": "string[]",
+      "service": "string"
+    }
+  },
+  "fake.iam.RolePolicy": {
+    "props": {
+      "role": {
+        "type": "string",
+        "required": true
+      },
+      "policy": "any"
+    }
+  },
+  "fake.iam.OidcProvider": {
+    "props": {
+      "issuer": {
+        "type": "string",
+        "replace": true
+      },
+      "audiences": "string[]"
+    }
+  },
+  "fake.cloudwatch.Alarm": {
+    "props": {
+      "metric": "string",
+      "namespace": "string",
+      "threshold": "number",
+      "period": "number",
+      "evaluationPeriods": "number",
+      "dimensions": "any"
+    }
+  },
+  "fake.logs.Group": {
+    "props": {
+      "kmsKeyId": "string",
+      "retentionDays": "number"
+    }
+  },
+  "fake.budgets.Budget": {
+    "props": {
+      "limit": "number",
+      "notify": "string",
+      "tag": "string"
+    }
+  },
+  "fake.organizations.Account": {
+    "stateful": true,
+    "props": {
+      "email": {
+        "type": "string",
+        "replace": true
+      },
+      "accountName": "string"
+    },
+    "driver": {
+      "account": true
+    },
+    "delete": {
+      "kind": "none"
+    }
+  },
+  "fake.cloudformation.StackSet": {
+    "props": {
+      "targetOu": "string",
+      "template": "any",
+      "autoDeploy": "boolean"
+    }
+  },
+  "fake.events.Bus": {
+    "props": {
+      "busName": "string"
+    }
+  },
+  "fake.events.BusPolicy": {
+    "props": {
+      "bus": {
+        "type": "string",
+        "required": true
+      },
+      "policy": "any"
+    }
+  },
+  "fake.events.Rule": {
+    "props": {
+      "bus": {
+        "type": "string",
+        "replace": true
+      },
+      "pattern": "any",
+      "ruleName": {
+        "type": "string",
+        "replace": true
+      }
+    }
+  },
+  "fake.events.Target": {
+    "props": {
+      "rule": {
+        "type": "string",
+        "required": true
+      },
+      "targetArn": {
+        "type": "string",
+        "required": true
+      }
+    }
+  },
+  "fake.stepfunctions.StateMachine": {
+    "props": {
+      "definition": {
+        "type": "string",
+        "required": true
+      },
+      "roleArn": {
+        "type": "string",
+        "required": true
+      },
+      "loggingArn": "string"
+    },
+    "errors": [
+      {
+        "tag": "fake.states.RoleNotAssumable",
+        "transient": true
+      }
+    ]
+  },
+  "fake.apigateway.Api": {
+    "props": {
+      "domain": "string"
+    },
+    "outputs": {
+      "url": {
+        "type": "string",
+        "driver": {
+          "template": "https://{props.domain}"
+        }
+      }
+    }
+  },
+  "fake.apigateway.Route": {
+    "props": {
+      "api": {
+        "type": "string",
+        "required": true
+      },
+      "path": "string",
+      "integration": "string"
+    }
+  },
+  "fake.lambda.Function": {
+    "props": {
+      "code": "any",
+      "runtime": "string",
+      "handler": "string",
+      "role": "string",
+      "environment": {
+        "type": "object",
+        "secret": "allowed"
+      },
+      "vpcConfig": "object",
+      "publish": "boolean",
+      "timeout": "number",
+      "memory": "number"
+    },
+    "outputs": {
+      "version": {
+        "type": "number",
+        "driver": {
+          "version": true
+        }
+      },
+      "codeHash": {
+        "type": "string",
+        "driver": {
+          "template": "code-{id}-v{version}"
+        }
+      }
+    },
+    "errors": [
+      {
+        "tag": "fake.lambda.RoleNotAssumable",
+        "transient": true
+      }
+    ]
+  },
+  "fake.lambda.FunctionUrl": {
+    "props": {
+      "functionName": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "outputs": {
+      "url": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://{id}.lambda-url.{region}.fake.test/"
+        }
+      },
+      "host": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}.lambda-url.{region}.fake.test"
+        }
+      }
+    }
+  },
+  "fake.lambda.FunctionEnvironment": {
+    "props": {
+      "functionName": {
+        "type": "string",
+        "required": true
+      },
+      "variables": {
+        "type": "object",
+        "secret": "allowed"
+      }
+    }
+  },
+  "fake.lambda.EventSourceMapping": {
+    "props": {
+      "eventSourceArn": {
+        "type": "string",
+        "required": true
+      },
+      "functionName": {
+        "type": "string",
+        "required": true
+      },
+      "batchSize": "number"
+    },
+    "errors": [
+      {
+        "tag": "fake.lambda.QueueMissing",
+        "transient": true
+      },
+      {
+        "tag": "fake.lambda.RoleNotAssumable",
+        "transient": true
+      }
+    ]
+  },
+  "fake.lambda.Version": {
+    "props": {
+      "functionName": {
+        "type": "string",
+        "required": true
+      },
+      "codeHash": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "version": {
+        "type": "number",
+        "stable": true,
+        "driver": {
+          "version": true
+        }
+      }
+    }
+  },
+  "fake.lambda.Alias": {
+    "props": {
+      "functionName": {
+        "type": "string",
+        "required": true
+      },
+      "aliasName": "string",
+      "version": "any",
+      "routing": "object",
+      "deployment": "object",
+      "stableCode": "string"
+    },
+    "outputs": {
+      "origin": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.alias.{region}.fake.test"
+        }
+      }
+    },
+    "errors": [
+      "fake.lambda.CanaryRolledBack"
+    ],
+    "driver": {
+      "waiter": {
+        "live": "rollout",
+        "default": "SUCCEEDED",
+        "done": [
+          "SUCCEEDED",
+          "IN_PROGRESS"
+        ],
+        "failed": {
+          "ROLLED_BACK": "fake.lambda.CanaryRolledBack"
+        }
+      }
+    }
+  },
+  "fake.lambda.Permission": {
+    "props": {
+      "functionName": {
+        "type": "string",
+        "required": true
+      },
+      "principal": "string",
+      "sourceArn": "string",
+      "sourceAccount": "string"
+    }
+  },
+  "fake.lambda.findAlias": {
+    "kind": "read",
+    "args": {
+      "functionName": "string",
+      "aliasName": "string"
+    },
+    "result": {
+      "object": {
+        "version": "any",
+        "name": "string"
+      }
+    },
+    "driver": {
+      "resource": "fake.lambda.Alias",
+      "match": [
+        "aliasName"
+      ]
+    }
+  },
+  "fake.ecr.Repository": {
+    "stateful": true,
+    "props": {
+      "immutableTags": "boolean"
+    },
+    "outputs": {
+      "uri": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{account}.dkr.ecr.{region}.fake.test/{physical}"
+        }
+      }
+    }
+  },
+  "fake.ecr.Image": {
+    "props": {
+      "repository": {
+        "type": "string",
+        "required": true
+      },
+      "from": "any"
+    },
+    "outputs": {
+      "digest": {
+        "type": "string",
+        "driver": {
+          "template": "sha256:img{id}v{version}"
+        }
+      }
+    }
+  },
+  "fake.ecs.Cluster": {
+    "props": {
+      "capacity": "string"
+    }
+  },
+  "fake.ecs.TaskDefinition": {
+    "props": {
+      "family": "string",
+      "image": {
+        "type": "string",
+        "required": true
+      },
+      "port": "number",
+      "environment": {
+        "type": "object",
+        "secret": "allowed"
+      },
+      "executionRole": "string"
+    },
+    "outputs": {
+      "revision": {
+        "type": "number",
+        "driver": {
+          "version": true
+        }
+      },
+      "arnWithRevision": {
+        "type": "string",
+        "driver": {
+          "template": "arn:fake:ecs:{region}:{account}:task-definition/{physical}:{version}"
+        }
+      }
+    }
+  },
+  "fake.ecs.Service": {
+    "props": {
+      "cluster": "string",
+      "taskDefinition": {
+        "type": "string",
+        "required": true
+      },
+      "desiredCount": "number",
+      "deployment": "object",
+      "controller": "string",
+      "loadBalancer": "object"
+    },
+    "outputs": {
+      "primaryTaskSet": {
+        "type": "string",
+        "driver": {
+          "template": "ts-{id}-{version}"
+        }
+      }
+    },
+    "errors": [
+      "fake.ecs.DeploymentRolledBack",
+      "fake.ecs.NotStable",
+      {
+        "tag": "fake.ecs.InsufficientCapacity",
+        "transient": false
+      }
+    ],
+    "driver": {
+      "waiter": {
+        "live": "status",
+        "default": "COMPLETED",
+        "done": [
+          "COMPLETED"
+        ],
+        "failed": {
+          "ROLLED_BACK": "fake.ecs.DeploymentRolledBack",
+          "UNSTABLE": "fake.ecs.NotStable"
+        }
+      }
+    }
+  },
+  "fake.ecs.RunTask": {
+    "effect": true,
+    "props": {
+      "cluster": "string",
+      "taskDefinition": "string",
+      "image": "string",
+      "command": "string[]",
+      "env": {
+        "type": "object",
+        "secret": "allowed"
+      },
+      "triggers": "any",
+      "network": "object"
+    },
+    "outputs": {
+      "exitCode": {
+        "type": "number",
+        "driver": {
+          "value": 0
+        }
+      },
+      "logsUrl": {
+        "type": "string",
+        "driver": {
+          "template": "https://logs.fake.test/{id}"
+        }
+      }
+    },
+    "errors": [
+      "fake.ecs.TaskFailed"
+    ]
+  },
+  "fake.codedeploy.DeploymentGroup": {
+    "props": {
+      "serviceName": "string",
+      "clusterName": "string",
+      "testListenerArn": "string",
+      "alarmName": "string",
+      "strategy": "object",
+      "roleArn": "string"
+    }
+  },
+  "fake.codedeploy.Deployment": {
+    "recovery": "read-by-query",
+    "props": {
+      "group": {
+        "type": "string",
+        "required": true
+      },
+      "revision": {
+        "type": "string",
+        "replace": true
+      },
+      "appspec": "any",
+      "promote": "boolean"
+    },
+    "outputs": {
+      "status": {
+        "type": "string",
+        "driver": {
+          "live": "status",
+          "default": "Ready"
+        }
+      }
+    },
+    "errors": [
+      "fake.codedeploy.RolledBackByAlarm",
+      "fake.codedeploy.Stopped"
+    ],
+    "driver": {
+      "waiter": {
+        "live": "status",
+        "default": "Ready",
+        "done": [
+          "Ready",
+          "Succeeded"
+        ],
+        "failed": {
+          "RolledBack": "fake.codedeploy.RolledBackByAlarm",
+          "Stopped": "fake.codedeploy.Stopped"
+        }
+      }
+    }
+  },
+  "fake.eks.Cluster": {
+    "props": {
+      "version": "string",
+      "roleArn": "string",
+      "subnetIds": "string[]",
+      "securityGroupIds": "string[]"
+    },
+    "outputs": {
+      "endpoint": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://{id}.eks.{region}.fake.test"
+        }
+      },
+      "certificateAuthority": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "ca-{id}"
+        }
+      },
+      "oidcIssuer": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://oidc.eks.{region}.fake.test/id/{id}"
+        }
+      }
+    },
+    "driver": {
+      "latencyMs": 40
+    }
+  },
+  "fake.eks.Nodegroup": {
+    "props": {
+      "cluster": {
+        "type": "string",
+        "required": true
+      },
+      "releaseVersion": {
+        "type": "string",
+        "replace": true
+      },
+      "instanceTypes": {
+        "type": "string[]",
+        "replace": true
+      },
+      "scaling": "object"
+    },
+    "outputs": {
+      "status": {
+        "type": "string",
+        "driver": {
+          "value": "ACTIVE"
+        }
+      }
+    }
+  },
+  "fake.eks.getToken": {
+    "kind": "read",
+    "args": {
+      "cluster": "string"
+    },
+    "result": {
+      "object": {
+        "token": "string",
+        "expiresIn": "number"
+      }
+    },
+    "driver": {
+      "token": "cluster"
+    },
+    "ephemeral": true
+  },
+  "fake.ssm.getParameter": {
+    "kind": "read",
+    "args": {
+      "name": "string"
+    },
+    "result": {
+      "object": {
+        "name": "string",
+        "value": "string"
+      }
+    },
+    "driver": {
+      "collection": "parameters",
+      "match": [
+        "name"
+      ]
+    }
+  },
+  "fake.k8s.getServerVersion": {
+    "kind": "read",
+    "args": {},
+    "result": {
+      "object": {
+        "major": "number",
+        "minor": "number"
+      }
+    },
+    "driver": {
+      "collection": "k8sVersions",
+      "match": []
+    }
+  },
+  "fake.k8s.Namespace": {
+    "nameMax": 63,
+    "props": {
+      "namespaceName": "string",
+      "labels": "object"
+    }
+  },
+  "fake.k8s.ServiceAccount": {
+    "nameMax": 63,
+    "props": {
+      "namespace": "string",
+      "annotations": "object"
+    }
+  },
+  "fake.k8s.Deployment": {
+    "nameMax": 63,
+    "props": {
+      "namespace": "string",
+      "replicas": "number",
+      "image": "string",
+      "serviceAccount": "string",
+      "env": {
+        "type": "object",
+        "secret": "allowed"
+      }
+    },
+    "errors": [
+      "fake.k8s.NotReady"
+    ]
+  },
+  "fake.k8s.PodSecurity": {
+    "nameMax": 63,
+    "props": {
+      "namespace": "string",
+      "level": "string"
+    }
+  },
+  "fake.k8s.Ingress": {
+    "nameMax": 63,
+    "props": {
+      "namespace": "string",
+      "host": "string",
+      "tlsSecretName": "string",
+      "className": "string"
+    },
+    "outputs": {
+      "status": {
+        "type": {
+          "object": {
+            "loadBalancer": {
+              "object": {
+                "ingress": {
+                  "list": {
+                    "object": {
+                      "hostname": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "driver": {
+          "object": {}
+        }
+      },
+      "hostnames": {
+        "type": {
+          "list": {
+            "object": {
+              "hostname": "string"
+            }
+          }
+        },
+        "driver": {
+          "list": {
+            "count": 1,
+            "item": {
+              "hostname": "{id}.elb.{region}.fake.test"
+            }
+          }
+        }
+      }
+    }
+  },
+  "fake.helm.Release": {
+    "props": {
+      "chart": {
+        "type": "string",
+        "required": true
+      },
+      "version": "string",
+      "namespace": "string",
+      "values": "any",
+      "installCrds": "boolean"
+    },
+    "outputs": {
+      "appVersion": {
+        "type": "string",
+        "driver": {
+          "prop": "version"
+        }
+      }
+    }
+  },
+  "fake.certmanager.ClusterIssuer": {
+    "props": {
+      "acme": "any",
+      "solverToken": {
+        "type": "string",
+        "secret": true
+      }
+    }
+  },
+  "fake.certmanager.Certificate": {
+    "props": {
+      "issuer": "string",
+      "dnsNames": "string[]",
+      "namespace": "string"
+    },
+    "outputs": {
+      "secretName": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}-tls"
+        }
+      }
+    }
+  },
+  "fake.argo.Application": {
+    "props": {
+      "repoUrl": "string",
+      "path": "string",
+      "namespace": "string",
+      "selfHeal": "boolean"
+    },
+    "outputs": {
+      "syncStatus": {
+        "type": "string",
+        "driver": {
+          "live": "syncStatus",
+          "default": "Synced"
+        }
+      }
+    },
+    "driver": {
+      "deleteRetries": 5
+    },
+    "errors": [
+      {
+        "tag": "fake.argo.FinalizerPending",
+        "transient": true
+      }
+    ]
+  },
+  "fake.rds.Cluster": {
+    "plan": true,
+    "stateful": true,
+    "props": {
+      "engine": {
+        "type": "string",
+        "replace": true
+      },
+      "engineVersion": "string",
+      "instanceClass": "string",
+      "masterUsername": {
+        "type": "string",
+        "replace": true
+      },
+      "masterUserPassword": {
+        "type": "string",
+        "secret": true
+      },
+      "manageMasterUserPassword": "boolean",
+      "deletionProtection": "boolean",
+      "parameterGroup": "string",
+      "allowMajorVersionUpgrade": "boolean",
+      "applyImmediately": "boolean",
+      "autoMinorVersionUpgrade": "boolean",
+      "subnetIds": "string[]",
+      "securityGroupIds": "string[]",
+      "kmsKeyId": "string",
+      "backupRetentionDays": "number",
+      "publiclyAccessible": "boolean",
+      "multiAz": "boolean",
+      "storageEncrypted": "boolean",
+      "databaseName": "string",
+      "clusterName": {
+        "type": "string",
+        "replace": true
+      },
+      "snapshotId": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "endpoint": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.{region}.rds.fake.test"
+        }
+      },
+      "port": {
+        "type": "number",
+        "stable": true,
+        "driver": {
+          "value": 5432
+        }
+      },
+      "instanceId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}"
+        }
+      },
+      "masterPassword": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      },
+      "masterSecretArn": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "arn:fake:secretsmanager:{region}:{account}:secret/rds-{id}"
+        }
+      },
+      "liveEngineVersion": {
+        "type": "string",
+        "driver": {
+          "live": "engineVersion",
+          "prop": "engineVersion"
+        }
+      },
+      "isMultiAz": {
+        "type": "boolean",
+        "driver": {
+          "prop": "multiAz",
+          "default": false
+        }
+      },
+      "databaseName": {
+        "type": "string",
+        "driver": {
+          "prop": "databaseName",
+          "default": "app"
+        }
+      }
+    },
+    "delete": {
+      "kind": "delete",
+      "refuse": "deletionProtection"
+    },
+    "errors": [
+      {
+        "tag": "fake.rds.InsufficientCapacity",
+        "transient": true
+      },
+      "fake.rds.UpgradeFailed"
+    ],
+    "driver": {
+      "unique": [
+        "clusterName"
+      ],
+      "latencyMs": 30,
+      "deferred": {
+        "engineVersion": "engineVersion"
+      }
+    }
+  },
+  "fake.rds.Instance": {
+    "plan": true,
+    "stateful": true,
+    "props": {
+      "engine": {
+        "type": "string",
+        "replace": true
+      },
+      "engineVersion": "string",
+      "instanceClass": "string",
+      "masterUsername": {
+        "type": "string",
+        "replace": true
+      },
+      "masterUserPassword": {
+        "type": "string",
+        "secret": true
+      },
+      "manageMasterUserPassword": "boolean",
+      "deletionProtection": "boolean",
+      "parameterGroup": "string",
+      "allowMajorVersionUpgrade": "boolean",
+      "applyImmediately": "boolean",
+      "autoMinorVersionUpgrade": "boolean",
+      "subnetIds": "string[]",
+      "securityGroupIds": "string[]",
+      "kmsKeyId": "string",
+      "backupRetentionDays": "number",
+      "publiclyAccessible": "boolean",
+      "multiAz": "boolean",
+      "storageEncrypted": "boolean",
+      "databaseName": "string",
+      "clusterName": {
+        "type": "string",
+        "replace": true
+      },
+      "snapshotId": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "endpoint": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.{region}.rds.fake.test"
+        }
+      },
+      "port": {
+        "type": "number",
+        "stable": true,
+        "driver": {
+          "value": 5432
+        }
+      },
+      "instanceId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}"
+        }
+      },
+      "masterPassword": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      },
+      "masterSecretArn": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "arn:fake:secretsmanager:{region}:{account}:secret/rds-{id}"
+        }
+      },
+      "liveEngineVersion": {
+        "type": "string",
+        "driver": {
+          "live": "engineVersion",
+          "prop": "engineVersion"
+        }
+      },
+      "isMultiAz": {
+        "type": "boolean",
+        "driver": {
+          "prop": "multiAz",
+          "default": false
+        }
+      },
+      "databaseName": {
+        "type": "string",
+        "driver": {
+          "prop": "databaseName",
+          "default": "app"
+        }
+      }
+    },
+    "delete": {
+      "kind": "delete",
+      "refuse": "deletionProtection"
+    },
+    "errors": [
+      {
+        "tag": "fake.rds.InsufficientCapacity",
+        "transient": true
+      },
+      "fake.rds.UpgradeFailed"
+    ],
+    "driver": {
+      "unique": [
+        "clusterName"
+      ],
+      "latencyMs": 30,
+      "deferred": {
+        "engineVersion": "engineVersion"
+      }
+    }
+  },
+  "fake.rds.ClusterFromSnapshot": {
+    "plan": true,
+    "stateful": true,
+    "props": {
+      "engine": {
+        "type": "string",
+        "replace": true
+      },
+      "engineVersion": "string",
+      "instanceClass": "string",
+      "masterUsername": {
+        "type": "string",
+        "replace": true
+      },
+      "masterUserPassword": {
+        "type": "string",
+        "secret": true
+      },
+      "manageMasterUserPassword": "boolean",
+      "deletionProtection": "boolean",
+      "parameterGroup": "string",
+      "allowMajorVersionUpgrade": "boolean",
+      "applyImmediately": "boolean",
+      "autoMinorVersionUpgrade": "boolean",
+      "subnetIds": "string[]",
+      "securityGroupIds": "string[]",
+      "kmsKeyId": "string",
+      "backupRetentionDays": "number",
+      "publiclyAccessible": "boolean",
+      "multiAz": "boolean",
+      "storageEncrypted": "boolean",
+      "databaseName": "string",
+      "clusterName": {
+        "type": "string",
+        "replace": true
+      },
+      "snapshotId": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "endpoint": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.{region}.rds.fake.test"
+        }
+      },
+      "port": {
+        "type": "number",
+        "stable": true,
+        "driver": {
+          "value": 5432
+        }
+      },
+      "instanceId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}"
+        }
+      },
+      "masterPassword": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      },
+      "masterSecretArn": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "arn:fake:secretsmanager:{region}:{account}:secret/rds-{id}"
+        }
+      },
+      "liveEngineVersion": {
+        "type": "string",
+        "driver": {
+          "live": "engineVersion",
+          "prop": "engineVersion"
+        }
+      },
+      "isMultiAz": {
+        "type": "boolean",
+        "driver": {
+          "prop": "multiAz",
+          "default": false
+        }
+      },
+      "databaseName": {
+        "type": "string",
+        "driver": {
+          "prop": "databaseName",
+          "default": "app"
+        }
+      }
+    },
+    "delete": {
+      "kind": "delete",
+      "refuse": "deletionProtection"
+    },
+    "errors": [
+      {
+        "tag": "fake.rds.InsufficientCapacity",
+        "transient": true
+      },
+      "fake.rds.UpgradeFailed"
+    ],
+    "driver": {
+      "unique": [
+        "clusterName"
+      ],
+      "latencyMs": 30,
+      "deferred": {
+        "engineVersion": "engineVersion"
+      }
+    }
+  },
+  "fake.rds.ParameterGroup": {
+    "props": {
+      "family": {
+        "type": "string",
+        "replace": true
+      },
+      "parameters": "object"
+    }
+  },
+  "fake.rds.Snapshot": {
+    "stateful": true,
+    "props": {
+      "instanceId": {
+        "type": "string",
+        "replace": true
+      },
+      "snapshotName": {
+        "type": "string",
+        "replace": true
+      }
+    }
+  },
+  "fake.rds.findCluster": {
+    "kind": "read",
+    "args": {
+      "clusterName": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "name": "string",
+        "engineVersion": "string",
+        "instanceClass": "string"
+      }
+    },
+    "driver": {
+      "resource": "fake.rds.Cluster",
+      "match": [
+        "clusterName"
+      ]
+    }
+  },
+  "fake.sql.findBatches": {
+    "kind": "read",
+    "args": {
+      "database": "string",
+      "table": "string"
+    },
+    "result": {
+      "list": {
+        "object": {
+          "id": "string"
+        }
+      }
+    },
+    "driver": {
+      "collection": "batches",
+      "match": [
+        "table"
+      ],
+      "many": true
+    }
+  },
+  "fake.dynamodb.Table": {
+    "plan": true,
+    "stateful": true,
+    "props": {
+      "hashKey": {
+        "type": "string",
+        "replace": true
+      },
+      "sortKey": {
+        "type": "string",
+        "replace": true
+      },
+      "billingMode": "string",
+      "streamEnabled": "boolean",
+      "ttl": "string",
+      "tags": "object"
+    },
+    "outputs": {
+      "streamArn": {
+        "type": "string",
+        "driver": {
+          "when": "streamEnabled",
+          "template": "arn:fake:dynamodb:{region}:{account}:table/{physical}/stream"
+        },
+        "nullable": true
+      }
+    }
+  },
+  "fake.s3.Bucket": {
+    "stateful": true,
+    "props": {
+      "versioning": "boolean",
+      "forceDestroy": "boolean",
+      "bucketName": {
+        "type": "string",
+        "replace": true
+      },
+      "website": "boolean",
+      "encryptionKeyId": "string",
+      "blockPublicAccess": "boolean",
+      "tags": "object"
+    },
+    "outputs": {
+      "regionalDomainName": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.s3.{region}.fake.test"
+        }
+      }
+    },
+    "errors": [
+      "fake.s3.BucketNotEmpty"
+    ],
+    "driver": {
+      "unique": [
+        "bucketName"
+      ],
+      "nonEmpty": {
+        "live": "objectCount",
+        "unless": "forceDestroy",
+        "tag": "fake.s3.BucketNotEmpty"
+      }
+    }
+  },
+  "fake.s3.BucketPolicy": {
+    "props": {
+      "bucket": {
+        "type": "string",
+        "required": true
+      },
+      "policy": "any"
+    }
+  },
+  "fake.s3.Sync": {
+    "props": {
+      "bucket": {
+        "type": "string",
+        "required": true
+      },
+      "source": "any",
+      "prefix": "string",
+      "retainDeploys": "number",
+      "from": "string"
+    },
+    "outputs": {
+      "serviceUrl": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://{props.bucket}.s3.fake.test/{props.prefix}"
+        }
+      },
+      "originPath": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "/{props.prefix}"
+        }
+      },
+      "manifestHash": {
+        "type": "string",
+        "driver": {
+          "template": "manifest-{id}-v{version}"
+        }
+      }
+    }
+  },
+  "fake.sqs.Queue": {
+    "props": {
+      "redrivePolicy": "any",
+      "visibilityTimeout": "number",
+      "fifo": "boolean"
+    },
+    "outputs": {
+      "url": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://sqs.{region}.fake.test/{account}/{physical}"
+        }
+      }
+    }
+  },
+  "fake.sqs.QueuePolicy": {
+    "props": {
+      "queues": "string[]",
+      "policy": "any"
+    }
+  },
+  "fake.sns.Topic": {
+    "props": {
+      "displayName": "string"
+    }
+  },
+  "fake.sns.Subscription": {
+    "props": {
+      "topicArn": {
+        "type": "string",
+        "required": true
+      },
+      "endpoint": {
+        "type": "string",
+        "required": true
+      },
+      "protocol": "string"
+    }
+  },
+  "fake.kms.Key": {
+    "stateful": true,
+    "props": {
+      "policy": "any",
+      "enableKeyRotation": "boolean",
+      "deletionWindowInDays": "number",
+      "description": "string"
+    },
+    "delete": {
+      "kind": "scheduled"
+    }
+  },
+  "fake.kms.Alias": {
+    "props": {
+      "targetKeyId": {
+        "type": "string",
+        "required": true
+      },
+      "aliasName": "string"
+    }
+  },
+  "fake.kms.Grant": {
+    "props": {
+      "keyId": {
+        "type": "string",
+        "required": true
+      },
+      "granteePrincipal": {
+        "type": "string",
+        "replace": true
+      },
+      "operations": {
+        "type": "string[]",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "grantToken": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      }
+    }
+  },
+  "fake.secretsmanager.Secret": {
+    "props": {
+      "secretName": "string",
+      "value": {
+        "type": "string",
+        "secret": true
+      },
+      "description": "string"
+    }
+  },
+  "fake.secrets.RandomPassword": {
+    "stateful": true,
+    "props": {
+      "length": "number",
+      "version": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "value": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      }
+    }
+  },
+  "fake.secrets.getSecret": {
+    "kind": "read",
+    "args": {
+      "id": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "version": "string",
+        "fields": {
+          "map": "string"
+        }
+      }
+    },
+    "driver": {
+      "secret": true
+    },
+    "secret": true
+  },
+  "fake.secrets.findSecret": {
+    "kind": "read",
+    "args": {
+      "id": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "version": "string",
+        "fields": {
+          "map": "string"
+        }
+      }
+    },
+    "driver": {
+      "secret": true
+    },
+    "secret": true
+  },
+  "fake.cloudfront.Distribution": {
+    "props": {
+      "aliases": "string[]",
+      "origin": "any",
+      "origins": "list",
+      "certificateArn": "string",
+      "behaviors": "any",
+      "enabled": "boolean"
+    },
+    "outputs": {
+      "domainName": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}.cloudfront.fake.test"
+        }
+      },
+      "status": {
+        "type": "string",
+        "driver": {
+          "value": "Deployed"
+        }
+      }
+    },
+    "driver": {
+      "latencyMs": 40
+    }
+  },
+  "fake.cloudfront.Origin": {
+    "props": {
+      "distributionId": {
+        "type": "string",
+        "required": true
+      },
+      "originPath": "string",
+      "hostHeader": "string"
+    }
+  },
+  "fake.acm.Certificate": {
+    "props": {
+      "domainName": {
+        "type": "string",
+        "replace": true
+      },
+      "subjectAlternativeNames": {
+        "type": "string[]",
+        "replace": true
+      },
+      "validationMethod": "string"
+    },
+    "outputs": {
+      "validationRecords": {
+        "type": {
+          "list": {
+            "object": {
+              "name": "string",
+              "type": "string",
+              "value": "string"
+            }
+          }
+        },
+        "driver": {
+          "list": {
+            "count": {
+              "prop": "subjectAlternativeNames",
+              "plus": 1
+            },
+            "item": {
+              "name": "_{index}.{props.domainName}",
+              "type": "CNAME",
+              "value": "_{id}-{index}.acm-validations.fake.test"
+            }
+          }
+        }
+      },
+      "validationOptions": {
+        "type": {
+          "map": {
+            "object": {
+              "name": "string",
+              "type": "string",
+              "value": "string"
+            }
+          }
+        },
+        "driver": {
+          "map": {
+            "keys": [
+              "domainName",
+              "subjectAlternativeNames"
+            ],
+            "item": {
+              "name": "_acme.{key}",
+              "type": "CNAME",
+              "value": "_{id}.acm-validations.fake.test"
+            }
+          }
+        }
+      },
+      "status": {
+        "type": "string",
+        "driver": {
+          "live": "status",
+          "default": "PENDING_VALIDATION"
+        }
+      }
+    }
+  },
+  "fake.acm.CertificateValidation": {
+    "props": {
+      "certificateArn": {
+        "type": "string",
+        "required": true
+      },
+      "recordIds": "string[]"
+    },
+    "outputs": {
+      "certificateArn": {
+        "type": "string",
+        "driver": {
+          "prop": "certificateArn"
+        }
+      }
+    },
+    "errors": [
+      "fake.acm.ValidationFailed"
+    ]
+  },
+  "fake.dns.Zone": {
+    "stateful": true,
+    "props": {
+      "zoneName": {
+        "type": "string",
+        "replace": true
+      },
+      "delegationSetId": "string"
+    },
+    "outputs": {
+      "nameServers": {
+        "type": {
+          "list": "string"
+        },
+        "stable": true,
+        "driver": {
+          "list": {
+            "count": 4,
+            "template": "ns-{index}.{id}.fake-dns.test"
+          }
+        }
+      }
+    }
+  },
+  "fake.dns.DelegationSet": {
+    "props": {
+      "reference": "string"
+    }
+  },
+  "fake.dns.Record": {
+    "props": {
+      "zoneId": {
+        "type": "string",
+        "required": true
+      },
+      "type": "string",
+      "name": "string",
+      "content": "string",
+      "values": "string[]",
+      "proxied": "boolean",
+      "ttl": "number"
+    }
+  },
+  "fake.dns.getZone": {
+    "kind": "read",
+    "args": {
+      "name": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "name": "string"
+      }
+    },
+    "driver": {
+      "collection": "zones",
+      "match": [
+        "name"
+      ]
+    }
+  },
+  "fake.dns.findZone": {
+    "kind": "read",
+    "args": {
+      "name": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "name": "string"
+      }
+    },
+    "driver": {
+      "collection": "zones",
+      "match": [
+        "name"
+      ]
+    }
+  },
+  "fake.ec2.findAvailabilityZones": {
+    "kind": "read",
+    "args": {
+      "state": "string"
+    },
+    "result": {
+      "list": {
+        "object": {
+          "name": "string",
+          "state": "string"
+        }
+      }
+    },
+    "driver": {
+      "collection": "azs",
+      "match": [
+        "state"
+      ],
+      "many": true
+    }
+  },
+  "fake.workers.Script": {
+    "props": {
+      "scriptName": "string",
+      "code": "any",
+      "bindings": {
+        "type": "any",
+        "secret": "allowed"
+      },
+      "route": "string"
+    },
+    "outputs": {
+      "latestVersionId": {
+        "type": "string",
+        "driver": {
+          "template": "v-{id}-{version}"
+        }
+      },
+      "workersDevUrl": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://{physical}.workers.fake.test"
+        }
+      }
+    }
+  },
+  "fake.workers.Deployment": {
+    "props": {
+      "scriptName": {
+        "type": "string",
+        "required": true
+      },
+      "versions": "list"
+    }
+  },
+  "fake.workers.Secret": {
+    "props": {
+      "scriptName": {
+        "type": "string",
+        "required": true
+      },
+      "secretName": "string",
+      "value": {
+        "type": "string",
+        "secret": true
+      }
+    }
+  },
+  "fake.workers.DurableNamespace": {
+    "plan": true,
+    "stateful": true,
+    "props": {
+      "classes": "list",
+      "storage": "string"
+    }
+  },
+  "fake.workers.findVersions": {
+    "kind": "read",
+    "args": {
+      "scriptName": "string"
+    },
+    "result": {
+      "list": {
+        "object": {
+          "id": "string"
+        }
+      }
+    },
+    "driver": {
+      "collection": "workerVersions",
+      "match": [
+        "scriptName"
+      ],
+      "many": true
+    }
+  },
+  "fake.d1.Database": {
+    "stateful": true,
+    "props": {
+      "databaseName": "string"
+    }
+  },
+  "fake.kv.Namespace": {
+    "stateful": true,
+    "props": {
+      "title": "string"
+    },
+    "delete": {
+      "kind": "delete"
+    }
+  },
+  "fake.command.Command": {
+    "effect": true,
+    "props": {
+      "run": {
+        "type": "string[]",
+        "required": true
+      },
+      "cwd": "string",
+      "env": {
+        "type": "object",
+        "secret": "allowed"
+      },
+      "triggers": "any"
+    },
+    "outputs": {
+      "exitCode": {
+        "type": "number",
+        "driver": {
+          "value": 0
+        }
+      },
+      "ranAt": {
+        "type": "number",
+        "driver": {
+          "version": true
+        }
+      }
+    },
+    "errors": [
+      "fake.command.Failed",
+      {
+        "tag": "fake.command.NotReady",
+        "transient": true
+      }
+    ]
+  },
+  "fake.build.Build": {
+    "effect": true,
+    "props": {
+      "cwd": "string",
+      "command": "string[]",
+      "inputs": "any",
+      "env": {
+        "type": "object",
+        "secret": "allowed"
+      },
+      "output": "string",
+      "triggers": "any"
+    },
+    "outputs": {
+      "hash": {
+        "type": "string",
+        "driver": {
+          "template": "build-{id}-v{version}"
+        }
+      },
+      "output": {
+        "type": "string",
+        "driver": {
+          "template": "artifact://{id}/v{version}"
+        }
+      },
+      "digest": {
+        "type": "string",
+        "driver": {
+          "template": "sha256:bld{id}v{version}"
+        }
+      }
+    },
+    "errors": [
+      "fake.build.Failed"
+    ]
+  },
+  "fake.http.Request": {
+    "effect": true,
+    "props": {
+      "method": "string",
+      "url": {
+        "type": "string",
+        "required": true
+      },
+      "headers": {
+        "type": "object",
+        "secret": "allowed"
+      },
+      "body": {
+        "type": "any",
+        "secret": "allowed"
+      },
+      "expect": "any",
+      "triggers": "any"
+    },
+    "outputs": {
+      "status": {
+        "type": "number",
+        "driver": {
+          "value": 200
+        }
+      }
+    },
+    "errors": [
+      {
+        "tag": "fake.http.UnexpectedStatus",
+        "transient": true
+      },
+      "fake.http.Failed"
+    ]
+  },
+  "fake.stripe.Product": {
+    "stateful": true,
+    "props": {
+      "productName": "string",
+      "metadata": "object"
+    },
+    "delete": {
+      "kind": "archive"
+    }
+  },
+  "fake.stripe.Price": {
+    "props": {
+      "product": {
+        "type": "string",
+        "replace": true
+      },
+      "unitAmount": {
+        "type": "number",
+        "replace": true
+      },
+      "interval": {
+        "type": "string",
+        "replace": true
+      },
+      "lookupKey": "string",
+      "transferLookupKey": "boolean"
+    },
+    "delete": {
+      "kind": "archive"
+    }
+  },
+  "fake.stripe.WebhookEndpoint": {
+    "props": {
+      "url": {
+        "type": "string",
+        "replace": true
+      },
+      "events": "string[]"
+    },
+    "outputs": {
+      "secret": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      }
+    }
+  },
+  "fake.github.Repository": {
+    "stateful": true,
+    "props": {
+      "owner": {
+        "type": "string",
+        "replace": true
+      },
+      "repoName": "string",
+      "private": "boolean",
+      "topics": "string[]",
+      "deleteBranchOnMerge": "boolean"
+    },
+    "outputs": {
+      "fullName": {
+        "type": "string",
+        "driver": {
+          "template": "{props.owner}/{props.repoName}"
+        }
+      }
+    },
+    "driver": {
+      "unique": [
+        "repoName"
+      ]
+    }
+  },
+  "fake.github.Environment": {
+    "props": {
+      "repository": {
+        "type": "string",
+        "replace": true
+      },
+      "environmentName": "string",
+      "reviewers": "string[]",
+      "waitTimer": "number",
+      "preventSelfReview": "boolean"
+    }
+  },
+  "fake.github.EnvironmentSecret": {
+    "props": {
+      "repository": {
+        "type": "string",
+        "required": true
+      },
+      "environment": {
+        "type": "string",
+        "required": true
+      },
+      "secretName": "string",
+      "value": {
+        "type": "string",
+        "secret": true
+      }
+    }
+  },
+  "fake.github.RepositorySecret": {
+    "props": {
+      "repository": {
+        "type": "string",
+        "required": true
+      },
+      "secretName": "string",
+      "value": {
+        "type": "string",
+        "secret": true
+      }
+    }
+  },
+  "fake.github.App": {
+    "recovery": "read-by-query",
+    "props": {
+      "appName": "string",
+      "permissions": "object"
+    },
+    "outputs": {
+      "appId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}"
+        }
+      },
+      "pem": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      },
+      "clientSecret": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      }
+    }
+  },
+  "fake.github.findInstallation": {
+    "kind": "read",
+    "args": {
+      "appId": "string",
+      "org": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "appId": "string"
+      }
+    },
+    "driver": {
+      "collection": "installations",
+      "match": [
+        "appId"
+      ]
+    }
+  },
+  "fake.github.findOpenPullRequests": {
+    "kind": "read",
+    "args": {
+      "repo": "string"
+    },
+    "result": {
+      "list": {
+        "object": {
+          "number": "number",
+          "branch": "string"
+        }
+      }
+    },
+    "driver": {
+      "collection": "pulls",
+      "match": [
+        "repo"
+      ],
+      "many": true
+    }
+  },
+  "fake.github.getPullRequest": {
+    "kind": "read",
+    "args": {
+      "repo": "string",
+      "number": "number"
+    },
+    "result": {
+      "object": {
+        "number": "number",
+        "mergeable": "string"
+      }
+    },
+    "driver": {
+      "collection": "pulls",
+      "match": [
+        "repo",
+        "number"
+      ]
+    }
+  },
+  "fake.vercel.Project": {
+    "props": {
+      "gitRepository": "string",
+      "framework": "string"
+    },
+    "outputs": {
+      "url": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{physical}.vercel.fake.test"
+        }
+      }
+    }
+  },
+  "fake.vercel.EnvironmentVariable": {
+    "props": {
+      "projectId": {
+        "type": "string",
+        "required": true
+      },
+      "key": "string",
+      "value": {
+        "type": "string",
+        "secret": "allowed"
+      }
+    }
+  },
+  "fake.vercel.ProjectDomain": {
+    "props": {
+      "projectId": {
+        "type": "string",
+        "required": true
+      },
+      "domain": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "verification": {
+        "type": {
+          "list": {
+            "object": {
+              "name": "string",
+              "value": "string"
+            }
+          }
+        },
+        "stable": true,
+        "driver": {
+          "list": {
+            "count": 1,
+            "item": {
+              "name": "_vercel",
+              "value": "vc-domain-verify={id}"
+            }
+          }
+        }
+      },
+      "verified": {
+        "type": "boolean",
+        "driver": {
+          "live": "verified",
+          "default": false
+        }
+      }
+    }
+  },
+  "fake.vercel.ProjectRedirect": {
+    "props": {
+      "projectId": {
+        "type": "string",
+        "required": true
+      },
+      "from": "string",
+      "to": "string"
+    },
+    "errors": [
+      {
+        "tag": "fake.vercel.DomainNotVerified",
+        "transient": true
+      }
+    ]
+  },
+  "fake.vercel.getDomain": {
+    "kind": "read",
+    "args": {
+      "domain": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "verified": "boolean"
+      }
+    },
+    "driver": {
+      "resource": "fake.vercel.ProjectDomain",
+      "match": [
+        "domain"
+      ]
+    }
+  },
+  "fake.workos.Organization": {
+    "props": {
+      "organizationName": "string",
+      "domains": "string[]"
+    }
+  },
+  "fake.workos.SsoConnection": {
+    "props": {
+      "organizationId": {
+        "type": "string",
+        "required": true
+      },
+      "type": "string",
+      "metadataUrl": "string"
+    },
+    "outputs": {
+      "state": {
+        "type": "string",
+        "driver": {
+          "live": "state",
+          "default": "unlinked"
+        }
+      },
+      "setupLink": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "https://setup.workos.fake.test/{id}"
+        }
+      },
+      "directoryId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "dir-{id}"
+        }
+      }
+    }
+  },
+  "fake.workos.DirectoryUser": {
+    "props": {
+      "directoryId": {
+        "type": "string",
+        "required": true
+      },
+      "email": "string"
+    }
+  },
+  "fake.workos.getConnection": {
+    "kind": "read",
+    "args": {
+      "id": "string"
+    },
+    "result": {
+      "object": {
+        "id": "string",
+        "state": "string"
+      }
+    },
+    "driver": {
+      "resource": "fake.workos.SsoConnection",
+      "match": [
+        "id"
+      ]
+    }
+  },
+  "fake.auth0.Client": {
+    "recovery": "read-by-query",
+    "props": {
+      "clientName": "string",
+      "appMetadata": "object",
+      "callbacks": "string[]",
+      "secretVersion": "string"
+    },
+    "outputs": {
+      "clientId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}"
+        }
+      },
+      "clientSecret": {
+        "type": "string",
+        "secret": true
+      }
+    },
+    "driver": {
+      "rotateOn": "secretVersion"
+    }
+  },
+  "fake.auth0.ResourceServer": {
+    "props": {
+      "identifier": {
+        "type": "string",
+        "replace": true
+      },
+      "scopes": "list"
+    },
+    "outputs": {
+      "scopes": {
+        "type": {
+          "list": {
+            "object": {
+              "value": "string"
+            }
+          }
+        },
+        "echo": "scopes"
+      }
+    }
+  },
+  "fake.auth0.ClientGrant": {
+    "props": {
+      "clientId": {
+        "type": "string",
+        "required": true
+      },
+      "audience": {
+        "type": "string",
+        "required": true
+      },
+      "scopes": "string[]"
+    }
+  },
+  "fake.auth0.User": {
+    "recovery": "read-by-query",
+    "props": {
+      "email": {
+        "type": "string",
+        "replace": true
+      },
+      "connection": "string",
+      "password": {
+        "type": "string",
+        "secret": true
+      },
+      "appMetadata": "object"
+    }
+  },
+  "fake.neon.Project": {
+    "stateful": true,
+    "props": {
+      "projectName": "string",
+      "region": "string"
+    },
+    "outputs": {
+      "defaultBranchId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "br-main-{id}"
+        }
+      }
+    },
+    "driver": {
+      "creates": [
+        {
+          "type": "fake.neon.Branch",
+          "physical": "br-main-{id}",
+          "props": {
+            "projectId": "{id}",
+            "branchName": "main"
+          }
+        }
+      ]
+    }
+  },
+  "fake.neon.Branch": {
+    "props": {
+      "projectId": {
+        "type": "string",
+        "required": true
+      },
+      "parentId": "string",
+      "branchName": "string"
+    },
+    "errors": [
+      {
+        "tag": "fake.neon.RateLimited",
+        "transient": true
+      }
+    ]
+  },
+  "fake.neon.Database": {
+    "stateful": true,
+    "props": {
+      "branchId": {
+        "type": "string",
+        "required": true
+      },
+      "databaseName": "string"
+    }
+  },
+  "fake.neon.Role": {
+    "props": {
+      "branchId": {
+        "type": "string",
+        "required": true
+      },
+      "roleName": "string"
+    },
+    "outputs": {
+      "password": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      }
+    }
+  },
+  "fake.neon.Endpoint": {
+    "props": {
+      "branchId": {
+        "type": "string",
+        "required": true
+      },
+      "mode": "string"
+    },
+    "outputs": {
+      "host": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "{id}.neon.fake.test"
+        }
+      }
+    }
+  },
+  "fake.planetscale.Database": {
+    "stateful": true,
+    "props": {
+      "databaseName": "string",
+      "safeMigrations": "boolean"
+    }
+  },
+  "fake.planetscale.Branch": {
+    "props": {
+      "database": {
+        "type": "string",
+        "required": true
+      },
+      "base": "string"
+    }
+  },
+  "fake.planetscale.DeployRequest": {
+    "props": {
+      "database": {
+        "type": "string",
+        "required": true
+      },
+      "from": {
+        "type": "string",
+        "required": true
+      },
+      "notes": "string"
+    },
+    "outputs": {
+      "state": {
+        "type": "string",
+        "driver": {
+          "live": "state",
+          "default": "ready"
+        }
+      },
+      "revertableUntil": {
+        "type": "string",
+        "driver": {
+          "template": "window-{id}"
+        }
+      }
+    },
+    "errors": [
+      "fake.planetscale.Closed"
+    ],
+    "driver": {
+      "waiter": {
+        "live": "state",
+        "default": "ready",
+        "done": [
+          "ready",
+          "deployed"
+        ],
+        "failed": {
+          "closed": "fake.planetscale.Closed"
+        }
+      }
+    }
+  },
+  "fake.planetscale.Cutover": {
+    "props": {
+      "deployRequest": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "errors": [
+      {
+        "tag": "fake.planetscale.MDLBlocked",
+        "transient": true
+      },
+      "fake.planetscale.RevertWindowClosed"
+    ]
+  },
+  "fake.launchdarkly.Environment": {
+    "props": {
+      "environmentKey": "string"
+    }
+  },
+  "fake.launchdarkly.Flag": {
+    "props": {
+      "flagKey": "string",
+      "variations": "list"
+    }
+  },
+  "fake.launchdarkly.FlagEnvironment": {
+    "props": {
+      "flag": {
+        "type": "string",
+        "required": true
+      },
+      "environment": {
+        "type": "string",
+        "required": true
+      },
+      "on": "boolean",
+      "targets": "list"
+    }
+  },
+  "fake.slack.App": {
+    "props": {
+      "manifest": "any"
+    },
+    "outputs": {
+      "appId": {
+        "type": "string",
+        "stable": true,
+        "driver": {
+          "template": "A{id}"
+        }
+      },
+      "signingSecret": {
+        "type": "string",
+        "secret": true,
+        "stable": true
+      }
+    },
+    "errors": [
+      {
+        "tag": "fake.slack.UrlNotVerified",
+        "transient": true
+      }
+    ]
+  },
+  "fake.test.Echo": {
+    "props": {
+      "value": "string"
+    },
+    "outputs": {
+      "echoed": {
+        "type": "string",
+        "echo": "value"
+      }
+    }
+  },
+  "fake.test.Liar": {
+    "props": {
+      "value": "string"
+    },
+    "outputs": {
+      "echoed": {
+        "type": "string",
+        "echo": "value",
+        "driver": {
+          "template": "not-{props.value}"
+        }
+      }
+    }
+  },
+  "fake.test.Undeclared": {
+    "props": {
+      "value": "string"
+    }
+  },
+  "fake.test.DestroyFirst": {
+    "replace": "destroy-first",
+    "props": {
+      "slot": {
+        "type": "string",
+        "replace": true
+      },
+      "size": "string"
+    },
+    "driver": {
+      "unique": [
+        "slot"
+      ]
+    }
+  },
+  "fake.test.Blob": {
+    "props": {
+      "data": "any"
+    },
+    "outputs": {
+      "blob": {
+        "type": "any",
+        "driver": {
+          "prop": "data"
+        }
+      },
+      "items": {
+        "type": {
+          "list": "string"
+        },
+        "driver": {
+          "prop": "data"
+        }
+      }
+    }
+  }
+}

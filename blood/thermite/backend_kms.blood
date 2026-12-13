@@ -1,0 +1,106 @@
+namespace thermite;
+
+// Project is already in the prefix. Even the empty stack gets a nonempty segment.
+priv fn thermite_kms_path(stack: str, stage: str, generation: str) -> str {
+    "keys/$generation/s${thermite.hex(std.bytes.of_str(stack))}/t${thermite.hex(std.bytes.of_str(stage))}.json"
+}
+
+priv fn thermite_kms_context(project: str, stack: str, stage: str, generation: str) -> jv.Json {
+    let ctx = jv.obj()
+    jv.Json.set(mut ctx, "thermite:project", jv.s(project))
+    jv.Json.set(mut ctx, "thermite:stack", jv.s(stack))
+    jv.Json.set(mut ctx, "thermite:stage", jv.s(stage))
+    jv.Json.set(mut ctx, "thermite:generation", jv.s(generation))
+    ctx
+}
+
+// Supply KeyId even for Decrypt. Neither it nor the authenticated context
+// comes from S3. KMS resolves aliases to their backing keys.
+priv fn thermite_kms_request(key: str, ctx: jv.Json) -> jv.Json {
+    let body = jv.obj()
+    jv.Json.set(mut body, "KeyId", jv.s(key))
+    jv.Json.set(mut body, "EncryptionContext", ctx.clone())
+    body
+}
+
+// Construct from an allowlist, never by editing a GenerateDataKey response.
+priv fn thermite_kms_record(ctx: jv.Json, blob: str) -> str {
+    let record = jv.obj()
+    jv.Json.set(mut record, "version", jv.u(1))
+    jv.Json.set(mut record, "context", ctx.clone())
+    jv.Json.set(mut record, "ciphertext", jv.s(blob))
+    jv.Json.write(record)
+}
+
+// KMS CiphertextBlob: 1..6144 bytes, standard padded base64.
+priv fn thermite_kms_blob(blob: str) -> bool {
+    if blob.len == 0 || blob.len > 8192 { return false }
+    let bytes = std.buf.new<u8>()
+    let n: u64 = std.enc.base64_decode(blob, std.enc.Base64.Standard, mut bytes) ?? { return false }
+    n > 0 && n <= 6144
+}
+
+priv fn thermite_kms_read(ctx: jv.Json, content: str) -> Option<str> {
+    let record = jv.parse(content) ?? { return .None }
+    let blob = jv.Json.text(jv.Json.get(record, "ciphertext"))
+    // Exact v1 encoding also rejects duplicate fields collapsed by the parser.
+    if !thermite_kms_blob(blob) || content != thermite_kms_record(ctx, blob) { return .None }
+    .Some(blob)
+}
+
+priv fn thermite_kms_wipe(mut bytes: buf<u8>) {
+    let scratch: [u8] = bytes.slice_u8_mut(0, bytes.len())
+    std.mem.volatile_zero(mut scratch)
+}
+
+// Borrow the encoded key. Callers wipe the decode buffer on every exit.
+priv fn thermite_kms_plain(reply: jv.Json, mut bytes: buf<u8>) -> bool {
+    let i = jv.Json.index(reply, "Plaintext") ?? { return false }
+    if !jv.Json.is_str(reply.items[i]) || reply.items[i].s.len != 44 { return false }
+    let n: u64 = std.enc.base64_decode(reply.items[i].s, std.enc.Base64.Standard, mut bytes) ?? { return false }
+    n == 32
+}
+
+priv fn thermite_kms_invalid(path: str) -> thermite.StoreError {
+    thermite.StoreError { text: "$path: invalid KMS data key response; check the KMS endpoint and configured key" }
+}
+
+priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, path: str, ctx: jv.Json) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let body = thermite_kms_request(cfg.kms, ctx)
+    jv.Json.set(mut body, "KeySpec", jv.s("AES_256"))
+    let reply = thermite.kms_call(cfg, "GenerateDataKey", body)?
+    let blob = jv.Json.text(jv.Json.get(reply, "CiphertextBlob"))
+    let bytes = std.buf.new<u8>()
+    defer thermite_kms_wipe(mut bytes)
+    if !thermite_kms_blob(blob) || !thermite_kms_plain(reply, mut bytes) { fail thermite_kms_invalid(path) }
+    if !thermite_vault_put(cfg, state, path, thermite_kms_record(ctx, blob), "*")? { return .None }
+    .Some(std.slice.to_vec(bytes.view_of()))
+}
+
+/// Only a confirmed miss can create a key. If the conditional write loses,
+/// discard our candidate before reading and decrypting the winner.
+fn thermite.s3_stage_key(cfg: thermite.S3, state: thermite.State, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let path = thermite_kms_path(state.stack, state.stage, state.generation)
+    let ctx = thermite_kms_context(cfg.project, state.stack, state.stage, state.generation)
+    let object: thermite.S3Object = match thermite.s3_get(cfg, path)? {
+        .Some(found) => found,
+        .None => {
+            if !create { return .None }
+            let generated = thermite_kms_generate(cfg, state, path, ctx)?
+            if generated.is_some() { return generated }
+            thermite.s3_get(cfg, path)? ?? {
+                fail thermite.StoreError { text: "$path: stage key disappeared after a concurrent create; check S3 object versions before retrying" }
+            }
+        },
+    }
+    let blob = thermite_kms_read(ctx, object.content) ?? {
+        fail thermite.StoreError { text: "$path: invalid or mismatched stage key; restore the original envelope for this project, stack and stage" }
+    }
+    let body = thermite_kms_request(cfg.kms, ctx)
+    jv.Json.set(mut body, "CiphertextBlob", jv.s(blob))
+    let reply = thermite.kms_call(cfg, "Decrypt", body)?
+    let bytes = std.buf.new<u8>()
+    defer thermite_kms_wipe(mut bytes)
+    if !thermite_kms_plain(reply, mut bytes) { fail thermite_kms_invalid(path) }
+    .Some(std.slice.to_vec(bytes.view_of()))
+}

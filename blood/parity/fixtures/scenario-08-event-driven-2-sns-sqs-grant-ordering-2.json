@@ -1,0 +1,47 @@
+{
+ "about": "scenarios/08-event-driven/2-sns-sqs-grant-ordering as its runner leaves it before step 2 (without it the plan is just as green).",
+ "scenario": "08-event-driven/2-sns-sqs-grant-ordering",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/08-event-driven/2-sns-sqs-grant-ordering/racy",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

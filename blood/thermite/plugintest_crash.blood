@@ -1,0 +1,275 @@
+namespace thermite;
+
+// The checks of plugin test that kill runs (Rust: journal.rs `crash` and `twice`): against the fake, a run killed
+// right after each write the API carried out, and every call made twice in a row as the run after a crash makes it.
+
+/// The key of the last call a run started, from its events: what it was doing when it was killed.
+fn thermite.pt_doing(events: Vec<jv.Json>) -> str {
+    let i: u64 = events.len()
+    while i > 0 {
+        i -= 1
+        if jv.Json.get(events[i], "event").as_str() == .Some("start") {
+            return jv.Json.get(events[i], "key").as_str() ?? "the plan"
+        }
+    }
+    "the plan"
+}
+
+/// What failed in a run, by key: (key, "tag message").
+fn thermite.pt_failures(result: Result<jv.Json, str>) -> Vec<(str, str)> {
+    let r: jv.Json = match result { .Ok(r) => r.clone(), .Err(why) => return [("", why.clone())] }
+    if jv.Json.get(r, "outcome").as_str() == .Some("converged") { return [] }
+    let out: Vec<(str, str)> = []
+    for f in jv.Json.get(r, "failed").items {
+        out.push((jv.Json.get(f, "key").text(), "${jv.Json.get(f, "tag").text()} ${jv.Json.get(f, "message").text()}"))
+    }
+    if out.len() == 0 {
+        out.push(("", "the run ended ${jv.Json.write(jv.Json.get(r, "outcome"))}: ${thermite.pt_brief(jv.Json.get(r, "diagnostics"))}"))
+    }
+    out
+}
+
+/// What a check found: problems, and what tests/test.json says can't be helped, with why (sorted).
+struct thermite.PtFound {
+    problems: Vec<str>
+    known: Vec<str>
+}
+
+/// A problem of a key's: known when its type is one tests/test.json names as unrecoverable.
+fn thermite.PtFound.of(mut f: thermite.PtFound, ctx: thermite.PtCtx, key: str, problem: str) {
+    match thermite.pt_unrecoverable(ctx, key) {
+        .Some(why) => thermite.set_insert(mut f.known, "$key: $why"),
+        .None => f.problems.push(problem.clone()),
+    }
+}
+
+/// Whether every failure of a run is a known one: then the run after it is the one to look at.
+fn thermite.PtFound.known_only(mut f: thermite.PtFound, ctx: thermite.PtCtx, failed: Vec<(str, str)>, at: str) -> bool {
+    if failed.len() == 0 { return false }
+    for x in failed { if thermite.pt_unrecoverable(ctx, x.0).is_none() { return false } }
+    for x in failed { thermite.PtFound.of(mut f, ctx, x.0, "$at: ${x.1}") }
+    true
+}
+
+fn thermite.PtFound.step(f: thermite.PtFound, name: str, note: str, fix: str) -> thermite.Step {
+    let shown: str = note.clone()
+    if f.known.len() > 0 { shown.push("; known, as tests/test.json says (unrecoverable): ${std.text.join(f.known, "; ")}") }
+    thermite.pt_outcome(name, f.problems, shown, fix, thermite.PT_JOURNAL_SHOWN)
+}
+
+/// Crash (Rust: `crash`): against the fake, the case's first apply is killed right after each write the API carried
+/// out, one write a run; the next apply has to converge on the resources a run without a crash makes.
+fn thermite.pt_crash(ctx: thermite.PtCtx, scratch: str, program: str, like: thermite.PtProject, reference: thermite.State, points: Vec<(u64, str)>) -> thermite.Step needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let name: str = "crash"
+    let fix: str = "make a create find what an interrupted run made: when the engine says recovering, look for the resource first, by the physical name the engine passes or by what the program declares, and take it over; or make the create idempotent. A create that has several requests has to finish one that stopped half way"
+    if ctx.fake.is_none() {
+        return thermite.step_passed(name, "not run: a run killed between two requests to the API needs the fake. Twice kills a run after each call")
+    }
+    if points.len() == 0 { return thermite.step_passed(name, "not run: the first apply asked the API for nothing") }
+    let expected: jv.Json = thermite.pt_identities(ctx, reference)
+    let found = thermite.PtFound { problems: [], known: [] }
+    let crashes: u64 = 0
+    for point in points {
+        let write: u64 = point.0
+        thermite.pt_fake_reset()
+        thermite.Crash.revive()
+        thermite.pt_fake_crash_after(write)
+        let project: thermite.PtProject = match thermite.pt_make(thermite.pt_dir_of(scratch, "crash-$write"), ctx, program, .Some(like.clone())) {
+            .Ok(p) => p,
+            .Err(why) => {
+                found.problems.push(why)
+                break
+            },
+        }
+        let _ = thermite.PtLog.take()
+        let killed: Result<jv.Json, str> = thermite.pt_apply_plain(project)
+        let hit: (jv.Json, str) = match thermite.pt_fake_crashed() {
+            .Some(h) => h,
+            .None => {
+                // The run asked for fewer writes than the first one did: nothing was killed.
+                thermite.Crash.revive()
+                found.problems.push("the first apply of a new project made fewer than $write writes, and the first one of the case made more: ${thermite.pt_shown_result(killed)}")
+                let _ = thermite.pt_destroy(project)
+                break
+            },
+        }
+        crashes += 1
+        // What the API had when the run died, whatever the dead run asked for afterwards.
+        thermite.pt_fake_set_state(hit.0)
+        thermite.Crash.revive()
+        let at: str = "after a crash right after write $write (${hit.1}) of ${thermite.pt_doing(thermite.PtLog.take())}"
+        let next: Result<jv.Json, str> = thermite.pt_apply_plain(project)
+        // A known failure stops the run after the crash, and the run after that one goes on without it.
+        if thermite.PtFound.known_only(mut found, ctx, thermite.pt_failures(next), "$at, the next apply failed") {
+            next = thermite.pt_apply_plain(project)
+        }
+        match thermite.pt_converged(next) {
+            .Err(why) => found.problems.push("$at, the next apply failed: $why"),
+            .Ok(_) => {
+                let now: jv.Json = thermite.pt_identities(ctx, thermite.pt_state(project))
+                // A resource made again because what it is under was made again is the finding of what it is under.
+                let again: Vec<str> = []
+                for i in 0..expected.keys.len() {
+                    let same: bool = match jv.Json.field(now, expected.keys[i]) { .Some(v) => jv.Json.eq(v, expected.items[i]), .None => false }
+                    if !same { again.push(expected.keys[i].clone()) }
+                }
+                for i in 0..expected.keys.len() {
+                    let key: str = expected.keys[i]
+                    let made: jv.Json = expected.items[i]
+                    let there: jv.Json = jv.Json.get(now, key)
+                    let under: bool = match thermite.State.row_index(reference, key) {
+                        .Some(k) => thermite.pt_meets(reference.rows[k].deps, again),
+                        .None => false,
+                    }
+                    if !jv.Json.eq(there, made) && !under {
+                        thermite.PtFound.of(mut found, ctx, key, "$at, $key is ${thermite.pt_brief(there)} where a run without a crash made ${thermite.pt_brief(made)}: the run after the crash made it again")
+                    }
+                }
+                match thermite.pt_planned(project, false) { .Err(why) => found.problems.push("$at and the next apply, $why"), .Ok(_) => () }
+                match thermite.pt_clean(project) { .Err(why) => found.problems.push("$at and the next apply, a refresh found that $why"), .Ok(_) => () }
+            },
+        }
+        match thermite.pt_converged(thermite.pt_destroy(project)) {
+            .Err(why) => found.problems.push("$at, the destroy failed: $why"),
+            .Ok(_) => (),
+        }
+        // A project a crash was made in is looked at for the planted credential, and then it goes.
+        if ctx.planted && thermite.has_text(thermite.pt_written(project.dir), thermite.PT_PLANTED) {
+            found.problems.push("$at, the credential is in what the runs wrote to .thermite: a plan, a state file or their backups")
+        }
+        try { std.sys.Fs.remove_tree(thermite.parent(project.dir))? } catch { _ => () }
+    }
+    thermite.PtFound.step(found, name, "the first apply killed right after each of $crashes writes, of up to ${thermite.PT_PER_TYPE} resources of each type, and the run after it made nothing twice", fix)
+}
+
+/// How one chain of twice went.
+struct thermite.PtChain {
+    again: thermite.Past
+    /// What the first of two creates made, by key.
+    made: Vec<(str, jv.Json)>
+    converged: bool
+}
+
+/// Runs a command again and again, each run killed right after the first call it makes that no run was killed after
+/// yet, until a run gets through (Rust: `chain`).
+fn thermite.pt_chain(ctx: thermite.PtCtx, project: thermite.PtProject, destroy: bool, phase: str, mut found: thermite.PtFound) -> thermite.PtChain needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let chain = thermite.PtChain { again: thermite.Past { calls: [], types: [] }, made: [], converged: false }
+    for round in 0..thermite.PT_MAX_ROUNDS {
+        thermite.Crash.revive()
+        thermite.Crash.arm(chain.again.clone())
+        let _ = thermite.PtLog.take()
+        let result: Result<jv.Json, str> = if destroy { thermite.pt_destroy(project) } else { thermite.pt_apply_plain(project) }
+        let failed: Vec<(str, str)> = []
+        for event in thermite.PtLog.take() {
+            if jv.Json.get(event, "event").as_str() != .Some("failed") || jv.Json.get(event, "tag").as_str() == .Some("E_CRASHED") { continue }
+            let key: str = jv.Json.get(event, "key").text()
+            let why: str = "${jv.Json.get(event, "tag").text()} ${jv.Json.get(event, "message").text()}"
+            let op: Option<str> = .None
+            for c in chain.again.calls {
+                if op.is_none() && c.starts_with("$key|") && thermite.find_from(c[(key.len + 1)..c.len].clone(), "|", 0).is_none() {
+                    op = .Some(c[(key.len + 1)..c.len].clone())
+                }
+            }
+            let problem: str = match op {
+                .Some(o) => "in $phase, the second $o of $key failed: $why",
+                .None => "in $phase, $key failed: $why",
+            }
+            failed.push((key, problem))
+        }
+        let died: thermite.Died = match thermite.Crash.died() {
+            .Some(d) => d,
+            .None => {
+                thermite.Crash.revive()
+                chain.converged = thermite.pt_converged(result).is_ok()
+                // A failure stops the chain, a known one too.
+                if !chain.converged && thermite.PtFound.known_only(mut found, ctx, failed, phase) { return chain }
+                for x in failed { thermite.PtFound.of(mut found, ctx, x.0, x.1) }
+                return chain
+            },
+        }
+        for x in failed { thermite.PtFound.of(mut found, ctx, x.0, x.1) }
+        if died.op == "create" || died.op == "replace" {
+            let kept: Vec<(str, jv.Json)> = []
+            for m in chain.made { if m.0 != died.key { kept.push(m.clone()) } }
+            kept.push((died.key.clone(), died.result.clone()))
+            chain.made = kept
+        }
+        // Up to PT_PER_TYPE calls of a type and an operation are made twice: the rest are the same code again.
+        let of_type: u64 = 0
+        for c in chain.again.calls {
+            match thermite.find_from(c, "|", 0) {
+                .Some(bar) => if thermite.pt_type_of(c[0..bar].clone()) == thermite.pt_type_of(died.key) && c[(bar + 1)..c.len].clone() == died.op { of_type += 1 },
+                .None => (),
+            }
+        }
+        if of_type + 1 >= thermite.PT_PER_TYPE { thermite.set_insert(mut chain.again.types, "${thermite.pt_type_of(died.key)}|${died.op}") }
+        thermite.set_insert(mut chain.again.calls, "${died.key}|${died.op}")
+    }
+    thermite.Crash.revive()
+    found.problems.push("$phase never got through: every run was killed")
+    chain
+}
+
+/// Twice (Rust: `twice`): every create, update and delete of the case is made twice in a row (D28).
+fn thermite.pt_twice(ctx: thermite.PtCtx, scratch: str, program: str, update: Option<str>, like: thermite.PtProject) -> thermite.Step needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let name: str = "twice"
+    let fix: str = "make every call safe to make twice: a create that is recovering finds what the first one made and takes it over, an update makes the resource what the props say however often it runs, and a delete of what is already gone succeeds (or throws E_RESOURCE_GONE)"
+    if ctx.fake.is_some() { thermite.pt_fake_reset() }
+    thermite.Crash.revive()
+    let project: thermite.PtProject = match thermite.pt_make(thermite.pt_dir_of(scratch, "twice"), ctx, program, .Some(like.clone())) {
+        .Ok(p) => p,
+        .Err(why) => return thermite.step_failed(name, why, "report it"),
+    }
+    let found = thermite.PtFound { problems: [], known: [] }
+    let calls: u64 = 0
+    let phases: Vec<(str, Option<str>, bool)> = [("the first apply", .Some(program.clone()), false)]
+    match update { .Some(u) => phases.push(("the update", .Some(u.clone()), false)), .None => () }
+    phases.push(("the destroy", .None, true))
+    for ph in phases {
+        let phase: str = ph.0.clone()
+        let destroy: bool = ph.2
+        match ph.1 {
+            .Some(file) => match thermite.pt_program(project, file) {
+                .Err(why) => {
+                    found.problems.push(why)
+                    break
+                },
+                .Ok(_) => (),
+            },
+            .None => (),
+        }
+        let chain: thermite.PtChain = thermite.pt_chain(ctx, project, destroy, phase, mut found)
+        calls += chain.again.calls.len()
+        if !chain.converged {
+            if destroy { found.problems.push("$phase didn't converge") } else { let _ = thermite.pt_destroy(project) }
+            break
+        }
+        if destroy { continue }
+        let state: thermite.State = thermite.pt_state(project)
+        let made: Vec<(str, jv.Json)> = chain.made.clone()
+        made.sort_by(|a: (str, jv.Json), b: (str, jv.Json)| -> Ordering { thermite.cmp_str(a.0, b.0) })
+        for m in made {
+            let key: str = m.0.clone()
+            let row: thermite.Row = match thermite.State.row_index(state, key) { .Some(i) => state.rows[i].clone(), .None => continue }
+            if !thermite.pt_outside(ctx, row) { continue }
+            let first: jv.Json = jv.Json.get(m.1, "physical")
+            if row.physical != first.text() {
+                thermite.PtFound.of(mut found, ctx, key, "in $phase, the second create of $key made another: ${row.physical} where the first made ${thermite.pt_brief(first)}")
+            }
+        }
+        match thermite.pt_planned(project, false) { .Err(why) => found.problems.push("after $phase, $why"), .Ok(_) => () }
+        match thermite.pt_clean(project) { .Err(why) => found.problems.push("after $phase, a refresh found that $why"), .Ok(_) => () }
+    }
+    thermite.PtFound.step(found, name, "$calls calls made twice in a row, of up to ${thermite.PT_PER_TYPE} resources of each type, the second one as a run after a crash makes it", fix)
+}
+
+test "the crash check kills runs after the writes of the first resources of each type" {
+    let starts: Vec<(str, u64)> = [("t.A:a", 0), ("t.A:b", 2), ("t.A:c", 3), ("t.A:d", 3), ("t.B:x", 4)]
+    let points: Vec<(u64, str)> = thermite.pt_points(starts, 6)
+    let shown: Vec<str> = []
+    for p in points { shown.push("${p.0} ${p.1}") }
+    assert std.text.join(shown, ",") == "1 t.A:a,2 t.A:a,3 t.A:b,5 t.B:x,6 t.B:x"
+    let none: Vec<(u64, str)> = thermite.pt_points([], 2)
+    assert none.len() == 2
+    assert none[0].1 == "the plan"
+}

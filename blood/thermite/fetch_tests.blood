@@ -1,0 +1,49 @@
+namespace thermite;
+
+priv fn fetch_t_form(source: str, kind: str, name: str, version: Option<str>, repository: str, subdir: str, reference: Option<str>, url: str) -> bool {
+    let f = thermite.project_parse_source(source)
+    f.kind == kind && f.name == name && f.version == version && f.repository == repository && f.subdir == subdir && f.reference == reference && f.url == url
+}
+
+test "a source is a folder, a registry name, a repository or a URL" {
+    for folder in ["./plugins/stripe", "../shared/plugins/aws", "/opt/plugins/aws"] {
+        assert thermite.project_parse_source(folder).kind == "folder"
+    }
+    assert fetch_t_form("thermite:command", "registry", "command", .None, "", "", .None, "")
+    assert fetch_t_form("thermite:aws@2026.12", "registry", "aws", .Some("2026.12"), "", "", .None, "")
+    assert fetch_t_form("github:anomalyco/thermite-web//plugins/site@v3", "git", "", .None, "anomalyco/thermite-web", "plugins/site", .Some("v3"), "")
+    assert fetch_t_form("github:acme/plugin", "git", "", .None, "acme/plugin", "", .None, "")
+    assert fetch_t_form("https://example.com/releases/plugin.tgz", "url", "", .None, "", "", .None, "https://example.com/releases/plugin.tgz")
+    let sub = thermite.project_parse_source("https://example.com/all.tar.gz//plugins/x")
+    assert sub.kind == "url" && sub.url == "https://example.com/all.tar.gz" && sub.subdir == "plugins/x"
+    for other in ["aws", "plugins/aws", "npm:aws", "", "github:acme", "github:acme/plugin@", "github:ac me/plugin", "thermite:", "thermite:a b", "https://"] {
+        assert thermite.project_parse_source(other).kind == ""
+    }
+}
+
+test "a commit is forty hex digits" {
+    assert fetch_is_commit("0123456789abcdef0123456789abcdef01234567")
+    assert fetch_is_commit("0123456789ABCDEF0123456789abcdef01234567")
+    assert !fetch_is_commit("0123456789abcdef0123456789abcdef0123456")
+    assert !fetch_is_commit("0123456789abcdef0123456789abcdef0123456g")
+    assert !fetch_is_commit("v1")
+}
+
+test "a header is found by its name in any case" {
+    let head: str = "HTTP/1.1 302 Found\r\nContent-Type: text/plain\r\nLocation:  /elsewhere \r\n"
+    assert fetch_header(head, "location") == .Some("/elsewhere")
+    assert fetch_header(head, "LOCATION") == .Some("/elsewhere")
+    assert fetch_header(head, "content-length").is_none()
+}
+
+test "a download's errors read as psychoscript-std's do" {
+    assert thermite.DownloadError.text(thermite.DownloadError.Status { code: 500 }) == "the server answered 500"
+    assert thermite.DownloadError.text(thermite.DownloadError.TooLarge { limit: 67108864 }) == "the body is larger than 67108864 bytes"
+    assert thermite.DownloadError.text(thermite.DownloadError.Transport { text: "host not found" }) == "host not found"
+}
+
+test "an http error reads as ureq's does" {
+    assert fetch_transport_text(http.FetchError.NoAddress { host: "x" }) == "host not found"
+    assert fetch_transport_text(http.FetchError.TooManyRedirects { max: 5 }) == "too many redirects"
+    assert fetch_transport_text(http.FetchError.Network { err: std.sys.IoError { kind: std.sys.IoKind.Other { code: 111 }, path: "" } }) == "io: Connection refused (os error 111)"
+}

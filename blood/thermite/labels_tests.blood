@@ -1,0 +1,117 @@
+namespace thermite;
+
+// labels/crossing.rs's tests.
+
+priv fn thermite_lt_labeled(move v: rt.Value, labels: Vec<str>) -> rt.Value { rt.labeled(v, rt.labels(labels)) }
+
+priv fn thermite_lt_inner(v: rt.Value) -> rt.Value {
+    match v {
+        rt.Value.Labeled { value, .. } => value.clone(),
+        other => other.clone(),
+    }
+}
+
+test "a template keeps its parts" {
+    let places = thermite.placeholders()
+    let host = thermite_lt_inner(thermite.Placeholders.value(mut places, "fake.rds.Instance:main.endpoint", jv.s("string"), false))
+    let port = thermite_lt_inner(thermite.Placeholders.value(mut places, "fake.rds.Instance:main.port", jv.s("number"), false))
+    let host_text: str = thermite.vm_text(host)
+    let port_text: str = thermite.placeholder_number(1).get()?.text
+    assert match port { rt.Value.Number { .. } => true, _ => false }
+    let url: str = "postgres://app@$host_text:$port_text/app"
+    let crossed = thermite.from_vm(thermite_lt_labeled(rt.str(url), ["pending:fake.rds.Instance:main.endpoint", "pending:fake.rds.Instance:main.port"]), places)
+    assert crossed.derived.is_none()
+    assert jv.Json.write(crossed.value) == "{\"$$join\":[\"postgres://app@\",{\"$$pending\":\"fake.rds.Instance:main.endpoint\"},\":\",{\"$$pending\":\"fake.rds.Instance:main.port\"},\"/app\"]}"
+}
+
+test "what was computed from a pending value says so" {
+    let places = thermite.placeholders()
+    let port = thermite_lt_inner(thermite.Placeholders.value(mut places, "db.port", jv.s("number"), false))
+    let value: f64 = match port { rt.Value.Number { value } => value, _ => 0.0 }
+    let same = thermite.from_vm(thermite_lt_labeled(rt.num(value), ["pending:db.port"]), places)
+    assert jv.Json.write(same.value) == "{\"$$pending\":\"db.port\"}"
+    let more = thermite.from_vm(thermite_lt_labeled(rt.num(value + 1.0), ["pending:db.port"]), places)
+    assert more.derived.clone().get()?.name == "db.port"
+    assert !more.derived.clone().get()?.secret
+    // Text whose placeholder a method rewrote.
+    let _ = thermite.Placeholders.value(mut places, "bucket.name", jv.s("string"), false)
+    let upper: str = "${thermite.OPEN}P1:KNOWN-AFTER-APPLY${thermite.CLOSE}"
+    let crossed = thermite.from_vm(thermite_lt_labeled(rt.str(upper), ["pending:bucket.name"]), places)
+    assert crossed.derived.clone().get()?.name == "bucket.name"
+    // Its length.
+    let length = thermite.from_vm(thermite_lt_labeled(rt.num(7.0), ["pending:bucket.name"]), places)
+    assert length.derived.clone().get()?.name == "bucket.name"
+}
+
+test "a handle inside json says how deep" {
+    let places = thermite.placeholders()
+    let placeholder: str = thermite.vm_text(thermite_lt_inner(thermite.Placeholders.handle(mut places, "local:key", 0)))
+    let doc = jv.obj()
+    jv.Json.set(mut doc, "password", jv.s(placeholder))
+    let text: str = jv.Json.write(doc)
+    let crossed = thermite.from_vm(thermite_lt_labeled(rt.str(text), ["secret:local:key"]), places)
+    assert jv.Json.write(crossed.value) == "{\"$$join\":[\"{\\\"password\\\":\\\"\",{\"$$secret\":\"local:key\",\"json\":1},\"\\\"}\"]}"
+    // A slice of it is no handle.
+    let sliced = thermite.from_vm(thermite_lt_labeled(rt.str(placeholder[0..4].clone()), ["secret:local:key"]), places)
+    assert sliced.derived.clone().get()?.secret
+    assert sliced.derived.clone().get()?.name == "local:key"
+}
+
+test "a known output says where it came from" {
+    let places = thermite.placeholders()
+    let value = thermite.to_vm(thermite.known("fake.s3.Bucket:data", jv.parse("{\"name\":\"data-1\",\"tags\":[\"a\"]}")?), mut places)
+    let crossed = thermite.from_vm(rt.Value.Object { keys: ["bucket"], values: [value] }, places)
+    assert jv.Json.write(crossed.value) == "{\"bucket\":{\"name\":\"data-1\",\"tags\":[\"a\"]}}"
+    assert crossed.from.len() == 1
+    assert crossed.from[0] == "fake.s3.Bucket:data"
+}
+
+test "text with a placeholder and no label is forged" {
+    let places = thermite.placeholders()
+    let name = thermite_lt_inner(thermite.Placeholders.value(mut places, "bucket.name", jv.s("string"), false))
+    let copied = thermite.from_vm(name, places)
+    assert copied.forged
+}
+
+test "a field of a record that may be null carries the record too" {
+    let places = thermite.placeholders()
+    let _ = thermite.Placeholders.pending(mut places, "read:x", jv.parse("{\"object\":{\"state\":\"string\"}}")?, true)
+    let state = thermite_lt_inner(thermite.Placeholders.value(mut places, "read:x.state", jv.s("string"), false))
+    let field = thermite_lt_labeled(state, ["pending:read:x", "pending:read:x.state"])
+    assert jv.Json.write(thermite.from_vm(field, places).value) == "{\"$$pending\":\"read:x.state\"}"
+    let record = thermite_lt_labeled(rt.Value.Object { keys: [], values: [] }, ["pending:read:x"])
+    assert jv.Json.write(thermite.from_vm(record, places).value) == "{\"$$pending\":\"read:x\"}"
+}
+
+test "typed pending outputs keep their placement, including containers and repeated refs" {
+    let places = thermite.placeholders()
+    let shape = jv.parse("{\"object\":{\"child\":\"number\"}}")?
+    let record = jv.obj()
+    record.keys = ["name", "enabled", "config", "port", "again"]
+    record.items = [
+        thermite.marker("r.name", jv.s("string"), false),
+        thermite.marker("r.enabled", jv.s("boolean"), true),
+        thermite.marker("r.config", shape, true),
+        thermite.marker("r.port", jv.s("number"), false),
+        thermite.marker("r.name", jv.s("string"), false),
+    ]
+    let vm = thermite.to_vm(record, mut places)
+    assert places.stands.len() == 4
+    assert thermite.Placeholders.nullable(places, "r.enabled")
+    assert thermite.Placeholders.nullable(places, "r.config")
+    assert thermite.Placeholders.answers(places, "r.port")
+    match vm {
+        rt.Value.Object { values, .. } => {
+            assert thermite.vm_text(thermite_lt_inner(values[0])) == thermite.placeholder_pending(0)
+            assert match thermite_lt_inner(values[1]) { rt.Value.Bool { value } => value, _ => false }
+            assert jv.Json.eq(thermite.vm_to_json(values[2]).get()?, record.items[2])
+            assert thermite.Placeholders.number_ref(places, thermite.placeholder_number(3).get()?.value) == .Some("r.port")
+            for i in [0u64, 1u64, 3u64, 4u64] {
+                let crossed = thermite.from_vm(values[i], places)
+                assert !crossed.forged && crossed.derived.is_none()
+                assert thermite.as_pending(crossed.value) == thermite.as_pending(record.items[i])
+            }
+        },
+        _ => { assert false },
+    }
+}

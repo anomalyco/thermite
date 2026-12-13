@@ -1,0 +1,124 @@
+namespace thermite;
+
+// Everything the host reads of a plugin, as one JSON value: what the tests compare with the Rust host's reading of the
+// same folders (blood/thermite/testdata). The fields are the ones of the dumper that wrote the golden files, in its
+// order.
+
+priv fn dump_opt_str(s: Option<str>) -> jv.Json {
+    match s { .Some(v) => jv.s(v), .None => jv.null() }
+}
+
+fn thermite.dump_prop(def: thermite.PropDef) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "spec", thermite.Spec.json(def.spec))
+    jv.Json.set(mut out, "shape", thermite.Spec.shape(def.spec))
+    jv.Json.set(mut out, "required", jv.b(def.required))
+    jv.Json.set(mut out, "replace", jv.b(def.replace))
+    jv.Json.set(mut out, "secret", match thermite.SecretRule.json(def.secret) { .Some(j) => j.clone(), .None => jv.null() })
+    jv.Json.set(mut out, "writeOnly", jv.b(def.write_only))
+    out
+}
+
+fn thermite.dump_output(def: thermite.OutputDef) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "spec", thermite.Spec.json(def.spec))
+    jv.Json.set(mut out, "shape", thermite.Spec.shape(def.spec))
+    jv.Json.set(mut out, "echo", dump_opt_str(def.echo))
+    jv.Json.set(mut out, "stable", jv.b(def.stable))
+    jv.Json.set(mut out, "secret", jv.b(def.secret))
+    jv.Json.set(mut out, "nullable", jv.b(def.nullable))
+    jv.Json.set(mut out, "restore", jv.b(def.restore))
+    jv.Json.set(mut out, "driver", def.driver.clone())
+    out
+}
+
+fn thermite.dump_type(def: thermite.TypeDef) -> jv.Json {
+    let out = jv.obj()
+    match def {
+        thermite.TypeDef.Resource(r) => {
+            let props = jv.obj()
+            for p in r.props { jv.Json.set(mut props, p.name, thermite.dump_prop(p.def)) }
+            let outputs = jv.obj()
+            for o in r.outputs { jv.Json.set(mut outputs, o.name, thermite.dump_output(o.def)) }
+            let errors = jv.arr()
+            for e in r.errors {
+                let item = jv.obj()
+                jv.Json.set(mut item, "tag", jv.s(e.tag))
+                jv.Json.set(mut item, "transient", jv.b(e.transient))
+                jv.Json.push(mut errors, item)
+            }
+            let delete = jv.obj()
+            jv.Json.set(mut delete, "kind", jv.s(r.delete.kind))
+            jv.Json.set(mut delete, "refuse", dump_opt_str(r.delete.refuse))
+            jv.Json.set(mut out, "kind", jv.s("resource"))
+            jv.Json.set(mut out, "props", props)
+            jv.Json.set(mut out, "outputs", outputs)
+            jv.Json.set(mut out, "replace", jv.s(thermite.ReplaceOrder.name(r.replace)))
+            jv.Json.set(mut out, "errors", errors)
+            jv.Json.set(mut out, "delete", delete)
+            jv.Json.set(mut out, "recovery", jv.s(r.recovery))
+            jv.Json.set(mut out, "effect", jv.b(r.effect))
+            jv.Json.set(mut out, "stateful", jv.b(r.stateful))
+            jv.Json.set(mut out, "nameMax", match r.name_max { .Some(n) => jv.u(n), .None => jv.null() })
+            jv.Json.set(mut out, "plan", jv.b(r.plan))
+            jv.Json.set(mut out, "timeouts", thermite.Timeouts.json(r.timeouts))
+            jv.Json.set(mut out, "driver", r.driver.clone())
+        },
+        thermite.TypeDef.Read(r) => {
+            let args = jv.obj()
+            for a in r.args { jv.Json.set(mut args, a.name, thermite.dump_prop(a.def)) }
+            jv.Json.set(mut out, "kind", jv.s("read"))
+            jv.Json.set(mut out, "args", args)
+            jv.Json.set(mut out, "result", thermite.Spec.json(r.result))
+            jv.Json.set(mut out, "resultShape", thermite.Spec.shape(r.result))
+            jv.Json.set(mut out, "ephemeral", jv.b(r.ephemeral))
+            jv.Json.set(mut out, "secret", jv.b(r.secret))
+            jv.Json.set(mut out, "driver", r.driver.clone())
+        },
+    }
+    out
+}
+
+fn thermite.dump_manifest(m: thermite.Manifest) -> jv.Json {
+    let config = jv.obj()
+    for e in m.config {
+        let f = jv.obj()
+        jv.Json.set(mut f, "type", jv.s(e.field.ty))
+        jv.Json.set(mut f, "class", jv.s(thermite.Class.name(e.field.class)))
+        jv.Json.set(mut f, "required", jv.b(e.field.required))
+        jv.Json.set(mut f, "secret", jv.b(e.field.secret))
+        jv.Json.set(mut f, "verify", dump_opt_str(e.field.verify))
+        jv.Json.set(mut f, "env", dump_opt_str(e.field.env))
+        jv.Json.set(mut config, e.name, f)
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "name", jv.s(m.name))
+    jv.Json.set(mut out, "contract", jv.u(m.contract))
+    jv.Json.set(mut out, "config", config)
+    jv.Json.set(mut out, "ctx", jv.s(m.ctx))
+    jv.Json.set(mut out, "auth", match m.auth {
+        .Some(a) => {
+            let o = jv.obj()
+            jv.Json.set(mut o, "whoami", jv.s(a.whoami))
+            o
+        },
+        .None => jv.null(),
+    })
+    out
+}
+
+/// What the host reads of a plugin (everything of `Plugin` that doesn't need the runtime).
+fn thermite.plugin_dump(p: thermite.Plugin) -> jv.Json {
+    let types = jv.obj()
+    for t in thermite.Plugin.entries(p) { jv.Json.set(mut types, t.name, thermite.dump_type(t.def)) }
+    let out = jv.obj()
+    jv.Json.set(mut out, "name", jv.s(p.name))
+    jv.Json.set(mut out, "hash", jv.s(p.hash))
+    jv.Json.set(mut out, "manifest", thermite.dump_manifest(p.manifest))
+    jv.Json.set(mut out, "types", types)
+    jv.Json.set(mut out, "rawTypes", thermite.Plugin.raw_types_all(p))
+    jv.Json.set(mut out, "rawDefaults", p.raw_defaults.clone())
+    jv.Json.set(mut out, "components", jv.b(p.components.is_some()))
+    jv.Json.set(mut out, "componentNames", jv.strs(p.component_names))
+    out
+}

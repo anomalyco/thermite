@@ -1,0 +1,25 @@
+apply/stacks shared then app json
+apply/scenario 01-migrations/2-expand-contract step 1 (release N)
+apply/scenario 01-migrations/5-deploy-requests step 1 (deploy N: branch and request)
+apply/scenario 04-frontends-edge/1-atomic-static-deploy step 2
+apply/scenario 04-frontends-edge/3-preview-deploys step 2 (PR 101; Neon is rate-limited at first)
+apply/scenario 04-frontends-edge/5-link-canary-rollback step 1 (first deploy)
+apply/scenario 05-environments/1-pr-previews step 4 (the same command again)
+apply/scenario 05-environments/2-artifact-promotion step 1 (dev builds)
+apply/scenario 05-environments/3-cross-stack-refs step 1 (core)
+apply/scenario 05-environments/3-cross-stack-refs step 5
+apply/scenario 05-environments/4-multi-account-org step 2
+apply/scenario 06-secrets-certs-dns/5-kms-keys-grants step 1
+apply/scenario 09-saas/1-stripe-catalog step 1 (first deploy; Stripe rate-limits twice)
+apply/scenario 09-saas/4-sso-two-phase step 2 (first deploy: the connection is unlinked, so no directory user)
+apply/scenario 10-operations/1-drift step 1
+apply/scenario 10-operations/3-long-creates-throttling step 3 (apply again: everything exists once)
+crash/scenario 02-rollouts/3-codedeploy-blue-green step 1 (killed right after the deployment was created)
+crash/scenario 04-frontends-edge/5-link-canary-rollback step 5 (a new release; killed after the migration, before the alias)
+crash/scenario 05-environments/1-pr-previews step 3 (second PR, killed after a create)
+crash/scenario 07-stateful-data/4-restore-from-backup step 1 (restore to a new name; killed during the restore)
+crash/scenario 09-saas/2-github-repo-secrets step 1 (killed right after the repository was created)
+crash/scenario 09-saas/6-slack-app-notify step 2 (killed just before the notification is sent)
+crash/scenario 10-operations/2-kill-9-resume step 2 (machine A applies it: a kill -9 right after the load balancer was created)
+crash/scenario 10-operations/3-long-creates-throttling step 2 (apply under throttling; killed mid-way)
+crash/scenario 10-operations/5-destroy-dependencies step 5 (destroy; the security group is still held, and the run is killed after the CDN is deleted)

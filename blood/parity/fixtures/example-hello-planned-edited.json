@@ -1,0 +1,35 @@
+{
+ "about": "examples/hello with a plan saved, and its program changed after, with its project key.",
+ "copy": [
+  [
+   "examples/hello",
+   "."
+  ]
+ ],
+ "steps": [
+  [
+   "lock"
+  ],
+  [
+   "stage",
+   "new",
+   "dev"
+  ],
+  [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  [
+   "plan",
+   "--stage",
+   "dev",
+   "--json"
+  ],
+  {
+   "do": "write",
+   "path": "thermite.js",
+   "text": "const random = thermite.plugin(\"thermite:random\", {})\nconst id = random.Id(\"pet\", { byteLength: 8 })\nreturn { id: id.hex }\n"
+  }
+ ]
+}

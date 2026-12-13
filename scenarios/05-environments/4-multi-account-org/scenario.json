@@ -1,0 +1,75 @@
+{
+  "id": "05-4",
+  "title": "Multi-account organization, fan-out",
+  "source": "05-environments-multi-account.md, scenario 4",
+  "verdict": "passes",
+  "notes": "v2 wrote every bucket into the deployer's own account with a green plan. In v3 each member account is its own thermite.plugin instance whose target is the account the org stack just created, every change carries its ctx, and the credentials are verified against the target (E_WRONG_ACCOUNT). One program, one plan, one apply: the pending instances land in a later round. Thirty accounts are still thirty instances written out by a loop.",
+  "issues": [
+    "I17"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNT": "999999999999"
+  },
+  "steps": [
+    {
+      "name": "every change says where it lands",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 7
+        },
+        "includes": [
+          "fake:{fake.organizations.Account:member-prod.id}/us-east-1",
+          "fake:999999999999/us-east-1"
+        ]
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 7
+      }
+    },
+    {
+      "name": "credentials that don't reach the org account",
+      "env": {
+        "FAKE_ACCOUNT": "123456789012"
+      },
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_WRONG_ACCOUNT"
+        ]
+      }
+    },
+    {
+      "name": "an account is added later",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 3
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 10
+      }
+    },
+    {
+      "name": "destroy leaves the accounts",
+      "run": "teardown",
+      "expect": {
+        "live": 3
+      }
+    }
+  ]
+}

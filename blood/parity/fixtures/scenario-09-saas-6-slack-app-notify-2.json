@@ -1,0 +1,49 @@
+{
+ "about": "scenarios/09-saas/6-slack-app-notify as its runner leaves it before step 2 (killed just before the notification is sent).",
+ "scenario": "09-saas/6-slack-app-notify",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "effect",
+       "key": "fake.http.Request:deploy-notify"
+      },
+      "crash": "before"
+     }
+    ]
+   }
+  }
+ ]
+}

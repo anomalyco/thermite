@@ -1,0 +1,125 @@
+{
+  "id": "05-1",
+  "title": "Ephemeral PR preview environments",
+  "source": "05-environments-multi-account.md, scenario 1",
+  "verdict": "passes",
+  "notes": "The first deploy pins the account, stops at a boolean cut on table.streamArn and continues in the same apply because the outcome equals an approved preview. A kill -9 after a create is recovered by running apply again. Destroy works with the program deleted. Stage TTLs and sweeps are out of v1 (D18).",
+  "issues": [
+    "I18"
+  ],
+  "stage": "pr-482",
+  "env": {
+    "FAKE_ACCOUNT": "222222222222"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-preview",
+          "name": "preview.anoma.ly"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "first plan",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": false,
+        "pinning": 1,
+        "changes": {
+          "fake.dynamodb.Table:app/hits": "create",
+          "fake.iam.Role:app/api": "create",
+          "fake.lambda.Function:app/api": "create",
+          "fake.lambda.FunctionUrl:app/url": "create",
+          "fake.dns.Record:app/cname": "create"
+        },
+        "cut": {
+          "kind": "boolean",
+          "at": "thermite.js:31",
+          "previews": 2
+        },
+        "mutations": 0
+      }
+    },
+    {
+      "name": "first deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "preview"
+        ],
+        "live": 7,
+        "rows": 7
+      }
+    },
+    {
+      "name": "second PR, killed after a create",
+      "stage": "pr-483",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.lambda.Function:app/api"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "the same command again",
+      "stage": "pr-483",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 14,
+        "rows": 7
+      }
+    },
+    {
+      "name": "other credentials can't move the stage",
+      "env": {
+        "FAKE_ACCOUNT": "333333333333"
+      },
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_WRONG_ACCOUNT"
+        ]
+      }
+    },
+    {
+      "name": "PR closed: the branch is gone",
+      "remove": [
+        "thermite.js"
+      ],
+      "run": "teardown",
+      "expect": {
+        "live": 7,
+        "rows": 0
+      }
+    },
+    {
+      "name": "the other PR closes",
+      "stage": "pr-483",
+      "run": "teardown",
+      "expect": {
+        "live": 0,
+        "rows": 0
+      }
+    }
+  ]
+}

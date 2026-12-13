@@ -1,0 +1,95 @@
+{
+  "id": "08-6",
+  "title": "Cross-account event backbone: two stacks that need each other",
+  "source": "08-event-driven-cycles.md, scenario 6",
+  "verdict": "passes",
+  "notes": "v2's stale pin passed as a no-op. In v3 a pin lives from a plan to its apply, and every new plan reads the producer's outputs again: after the hub replaces its rule, the member's next plan shows the permission moving to the new ARN. Two stacks that read each other are E_STACK_CYCLE, so one side uses a name by convention. The hub can't be destroyed under its consumer. What is open: between the hub's apply and the member's next deploy the member is broken, and the hub's plan says nothing about it (cascades are out of v1).",
+  "issues": [
+    "I3"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNT": "999999999999",
+    "FAKE_ACCOUNTS": "222222222222"
+  },
+  "steps": [
+    {
+      "dir": "hub",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "dir": "members",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 7
+      }
+    },
+    {
+      "name": "the hub reads the member too: a cycle",
+      "dir": "hub",
+      "use": "hub-cycle",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_STACK_CYCLE"
+        ]
+      }
+    },
+    {
+      "name": "the hub replaces its rule",
+      "dir": "hub",
+      "use": "hub-v2",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "the member's next plan is not a no-op",
+      "dir": "members",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.lambda.Permission:from-hub-rule": "update"
+        }
+      }
+    },
+    {
+      "dir": "members",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "the hub can't be destroyed under its consumer",
+      "dir": "hub",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "dir": "members",
+      "run": "teardown",
+      "expect": {}
+    },
+    {
+      "dir": "hub",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

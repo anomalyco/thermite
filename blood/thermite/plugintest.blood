@@ -1,0 +1,463 @@
+namespace thermite;
+
+// thermite plugin test and thermite plugin fake (Rust: plugintest/mod.rs): a plugin's own tests, against a fake of its
+// API or against the API itself (D10), and its fake served on a port of this machine.
+//
+// A plugin keeps its tests in its folder: tests/<case>.js (a program that uses the plugin at "./plugins/<name>"),
+// tests/<case>.update.js (the same program after an edit), tests/fake.js (a fake of the API: handle(request, state))
+// and tests/test.json (how a driver is pointed at the fake, and what a run against it sets). The life of a case and
+// the checks beside it are plugintest_life.blood, plugintest_probe.blood and plugintest_journal.blood.
+
+/// The stage every case runs in.
+const thermite.PT_STAGE: str = "test"
+/// The name of the project a case runs in: the prefix of every name thermite chooses there.
+const thermite.PT_PROJECT: str = "thermite-test"
+/// The credential a run against a fake has: nothing but the request may ever hold it.
+const thermite.PT_PLANTED: str = "thermite-planted-credential-4f9a61c2"
+
+/// What one step of a case showed: what failed, and how to fix it.
+struct thermite.Step {
+    name: str
+    ok: bool
+    detail: str
+    fix: str
+}
+
+fn thermite.step_passed(name: str, detail: str) -> thermite.Step {
+    thermite.Step { name: name.clone(), ok: true, detail: detail.clone(), fix: "" }
+}
+
+fn thermite.step_failed(name: str, detail: str, fix: str) -> thermite.Step {
+    thermite.Step { name: name.clone(), ok: false, detail: detail.clone(), fix: fix.clone() }
+}
+
+/// A step from what an outcome says: passed, or failed with why.
+fn thermite.step_of(name: str, outcome: Result<(), str>) -> thermite.Step {
+    match outcome {
+        .Ok(_) => thermite.step_passed(name, ""),
+        .Err(why) => thermite.step_failed(name, why, ""),
+    }
+}
+
+fn thermite.Step.json(s: thermite.Step) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "step", jv.s(s.name))
+    jv.Json.set(mut out, "ok", jv.b(s.ok))
+    if s.detail.len > 0 { jv.Json.set(mut out, "detail", jv.s(s.detail)) }
+    if s.fix.len > 0 { jv.Json.set(mut out, "fix", jv.s(s.fix)) }
+    out
+}
+
+/// What tests/test.json says (Rust: `Settings`, deny_unknown_fields). The maps are objects sorted by key, as a
+/// BTreeMap is.
+struct thermite.TestSettings {
+    base: Option<str>
+    token: Option<str>
+    /// The cases that never run against the API itself: what they make costs money, or can't be undone.
+    fake_only: Vec<str>
+    /// The plugin has no API: its cases run on this machine, and there is nothing to fake.
+    local: bool
+    /// The types whose create can't find what an interrupted create made, and why.
+    unrecoverable: jv.Json
+    /// Variables a run against the fake sets besides the address and the credential.
+    env: jv.Json
+    /// The outputs of a type that only the run that made a resource knows, and why: type to output to why.
+    history: jv.Json
+}
+
+fn thermite.test_settings_default() -> thermite.TestSettings {
+    thermite.TestSettings { base: .None, token: .None, fake_only: [], local: false, unrecoverable: jv.obj(), env: jv.obj(), history: jv.obj() }
+}
+
+/// The items of the array that starts at `start`, as members without keys.
+priv fn pt_items(text: str, start: u64) -> Vec<thermite.Member> {
+    let out: Vec<thermite.Member> = []
+    let i: u64 = start + 1
+    while i < text.len {
+        i = man_ws(text, i)
+        if i >= text.len { return out }
+        let c: u8 = text.byte(i)
+        if c == ']' { return out }
+        if c == ',' { i += 1; continue }
+        let end: u64 = man_value_end(text, i)
+        out.push(thermite.Member { key: "", key_end: i, vstart: i, vend: end })
+        i = end
+    }
+    out
+}
+
+/// A `BTreeMap<String, String>`: an object sorted by key, the last of a key written twice kept.
+priv fn pt_string_map(text: str, m: thermite.Member) -> jv.Json fails { thermite.SerdeError } {
+    if text.byte(m.vstart) != '{' {
+        fail man_at(text, thermite.serde_invalid_type(man_value(text, m), "a map").message, man_type_pos(text, m))
+    }
+    let out = jv.obj()
+    for e in thermite.members(text, m.vstart) { jv.Json.set(mut out, e.key, jv.s(man_string(text, e)?)) }
+    jv.Json.sorted(out)
+}
+
+/// Reads tests/test.json as serde_json's `from_str::<Settings>` does.
+fn thermite.test_settings(text: str) -> thermite.TestSettings fails { thermite.SerdeError } {
+    try { jv.parse(text)? } catch {
+        jv.Bad { message, line, column } => fail thermite.SerdeError { message: message.clone(), line, column },
+    }
+    let root: u64 = man_ws(text, 0)
+    let whole = thermite.Member { key: "", key_end: root, vstart: root, vend: man_value_end(text, root) }
+    if text.byte(root) != '{' {
+        fail man_at(text, thermite.serde_invalid_type(man_value(text, whole), "struct Settings").message, man_type_pos(text, whole))
+    }
+    let out: thermite.TestSettings = thermite.test_settings_default()
+    let members: Vec<thermite.Member> = thermite.members(text, root)
+    let allowed: Vec<str> = ["base", "token", "fakeOnly", "local", "unrecoverable", "env", "history"]
+    for i in 0..members.len() {
+        man_check_member(text, members, i, allowed)?
+        let m: thermite.Member = members[i].clone()
+        if m.key == "base" { out.base = man_opt_string(text, m)? }
+        else if m.key == "token" { out.token = man_opt_string(text, m)? }
+        else if m.key == "local" { out.local = man_bool(text, m)? }
+        else if m.key == "fakeOnly" {
+            if text.byte(m.vstart) != '[' {
+                fail man_at(text, thermite.serde_invalid_type(man_value(text, m), "a sequence").message, man_type_pos(text, m))
+            }
+            let names: Vec<str> = []
+            for item in pt_items(text, m.vstart) { names.push(man_string(text, item)?) }
+            out.fake_only = names
+        }
+        else if m.key == "unrecoverable" { out.unrecoverable = pt_string_map(text, m)? }
+        else if m.key == "env" { out.env = pt_string_map(text, m)? }
+        else if m.key == "history" {
+            if text.byte(m.vstart) != '{' {
+                fail man_at(text, thermite.serde_invalid_type(man_value(text, m), "a map").message, man_type_pos(text, m))
+            }
+            let h = jv.obj()
+            for e in thermite.members(text, m.vstart) { jv.Json.set(mut h, e.key, pt_string_map(text, e)?) }
+            out.history = jv.Json.sorted(h)
+        }
+    }
+    out
+}
+
+/// tests/test.json of a folder's tests, or the default when it can't be read or doesn't parse (`plugin fake`).
+priv fn pt_settings_lenient(tests: str) -> thermite.TestSettings needs { std.sys.Host } {
+    let text: str = match (thermite.store_read_text(thermite.join(tests, "test.json")) ?? .None) {
+        .Some(t) => t,
+        .None => return thermite.test_settings_default(),
+    }
+    try { thermite.test_settings(text)? } catch { thermite.SerdeError { .. } => thermite.test_settings_default() }
+}
+
+priv fn pt_opt(v: Option<str>) -> jv.Json {
+    match v { .Some(s) => jv.s(s), .None => jv.null() }
+}
+
+/// thermite plugin fake: serves a plugin's tests/fake.js on a port of this machine, for as long as the process lives,
+/// and says where: the address, and the variables that point the plugin's driver at it (Rust: `serve`).
+fn thermite.cmd_plugin_fake(folder: str) needs { std.sys.Host, rt.Backend } fails { thermite.Diag } {
+    let fix: str = "name the folder of a plugin that has a tests/fake.js and a tests/test.json"
+    let manifest: str = match (thermite.store_read_text(thermite.join(folder, "manifest.json")) ?? .None) {
+        .Some(t) => t,
+        .None => fail thermite.diag("E_PLUGIN_TEST", "$folder is not a plugin's folder: it has no manifest.json", fix),
+    }
+    let parsed: jv.Json = try { jv.parse(manifest)? } catch { jv.Bad { .. } => jv.null() }
+    let name: str = match jv.Json.get(parsed, "name").as_str() {
+        .Some(n) => n,
+        .None => fail thermite.diag("E_PLUGIN_TEST", "$folder/manifest.json names no plugin", fix),
+    }
+    let tests: str = thermite.join(folder, "tests")
+    let settings: thermite.TestSettings = pt_settings_lenient(tests)
+    let fake_file: str = thermite.join(tests, "fake.js")
+    if !thermite.store_is_file(fake_file) { fail thermite.diag("E_PLUGIN_TEST", "$tests has no fake.js", fix) }
+    let code: thermite.FakeCode = thermite.fake_code(fake_file, name)?
+    let listening: (std.os.Fd, str) = match (try thermite.fake_listen()) {
+        .Ok(l) => l,
+        .Err(e) => fail thermite.diag("E_PLUGIN_TEST", "$fake_file: ${thermite.io_text(e)}", "a fake is one file that exports function handle(request, state) and returns { status, body, state }"),
+    }
+    let (listener, address) = listening
+    let out = jv.obj()
+    jv.Json.set(mut out, "plugin", jv.s(name))
+    jv.Json.set(mut out, "address", jv.s(address))
+    jv.Json.set(mut out, "base", pt_opt(settings.base))
+    jv.Json.set(mut out, "token", pt_opt(settings.token))
+    jv.Json.set(mut out, "env", settings.env.clone())
+    // One line, so that whoever started the command can read where the fake is and go on.
+    thermite.line(out)
+    // The fake is served until the command is stopped.
+    thermite.fake_serve_forever(listener, code)
+    std.sys.Net.close(move listener) ?? ()
+}
+
+/// A check of the folder, as the report has it.
+fn thermite.pt_check(name: str, outcome: Result<(), str>) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "check", jv.s(name))
+    match outcome {
+        .Ok(_) => jv.Json.set(mut out, "ok", jv.b(true)),
+        .Err(detail) => {
+            jv.Json.set(mut out, "ok", jv.b(false))
+            jv.Json.set(mut out, "detail", jv.s(detail))
+        },
+    }
+    out
+}
+
+/// A file's name without its last extension (`Path::file_stem`).
+fn thermite.file_stem(path: str) -> str {
+    let name: str = thermite.file_name(path)
+    let i: u64 = name.len
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i == 0 { return name }
+            return name[0..i].clone()
+        }
+    }
+    name
+}
+
+/// The cases of a plugin's tests/: its programs, in the order of their paths.
+fn thermite.pt_programs(tests: str) -> Vec<str> needs { std.sys.Host } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tests)? } catch { _ => [] }
+    let names: Vec<str> = []
+    for e in entries {
+        let name: str = e.name.clone()
+        if name.ends_with(".js") && name != "fake.js" && !name.ends_with(".update.js") { names.push(name) }
+    }
+    names.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+    let out: Vec<str> = []
+    for n in names { out.push(thermite.join(tests, n)) }
+    out
+}
+
+/// What every case of one run of plugin test shares (Rust: `case::Ctx`).
+struct thermite.PtCtx {
+    plugin: thermite.Plugin
+    folder: str
+    machine: thermite.Machine
+    /// "fake", "live" or "local".
+    mode: str
+    /// The environment the cases run with: the machine's, with the fake's address and the planted credential.
+    env: jv.Json
+    /// The fake's address, when the cases run against one.
+    fake: Option<str>
+    /// The run checks that the credential it planted is in nothing it wrote.
+    planted: bool
+    /// Only the resource's life, without the checks beside it.
+    quick: bool
+    unrecoverable: jv.Json
+    history: jv.Json
+}
+
+/// thermite plugin test: the checks of a plugin's folder and the cases of its tests/, or with "only" the cases whose
+/// names hold one of its texts. With "quick" a case goes through its life and nothing more (Rust: `test`).
+fn thermite.cmd_plugin_test(folder: str, live: bool, only: Vec<str>, quick: bool, m: thermite.Machine) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend } fails { thermite.Diag } {
+    if !thermite.store_is_file(thermite.join(folder, "manifest.json")) {
+        fail thermite.diag("E_PLUGIN_TEST", "$folder is not a plugin's folder: it has no manifest.json", "name the folder of a plugin, such as plugins/name")
+    }
+    let checks = jv.arr()
+    // A plugin loads: a manifest, full schemas for every type and read, files that compile (D30).
+    let loaded: Result<thermite.Plugin, str> = try {
+        let hash: str = thermite.hash_folder_raw(folder)?
+        .Ok(thermite.plugin_load_raw(folder, hash)?)
+    } catch {
+        thermite.PluginError { kind, path, name, message } => .Err(thermite.PluginError.text(thermite.PluginError { kind, path, name, message })),
+    }
+    let plugin: thermite.Plugin = match loaded {
+        .Ok(p) => p,
+        .Err(e) => {
+            checks.items.push(thermite.pt_check("loads", .Err(e)))
+            let out = jv.obj()
+            jv.Json.set(mut out, "plugin", jv.null())
+            jv.Json.set(mut out, "mode", jv.s("none"))
+            jv.Json.set(mut out, "checks", checks)
+            jv.Json.set(mut out, "cases", jv.arr())
+            jv.Json.set(mut out, "ok", jv.b(false))
+            return out
+        },
+    }
+    checks.items.push(thermite.pt_check("loads", .Ok(())))
+    // Where calls land is never a secret, and a secret is how a caller authenticates.
+    let wrong: Vec<str> = []
+    for entry in plugin.manifest.config {
+        if entry.field.secret && !(entry.field.class is thermite.Class.Access) {
+            wrong.push("${entry.name} is secret and its class is not access")
+        }
+        if entry.field.class is thermite.Class.Machine && entry.field.env.is_none() {
+            wrong.push("${entry.name} is of the machine and names no environment variable")
+        }
+    }
+    checks.items.push(thermite.pt_check("config", if wrong.len() == 0 { .Ok(()) } else { .Err(std.text.join(wrong, "; ")) }))
+    if thermite.Plugin.has_types(plugin) {
+        checks.items.push(thermite.pt_check("driver", if thermite.Plugin.has_module(plugin, "driver.js") { .Ok(()) } else { .Err("the plugin has types and no driver.js") }))
+    }
+    // plan() runs with no standard library and no clock: what reaches for them fails in a plan.
+    if !quick && thermite.Plugin.has_module(plugin, "plan.js") {
+        let reached: Vec<str> = thermite.pt_reaches(folder)
+        checks.items.push(thermite.pt_check("plan", if reached.len() == 0 { .Ok(()) } else {
+            .Err("${std.text.join(reached, ", ")}: only a driver has these. Keep plan() to its input, and do what needs the world in the driver")
+        }))
+    }
+    let tests: str = thermite.join(folder, "tests")
+    let settings_file: str = thermite.join(tests, "test.json")
+    let settings: thermite.TestSettings = match (thermite.store_read_text(settings_file) ?? .None) {
+        .Some(text) => match (try thermite.test_settings(text)) {
+            .Ok(s) => s,
+            .Err(e) => fail thermite.diag("E_PLUGIN_TEST", "$settings_file: ${thermite.SerdeError.text(e)}", "write { \"base\": \"<variable of the API's address>\", \"token\": \"<variable of its credential>\" }, or { \"local\": true } for a plugin with no API"),
+        },
+        .None => thermite.test_settings_default(),
+    }
+    let programs: Vec<str> = thermite.pt_programs(tests)
+    checks.items.push(thermite.pt_check("tests", if programs.len() == 0 {
+        .Err("$tests holds no case: a program that uses the plugin at ./plugins/${plugin.name}")
+    } else { .Ok(()) }))
+    if only.len() > 0 {
+        let kept: Vec<str> = []
+        for p in programs {
+            let stem: str = thermite.file_stem(p)
+            let hit: bool = false
+            for text in only { if thermite.has_text(stem, text) { hit = true } }
+            if hit { kept.push(p.clone()) }
+        }
+        programs = kept
+        if programs.len() == 0 {
+            fail thermite.diag("E_PLUGIN_TEST", "no case in $tests has ${std.text.join(only, " or ")} in its name", "name a case as its file in tests/ is named, without the .js")
+        }
+    }
+    // A case that is kept to the fake never runs against the API itself, whoever asks: it is passed over.
+    let skipped: Vec<str> = []
+    if live && !settings.local {
+        let kept: Vec<str> = []
+        for p in programs {
+            let stem: str = thermite.file_stem(p)
+            let held: bool = false
+            for c in settings.fake_only { if c == stem { held = true } }
+            if held { skipped.push(stem) } else { kept.push(p.clone()) }
+        }
+        programs = kept
+        if programs.len() == 0 && skipped.len() > 0 {
+            let one: bool = skipped.len() == 1
+            fail thermite.diag(
+                "E_PLUGIN_TEST",
+                "${std.text.join(skipped, " and ")} only ever ${if one { "runs" } else { "run" }} against the plugin's fake: tests/test.json says so (fakeOnly), because what ${if one { "it makes" } else { "they make" }} costs money or can't be undone",
+                "run it without --live",
+            )
+        }
+    }
+    // Against the fake, the driver is pointed at it and given a credential to carry. Against the API itself, and on
+    // this machine for a plugin with no API, the machine's environment is what it is.
+    let fake_file: str = thermite.join(tests, "fake.js")
+    let env = jv.obj()
+    let planted: bool = false
+    let fake: Option<str> = .None
+    let fake_code: Option<thermite.FakeCode> = .None
+    let mode: str = "none"
+    if settings.local { mode = "local" }
+    else if live { mode = "live" }
+    else if thermite.store_is_file(fake_file) && programs.len() > 0 {
+        let base: str = match settings.base {
+            .Some(b) => b,
+            .None => fail thermite.diag(
+                "E_PLUGIN_TEST",
+                "$tests has a fake, and tests/test.json doesn't say how the driver is pointed at it",
+                "write { \"base\": \"<the variable the driver reads the API's address from>\" } to tests/test.json",
+            ),
+        }
+        let code: thermite.FakeCode = thermite.fake_code(fake_file, plugin.name)?
+        let address: str = thermite.pt_fake_address()
+        jv.Json.set(mut env, base, jv.s(address))
+        for i in 0..settings.env.keys.len() { jv.Json.set(mut env, settings.env.keys[i], settings.env.items[i].clone()) }
+        match settings.token {
+            .Some(t) => {
+                jv.Json.set(mut env, t, jv.s(thermite.PT_PLANTED))
+                planted = true
+            },
+            .None => (),
+        }
+        fake = .Some(address)
+        fake_code = .Some(code)
+        mode = "fake"
+    }
+    else if programs.len() > 0 {
+        fail thermite.diag(
+            "E_PLUGIN_TEST",
+            "$tests has no fake.js to run the cases against",
+            "write tests/fake.js, or run the cases against the API itself with --live. A plugin with no API says { \"local\": true } in tests/test.json",
+        )
+    }
+    let cases = jv.arr()
+    if mode != "none" {
+        // A case's runs make one call at a time, so that a run makes its calls in the same order every time and can be
+        // compared with another, and they can be killed. A quick run is only the life, as fast as it goes.
+        let machine: thermite.Machine = m.clone()
+        if !quick { machine.parallel = 1 }
+        // Against a fake, an apply's calls are made on this thread, where the fake answers them (PtFakeBackend).
+        if fake_code.is_some() { machine.inline = true }
+        let ctx = thermite.PtCtx {
+            plugin: plugin.clone(), folder: folder.clone(), machine, mode: mode.clone(), env, fake, planted, quick,
+            unrecoverable: settings.unrecoverable.clone(), history: settings.history.clone(),
+        }
+        let scratch: str = thermite.pt_scratch()
+        let seed: Vec<u8> = thermite.handle_seed()?
+        // The projects the cases run in are scratch, gone however this ends (Rust: mod.rs `Scratch`). When SIGINT or
+        // SIGTERM stops the command, the supervisor that started this worker removes them (plugintest_supervise.blood).
+        defer { thermite.pt_remove_scratch(scratch) }
+        provide { thermite.MachineEnvOf } {
+        provide { thermite.FakeMem, thermite.PtLogMem, thermite.PtEvents, thermite.PtCrash, thermite.TapeSchedule, thermite.PtPluginsMem, thermite.PtEnvMem, thermite.PtEnv, thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem } {
+            thermite.PtEnvBox.set(ctx.env)
+            match fake_code { .Some(c) => thermite.FakeBox.start(c, ctx.fake ?? ""), .None => () }
+            // On psychoscript's runtime the fake answers the driver's requests in this process (thermite.PtFakeBackend).
+            if fake_code.is_some() && rt.Engine.kind() is rt.BackendKind.Psychoscript {
+                provide { thermite.PtFakeBackend } { cases = thermite.pt_run_cases(ctx, programs, scratch) }
+            } else {
+                cases = thermite.pt_run_cases(ctx, programs, scratch)
+            }
+        }
+        }
+    }
+    let ok: bool = true
+    for c in checks.items { if jv.Json.get(c, "ok").as_bool() != .Some(true) { ok = false } }
+    for c in cases.items { if jv.Json.get(c, "ok").as_bool() != .Some(true) { ok = false } }
+    let out = jv.obj()
+    jv.Json.set(mut out, "plugin", jv.s(plugin.name))
+    jv.Json.set(mut out, "mode", jv.s(mode))
+    jv.Json.set(mut out, "checks", checks)
+    jv.Json.set(mut out, "cases", cases)
+    jv.Json.set(mut out, "skipped", jv.strs(skipped))
+    jv.Json.set(mut out, "ok", jv.b(ok))
+    out
+}
+
+/// Removes plugin test's scratch, whatever is in it.
+fn thermite.pt_remove_scratch(scratch: str) needs { std.sys.Host } {
+    try { std.sys.Fs.remove_tree(scratch)? } catch { _ => () }
+}
+
+/// Where the cases of this run make their projects: a folder of this process's own under TMPDIR, or under the
+/// system's temporary directory when TMPDIR isn't set (Rust: `plugintest::scratch`).
+fn thermite.pt_scratch() -> str needs { std.sys.Host } {
+    let owner = thermite.pt_parent() ?? std.sys.Process.pid().to_u64()
+    let tmp: str = thermite.env("TMPDIR") ?? "/tmp"
+    if tmp.len == 0 { tmp = "/tmp" }
+    thermite.join(tmp, "thermite-plugin-test-$owner")
+}
+
+
+/// The cases of one run of plugin test, each through its life and the checks beside it, as the report lists them.
+fn thermite.pt_run_cases(ctx: thermite.PtCtx, programs: Vec<str>, scratch: str) -> jv.Json needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.PtPlugins, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let cases = jv.arr()
+    for number in 0..programs.len() {
+        let program: str = programs[number].clone()
+        let steps: Vec<thermite.Step> = thermite.pt_run_case(ctx, program, thermite.join(scratch, "$number"))
+        let all: bool = true
+        let shown = jv.arr()
+        for st in steps {
+            if !st.ok { all = false }
+            shown.items.push(thermite.Step.json(st))
+        }
+        let c = jv.obj()
+        jv.Json.set(mut c, "case", jv.s(thermite.file_stem(program)))
+        jv.Json.set(mut c, "ok", jv.b(all))
+        jv.Json.set(mut c, "steps", shown)
+        cases.items.push(c)
+    }
+    cases
+}

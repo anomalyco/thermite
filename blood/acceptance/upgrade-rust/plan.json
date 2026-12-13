@@ -1,0 +1,81 @@
+{
+  "plan": "sha256:4cc82458d6981c1224509aadd7a693dda3ed99c5a5c6557fd87eea0e97aded01",
+  "thermite": "0.0.0",
+  "project": {
+    "id": "prj_ac28d899",
+    "name": "project"
+  },
+  "stack": ".",
+  "stage": "dev",
+  "complete": true,
+  "pinning": [],
+  "base": {
+    "source": "sha256:cd0f987f1cecd41c51045e15cd44cf26eade5dc3ae85aa4401b35fa6be00a84f",
+    "serial": 1
+  },
+  "plugins": {
+    "box": {
+      "source": "http://127.0.0.1:38471/box.tgz",
+      "hash": "sha256:a95cde71398960d3233b0c2e174ddfdc8e755883c407c709e7735997e85729e5"
+    }
+  },
+  "instances": {
+    "box~3c19a1": {
+      "plugin": "box",
+      "at": "thermite.js:1",
+      "ctx": "http",
+      "target": {}
+    }
+  },
+  "pins": {
+    "reads": {},
+    "secrets": {
+      "local:sample": {
+        "status": "credential",
+        "pin": {
+          "by": "fingerprint",
+          "fingerprint": "fp:a6c1720ddcb5"
+        },
+        "uses": [
+          {
+            "credential": "box~3c19a1"
+          }
+        ]
+      }
+    },
+    "outputs": {}
+  },
+  "summary": {
+    "create": 1,
+    "update": 0,
+    "replace": 0,
+    "delete": 0,
+    "cuts": 0
+  },
+  "changes": [
+    {
+      "key": "box.Box:one",
+      "type": "box.Box",
+      "component": "",
+      "id": "one",
+      "actions": [
+        "create"
+      ],
+      "instance": "box~3c19a1",
+      "ctx": "http",
+      "at": "thermite.js:2",
+      "props": {
+        "name": "blue"
+      },
+      "deps": []
+    }
+  ],
+  "cuts": [],
+  "outputs": {
+    "id": {
+      "$pending": "box.Box:one.id"
+    }
+  },
+  "diagnostics": [],
+  "$reads": {}
+}

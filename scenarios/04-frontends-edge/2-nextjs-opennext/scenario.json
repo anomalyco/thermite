@@ -1,0 +1,96 @@
+{
+  "id": "04-2",
+  "title": "Next.js SSR and ISR in the OpenNext shape",
+  "source": "04-frontends-edge.md, scenario 2",
+  "verdict": "passes",
+  "notes": "Assets, function, alias, CDN and purge are ordered by data edges and two dependsOn. A new build updates the function in place and leaves the table and the queue alone. A kill -9 between the alias and the purge is recovered and the purge runs once. Two instances of one account differ only by a second thermite.plugin call (D22).",
+  "issues": [
+    "I14"
+  ],
+  "stage": "prod",
+  "seed": {
+    "secrets": [
+      {
+        "id": "web/db",
+        "version": "v1",
+        "fields": {
+          "url": "postgres://web:PLANTED-web-pw@db:5432/web"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "plan",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 13
+        },
+        "effects": 0,
+        "mutations": 0
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "live": 13
+      }
+    },
+    {
+      "name": "a new build",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.build.Build:web/next": "update",
+          "fake.s3.Sync:web/assets": "update",
+          "fake.lambda.Function:web/server": "update",
+          "fake.lambda.Alias:web/live": "update",
+          "fake.command.Command:web/purge": "update"
+        }
+      }
+    },
+    {
+      "name": "killed after the alias moved",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.lambda.Alias:web/live"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "effects": 1
+      }
+    },
+    {
+      "name": "apply again: the purge runs once",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1,
+        "live": 13
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

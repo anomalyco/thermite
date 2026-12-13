@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/dev' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
+
+jobs:
+  build:
+    name: Blood
+    # A cold 0.0.2 build peaks at 21 GiB even with one codegen job.
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 45
+    env:
+      B2_JOBS: "1"
+      BLOOD_THREADS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p target/tmp && echo "TMPDIR=$GITHUB_WORKSPACE/target/tmp" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Install pinned Blood toolchain
+        run: bash blood/scripts/ci-install.sh
+      - name: Check, test and build
+        run: scripts/check.sh deps build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thermite
+          path: blood/out/thermite
+          if-no-files-found: error
+          retention-days: 3
+
+  suites:
+    name: ${{ matrix.suite }} ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: test }
+          - { suite: parity }
+          - { suite: scenarios }
+          - { suite: aws, shard: 1/4 }
+          - { suite: aws, shard: 2/4 }
+          - { suite: aws, shard: 3/4 }
+          - { suite: aws, shard: 4/4 }
+          - { suite: cloudflare, shard: 1/2 }
+          - { suite: cloudflare, shard: 2/2 }
+          - { suite: rest, shard: 1/1 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mkdir -p target/tmp && echo "TMPDIR=$GITHUB_WORKSPACE/target/tmp" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: thermite
+          path: blood/out
+      - name: Test the built binary
+        env:
+          THERMITE_BIN: ${{ github.workspace }}/blood/out/thermite
+          SUITE: ${{ matrix.suite }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          chmod +x "$THERMITE_BIN"
+          case "$SUITE" in
+            test|parity|scenarios) scripts/check.sh "$SUITE" ;;
+            *) node scripts/test-plugins.mjs --bin "$THERMITE_BIN" --provider "$SUITE" --shard "$SHARD" ;;
+          esac
+
+  # Required by the dev ruleset. A skipped dependency must not count as a pass.
+  check:
+    name: check
+    needs: [build, suites]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | .key + ": " + .value.result'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")'

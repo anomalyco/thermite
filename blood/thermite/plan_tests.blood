@@ -1,0 +1,56 @@
+namespace thermite;
+
+// No Host, VM, driver, vault or disk. Even the retry and pinning paths run on just these answers.
+layer thermite.AnswerOnce: thermite.PlanPass {
+    fn run(input: thermite.PassInput) -> thermite.PassOutput {
+        let pass = thermite.pass_output_none()
+        if input.reads.len() == 0 {
+            let request = thermite.ReadRequest { id: "read", instance: "i", type_name: "lookup", args: jv.obj(), at: "" }
+            pass.read_requests.push(request.clone())
+            pass.read_requests.push(request)
+        } else {
+            pass.outputs = .Some(input.reads[0].result.value.clone())
+            pass.outputs_used.push(thermite.NamesEntry { id: "other@dev", names: ["name"] })
+        }
+        pass
+    }
+    fn reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead> {
+        let result = thermite.read_result_empty()
+        result.value = jv.obj()
+        result.hash = "observed"
+        let fetched: Vec<thermite.FetchedRead> = []
+        for request in requests {
+            fetched.push(thermite.FetchedRead { id: request.id.clone(), ok: requests.len() == 1, result: result.clone(), diag: thermite.diag("duplicate", "", "") })
+        }
+        fetched
+    }
+    fn adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>) { () }
+}
+
+layer thermite.FixedInputs: thermite.PlanInputs {
+    fn consumers(ctx: thermite.EvalCtx) -> jv.Json fails { thermite.StoreError } {
+        let consumers = jv.obj()
+        jv.Json.set(mut consumers, "app@dev", jv.strs(["removed"]))
+        consumers
+    }
+    fn outputs(store: thermite.Store, stack: str, stage: str) -> Option<jv.Json> fails { thermite.StoreError } {
+        let out = jv.obj()
+        jv.Json.set(mut out, "name", jv.s("$stack@$stage"))
+        .Some(out)
+    }
+    fn fingerprint(id: str) -> Option<str> { .None }
+    fn pin(id: str) -> Option<jv.Json> { .None }
+}
+
+test "planning deduplicates declared reads, checks consumers and pins producer outputs without a host" {
+    provide { thermite.EvalBoxMem, thermite.AnswerOnce, thermite.FixedInputs } {
+        thermite.EvalBox.put(thermite.world_empty())
+        let state = thermite.State.new("project", ".", "dev")
+        let plan = thermite_plan_from_state(state)
+        assert plan.diagnostics.len() == 1
+        assert plan.diagnostics[0].code == "E_HAS_CONSUMERS"
+        let pins = jv.Json.get(plan.json, "pins")
+        assert jv.Json.eq(jv.Json.dig(pins, ["reads", "read", "hash"]), jv.s("observed"))
+        assert jv.Json.eq(jv.Json.dig(pins, ["outputs", "other@dev", "name"]), thermite.output_pin(jv.s("other@dev")))
+    }
+}

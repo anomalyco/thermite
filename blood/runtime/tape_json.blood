@@ -1,0 +1,793 @@
+namespace rt;
+
+// The tape's JSON (crates/thermite-engine/src/tape.rs has the form): values, answers, hooks and specs, read into the
+// seam's types and written back, so a replay compares what the Blood host answers with what the Rust host did as the
+// same text.
+//
+// A value is JSON where JSON says it exactly: null, a boolean, well-formed text, an array (a hole in it
+// {"hole":true}) and an integer of at most 2^53 that isn't -0. Anything else is an object with one tag:
+// {"undefined":true}, {"num":"<the f64's 16 hex digits>"}, {"utf16":[units]}, {"object":[[key, V], ...]},
+// {"map":[[V, V], ...]}, {"set":[V]}, {"labeled":V,"labels":[str],"parts":[[start,end,[str]]]} (no parts when
+// there are none), {"function":true}, {"error":{"name","message","stack"}}, {"bytes":"<hex>"}, and {"other":kind}
+// for what the seam has no value for, read as undefined. Bytes are text when they are UTF-8, else {"hex":"<hex>"}.
+
+/// A tape line that isn't what tape.rs writes.
+struct rt.TapeBad {
+    message: str
+}
+
+priv fn rt_tape_bad(message: str) -> rt.TapeBad { rt.TapeBad { message: message.clone() } }
+
+priv fn rt_tape_hexd(n: u8) -> u8 { if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) } }
+
+priv fn rt_tape_unhexd(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    255u8
+}
+
+/// Lowercase hex.
+fn rt.tape_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        out.push_byte(rt_tape_hexd(b >> 4))
+        out.push_byte(rt_tape_hexd(b & 15u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_tape_unhex(text: str) -> Vec<u8> fails { rt.TapeBad } {
+    if text.len % 2 != 0 { fail rt_tape_bad("odd hex: $text") }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len {
+        let hi: u8 = rt_tape_unhexd(text.byte(i))
+        let lo: u8 = rt_tape_unhexd(text.byte(i + 1))
+        if hi > 15u8 || lo > 15u8 { fail rt_tape_bad("not hex: $text") }
+        out.push(hi * 16u8 + lo)
+        i += 2
+    }
+    out
+}
+
+priv fn rt_tape_hex64(x: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        out.push_byte(rt_tape_hexd(((x >> shift) & 15u64).to_u8()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_tape_unhex64(text: str) -> u64 fails { rt.TapeBad } {
+    if text.len != 16 { fail rt_tape_bad("an f64's bits are 16 hex digits: $text") }
+    let x: u64 = 0
+    for i in 0..text.len {
+        let d: u8 = rt_tape_unhexd(text.byte(i))
+        if d > 15u8 { fail rt_tape_bad("not hex: $text") }
+        x = (x << 4) | d.to_u64()
+    }
+    x
+}
+
+/// UTF-16 units as text, U+FFFD for each unpaired surrogate (Rust's `String::from_utf16_lossy`).
+fn rt.utf16_lossy(units: Vec<u16>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let u: u64 = units[i].to_u64()
+        let cp: u64 = 65533
+        if u < 55296 || u > 57343 {
+            cp = u
+        } else if u < 56320 && i + 1 < units.len() {
+            let lo: u64 = units[i + 1].to_u64()
+            if lo >= 56320 && lo <= 57343 {
+                cp = 65536 + ((u - 55296) << 10) + (lo - 56320)
+                i += 1
+            }
+        }
+        rt_tape_push_utf8(mut out, cp)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_tape_push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192u64 | (cp >> 6)).to_u8())
+        out.push_byte((128u64 | (cp & 63u64)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224u64 | (cp >> 12)).to_u8())
+        out.push_byte((128u64 | ((cp >> 6) & 63u64)).to_u8())
+        out.push_byte((128u64 | (cp & 63u64)).to_u8())
+    } else {
+        out.push_byte((240u64 | (cp >> 18)).to_u8())
+        out.push_byte((128u64 | ((cp >> 12) & 63u64)).to_u8())
+        out.push_byte((128u64 | ((cp >> 6) & 63u64)).to_u8())
+        out.push_byte((128u64 | (cp & 63u64)).to_u8())
+    }
+}
+
+/// A number as the tape writes it: an integer when that is exact, else its bits.
+fn rt.tape_number(x: f64) -> jv.Json {
+    let bits: u64 = x.to_bits()
+    let negative_zero: bool = x == 0.0 && (bits >> 63) == 1
+    if x == x && !negative_zero && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let n: i64 = x.to_i64()
+        if n.to_f64() == x { return jv.i(n) }
+    }
+    rt_tape_tag("num", jv.s(rt_tape_hex64(bits)))
+}
+
+priv fn rt_tape_tag(tag: str, move value: jv.Json) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, tag, value)
+    out
+}
+
+priv fn rt_tape_pair(move a: jv.Json, move b: jv.Json) -> jv.Json {
+    let out = jv.arr()
+    out.items.push(a)
+    out.items.push(b)
+    out
+}
+
+priv fn rt_tape_text(value: str, utf16: Vec<u16>) -> jv.Json {
+    if utf16.len() == 0 { return jv.s(value) }
+    let units = jv.arr()
+    for u in utf16 { units.items.push(jv.u(u.to_u64())) }
+    rt_tape_tag("utf16", units)
+}
+
+/// A value as the tape writes it.
+fn rt.tape_value(v: rt.Value) -> jv.Json {
+    match v {
+        rt.Value.Undefined => rt_tape_tag("undefined", jv.b(true)),
+        rt.Value.Null => jv.null(),
+        rt.Value.Bool { value } => jv.b(value),
+        rt.Value.Number { value } => rt.tape_number(value),
+        rt.Value.Str { value, utf16 } => rt_tape_text(value, utf16),
+        rt.Value.Array { items } => {
+            let out = jv.arr()
+            for item in items { out.items.push(rt.tape_value(item)) }
+            out
+        },
+        rt.Value.Hole => rt_tape_tag("hole", jv.b(true)),
+        rt.Value.Object { keys, values } => {
+            let out = jv.arr()
+            for i in 0..keys.len() { out.items.push(rt_tape_pair(jv.s(keys[i]), rt.tape_value(values[i]))) }
+            rt_tape_tag("object", out)
+        },
+        rt.Value.Map { keys, values } => {
+            let out = jv.arr()
+            for i in 0..keys.len() { out.items.push(rt_tape_pair(rt.tape_value(keys[i]), rt.tape_value(values[i]))) }
+            rt_tape_tag("map", out)
+        },
+        rt.Value.Set { items } => {
+            let out = jv.arr()
+            for item in items { out.items.push(rt.tape_value(item)) }
+            rt_tape_tag("set", out)
+        },
+        rt.Value.Labeled { value, labels, parts } => {
+            let out = rt_tape_tag("labeled", rt.tape_value(value))
+            jv.Json.set(mut out, "labels", jv.strs(labels.items))
+            if parts.len() > 0 {
+                let all = jv.arr()
+                for p in parts {
+                    let one = jv.arr()
+                    one.items.push(jv.u(p.start))
+                    one.items.push(jv.u(p.end))
+                    one.items.push(jv.strs(p.labels.items))
+                    all.items.push(one)
+                }
+                jv.Json.set(mut out, "parts", all)
+            }
+            out
+        },
+        rt.Value.Function => rt_tape_tag("function", jv.b(true)),
+        rt.Value.Error { name, message, stack } => {
+            let e = jv.obj()
+            jv.Json.set(mut e, "name", jv.s(name))
+            jv.Json.set(mut e, "message", jv.s(message))
+            jv.Json.set(mut e, "stack", jv.s(stack))
+            rt_tape_tag("error", e)
+        },
+        rt.Value.Bytes { data } => rt_tape_tag("bytes", jv.s(rt.tape_hex(data))),
+    }
+}
+
+priv fn rt_tape_tag_of(j: jv.Json) -> str {
+    if j.kind is jv.Kind.Obj && j.keys.len() > 0 { return j.keys[0].clone() }
+    ""
+}
+
+priv fn rt_tape_str(j: jv.Json, what: str) -> str fails { rt.TapeBad } {
+    match jv.Json.as_str(j) {
+        .Some(s) => s,
+        .None => fail rt_tape_bad("$what is not text: ${jv.Json.write(j)}"),
+    }
+}
+
+priv fn rt_tape_u64(j: jv.Json, what: str) -> u64 fails { rt.TapeBad } {
+    match jv.Json.as_u64(j) {
+        .Some(n) => n,
+        .None => fail rt_tape_bad("$what is not a count: ${jv.Json.write(j)}"),
+    }
+}
+
+priv fn rt_tape_strs(j: jv.Json, what: str) -> Vec<str> fails { rt.TapeBad } {
+    let out: Vec<str> = []
+    for item in j.items { out.push(rt_tape_str(item, what)?) }
+    out
+}
+
+/// Text as a value: well-formed text, or `{"utf16": [units]}`.
+priv fn rt_tape_text_of(j: jv.Json) -> rt.Value fails { rt.TapeBad } {
+    if j.kind is jv.Kind.Str { return rt.Value.Str { value: j.s.clone(), utf16: [] } }
+    let units: Vec<u16> = []
+    for u in jv.Json.get(j, "utf16").items { units.push(rt_tape_u64(u, "a UTF-16 unit")?.to_u16()) }
+    rt.Value.Str { value: rt.utf16_lossy(units), utf16: units }
+}
+
+priv fn rt_tape_labels(j: jv.Json) -> rt.Labels fails { rt.TapeBad } {
+    rt.Labels { items: rt_tape_strs(j, "a label")? }
+}
+
+/// A value the tape wrote.
+fn rt.tape_read_value(j: jv.Json) -> rt.Value fails { rt.TapeBad } {
+    if j.kind is jv.Kind.Null { return rt.Value.Null }
+    if j.kind is jv.Kind.Bool { return rt.Value.Bool { value: j.b } }
+    if jv.Json.is_num(j) { return rt.Value.Number { value: jv.Json.as_f64(j) ?? 0.0 } }
+    if j.kind is jv.Kind.Str { return rt.Value.Str { value: j.s.clone(), utf16: [] } }
+    if j.kind is jv.Kind.Arr {
+        let items: Vec<rt.Value> = []
+        for item in j.items { items.push(rt.tape_read_value(item)?) }
+        return rt.Value.Array { items }
+    }
+    let tag: str = rt_tape_tag_of(j)
+    let body: jv.Json = jv.Json.get(j, tag)
+    if tag == "undefined" || tag == "other" || tag == "interrupt" { return rt.Value.Undefined }
+    if tag == "hole" { return rt.Value.Hole }
+    if tag == "function" { return rt.Value.Function }
+    if tag == "num" { return rt.Value.Number { value: std.f64.from_bits(rt_tape_unhex64(rt_tape_str(body, "a number's bits")?)?) } }
+    if tag == "utf16" { return rt_tape_text_of(j)? }
+    if tag == "bytes" { return rt.Value.Bytes { data: rt_tape_unhex(rt_tape_str(body, "bytes")?)? } }
+    if tag == "object" {
+        let keys: Vec<str> = []
+        let values: Vec<rt.Value> = []
+        for pair in body.items {
+            let key: rt.Value = rt_tape_text_of(jv.Json.at(pair, 0))?
+            keys.push(rt.Value.text(key) ?? "")
+            values.push(rt.tape_read_value(jv.Json.at(pair, 1))?)
+        }
+        return rt.Value.Object { keys, values }
+    }
+    if tag == "map" {
+        let keys: Vec<rt.Value> = []
+        let values: Vec<rt.Value> = []
+        for pair in body.items {
+            keys.push(rt.tape_read_value(jv.Json.at(pair, 0))?)
+            values.push(rt.tape_read_value(jv.Json.at(pair, 1))?)
+        }
+        return rt.Value.Map { keys, values }
+    }
+    if tag == "set" {
+        let items: Vec<rt.Value> = []
+        for item in body.items { items.push(rt.tape_read_value(item)?) }
+        return rt.Value.Set { items }
+    }
+    if tag == "labeled" {
+        let parts: Vec<rt.Part> = []
+        for p in jv.Json.get(j, "parts").items {
+            parts.push(rt.Part {
+                start: rt_tape_u64(jv.Json.at(p, 0), "a part's start")?,
+                end: rt_tape_u64(jv.Json.at(p, 1), "a part's end")?,
+                labels: rt_tape_labels(jv.Json.at(p, 2))?,
+            })
+        }
+        return rt.Value.Labeled { value: rt.tape_read_value(body)?, labels: rt_tape_labels(jv.Json.get(j, "labels"))?, parts }
+    }
+    if tag == "error" {
+        return rt.Value.Error {
+            name: jv.Json.text(jv.Json.get(body, "name")),
+            message: jv.Json.text(jv.Json.get(body, "message")),
+            stack: jv.Json.text(jv.Json.get(body, "stack")),
+        }
+    }
+    fail rt_tape_bad("not a value: ${jv.Json.write(j)}")
+}
+
+priv fn rt_tape_values(j: jv.Json) -> Vec<rt.Value> fails { rt.TapeBad } {
+    let out: Vec<rt.Value> = []
+    for item in j.items { out.push(rt.tape_read_value(item)?) }
+    out
+}
+
+priv fn rt_tape_value_list(values: Vec<rt.Value>) -> jv.Json {
+    let out = jv.arr()
+    for v in values { out.items.push(rt.tape_value(v)) }
+    out
+}
+
+/// Bytes as the tape writes them: text when they are UTF-8.
+fn rt.tape_bytes(b: Vec<u8>) -> jv.Json {
+    if std.bytes.is_valid_utf8(b.view_of()) { return jv.s(std.text.from_utf8_lossy(b.view_of())) }
+    rt_tape_tag("hex", jv.s(rt.tape_hex(b.view_of())))
+}
+
+priv fn rt_tape_read_bytes(j: jv.Json) -> Vec<u8> fails { rt.TapeBad } {
+    if j.kind is jv.Kind.Str { return std.bytes.of_str(j.s) }
+    rt_tape_unhex(rt_tape_str(jv.Json.get(j, "hex"), "bytes")?)?
+}
+
+fn rt.tape_failure(f: rt.Failure) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "kind", jv.s(f.kind))
+    jv.Json.set(mut out, "message", jv.s(f.message))
+    jv.Json.set(mut out, "suggestions", jv.strs(f.suggestions))
+    out
+}
+
+priv fn rt_tape_read_failure(j: jv.Json) -> rt.Failure fails { rt.TapeBad } {
+    rt.Failure {
+        kind: rt_tape_str(jv.Json.get(j, "kind"), "a failure's kind")?,
+        message: rt_tape_str(jv.Json.get(j, "message"), "a failure's message")?,
+        suggestions: rt_tape_strs(jv.Json.get(j, "suggestions"), "a suggestion")?,
+    }
+}
+
+/// What a host function gave back, as the tape writes it.
+fn rt.tape_return(r: rt.Return) -> jv.Json {
+    match r {
+        rt.Return.Value { value } => rt_tape_tag("value", rt.tape_value(value)),
+        rt.Return.Throw { value } => rt_tape_tag("throw", rt.tape_value(value)),
+        rt.Return.Fail { failure } => rt_tape_tag("fail", rt.tape_failure(failure)),
+        rt.Return.Interrupt => rt_tape_tag("interrupt", jv.b(true)),
+    }
+}
+
+priv fn rt_tape_read_return(j: jv.Json) -> rt.Return fails { rt.TapeBad } {
+    let tag: str = rt_tape_tag_of(j)
+    let body: jv.Json = jv.Json.get(j, tag)
+    if tag == "value" { return rt.Return.Value { value: rt.tape_read_value(body)? } }
+    if tag == "throw" { return rt.Return.Throw { value: rt.tape_read_value(body)? } }
+    if tag == "fail" { return rt.Return.Fail { failure: rt_tape_read_failure(body)? } }
+    if tag == "interrupt" { return rt.Return.Interrupt }
+    fail rt_tape_bad("not a host function's answer: ${jv.Json.write(j)}")
+}
+
+fn rt.tape_verdict(v: rt.Verdict) -> jv.Json {
+    match v {
+        rt.Verdict.Allow => jv.s("allow"),
+        rt.Verdict.Take { answer } => rt_tape_tag("take", jv.b(answer)),
+        rt.Verdict.Abort { failure } => rt_tape_tag("abort", rt.tape_failure(failure)),
+        rt.Verdict.Throw { failure } => rt_tape_tag("throw", rt.tape_failure(failure)),
+    }
+}
+
+priv fn rt_tape_read_verdict(j: jv.Json) -> rt.Verdict fails { rt.TapeBad } {
+    if j.kind is jv.Kind.Str && j.s == "allow" { return rt.Verdict.Allow }
+    let tag: str = rt_tape_tag_of(j)
+    let body: jv.Json = jv.Json.get(j, tag)
+    if tag == "take" { return rt.Verdict.Take { answer: jv.Json.as_bool(body) ?? false } }
+    if tag == "abort" { return rt.Verdict.Abort { failure: rt_tape_read_failure(body)? } }
+    if tag == "throw" { return rt.Verdict.Throw { failure: rt_tape_read_failure(body)? } }
+    fail rt_tape_bad("not a verdict: ${jv.Json.write(j)}")
+}
+
+fn rt.tape_derived(d: rt.Derived) -> jv.Json {
+    match d {
+        rt.Derived.Allow => jv.s("allow"),
+        rt.Derived.Give { value } => rt_tape_tag("give", rt.tape_value(value)),
+        rt.Derived.Abort { failure } => rt_tape_tag("abort", rt.tape_failure(failure)),
+        rt.Derived.Throw { failure } => rt_tape_tag("throw", rt.tape_failure(failure)),
+    }
+}
+
+priv fn rt_tape_read_derived(j: jv.Json) -> rt.Derived fails { rt.TapeBad } {
+    if j.kind is jv.Kind.Str && j.s == "allow" { return rt.Derived.Allow }
+    let tag: str = rt_tape_tag_of(j)
+    let body: jv.Json = jv.Json.get(j, tag)
+    if tag == "give" { return rt.Derived.Give { value: rt.tape_read_value(body)? } }
+    if tag == "abort" { return rt.Derived.Abort { failure: rt_tape_read_failure(body)? } }
+    if tag == "throw" { return rt.Derived.Throw { failure: rt_tape_read_failure(body)? } }
+    fail rt_tape_bad("not a derivation's answer: ${jv.Json.write(j)}")
+}
+
+fn rt.tape_resolved(r: rt.Resolved) -> jv.Json {
+    match r {
+        rt.Resolved.Bind { global, member, leading } => {
+            let bind = jv.obj()
+            jv.Json.set(mut bind, "global", jv.s(global))
+            jv.Json.set(mut bind, "member", jv.s(member))
+            jv.Json.set(mut bind, "leading", rt_tape_value_list(leading))
+            rt_tape_tag("bind", bind)
+        },
+        rt.Resolved.Missing { failure } => rt_tape_tag("missing", rt.tape_failure(failure)),
+    }
+}
+
+priv fn rt_tape_read_resolved(j: jv.Json) -> rt.Resolved fails { rt.TapeBad } {
+    let tag: str = rt_tape_tag_of(j)
+    let body: jv.Json = jv.Json.get(j, tag)
+    if tag == "bind" {
+        return rt.Resolved.Bind {
+            global: rt_tape_str(jv.Json.get(body, "global"), "a binding's global")?,
+            member: rt_tape_str(jv.Json.get(body, "member"), "a binding's member")?,
+            leading: rt_tape_values(jv.Json.get(body, "leading"))?,
+        }
+    }
+    if tag == "missing" { return rt.Resolved.Missing { failure: rt_tape_read_failure(body)? } }
+    fail rt_tape_bad("not a resolution: ${jv.Json.write(j)}")
+}
+
+/// A module's source as the tape writes it: its code, or the failure (its name is the event's).
+fn rt.tape_module(m: rt.ModuleSource) -> jv.Json {
+    match m {
+        rt.ModuleSource.Code { code, .. } => rt_tape_tag("code", jv.s(code)),
+        rt.ModuleSource.Missing { failure } => rt_tape_tag("missing", rt.tape_failure(failure)),
+    }
+}
+
+priv fn rt_tape_read_module(name: str, j: jv.Json) -> rt.ModuleSource fails { rt.TapeBad } {
+    let tag: str = rt_tape_tag_of(j)
+    let body: jv.Json = jv.Json.get(j, tag)
+    if tag == "code" { return rt.ModuleSource.Code { name: name.clone(), code: rt_tape_str(body, "a module's code")? } }
+    if tag == "missing" { return rt.ModuleSource.Missing { failure: rt_tape_read_failure(body)? } }
+    fail rt_tape_bad("not a module's source: ${jv.Json.write(j)}")
+}
+
+fn rt.tape_place(p: rt.Place) -> jv.Json {
+    let out = jv.obj()
+    let module: jv.Json = match p.module { .Some(m) => jv.s(m), .None => jv.null() }
+    jv.Json.set(mut out, "module", module)
+    jv.Json.set(mut out, "line", jv.u(p.line.to_u64()))
+    jv.Json.set(mut out, "column", jv.u(p.column.to_u64()))
+    jv.Json.set(mut out, "known", jv.b(p.known))
+    out
+}
+
+priv fn rt_tape_read_place(j: jv.Json) -> rt.Place fails { rt.TapeBad } {
+    rt.Place {
+        module: jv.Json.as_str(jv.Json.get(j, "module")),
+        line: rt_tape_u64(jv.Json.get(j, "line"), "a line")?.to_u32(),
+        column: rt_tape_u64(jv.Json.get(j, "column"), "a column")?.to_u32(),
+        known: jv.Json.as_bool(jv.Json.get(j, "known")) ?? false,
+    }
+}
+
+priv fn rt_tape_kind(name: str) -> rt.DecisionKind fails { rt.TapeBad } {
+    if name == "Branch" { return rt.DecisionKind.Branch }
+    if name == "Logical" { return rt.DecisionKind.Logical }
+    if name == "Nullish" { return rt.DecisionKind.Nullish }
+    if name == "Iterate" { return rt.DecisionKind.Iterate }
+    if name == "Key" { return rt.DecisionKind.Key }
+    if name == "MapKey" { return rt.DecisionKind.MapKey }
+    if name == "Callee" { return rt.DecisionKind.Callee }
+    if name == "Throw" { return rt.DecisionKind.Throw }
+    if name == "Sort" { return rt.DecisionKind.Sort }
+    if name == "Builtin" { return rt.DecisionKind.Builtin }
+    if name == "Result" { return rt.DecisionKind.Result }
+    fail rt_tape_bad("not a decision's kind: $name")
+}
+
+fn rt.DecisionKind.name(k: rt.DecisionKind) -> str {
+    match k {
+        rt.DecisionKind.Branch => "Branch",
+        rt.DecisionKind.Logical => "Logical",
+        rt.DecisionKind.Nullish => "Nullish",
+        rt.DecisionKind.Iterate => "Iterate",
+        rt.DecisionKind.Key => "Key",
+        rt.DecisionKind.MapKey => "MapKey",
+        rt.DecisionKind.Callee => "Callee",
+        rt.DecisionKind.Throw => "Throw",
+        rt.DecisionKind.Sort => "Sort",
+        rt.DecisionKind.Builtin => "Builtin",
+        rt.DecisionKind.Result => "Result",
+    }
+}
+
+priv fn rt_tape_read_decision(j: jv.Json) -> rt.Decision fails { rt.TapeBad } {
+    let value_j: jv.Json = jv.Json.get(j, "value")
+    let origin_j: jv.Json = jv.Json.get(j, "origin")
+    let value: Option<rt.Value> = .None
+    if !jv.Json.is_null(value_j) { value = .Some(rt.tape_read_value(value_j)?) }
+    let origin: Option<rt.Origin> = .None
+    if !jv.Json.is_null(origin_j) {
+        origin = .Some(rt.Origin {
+            op: rt_tape_str(jv.Json.get(origin_j, "op"), "an origin's op")?,
+            inputs: rt_tape_values(jv.Json.get(origin_j, "inputs"))?,
+        })
+    }
+    rt.Decision {
+        kind: rt_tape_kind(rt_tape_str(jv.Json.get(j, "kind"), "a decision's kind")?)?,
+        labels: rt_tape_labels(jv.Json.get(j, "labels"))?,
+        at: rt_tape_read_place(jv.Json.get(j, "at"))?,
+        detail: jv.Json.as_str(jv.Json.get(j, "detail")),
+        value,
+        origin,
+    }
+}
+
+priv fn rt_tape_read_derivation(j: jv.Json) -> rt.Derivation fails { rt.TapeBad } {
+    rt.Derivation {
+        op: rt_tape_str(jv.Json.get(j, "op"), "a derivation's op")?,
+        labels: rt_tape_labels(jv.Json.get(j, "labels"))?,
+        inputs: rt_tape_values(jv.Json.get(j, "inputs"))?,
+        result: rt.tape_read_value(jv.Json.get(j, "result"))?,
+        at: rt_tape_read_place(jv.Json.get(j, "at"))?,
+    }
+}
+
+/// What a split gave, as the tape writes it: a secret as the digest of its bytes.
+fn rt.tape_pieces(pieces: Option<Vec<rt.Piece>>) -> jv.Json {
+    match pieces {
+        .None => jv.null(),
+        .Some(all) => {
+            let out = jv.arr()
+            for p in all {
+                match p {
+                    rt.Piece.Text { bytes } => out.items.push(rt_tape_tag("text", rt.tape_bytes(bytes))),
+                    rt.Piece.Secret { bytes, json } => {
+                        let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+                        let one = rt_tape_tag("secret", jv.s("sha256:${rt.tape_hex(digest)}"))
+                        jv.Json.set(mut one, "length", jv.u(bytes.len()))
+                        jv.Json.set(mut one, "json", jv.u(json))
+                        out.items.push(one)
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+/// What a tape's split pieces were, as the tape writes them.
+fn rt.tape_recorded_pieces(pieces: Option<Vec<rt.TapePiece>>) -> jv.Json {
+    match pieces {
+        .None => jv.null(),
+        .Some(all) => {
+            let out = jv.arr()
+            for p in all {
+                match p {
+                    rt.TapePiece.Text { bytes } => out.items.push(rt_tape_tag("text", rt.tape_bytes(bytes))),
+                    rt.TapePiece.Secret { digest, length, json } => {
+                        let one = rt_tape_tag("secret", jv.s(digest))
+                        jv.Json.set(mut one, "length", jv.u(length))
+                        jv.Json.set(mut one, "json", jv.u(json))
+                        out.items.push(one)
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+fn rt.tape_global(g: rt.Global) -> jv.Json {
+    match g {
+        rt.Global.HostFn { name } => rt_tape_tag("host", jv.s(name)),
+        rt.Global.Value { name, value } => {
+            let out = rt_tape_tag("value", jv.s(name))
+            jv.Json.set(mut out, "is", rt.tape_value(value))
+            out
+        },
+        rt.Global.Namespace { name } => rt_tape_tag("namespace", jv.s(name)),
+    }
+}
+
+priv fn rt_tape_read_global(j: jv.Json) -> rt.Global fails { rt.TapeBad } {
+    let tag: str = rt_tape_tag_of(j)
+    let name: str = rt_tape_str(jv.Json.get(j, tag), "a global's name")?
+    if tag == "host" { return rt.Global.HostFn { name } }
+    if tag == "namespace" { return rt.Global.Namespace { name } }
+    if tag == "value" { return rt.Global.Value { name, value: rt.tape_read_value(jv.Json.get(j, "is"))? } }
+    fail rt_tape_bad("not a global: ${jv.Json.write(j)}")
+}
+
+priv fn rt_tape_opt_u64(o: Option<u64>) -> jv.Json {
+    match o { .Some(n) => jv.u(n), .None => jv.null() }
+}
+
+fn rt.Purpose.name(p: rt.Purpose) -> str {
+    match p {
+        rt.Purpose.Program => "Program",
+        rt.Purpose.Plan => "Plan",
+        rt.Purpose.Driver => "Driver",
+        rt.Purpose.Fake => "Fake",
+        rt.Purpose.Check => "Check",
+    }
+}
+
+priv fn rt_tape_read_purpose(name: str) -> rt.Purpose fails { rt.TapeBad } {
+    if name == "Program" { return rt.Purpose.Program }
+    if name == "Plan" { return rt.Purpose.Plan }
+    if name == "Driver" { return rt.Purpose.Driver }
+    if name == "Fake" { return rt.Purpose.Fake }
+    if name == "Check" { return rt.Purpose.Check }
+    fail rt_tape_bad("not a purpose: $name")
+}
+
+/// A spec as the tape writes it. With `masked`, what differs by nature between two runs of the same call is left out
+/// (the stack's directory) or masked (rt.tape_mask), and the globals are in order: what two specs are compared by.
+fn rt.tape_spec(s: rt.RunSpec, masked: bool) -> jv.Json {
+    let out = jv.obj()
+    let mode: jv.Json = match s.mode {
+        rt.Mode.World => jv.s("world"),
+        rt.Mode.Plan { no_clock, no_random } => {
+            let p = jv.obj()
+            jv.Json.set(mut p, "no_clock", jv.s(no_clock))
+            jv.Json.set(mut p, "no_random", jv.s(no_random))
+            rt_tape_tag("plan", p)
+        },
+    }
+    jv.Json.set(mut out, "mode", mode)
+    jv.Json.set(mut out, "labels", jv.b(s.labels))
+    jv.Json.set(mut out, "derive_prefixes", jv.strs(s.derive_prefixes))
+    let globals = jv.arr()
+    if masked {
+        let texts: Vec<str> = []
+        for g in s.globals { texts.push(jv.Json.write(rt.tape_global(g))) }
+        texts.sort()
+        for t in texts { globals.items.push(jv.s(t)) }
+    } else {
+        for g in s.globals { globals.items.push(rt.tape_global(g)) }
+    }
+    jv.Json.set(mut out, "globals", globals)
+    let bindings = jv.arr()
+    for b in s.bindings {
+        if masked { bindings.items.push(rt.tape_global(rt.tape_mask_global(b))) } else { bindings.items.push(rt.tape_global(b)) }
+    }
+    jv.Json.set(mut out, "bindings", bindings)
+    let limits = jv.obj()
+    jv.Json.set(mut limits, "timeout_ms", rt_tape_opt_u64(s.limits.timeout_ms))
+    jv.Json.set(mut limits, "slice_ms", rt_tape_opt_u64(s.limits.slice_ms))
+    jv.Json.set(mut limits, "max_array_length", rt_tape_opt_u64(s.limits.max_array_length))
+    jv.Json.set(mut limits, "max_source_bytes", rt_tape_opt_u64(s.limits.max_source_bytes))
+    jv.Json.set(mut limits, "max_value_depth", rt_tape_opt_u64(s.limits.max_value_depth))
+    jv.Json.set(mut out, "limits", limits)
+    let std_j: jv.Json = match s.std {
+        .None => jv.null(),
+        .Some(lib) => {
+            let o = jv.obj()
+            let cwd: str = if masked { "" } else { lib.cwd.clone() }
+            jv.Json.set(mut o, "cwd", jv.s(cwd))
+            jv.Json.set(mut o, "user_agent", jv.s(lib.user_agent))
+            o
+        },
+    }
+    jv.Json.set(mut out, "std", std_j)
+    out
+}
+
+priv fn rt_tape_read_spec(purpose: rt.Purpose, j: jv.Json) -> rt.RunSpec fails { rt.TapeBad } {
+    let mode_j: jv.Json = jv.Json.get(j, "mode")
+    let mode: rt.Mode = rt.Mode.World
+    if mode_j.kind is jv.Kind.Obj {
+        let p: jv.Json = jv.Json.get(mode_j, "plan")
+        mode = rt.Mode.Plan { no_clock: jv.Json.text(jv.Json.get(p, "no_clock")), no_random: jv.Json.text(jv.Json.get(p, "no_random")) }
+    }
+    let globals: Vec<rt.Global> = []
+    for g in jv.Json.get(j, "globals").items { globals.push(rt_tape_read_global(g)?) }
+    let bindings: Vec<rt.Global> = []
+    for g in jv.Json.get(j, "bindings").items { bindings.push(rt_tape_read_global(g)?) }
+    let l: jv.Json = jv.Json.get(j, "limits")
+    let std_j: jv.Json = jv.Json.get(j, "std")
+    let lib: Option<rt.Std> = .None
+    if std_j.kind is jv.Kind.Obj {
+        lib = .Some(rt.Std { cwd: jv.Json.text(jv.Json.get(std_j, "cwd")), user_agent: jv.Json.text(jv.Json.get(std_j, "user_agent")) })
+    }
+    rt.RunSpec {
+        purpose,
+        mode,
+        labels: jv.Json.as_bool(jv.Json.get(j, "labels")) ?? false,
+        derive_prefixes: rt_tape_strs(jv.Json.get(j, "derive_prefixes"), "a derivation prefix")?,
+        globals,
+        bindings,
+        limits: rt.Limits {
+            timeout_ms: jv.Json.as_u64(jv.Json.get(l, "timeout_ms")),
+            slice_ms: jv.Json.as_u64(jv.Json.get(l, "slice_ms")),
+            max_array_length: jv.Json.as_u64(jv.Json.get(l, "max_array_length")),
+            max_source_bytes: jv.Json.as_u64(jv.Json.get(l, "max_source_bytes")),
+            max_value_depth: jv.Json.as_u64(jv.Json.get(l, "max_value_depth")),
+        },
+        std: lib,
+    }
+}
+
+priv fn rt_tape_read_outcome(j: jv.Json) -> rt.Outcome fails { rt.TapeBad } {
+    let r: jv.Json = jv.Json.get(j, "result")
+    let result: rt.RunResult = rt.RunResult.Done { value: rt.Value.Null }
+    if jv.Json.has(r, "done") {
+        result = rt.RunResult.Done { value: rt.tape_read_value(jv.Json.get(r, "done"))? }
+    } else {
+        let f: jv.Json = jv.Json.get(r, "failed")
+        result = rt.RunResult.Failed { error: rt.RunError {
+            kind: rt_tape_str(jv.Json.get(f, "kind"), "a run's error kind")?,
+            message: rt_tape_str(jv.Json.get(f, "message"), "a run's error")?,
+            line: rt_tape_u64(jv.Json.get(f, "line"), "a line")?.to_u32(),
+            column: rt_tape_u64(jv.Json.get(f, "column"), "a column")?.to_u32(),
+            located: jv.Json.as_bool(jv.Json.get(f, "located")) ?? false,
+            suggestions: rt_tape_strs(jv.Json.get(f, "suggestions"), "a suggestion")?,
+        } }
+    }
+    rt.Outcome { result, logs: rt_tape_strs(jv.Json.get(j, "logs"), "a log line")? }
+}
+
+priv fn rt_tape_read_event(j: jv.Json) -> rt.Event fails { rt.TapeBad } {
+    let tag: str = rt_tape_tag_of(j)
+    let e: jv.Json = jv.Json.get(j, tag)
+    if tag == "call" {
+        return rt.Event.Call {
+            name: rt_tape_str(jv.Json.get(e, "name"), "a host function's name")?,
+            args: rt_tape_values(jv.Json.get(e, "args"))?,
+            ret: rt_tape_read_return(jv.Json.get(e, "ret"))?,
+        }
+    }
+    if tag == "decide" {
+        return rt.Event.Decide { decision: rt_tape_read_decision(jv.Json.get(e, "decision"))?, verdict: rt_tape_read_verdict(jv.Json.get(e, "verdict"))? }
+    }
+    if tag == "derive" {
+        return rt.Event.Derive { derivation: rt_tape_read_derivation(jv.Json.get(e, "derivation"))?, derived: rt_tape_read_derived(jv.Json.get(e, "derived"))? }
+    }
+    if tag == "resolve" {
+        return rt.Event.Resolve {
+            ns: rt_tape_str(jv.Json.get(e, "ns"), "a namespace")?,
+            path: rt_tape_strs(jv.Json.get(e, "path"), "a path's step")?,
+            resolved: rt_tape_read_resolved(jv.Json.get(e, "resolved"))?,
+        }
+    }
+    if tag == "module" {
+        let name: str = rt_tape_str(jv.Json.get(e, "name"), "a module's name")?
+        return rt.Event.Module { name: name.clone(), source: rt_tape_read_module(name, jv.Json.get(e, "source"))? }
+    }
+    if tag == "split" {
+        let pieces_j: jv.Json = jv.Json.get(e, "pieces")
+        let pieces: Option<Vec<rt.TapePiece>> = .None
+        if pieces_j.kind is jv.Kind.Arr {
+            let all: Vec<rt.TapePiece> = []
+            for p in pieces_j.items {
+                if jv.Json.has(p, "text") {
+                    all.push(rt.TapePiece.Text { bytes: rt_tape_read_bytes(jv.Json.get(p, "text"))? })
+                } else {
+                    all.push(rt.TapePiece.Secret {
+                        digest: rt_tape_str(jv.Json.get(p, "secret"), "a secret's digest")?,
+                        length: rt_tape_u64(jv.Json.get(p, "length"), "a secret's length")?,
+                        json: rt_tape_u64(jv.Json.get(p, "json"), "a secret's JSON strings")?,
+                    })
+                }
+            }
+            pieces = .Some(all)
+        }
+        return rt.Event.Split { data: rt_tape_read_bytes(jv.Json.get(e, "data"))?, pieces }
+    }
+    if tag == "seal" {
+        return rt.Event.Seal { bytes: rt_tape_read_bytes(jv.Json.get(e, "bytes"))?, token: rt_tape_str(jv.Json.get(e, "token"), "a token")? }
+    }
+    fail rt_tape_bad("not an event: $tag")
+}
+
+/// One line of a tape: a run the Rust engine made.
+fn rt.tape_parse(line: str) -> rt.TapeRun fails { rt.TapeBad } {
+    let j: jv.Json = try { jv.parse(line)? } catch { jv.Bad { .. } => jv.null() }
+    if !jv.Json.is_obj(j) { fail rt_tape_bad("a tape line is a JSON object") }
+    let purpose: rt.Purpose = rt_tape_read_purpose(jv.Json.text(jv.Json.get(j, "purpose")))?
+    let spec: rt.RunSpec = rt_tape_read_spec(purpose, jv.Json.get(j, "spec"))?
+    let s: jv.Json = jv.Json.get(j, "script")
+    let events: Vec<rt.Event> = []
+    for e in jv.Json.get(j, "events").items { events.push(rt_tape_read_event(e)?) }
+    let want: str = rt.tape_want(spec)
+    rt.TapeRun {
+        key: rt_tape_str(jv.Json.get(j, "key"), "a run's key")?,
+        script: rt.Script { name: jv.Json.text(jv.Json.get(s, "name")), code: jv.Json.text(jv.Json.get(s, "code")) },
+        spec,
+        events,
+        outcome: rt_tape_read_outcome(jv.Json.get(j, "outcome"))?,
+        want,
+    }
+}

@@ -1,0 +1,1046 @@
+namespace thermite;
+
+// One evaluation pass of a program on the seam (Rust: eval/mod.rs). A pass runs the entry file top to bottom with
+// nothing but host calls to make: a resource call records a declaration and returns a record at once, a read answers
+// from the cache or asks for a fetch, and a pending value that would decide control flow ends the pass with a cut
+// (eval_hooks.blood). What crosses between the program and the host carries labels (crossing.blood).
+//
+// Blood can't hand the runtime closures over the pass's state, so the state lives in a layer (`thermite.EvalBox`,
+// provided once per command) and `thermite.PassHost` answers `rt.Host` for a pass by taking it out, working on it and
+// putting it back.
+
+/// The longest one pass may compute.
+const thermite.PASS_TIMEOUT_MS: u64 = 20000
+/// The global the instances' types, reads and components are paths under.
+const thermite.NAMESPACE: str = "__thermite_ns"
+/// What a pass starts with.
+const thermite.PASS_SCRIPT: str = "__thermite_boot();\n__h_finish(__h_entry());"
+/// The module of the prelude: a decision in it is the engine's own.
+const thermite.PRELUDE_MODULE: str = "thermite:prelude"
+
+/// The host functions of a pass, as its run on the tape lists them.
+fn thermite.host_functions() -> Vec<str> {
+    [
+        "__h_plugin", "__h_declare", "__h_read", "__h_plugin_components", "__h_component_enter", "__h_outputs",
+        "__h_output_used", "__h_secret", "__h_asset", "__h_resolve", "__h_cut", "__h_diag", "__h_missing",
+        "__h_component_exit", "__h_pending", "__h_finish",
+    ]
+}
+
+/// A program file read so far, ready to compile.
+struct thermite.FileEntry {
+    name: str
+    prepared: thermite.Prepared
+}
+
+/// The decisions of a module the VM ran.
+struct thermite.SitesEntry {
+    module: str
+    sites: Option<thermite.Sites>
+}
+
+/// A cached outcome: a value, or the diagnostic it failed with.
+struct thermite.Outcome {
+    key: str
+    ok: bool
+    value: jv.Json
+    diag: thermite.Diag
+}
+
+/// The content hash of an asset, by its path.
+struct thermite.AssetEntry {
+    path: str
+    hash: Option<str>
+}
+
+/// What every pass of one command shares (Rust: `EvalCtx`).
+struct thermite.EvalCtx {
+    project_root: str
+    project_id: str
+    project_name: str
+    /// The stack's directory relative to the project root, "." for the root itself.
+    stack: str
+    stack_dir: str
+    stage: str
+    /// The pinned plugins, then the packs no pin names.
+    plugins: Vec<thermite.LoadedPlugin>
+    store: thermite.Store
+    /// Sorted by name.
+    files: Vec<thermite.FileEntry>
+    sites: Vec<thermite.SitesEntry>
+    identities: Vec<thermite.Outcome>
+    assets: Vec<thermite.AssetEntry>
+    adoptions: Vec<thermite.Outcome>
+    /// What `thermite plugin test` puts in a program's place: props by key, and the physical ID a key adopts.
+    override_props: jv.Json
+    override_adopt: jv.Json
+    /// The reads this command ran again for a secret, by recipe (Rust: `Engine.again`): how each went, the message
+    /// of a failure in `diag`.
+    again: Vec<thermite.Outcome>
+}
+
+/// What one pass reads besides the program.
+struct thermite.PassInput {
+    /// Sorted by key.
+    rows: Vec<thermite.Row>
+    /// The targets pinned for the stage: an object by instance ID.
+    targets: jv.Json
+    reads: Vec<thermite.ReadEntry>
+    assumptions: Vec<bool>
+}
+
+/// Why a pass stops where it is.
+enum thermite.Raise {
+    Cut { cut: thermite.Cut },
+    /// The pass needs a read that hasn't been fetched: an internal stop, never shown.
+    Wait,
+    Diag { diag: thermite.Diag },
+}
+
+struct thermite.Frame {
+    id: str
+    renamed_from: Option<str>
+}
+
+/// What a pass has assumed, or worked out, of one pending value (eval_hooks.blood).
+struct thermite.Known {
+    truthy: Option<bool>
+    present: Option<bool>
+    other_keys: Vec<str>
+    other_values: Vec<bool>
+}
+
+struct thermite.KnownEntry {
+    reference: str
+    known: thermite.Known
+}
+
+/// The state of one pass (Rust: `State`).
+struct thermite.PassState {
+    instances: Vec<thermite.Instance>
+    /// Plugin name to hash: an object.
+    versions: jv.Json
+    decls: Vec<thermite.Decl>
+    /// Only type metadata is shared. The props, labels and plan hook are per call.
+    schemas: Map<str, thermite.DeclSchema>
+    last_stack: str
+    last_at: Option<str>
+    planned: Vec<thermite.PlannedEntry>
+    frames: Vec<thermite.Frame>
+    read_requests: Vec<thermite.ReadRequest>
+    adopt_requests: Vec<thermite.AdoptRequest>
+    reads_used: Vec<str>
+    /// Reads that can't run before their arguments exist: the ref of the result to its producers.
+    deferred: Vec<thermite.NamesEntry>
+    outputs_used: Vec<thermite.NamesEntry>
+    stacks_read: jv.Json
+    diagnostics: Vec<thermite.Diag>
+    raised: Option<thermite.Raise>
+    unresolved: Vec<thermite.Diag>
+    forces: u64
+    assumed: Vec<thermite.Assumed>
+    known: Vec<thermite.KnownEntry>
+    places: thermite.Placeholders
+    crossing: Vec<thermite.Crossed>
+    returned: Option<thermite.Crossed>
+}
+
+fn thermite.pass_state_empty() -> thermite.PassState {
+    thermite.PassState {
+        instances: [], versions: jv.obj(), decls: [], schemas: Map.new(), last_stack: "", last_at: .None,
+        planned: [], frames: [], read_requests: [], adopt_requests: [],
+        reads_used: [], deferred: [], outputs_used: [], stacks_read: jv.obj(), diagnostics: [], raised: .None, unresolved: [],
+        forces: 0, assumed: [], known: [], places: thermite.placeholders(), crossing: [], returned: .None,
+    }
+}
+
+/// Everything a pass works on: the command's context, the pass's input and its state, and the entry file.
+struct thermite.World {
+    ctx: thermite.EvalCtx
+    input: thermite.PassInput
+    state: thermite.PassState
+    entry_name: str
+    entry_code: str
+}
+
+fn thermite.world_empty() -> thermite.World {
+    thermite.World {
+        ctx: thermite.EvalCtx {
+            project_root: "", project_id: "", project_name: "", stack: ".", stack_dir: "", stage: "", plugins: [],
+            store: thermite.Store.new(""), files: [], sites: [], identities: [], assets: [], adoptions: [],
+            override_props: jv.obj(), override_adopt: jv.obj(), again: [],
+        },
+        input: thermite.PassInput { rows: [], targets: jv.obj(), reads: [], assumptions: [] },
+        state: thermite.pass_state_empty(),
+        entry_name: "",
+        entry_code: "",
+    }
+}
+
+/// Where the command's world is kept while the runtime runs a pass.
+service thermite.EvalBox {
+    fn take() -> thermite.World;
+    fn put(move w: thermite.World);
+    /// The hooks that need no service work on the world where it is, without taking it out of the box.
+    fn decide(d: rt.Decision) -> rt.Verdict;
+    fn derive(d: rt.Derivation) -> rt.Derived;
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved;
+}
+
+layer thermite.EvalBoxMem: thermite.EvalBox {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<thermite.World>>> = std.sync.Shared.new_mutex<Vec<thermite.World>>([])
+    fn take() -> thermite.World {
+        std.sync.Shared.with_mutex<Vec<thermite.World>, thermite.World>(state, |mut st: Vec<thermite.World>| -> thermite.World {
+            st.pop() ?? thermite.world_empty()
+        })
+    }
+    fn put(move w: thermite.World) {
+        std.sync.Shared.with_mutex<Vec<thermite.World>, ()>(state, |mut st: Vec<thermite.World>| { st.push(move w) })
+    }
+    fn decide(d: rt.Decision) -> rt.Verdict {
+        std.sync.Shared.with_mutex<Vec<thermite.World>, rt.Verdict>(state, |mut st: Vec<thermite.World>| -> rt.Verdict {
+            if st.len() == 0 { st.push(thermite.world_empty()) }
+            let i: u64 = st.len() - 1
+            thermite.decide_in(mut st[i], d)
+        })
+    }
+    fn derive(d: rt.Derivation) -> rt.Derived {
+        std.sync.Shared.with_mutex<Vec<thermite.World>, rt.Derived>(state, |mut st: Vec<thermite.World>| -> rt.Derived {
+            if st.len() == 0 { st.push(thermite.world_empty()) }
+            let i: u64 = st.len() - 1
+            thermite.derive_in(mut st[i], d)
+        })
+    }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved {
+        std.sync.Shared.with_mutex<Vec<thermite.World>, rt.Resolved>(state, |mut st: Vec<thermite.World>| -> rt.Resolved {
+            if st.len() == 0 { st.push(thermite.world_empty()) }
+            let i: u64 = st.len() - 1
+            thermite.resolve_in(mut st[i], ns, path)
+        })
+    }
+}
+
+/// What the runtime asks of the host during a pass.
+layer thermite.PassHost: rt.Host needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return { thermite.pass_call(name, args) }
+    fn decide(d: rt.Decision) -> rt.Verdict { thermite.pass_decide(d) }
+    fn derive(d: rt.Derivation) -> rt.Derived { thermite.pass_derive(d) }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved { thermite.pass_resolve(ns, path) }
+    fn module(name: str) -> rt.ModuleSource { thermite.pass_module(name) }
+}
+
+// ---- helpers ------------------------------------------------------------------
+
+fn thermite.eval_text(v: jv.Json) -> str { v.as_str() ?? "" }
+
+fn thermite.eval_arg(args: Vec<jv.Json>, index: u64) -> jv.Json {
+    if index < args.len() { args[index].clone() } else { jv.null() }
+}
+
+fn thermite.raise_diag(code: str, message: str, fix: str, at: Option<str>) -> thermite.Raise {
+    thermite.Raise.Diag { diag: thermite.Diag.at_opt(thermite.diag(code, message, fix), at) }
+}
+
+/// The key of a resource: the type, then the component path and the ID.
+fn thermite.make_key(type_name: str, component: str, id: str) -> str {
+    if component.len == 0 { "$type_name:$id" } else { "$type_name:$component/$id" }
+}
+
+/// Where a stack points: the line to show, and the file of the innermost frame outside the prelude.
+struct thermite.Located {
+    at: str
+    file: str
+}
+
+/// Where a stack points (Rust: `location`). A frame in a plugin's components is passed over when a frame of the
+/// program follows.
+fn thermite.location(stack: str) -> Option<thermite.Located> {
+    let inner: Option<thermite.Located> = .None
+    for raw in thermite.lines_of(stack) {
+        let line: str = raw.trim().clone()
+        if !line.starts_with("at ") { continue }
+        let rest: str = line[3..line.len].clone()
+        let site: str = rest.clone()
+        match thermite.rfind(rest, "(") {
+            .Some(open) => if rest.ends_with(")") { site = rest[(open + 1)..(rest.len - 1)].clone() },
+            .None => (),
+        }
+        let c1: u64 = match thermite.rfind(site, ":") { .Some(c) => c, .None => continue }
+        let before: str = site[0..c1].clone()
+        let c2: u64 = match thermite.rfind(before, ":") { .Some(c) => c, .None => continue }
+        let line_number: str = before[(c2 + 1)..before.len].clone()
+        let file: str = before[0..c2].clone()
+        if file.starts_with("thermite:") { continue }
+        // The statement that starts the entry file is the engine's, not the program's.
+        if file == "<program>" { continue }
+        let found = thermite.Located { at: "$file:$line_number", file: file.clone() }
+        if file.starts_with("plugin:") {
+            if inner.is_none() { inner = .Some(found) }
+            continue
+        }
+        return match inner {
+            .Some(i) => .Some(thermite.Located { at: found.at.clone(), file: i.file.clone() }),
+            .None => .Some(found),
+        }
+    }
+    inner
+}
+
+/// The place a stack argument points at.
+fn thermite.at_of(stack: jv.Json) -> Option<str> {
+    match thermite.location(thermite.eval_text(stack)) {
+        .Some(l) => .Some(l.at.clone()),
+        .None => .None,
+    }
+}
+
+/// The failure a stop ends the run with.
+fn thermite.raise_failure(raise: thermite.Raise) -> rt.Failure {
+    match raise {
+        thermite.Raise.Cut { cut } => rt.failure("ThermiteCut", "cut at ${cut.at}: ${cut.why}"),
+        thermite.Raise.Wait => rt.failure("ThermiteWait", "a read has to be fetched first"),
+        thermite.Raise.Diag { diag } => rt.failure(diag.code, diag.message),
+    }
+}
+
+/// The entry file of a stack's directory: thermite.js or thermite.ts.
+fn thermite.entry_of(stack_dir: str) -> str needs { std.sys.Host } fails { thermite.Diag } {
+    let found: Vec<str> = []
+    for name in thermite.project_entries() {
+        if thermite.store_is_file(thermite.join(stack_dir, name)) { found.push(name.clone()) }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if found.len() == 0 {
+        fail thermite.diag("E_NO_PROGRAM", "$stack_dir has no thermite.js or thermite.ts", "run the command in a stack's directory: one with a thermite.js")
+    }
+    fail thermite.diag("E_ENTRY_AMBIGUOUS", "$stack_dir has a thermite.js and a thermite.ts: a stack has one entry file", "remove one of the two")
+}
+
+// ---- the context --------------------------------------------------------------
+
+/// A program file, ready to compile. "name" is relative to the stack's directory.
+fn thermite.ctx_file(mut ctx: thermite.EvalCtx, name: str, kind: thermite.FileKind) -> Option<thermite.Prepared> needs { std.sys.Host } {
+    for f in ctx.files { if f.name == name { return .Some(f.prepared.clone()) } }
+    let source: str = match thermite.store_read_text(thermite.join(ctx.stack_dir, name)) ?? .None { .Some(s) => s, .None => return .None }
+    let prepared: thermite.Prepared = thermite.prepare(source, name, kind)
+    let i: u64 = 0
+    while i < ctx.files.len() && thermite.cmp_str(ctx.files[i].name, name) is Ordering.Less { i += 1 }
+    let _ = try ctx.files.insert(i, thermite.FileEntry { name: name.clone(), prepared: prepared.clone() })
+    .Some(prepared)
+}
+
+/// The plugin of a name a module path names (the first by hash, as Rust's BTreeMap by hash finds it).
+fn thermite.ctx_plugin_named(ctx: thermite.EvalCtx, name: str) -> Option<thermite.Plugin> {
+    let found: Option<thermite.Plugin> = .None
+    for lp in ctx.plugins {
+        if lp.plugin.name == name {
+            let better: bool = match found { .Some(f) => thermite.cmp_str(lp.plugin.hash, f.hash) is Ordering.Less, .None => true }
+            if better { found = .Some(lp.plugin.clone()) }
+        }
+    }
+    found
+}
+
+/// The code of a plugin's components, prepared like a program file (Rust: `Plugin.components`).
+fn thermite.components_code(plugin: thermite.Plugin) -> Option<str> {
+    match plugin.components {
+        .Some(source) => .Some(thermite.prepare(source, "plugin:${plugin.name}/components.js", thermite.FileKind.Module).code.clone()),
+        .None => .None,
+    }
+}
+
+/// The decisions of a module the VM ran: a program file, or a plugin's components.
+fn thermite.ctx_sites(mut ctx: thermite.EvalCtx, module: str) -> Option<thermite.Sites> {
+    for s in ctx.sites { if s.module == module { return s.sites.clone() } }
+    let code: Option<str> = .None
+    if module.starts_with("plugin:") {
+        let rest: str = module[7..module.len].clone()
+        let name: str = match thermite.find_from(rest, "/", 0) { .Some(i) => rest[0..i].clone(), .None => rest.clone() }
+        match thermite.ctx_plugin_named(ctx, name) {
+            .Some(p) => { code = thermite.components_code(p) },
+            .None => (),
+        }
+    } else {
+        for f in ctx.files { if f.name == module { code = .Some(f.prepared.code.clone()) } }
+    }
+    let found: Option<thermite.Sites> = match code { .Some(c) => .Some(thermite.sites_of(c)), .None => return .None }
+    ctx.sites.push(thermite.SitesEntry { module: module.clone(), sites: found.clone() })
+    found
+}
+
+/// A digest of every program file read so far: what a plan binds as its source.
+fn thermite.ctx_source_digest(ctx: thermite.EvalCtx) -> str {
+    let all = std.bytes.Bytes.new()
+    for f in ctx.files {
+        all.push_str(f.name)
+        all.push_byte(0u8)
+        all.push_str(f.prepared.code)
+        all.push_byte(0u8)
+    }
+    let bytes: Vec<u8> = all.into_vec()
+    "sha256:${thermite.sha256_hex(bytes)}"
+}
+
+/// The key thermite.lock pins a plugin source under, for a call in "file".
+fn thermite.ctx_source_key(ctx: thermite.EvalCtx, file: str, source: str) -> str {
+    thermite.source_key(thermite.join(ctx.stack, thermite.parent(file)), source)
+}
+
+/// The name of a stack whose directory is "path", relative to this stack's directory.
+fn thermite.ctx_stack_at(ctx: thermite.EvalCtx, path: str) -> str { thermite.tidy(thermite.join(ctx.stack, path)) }
+
+/// The stacks a stack's entry file reads outputs from, found without running it.
+fn thermite.ctx_reads_of(ctx: thermite.EvalCtx, stack: str) -> Vec<str> needs { std.sys.Host } {
+    let folder: str = if stack == "." { ctx.project_root.clone() } else { thermite.join(ctx.project_root, stack) }
+    let entry: str = try { thermite.entry_of(folder)? } catch { thermite.Diag { .. } => return [] }
+    let source: str = match thermite.store_read_text(thermite.join(folder, entry)) ?? .None { .Some(s) => s, .None => return [] }
+    let out: Vec<str> = []
+    for path in thermite.prepare(source, entry, thermite.FileKind.Entry).output_paths {
+        out.push(thermite.tidy(thermite.join(stack, path)))
+    }
+    out
+}
+
+/// The content hash of a file or a directory under the stack's directory.
+fn thermite.ctx_asset(mut ctx: thermite.EvalCtx, path: str) -> Option<str> needs { std.sys.Host } {
+    for a in ctx.assets { if a.path == path { return a.hash.clone() } }
+    let full: str = thermite.join(ctx.stack_dir, path)
+    let hash: Option<str> = .None
+    if thermite.store_is_dir(full) {
+        hash = try { .Some(thermite.hash_folder(full)?) } catch { thermite.Diag { .. } => .None }
+    } else {
+        let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+        match bytes {
+            .Some(b) => { hash = .Some("sha256:${thermite.sha256_hex(b)}") },
+            .None => (),
+        }
+    }
+    ctx.assets.push(thermite.AssetEntry { path: path.clone(), hash: hash.clone() })
+    hash
+}
+
+/// The plugin of an instance.
+fn thermite.ctx_plugin(ctx: thermite.EvalCtx, index: u64) -> thermite.Plugin {
+    if index < ctx.plugins.len() { return ctx.plugins[index].plugin.clone() }
+    ctx.plugins[0].plugin.clone()
+}
+
+/// The plugin a hash names, by where it is among the command's.
+fn thermite.ctx_plugin_by_hash(ctx: thermite.EvalCtx, hash: str) -> Option<u64> {
+    for i in 0..ctx.plugins.len() { if ctx.plugins[i].plugin.hash == hash { return .Some(i) } }
+    .None
+}
+
+/// The plugin a source key pins, by where it is among the command's.
+fn thermite.ctx_plugin_by_source(ctx: thermite.EvalCtx, source: str) -> Option<u64> {
+    for i in 0..ctx.plugins.len() {
+        match ctx.plugins[i].source {
+            .Some(s) => if s == source { return .Some(i) },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Asks the plugin's driver who this machine's credentials are, for the target a config names (Rust:
+/// `EvalCtx::identity`). Null for a plugin without an identity check.
+fn thermite.ctx_identity(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, config: jv.Json, at: Option<str>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    let whoami: str = match plugin.manifest.auth { .Some(a) => a.whoami.clone(), .None => return jv.null() }
+    let cache_key: str = "${plugin.hash}|${jv.Json.canonical(config)}"
+    for o in ctx.identities {
+        if o.key == cache_key {
+            if o.ok { return o.value.clone() }
+            fail thermite.Raise.Diag { diag: o.diag.clone() }
+        }
+    }
+    let input = jv.obj()
+    jv.Json.set(mut input, "config", config.clone())
+    let outcome = thermite.Outcome { key: cache_key.clone(), ok: true, value: jv.null(), diag: thermite.diag("", "", "") }
+    try {
+        outcome.value = thermite.call_driver(plugin, ctx.stack_dir, whoami, .None, input)?
+    } catch {
+        e => {
+            outcome.ok = false
+            outcome.diag = match e {
+                thermite.DriverError.Typed { message, .. } => thermite.Diag.at_opt(thermite.diag("E_NO_CREDENTIALS", "no credential for plugin ${plugin.name}: $message", "log in, or set the variables the plugin's manifest lists"), at),
+                thermite.DriverError.Coded { code, message, fix } => thermite.Diag.at_opt(thermite.diag(code, message, fix.clone() ?? "log in to what the plugin's target names"), at),
+                thermite.DriverError.Bug { message } => thermite.Diag.at_opt(thermite.diag("E_PLUGIN_ERROR", "the identity check of plugin ${plugin.name} failed: $message", "patch the plugin"), at),
+            }
+        },
+    }
+    ctx.identities.push(outcome.clone())
+    if outcome.ok { return outcome.value }
+    fail thermite.Raise.Diag { diag: outcome.diag }
+}
+
+/// Checks that the credentials a row's config resolves to today reach the target the row recorded (Rust:
+/// `EvalCtx::verify_target`): what a destroy does before it deletes anything, and a refresh before it reads.
+fn thermite.ctx_verify_target(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, config: jv.Json, target: jv.Json, where_: str) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let identity: jv.Json = try { thermite.ctx_identity(mut ctx, plugin, config, .None)? } catch {
+        e => match e {
+            thermite.Raise.Diag { diag } => fail diag.clone(),
+            _ => return,
+        },
+    }
+    for entry in plugin.manifest.config {
+        let verify: str = match entry.field.verify { .Some(v) => v.clone(), .None => continue }
+        let wanted: Option<jv.Json> = jv.Json.field(target, entry.name)
+        let actual: Option<jv.Json> = jv.Json.field(identity, verify)
+        let differs: bool = match wanted {
+            .Some(w) => match actual { .Some(a) => !jv.Json.eq(w, a), .None => true },
+            .None => false,
+        }
+        if differs {
+            let actual_text: str = (actual ?? jv.null()).as_str() ?? ""
+            let wanted_text: str = (wanted ?? jv.null()).as_str() ?? ""
+            let tried: jv.Json = jv.Json.field(identity, "tried") ?? jv.arr()
+            fail thermite.Diag.with(thermite.diag("E_WRONG_ACCOUNT", "no credential on this machine lands in $where_: the credentials in use reach ${entry.name} $actual_text", "ask the user to log in to ${entry.name} $wanted_text"), "tried", tried)
+        }
+    }
+}
+
+// ---- the state ----------------------------------------------------------------
+
+fn thermite.PassState.component(s: thermite.PassState) -> str {
+    let ids: Vec<str> = []
+    for f in s.frames { ids.push(f.id.clone()) }
+    std.text.join(ids, "/")
+}
+
+fn thermite.PassState.instance(s: thermite.PassState, id: str) -> Option<u64> {
+    for i in 0..s.instances.len() { if s.instances[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The resources a pending ref comes from.
+fn thermite.PassState.producers(s: thermite.PassState, reference: str) -> Vec<str> {
+    if s.deferred.len() > 0 {
+        // Exact reads win. Among ancestors the first in sorted ID order is
+        // the shortest prefix, the opposite of planned key precedence.
+        match thermite_deferred_index(s.deferred, reference) {
+            .Some(i) => return s.deferred[i].names.clone(),
+            .None => (),
+        }
+        for end in 0..reference.len {
+            let c = reference.byte(end)
+            if c != '.' && c != '[' { continue }
+            match thermite_deferred_index(s.deferred, reference[0..end]) {
+                .Some(i) => return s.deferred[i].names.clone(),
+                .None => (),
+            }
+        }
+    }
+    // Only a strict prefix ending before a path separator can own the ref.
+    // Keys can themselves contain dots and brackets. Try the longest first;
+    // both separators are ASCII, so every slice ends on a UTF-8 boundary.
+    if s.planned.len() == 0 { return [] }
+    let end = reference.len
+    while end > 0 {
+        end -= 1
+        let c = reference.byte(end)
+        if c != '.' && c != '[' { continue }
+        let i = thermite_planned_slot(s.planned, reference[0..end])
+        if i < s.planned.len() && s.planned[i].key == reference[0..end] { return [s.planned[i].key.clone()] }
+        // A shorter owner sorts before this prefix. If its immediate predecessor
+        // owns the ref, no longer owner can lie between them. Otherwise a sibling
+        // may intervene, so keep trying shorter prefixes.
+        if i == 0 { return [] }
+        if thermite.is_under(reference, s.planned[i - 1].key) { return [s.planned[i - 1].key.clone()] }
+    }
+    []
+}
+
+fn thermite.PassState.producers_of(s: thermite.PassState, refs: thermite.Refs) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in refs.pending { thermite.set_extend(mut out, thermite.PassState.producers(s, r)) }
+    for id in refs.secrets {
+        if id.starts_with("out:") { thermite.set_extend(mut out, thermite.PassState.producers(s, id[4..id.len].clone())) }
+    }
+    out
+}
+
+/// Secret markers with the fingerprints the host knows: what change detection compares (D11).
+fn thermite.decorate(value: jv.Json) -> jv.Json needs { thermite.HandleStore } {
+    thermite.decorate_refs(value, thermite.refs_of(value))
+}
+
+fn thermite.decorate_refs(value: jv.Json, refs: thermite.Refs) -> jv.Json needs { thermite.HandleStore } {
+    let ids = refs.secrets
+    let fingerprints: Vec<str> = []
+    for id in ids { fingerprints.push(thermite.HandleStore.fingerprint_of(id) ?? "") }
+    thermite_decorate_walk(value, ids, fingerprints)
+}
+
+priv fn thermite_decorate_walk(v: jv.Json, ids: Vec<str>, fingerprints: Vec<str>) -> jv.Json {
+    if jv.Json.is_arr(v) {
+        let out = jv.arr()
+        for item in v.items { out.items.push(thermite_decorate_walk(item, ids, fingerprints)) }
+        return out
+    }
+    if !jv.Json.is_obj(v) { return v.clone() }
+    match thermite.as_secret(v) {
+        .Some(id) => {
+            let marker = thermite.secret_marker(id)
+            for i in 0..ids.len() {
+                if ids[i] == id && fingerprints[i].len > 0 { jv.Json.set(mut marker, "fingerprint", jv.s(fingerprints[i])) }
+            }
+            if jv.Json.has(v, "json") { jv.Json.set(mut marker, "json", jv.Json.get(v, "json")) }
+            return marker
+        },
+        .None => (),
+    }
+    let out = jv.obj()
+    for i in 0..v.keys.len() {
+        out.keys.push(v.keys[i].clone())
+        out.items.push(thermite_decorate_walk(v.items[i], ids, fingerprints))
+    }
+    out
+}
+
+/// What the labels of a value that crossed say, as an error at the call (Rust: `check`).
+fn thermite.check_crossed(s: thermite.PassState, crossed: thermite.Crossed, at: Option<str>) fails { thermite.Raise } {
+    match crossed.derived {
+        .Some(d) => {
+            if d.secret {
+                fail thermite.raise_diag("E_SECRET_OP", "a value computed from the secret handle ${d.name} reaches this call", "pass the handle through unchanged: a prop that accepts secrets, a template, a stack output", at)
+            }
+            if d.name.starts_with("read!:") { fail thermite.Raise.Wait }
+            fail thermite.Raise.Cut { cut: thermite.Cut {
+                at: at.clone() ?? "",
+                kind: "plain",
+                why: "a value computed from ${d.name}, which is known after apply, reaches this call: arithmetic, a method, .length or a comparison went through it",
+                needs: [d.name.clone()],
+                producers: thermite.PassState.producers(s, d.name),
+            } }
+        },
+        .None => (),
+    }
+    if crossed.forged {
+        fail thermite.raise_diag("E_PENDING_MANGLED", "a string holds text the program made out of the placeholder of a value that is known after apply", "keep a value that is known after apply whole: it passes through templates, + with text and JSON.stringify", at)
+    }
+    if crossed.object_text {
+        fail thermite.raise_diag("E_OBJECT_AS_TEXT", "a string holds \"[object Object]\": an object was turned into text", "pass the object itself, or JSON.stringify it", at)
+    }
+}
+
+/// Checks argument `index` of the host call being handled.
+fn thermite.checked(s: thermite.PassState, index: u64, at: Option<str>) fails { thermite.Raise } {
+    if index < s.crossing.len() { thermite.check_crossed(s, s.crossing[index], at)? }
+}
+
+/// The resources the known values of argument `index` came from (D31).
+fn thermite.from_of(s: thermite.PassState, index: u64) -> Vec<str> {
+    if index < s.crossing.len() { s.crossing[index].from.clone() } else { [] }
+}
+
+/// A logical ID or a component ID, `value`, which is argument `index` of the call (D16).
+fn thermite.logical_id(s: thermite.PassState, value: jv.Json, index: u64, what: str, at: Option<str>) -> str fails { thermite.Raise } {
+    let refs: thermite.Refs = thermite.refs_of(value)
+    if thermite.Refs.waits_on_read(refs) { fail thermite.Raise.Wait }
+    let derived: Option<thermite.Derived> = if index < s.crossing.len() { s.crossing[index].derived.clone() } else { .None }
+    let from: Vec<str> = thermite.from_of(s, index)
+    let pending_derived: Option<str> = .None
+    match derived {
+        .Some(d) => if !d.secret {
+            if d.name.starts_with("read!:") { fail thermite.Raise.Wait }
+            pending_derived = .Some(d.name.clone())
+        },
+        .None => (),
+    }
+    let first: Option<str> = if refs.pending.len() > 0 { .Some(refs.pending[0].clone()) } else { pending_derived }
+    match first {
+        .Some(r) => fail thermite.raise_diag("E_ID_DERIVED", "$what is built from $r, a resource output", "key the resource by its index, or by a value that is known at plan: a literal, the stage, a read", at),
+        .None => (),
+    }
+    if from.len() > 0 {
+        fail thermite.raise_diag("E_ID_DERIVED", "$what is built from an output of ${from[0]}", "key the resource by its index, or by a value that is known at plan: a literal, the stage, a read", at)
+    }
+    match derived {
+        .Some(d) => if d.secret { fail thermite.raise_diag("E_SECRET_LEAK", "$what holds the secret handle ${d.name}", "build the ID from plain data", at) },
+        .None => (),
+    }
+    if refs.secrets.len() > 0 {
+        fail thermite.raise_diag("E_SECRET_LEAK", "$what holds the secret handle ${refs.secrets[0]}", "build the ID from plain data", at)
+    }
+    let id: str = value.as_str() ?? ""
+    if id.len == 0 { fail thermite.raise_diag("E_ID", "$what must be a non-empty string", "pass an explicit string", at) }
+    id
+}
+
+/// A row by its key.
+fn thermite.rows_get(rows: Vec<thermite.Row>, key: str) -> Option<thermite.Row> {
+    for r in rows { if r.key == key { return .Some(r.clone()) } }
+    .None
+}
+
+// ---- the host -----------------------------------------------------------------
+
+/// A host call the prelude makes (Rust: `host` and the functions beside it in run_pass).
+fn thermite.pass_call(name: str, args: Vec<rt.Value>) -> rt.Return needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let answer: rt.Return = thermite_pass_call_in(mut w, name, args)
+    thermite.EvalBox.put(w)
+    answer
+}
+
+priv fn thermite_arg_value(args: Vec<rt.Value>, index: u64) -> rt.Value {
+    if index < args.len() { args[index].clone() } else { rt.Value.Undefined }
+}
+
+priv fn thermite_pass_call_in(mut w: thermite.World, name: str, args: Vec<rt.Value>) -> rt.Return needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    if name == "__h_component_exit" {
+        let _ = w.state.frames.pop() ?? thermite.Frame { id: "", renamed_from: .None }
+        return rt.Return.Value { value: rt.Value.Undefined }
+    }
+    if name == "__h_missing" {
+        let names: Vec<str> = []
+        match thermite.vm_to_json(thermite_arg_value(args, 3)) {
+            .Some(j) => if jv.Json.is_arr(j) { for n in j.items { match n.as_str() { .Some(s) => names.push(s), .None => () } } },
+            .None => (),
+        }
+        let missing = thermite.Missing {
+            kind: thermite.vm_text(thermite_arg_value(args, 0)),
+            subject: thermite.vm_text(thermite_arg_value(args, 1)),
+            name: thermite.vm_text(thermite_arg_value(args, 2)),
+            names,
+        }
+        if w.state.raised.is_some() { return rt.Return.Interrupt }
+        let at: Option<str> = match thermite.location(thermite.vm_text(thermite_arg_value(args, 4))) { .Some(l) => .Some(l.at.clone()), .None => .None }
+        w.state.raised = .Some(thermite.Raise.Diag { diag: thermite.Diag.at_opt(thermite.missing_diagnostic(missing), at) })
+        return rt.Return.Interrupt
+    }
+    if name == "__h_pending" {
+        let reference: jv.Json = thermite.vm_to_json(thermite_arg_value(args, 0)) ?? jv.null()
+        let shape: jv.Json = thermite.vm_to_json(thermite_arg_value(args, 1)) ?? jv.null()
+        let nullable: jv.Json = thermite.vm_to_json(thermite_arg_value(args, 2)) ?? jv.null()
+        if jv.Json.is_null(shape) { shape = jv.s("any") }
+        if w.state.raised.is_some() { return rt.Return.Interrupt }
+        let r: str = thermite.eval_text(reference)
+        let n: bool = nullable.as_bool() ?? false
+        if jv.Json.is_obj(shape) { return rt.Return.Value { value: thermite.Placeholders.text(mut w.state.places, r, shape, n) } }
+        return rt.Return.Value { value: thermite.Placeholders.value(mut w.state.places, r, shape, n) }
+    }
+    if name == "__h_finish" {
+        if w.state.raised.is_some() { return rt.Return.Interrupt }
+        w.state.returned = .Some(thermite.from_vm(thermite_arg_value(args, 0), w.state.places))
+        return rt.Return.Value { value: rt.Value.Undefined }
+    }
+    if w.state.raised.is_some() { return rt.Return.Interrupt }
+    let values: Vec<jv.Json> = []
+    let crossing: Vec<thermite.Crossed> = []
+    for a in args {
+        let crossed: thermite.Crossed = thermite.from_vm(a, w.state.places)
+        values.push(crossed.value.clone())
+        crossing.push(crossed)
+    }
+    w.state.crossing = crossing
+    let result: jv.Json = try { thermite_pass_handle(mut w, name, values)? } catch {
+        e => {
+            w.state.raised = .Some(e.clone())
+            return rt.Return.Interrupt
+        },
+    }
+    rt.Return.Value { value: thermite.to_vm(result, mut w.state.places) }
+}
+
+priv fn thermite_pass_handle(mut w: thermite.World, name: str, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+    if name == "__h_plugin" { return thermite.h_plugin(mut w, args)? }
+    if name == "__h_declare" { return thermite.h_declare(mut w, args)? }
+    if name == "__h_read" { return thermite.h_read(mut w, args)? }
+    if name == "__h_plugin_components" { return thermite.h_plugin_components(mut w, args)? }
+    if name == "__h_component_enter" { return thermite.h_component_enter(mut w, args)? }
+    if name == "__h_outputs" { return thermite.h_outputs(mut w, args)? }
+    if name == "__h_output_used" { return thermite.h_output_used(mut w, args)? }
+    if name == "__h_secret" { return thermite.h_secret(mut w, args)? }
+    if name == "__h_asset" { return thermite.h_asset(mut w, args)? }
+    if name == "__h_resolve" { return thermite.h_resolve(mut w, args)? }
+    if name == "__h_cut" { return thermite.h_cut(mut w, args)? }
+    if name == "__h_diag" { return thermite.h_diag(mut w, args)? }
+    fail thermite.raise_diag("E_INTERNAL", "there is no host function $name", "report it", .None)
+}
+
+/// The source of a module a pass asks for: the prelude, the entry file, a file it imports or a plugin's components.
+fn thermite.pass_module(name: str) -> rt.ModuleSource needs { thermite.EvalBox, std.sys.Host } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let answer: rt.ModuleSource = thermite_pass_module_in(mut w, name)
+    thermite.EvalBox.put(w)
+    answer
+}
+
+priv fn thermite_pass_module_in(mut w: thermite.World, path: str) -> rt.ModuleSource needs { std.sys.Host } {
+    if path == thermite.PRELUDE_MODULE { return rt.ModuleSource.Code { name: path.clone(), code: thermite.PRELUDE } }
+    if path == w.entry_name { return rt.ModuleSource.Code { name: path.clone(), code: w.entry_code.clone() } }
+    // The entry as psychoscript's runtime asks for it (runtime/ps_backend.blood, __h_entry): by role, not by name.
+    if path == "thermite:entry" { return rt.ModuleSource.Code { name: w.entry_name.clone(), code: w.entry_code.clone() } }
+    let failed: Option<thermite.Diag> = .None
+    let code: str = ""
+    if path.starts_with("plugin:") {
+        let rest: str = path[7..path.len].clone()
+        let pname: str = match thermite.find_from(rest, "/", 0) { .Some(i) => rest[0..i].clone(), .None => rest.clone() }
+        let found: Option<str> = match thermite.ctx_plugin_named(w.ctx, pname) { .Some(p) => thermite.components_code(p), .None => .None }
+        match found {
+            .Some(c) => { code = c },
+            .None => { failed = .Some(thermite.diag("E_IMPORT", "$path is not a file", "fix the import")) },
+        }
+    } else {
+        match thermite.ctx_file(mut w.ctx, path, thermite.FileKind.Module) {
+            .Some(file) => {
+                if file.diagnostics.len() > 0 { failed = .Some(file.diagnostics[0].clone()) } else { code = file.code.clone() }
+            },
+            .None => { failed = .Some(thermite.diag("E_IMPORT", "there is no file $path under the stack's directory", "fix the import path. It is relative to the importing file")) },
+        }
+    }
+    match failed {
+        .Some(d) => {
+            let message: str = d.message.clone()
+            if w.state.raised.is_none() { w.state.raised = .Some(thermite.Raise.Diag { diag: d.clone() }) }
+            rt.ModuleSource.Missing { failure: rt.failure("Error", message) }
+        },
+        .None => rt.ModuleSource.Code { name: path.clone(), code },
+    }
+}
+
+/// What a path under an instance is (Rust: `namespace` and `resolve_name`): a type, a read or a component of its
+/// plugin, as the prelude helper that makes it, with the instance and the name bound.
+fn thermite.pass_resolve(ns: str, path: Vec<str>) -> rt.Resolved needs { thermite.EvalBox } { thermite.EvalBox.resolve(ns, path) }
+
+/// A namespace path, resolved on the pass's world (`thermite.EvalBox.resolve`).
+fn thermite.resolve_in(mut w: thermite.World, ns: str, path: Vec<str>) -> rt.Resolved {
+    try {
+        let bound: thermite.Bound3 = thermite_resolve_name(w, path)?
+        rt.Resolved.Bind { global: "__t", member: bound.helper.clone(), leading: [rt.str(bound.first), rt.str(bound.second)] }
+    } catch {
+        d => {
+            w.state.unresolved.push(d.clone())
+            rt.Resolved.Missing { failure: rt.Failure { kind: d.code.clone(), message: d.message.clone(), suggestions: [d.fix.clone()] } }
+        },
+    }
+}
+
+/// A prelude helper and its two leading arguments.
+struct thermite.Bound3 {
+    helper: str
+    first: str
+    second: str
+}
+
+priv fn thermite_resolve_name(w: thermite.World, path: Vec<str>) -> thermite.Bound3 fails { thermite.Diag } {
+    if path.len() == 0 { fail thermite.diag("E_UNKNOWN_TYPE", "this is not a function", "call a type of a plugin instance") }
+    let id: str = path[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..path.len() { rest.push(path[i].clone()) }
+    let index: u64 = match thermite.PassState.instance(w.state, id) {
+        .Some(i) => i,
+        .None => fail thermite.diag("E_INTERNAL", "there is no instance $id", "report it"),
+    }
+    let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, w.state.instances[index].plugin)
+    let configured: bool = w.state.instances[index].configured
+    let name: str = std.text.join(rest, ".")
+    if name == "with" {
+        fail thermite.diag("E_NO_WITH", "a plugin instance has no .with() (D22)", "call thermite.plugin(source, config) again with the same source, and share settings with an object and spread")
+    }
+    let full: str = "${plugin.name}.$name"
+    match thermite.Plugin.type_def(plugin, full) {
+        .Some(def) => {
+            if !configured {
+                fail thermite.diag("E_PLUGIN_NEEDS_CONFIG", "$full needs a configured instance, and plugin ${plugin.name} was loaded without config", "pass a config to thermite.plugin(source, config)")
+            }
+            let helper: str = if thermite.TypeDef.is_read(def) { "read" } else { "declare" }
+            return thermite.Bound3 { helper, first: id, second: full }
+        },
+        .None => (),
+    }
+    if thermite.has_str(plugin.component_names, name) { return thermite.Bound3 { helper: "pluginComponent", first: id, second: name } }
+    let prefix: str = "${plugin.name}."
+    let known: Vec<str> = []
+    for t in thermite.Plugin.entries(plugin) {
+        if t.name.starts_with(prefix) { known.push(t.name[prefix.len..t.name.len].clone()) } else { known.push(t.name.clone()) }
+    }
+    for c in plugin.component_names { known.push(c.clone()) }
+    // The same last name under a service: the program left the service out or wrote another one.
+    let last: str = match thermite.rfind(name, ".") { .Some(i) => name[(i + 1)..name.len].clone(), .None => name.clone() }
+    let serviced: Vec<str> = []
+    for k in known {
+        if thermite.has_text(k, ".") {
+            let tail: str = match thermite.rfind(k, ".") { .Some(i) => k[(i + 1)..k.len].clone(), .None => k.clone() }
+            if tail == last { serviced.push(k.clone()) }
+        }
+    }
+    let fix: str = ""
+    if serviced.len() == 0 {
+        fix = "use one of: ${std.text.join(thermite.nearest(name, known), ", ")}"
+    } else {
+        fix = "write the name with its service after the instance, as thermite schema prints it without the plugin's own name: instance.${serviced[0]}(…)"
+        if serviced.len() > 1 {
+            let more: Vec<str> = []
+            for i in 1..serviced.len() { more.push(serviced[i].clone()) }
+            fix.push(". Also: ${std.text.join(more, ", ")}")
+        }
+    }
+    fail thermite.diag("E_UNKNOWN_TYPE", "plugin ${plugin.name} has no type, read or component $name", fix)
+}
+
+// ---- a pass -------------------------------------------------------------------
+
+/// What a pass is given (Rust: `pass_spec`).
+fn thermite.pass_spec(stage: str) -> rt.RunSpec {
+    let globals: Vec<rt.Global> = [
+        rt.Global.Namespace { name: thermite.NAMESPACE },
+        rt.Global.Value { name: "__thermite_stage", value: rt.str(stage) },
+    ]
+    for name in thermite.host_functions() { globals.push(rt.Global.HostFn { name: name.clone() }) }
+    let limits = thermite.no_limits()
+    limits.timeout_ms = .Some(thermite.PASS_TIMEOUT_MS)
+    rt.RunSpec {
+        purpose: rt.Purpose.Program,
+        mode: thermite.plan_mode(),
+        labels: true,
+        derive_prefixes: [thermite.PENDING, thermite.SECRET],
+        globals,
+        bindings: [],
+        limits,
+        std: .None,
+    }
+}
+
+priv fn thermite_first_line(message: str) -> str {
+    let lines: Vec<str> = thermite.lines_of(message)
+    if lines.len() == 0 { "" } else { lines[0].clone() }
+}
+
+/// What a run that failed means as a diagnostic (Rust: `program_error`).
+fn thermite.program_error(error: rt.RunError) -> thermite.Diag {
+    let message: str = error.message.clone()
+    let at: Option<str> = match thermite.location(message) { .Some(l) => .Some(l.at.clone()), .None => .None }
+    let first: str = thermite_first_line(message)
+    if first.starts_with("Error: ") { first = first[7..first.len].clone() }
+    if error.kind.starts_with("E_") {
+        let fix: str = if error.suggestions.len() > 0 { error.suggestions[0].clone() } else { "" }
+        return thermite.Diag.at_opt(thermite.diag(error.kind, first, fix), at)
+    }
+    // The scan of the source didn't see the call, and plan mode refused it where it was made.
+    match thermite.planmode_refused(first) {
+        .Some(what) => return thermite.Diag.at_opt(thermite.diag("E_NONDETERMINISTIC", "the program asked for $what, which is different on every run, and a program runs many times per plan", "remove the call. Take times and random values from a resource output or a read"), at),
+        .None => (),
+    }
+    thermite.Diag.at_opt(thermite.diag("E_PROGRAM", "the program failed: $first", "fix the program. The error is JavaScript's own, not thermite's"), at)
+}
+
+/// The stack's outputs: the entry file's top-level return.
+priv fn thermite_outputs(mut w: thermite.World, returned: thermite.Crossed, name: str, mut out: thermite.PassOutput) needs { thermite.HandleStore } {
+    let at: str = match thermite.ctx_sites(mut w.ctx, name) {
+        .Some(sites) => match sites.returns { .Some(line) => "$name:$line", .None => name.clone() },
+        .None => name.clone(),
+    }
+    let stopped: bool = try { thermite.check_crossed(w.state, returned, .Some(at))?; false } catch {
+        e => {
+            match e {
+                thermite.Raise.Cut { cut } => { out.cut = .Some(cut.clone()) },
+                thermite.Raise.Diag { diag } => out.diagnostics.push(diag.clone()),
+                thermite.Raise.Wait => (),
+            }
+            true
+        },
+    }
+    if stopped { return }
+    let outputs: jv.Json = thermite.decorate(returned.value)
+    if jv.Json.is_obj(outputs) {
+        out.outputs = .Some(outputs)
+    } else if jv.Json.is_null(outputs) {
+        out.outputs = .Some(jv.obj())
+    } else {
+        out.diagnostics.push(thermite.Diag.at(thermite.diag("E_OUTPUTS", "the entry file's top-level return is the stack's outputs: an object of named values", "return an object"), name))
+    }
+}
+
+priv fn thermite_in_plugin(at: str) -> bool {
+    at.len == 0 || at.starts_with("plugin:") || at.starts_with("thermite:")
+}
+
+/// Runs the program once (Rust: `run_pass`).
+fn thermite.run_pass(input: thermite.PassInput) -> thermite.PassOutput needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let out = thermite.pass_output_none()
+    let w: thermite.World = thermite.EvalBox.take()
+    let name: str = try { thermite.entry_of(w.ctx.stack_dir)? } catch {
+        d => {
+            out.diagnostics.push(d.clone())
+            thermite.EvalBox.put(w)
+            return out
+        },
+    }
+    let entry: thermite.Prepared = match thermite.ctx_file(mut w.ctx, name, thermite.FileKind.Entry) {
+        .Some(e) => e,
+        .None => {
+            out.diagnostics.push(thermite.diag("E_NO_PROGRAM", "${thermite.join(w.ctx.stack_dir, name)} can't be read", "make the file readable"))
+            thermite.EvalBox.put(w)
+            return out
+        },
+    }
+    if entry.diagnostics.len() > 0 {
+        for d in entry.diagnostics { out.diagnostics.push(d.clone()) }
+        thermite.EvalBox.put(w)
+        return out
+    }
+    w.input = input.clone()
+    w.state = thermite.pass_state_empty()
+    w.entry_name = name.clone()
+    w.entry_code = entry.code.clone()
+    let spec: rt.RunSpec = thermite.pass_spec(w.ctx.stage)
+    thermite.EvalBox.put(w)
+    let script = rt.Script { name: "<program>", code: thermite.PASS_SCRIPT }
+    let outcome: rt.Outcome = provide { thermite.PassHost, thermite.DriverSecrets } { rt.run_pure(spec, script) }
+    let w: thermite.World = thermite.EvalBox.take()
+    out.logs = outcome.logs.clone()
+    for d in w.state.diagnostics { out.diagnostics.push(d.clone()) }
+    // A stop the hook raised in a plugin's components is at the program's line: the failure's stack has it.
+    let program_line: Option<str> = match outcome.result {
+        rt.RunResult.Failed { error } => match thermite.location(error.message) { .Some(l) => .Some(l.at.clone()), .None => .None },
+        _ => .None,
+    }
+    let raised: Option<thermite.Raise> = w.state.raised.clone()
+    match raised {
+        .Some(r) => match r {
+            thermite.Raise.Cut { cut } => {
+                let c: thermite.Cut = cut.clone()
+                if thermite_in_plugin(c.at) && program_line.is_some() { c.at = program_line ?? "" }
+                out.cut = .Some(c)
+            },
+            thermite.Raise.Diag { diag } => {
+                let d: thermite.Diag = diag.clone()
+                let inside: bool = match d.at { .Some(a) => thermite_in_plugin(a), .None => true }
+                if inside && program_line.is_some() { d.at = program_line }
+                out.diagnostics.push(d)
+            },
+            thermite.Raise.Wait => (),
+        },
+        .None => match outcome.result {
+            rt.RunResult.Failed { error } => {
+                let d: thermite.Diag = thermite.program_error(error)
+                if d.code == "E_PROGRAM" {
+                    for known in w.state.unresolved {
+                        if d.code == "E_PROGRAM" && thermite.has_text(d.message, known.message) {
+                            d = thermite.Diag.at_opt(known.clone(), d.at)
+                        }
+                    }
+                }
+                d.message = thermite.Placeholders.readable(w.state.places, d.message)
+                out.diagnostics.push(d)
+            },
+            rt.RunResult.Done { .. } => match w.state.returned {
+                .Some(returned) => thermite_outputs(mut w, returned.clone(), name, mut out),
+                .None => (),
+            },
+        },
+    }
+    out.instances = w.state.instances.clone()
+    out.decls = w.state.decls.clone()
+    out.planned = w.state.planned.clone()
+    out.read_requests = w.state.read_requests.clone()
+    out.adopt_requests = w.state.adopt_requests.clone()
+    out.reads_used = w.state.reads_used.clone()
+    out.outputs_used = w.state.outputs_used.clone()
+    out.stacks_read = w.state.stacks_read.clone()
+    out.assumed = w.state.assumed.clone()
+    thermite.EvalBox.put(w)
+    out
+}

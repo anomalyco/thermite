@@ -1,0 +1,501 @@
+namespace thermite;
+
+// thermite apply (Rust: apply/mod.rs `Engine::apply`, `apply_locked`, `finish`, `check_binds`, and main.rs's "apply"):
+// there is never an apply without a plan, the one --plan names or one made now; a plan is bound to what it was made
+// against; the run writes the targets it pins, marks itself running, drives the plan to the end (apply_drive.blood),
+// and records the stack's outputs and its consumers when it converged.
+
+/// A read's result as a plan keeps it (serde's derive): None when it isn't one.
+fn thermite.ReadResult.from_json(v: jv.Json) -> Option<thermite.ReadResult> {
+    if !jv.Json.is_obj(v) { return .None }
+    for f in ["instance", "type", "at", "hash"] { if !jv.Json.is_str(jv.Json.get(v, f)) { return .None } }
+    if !jv.Json.has(v, "args") || !jv.Json.has(v, "value") { return .None }
+    let secrets: jv.Json = jv.obj()
+    if jv.Json.has(v, "secrets") {
+        let s: jv.Json = jv.Json.get(v, "secrets")
+        if !jv.Json.is_obj(s) { return .None }
+        secrets = thermite.store_sorted_keys(s)
+    }
+    let handles: Vec<str> = []
+    if jv.Json.has(v, "handles") {
+        let h: jv.Json = jv.Json.get(v, "handles")
+        if !jv.Json.is_arr(h) { return .None }
+        for x in h.items { match x.as_str() { .Some(s) => handles.push(s), .None => return .None } }
+    }
+    let ephemeral: bool = false
+    if jv.Json.has(v, "ephemeral") {
+        match jv.Json.get(v, "ephemeral").as_bool() { .Some(b) => { ephemeral = b }, .None => return .None }
+    }
+    .Some(thermite.ReadResult {
+        instance: jv.Json.get(v, "instance").text(), type_name: jv.Json.get(v, "type").text(), at: jv.Json.get(v, "at").text(),
+        args: jv.Json.get(v, "args"), value: jv.Json.get(v, "value"), hash: jv.Json.get(v, "hash").text(), secrets, handles, ephemeral,
+    })
+}
+
+priv fn thermite_stale(plan: jv.Json, what: str) -> thermite.Diag {
+    thermite.Diag.with(thermite.diag("E_PLAN_STALE", "the plan is stale: $what", "plan again"), "plan", jv.Json.get(plan, "plan"))
+}
+
+/// What a plan binds (design.md, section 2.5): if any of it differs when apply starts, apply stops.
+fn thermite.check_binds(o: thermite.Opened, plan: jv.Json, state: thermite.State, pass: thermite.PassOutput, rows: Vec<thermite.Row>) needs { thermite.EvalBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    if !jv.Json.eq(jv.Json.get(plan, "stack"), jv.s(o.stack)) || !jv.Json.eq(jv.Json.get(plan, "stage"), jv.s(o.stage)) {
+        fail thermite_stale(plan, "it was made for ${jv.Json.write(jv.Json.get(plan, "stack"))}@${jv.Json.write(jv.Json.get(plan, "stage"))}")
+    }
+    if state.generation != "" && jv.Json.dig(plan, ["base", "generation"]).text() != state.generation {
+        fail thermite_stale(plan, "the stage was recreated")
+    }
+    // The serial moved. That is fine in one case: the run that moved it was applying this very plan and didn't finish.
+    let resumed: bool = match state.run {
+        .Some(r) => jv.Json.get(plan, "plan").as_str() == .Some(r.plan.clone()) && r.outcome != "converged",
+        .None => false,
+    }
+    let base: jv.Json = jv.Json.dig(plan, ["base", "serial"])
+    if base.as_u64() != .Some(state.serial) && !resumed {
+        fail thermite_stale(plan, "state is at serial ${state.serial}, and the plan was computed against ${jv.Json.write(base)}")
+    }
+    if pass.diagnostics.len() > 0 { fail pass.diagnostics[0].clone() }
+    if o.store.remote.is_some() && pass.outputs.is_some() {
+        let consumers = try { thermite.Store.consumers(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+        for d in thermite_consumer_checks(pass, consumers) { fail d.clone() }
+    }
+    let w: thermite.World = thermite.EvalBox.take()
+    let digest: str = thermite.ctx_source_digest(w.ctx)
+    let instances_plugins: Vec<thermite.Plugin> = []
+    for i in pass.instances { instances_plugins.push(thermite.ctx_plugin(w.ctx, i.plugin)) }
+    thermite.EvalBox.put(w)
+    if jv.Json.dig(plan, ["base", "source"]).as_str() != .Some(digest) { fail thermite_stale(plan, "the program changed") }
+    for p in instances_plugins {
+        match jv.Json.dig(plan, ["plugins", p.name.clone(), "hash"]).as_str() {
+            .Some(pinned) => if pinned != p.hash { fail thermite_stale(plan, "plugin ${p.name} is pinned to another hash now") },
+            .None => (),
+        }
+    }
+    let outputs: jv.Json = jv.Json.dig(plan, ["pins", "outputs"])
+    if jv.Json.is_obj(outputs) {
+        for i in 0..outputs.keys.len() {
+            let producer: str = outputs.keys[i]
+            let at: u64 = match thermite.rfind(producer, "@") { .Some(a) => a, .None => continue }
+            let current: Option<thermite.State> = try { thermite.Store.load(o.store, producer[0..at].clone(), producer[(at + 1)..producer.len].clone())? } catch { e => fail thermite.store_failed(e) }
+            let pins: jv.Json = outputs.items[i]
+            if !jv.Json.is_obj(pins) { continue }
+            for k in 0..pins.keys.len() {
+                let name: str = pins.keys[k]
+                let same: bool = match current {
+                    .Some(s) => jv.Json.eq(thermite.output_pin(jv.Json.get(s.outputs, name)), pins.items[k]),
+                    .None => false,
+                }
+                if !same { fail thermite_stale(plan, "the output $name of $producer changed since the plan pinned it") }
+            }
+        }
+    }
+    let secrets: jv.Json = jv.Json.dig(plan, ["pins", "secrets"])
+    if jv.Json.is_obj(secrets) {
+        for i in 0..secrets.keys.len() {
+            let id: str = secrets.keys[i]
+            let pinned: jv.Json = secrets.items[i]
+            let before: Option<str> = jv.Json.dig(pinned, ["pin", "fingerprint"]).as_str()
+            let now: Option<str> = thermite.HandleStore.fingerprint_of(id)
+            if before.is_some() && now.is_some() && before != now && !jv.Json.eq(jv.Json.get(pinned, "status"), jv.s("credential")) {
+                fail thermite.Diag.with(thermite.diag("E_SECRET_ROTATED", "the secret $id moved since the plan pinned it", "plan again: the next plan shows the update on everything that takes it"), "secret", jv.s(id))
+            }
+        }
+    }
+    let shown: jv.Json = jv.Json.get(plan, "changes")
+    for c in thermite.changes_of(pass, rows) {
+        let now: jv.Json = thermite.PlanChange.json(c)
+        let covered: bool = false
+        for before in shown.items {
+            if jv.Json.eq(jv.Json.get(before, "key"), jv.Json.get(now, "key")) && thermite.covers(before, now) { covered = true }
+        }
+        if !covered { fail thermite_stale(plan, "${c.key} would ${jv.Json.write(jv.Json.get(now, "actions"))} now, and the plan didn't show that") }
+    }
+}
+
+/// What a converged apply records besides rows: the stack's outputs, what it read from other stacks, and with each of
+/// those stacks, that this one is a consumer (Rust: `finish`). The outputs and the uses, as state keeps them.
+priv fn thermite_finish(run: thermite.Run, before: thermite.State, pass: thermite.PassOutput) -> (jv.Json, jv.Json) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let own: str = "${run.o.stack}@${run.o.stage}"
+    let sealed = jv.obj()
+    match pass.outputs {
+        .Some(outputs) => if jv.Json.is_obj(outputs) {
+            for i in 0..outputs.keys.len() { jv.Json.set(mut sealed, outputs.keys[i], thermite.run_seal(run, outputs.items[i])?) }
+        },
+        .None => (),
+    }
+    let uses = jv.obj()
+    for e in pass.outputs_used { jv.Json.set(mut uses, e.id, jv.strs(e.names)) }
+    let producers: Vec<str> = []
+    for k in before.uses.keys { thermite.set_insert(mut producers, k) }
+    for k in uses.keys { thermite.set_insert(mut producers, k) }
+    for producer in producers {
+        let at: u64 = match thermite.rfind(producer, "@") { .Some(a) => a, .None => continue }
+        let names: Vec<str> = thermite.texts(jv.Json.get(uses, producer))
+        try { thermite.Store.set_consumer(run.o.store, producer[0..at].clone(), producer[(at + 1)..producer.len].clone(), own, names)? } catch {
+            e => fail thermite.store_failed(e),
+        }
+    }
+    (sealed, uses)
+}
+
+priv fn thermite_rows_json(s: thermite.State) -> str {
+    let out = jv.arr()
+    for r in s.rows { out.items.push(thermite.Row.json(r)) }
+    jv.Json.write(out)
+}
+
+priv fn thermite_recipes_json(s: thermite.State) -> str {
+    let out = jv.arr()
+    for r in s.recipes {
+        let e = jv.obj()
+        jv.Json.set(mut e, "id", jv.s(r.id))
+        jv.Json.set(mut e, "recipe", thermite.Recipe.json(r.recipe))
+        out.items.push(e)
+    }
+    jv.Json.write(out)
+}
+
+/// An apply of an opened stack, under its lock (Rust: `Engine::apply_locked`). The command's world is in
+/// `thermite.EvalBox`.
+fn thermite.apply_locked(o: thermite.Opened, m: thermite.Machine, plan_id: Option<str>, run_id: str) -> jv.Json needs { thermite.WorkerMail, http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    let state: thermite.State = thermite.Opened.state(o)?
+    let rows: Vec<thermite.Row> = thermite.rows_for_eval(state)
+    let reads: Vec<thermite.ReadEntry> = []
+    // There is never an apply without a plan: the one that was named, or one made now.
+    let plan: jv.Json = jv.null()
+    let native = !m.inline && !(rt.Engine.kind() is rt.BackendKind.Tape)
+    let initial: Vec<thermite.PassOutput> = []
+    match plan_id {
+        .Some(id) => {
+            let loaded: Option<jv.Json> = try { thermite.Store.load_plan(o.store, o.stack, o.stage, id)? } catch {
+                e => fail thermite.store_failed(e),
+            }
+            plan = match loaded {
+                .Some(p) => p,
+                .None => fail thermite.diag("E_PLAN_UNKNOWN", "there is no saved plan $id for ${o.stack}@${o.stage}", "run thermite plan and pass the ID it prints"),
+            }
+            // The pinned reads are the plan's data. A read that holds a secret is fetched again.
+            let kept: jv.Json = jv.Json.get(plan, "$$reads")
+            for i in 0..kept.keys.len() {
+                match thermite.ReadResult.from_json(kept.items[i]) {
+                    .Some(r) => if r.secrets.keys.len() == 0 { thermite.reads_put(mut reads, kept.keys[i], r) },
+                    .None => (),
+                }
+            }
+            let pass: thermite.PassOutput = thermite.evaluate(rows, state.targets, mut reads, [])
+            thermite.check_binds(o, plan, state, pass, rows)?
+            if native && pass.cut.is_none() && jv.Json.get(plan, "pinning").items.len() == 0 { initial.push(move pass) }
+        },
+        .None => {
+            let pass: thermite.PassOutput = thermite.evaluate(rows, state.targets, mut reads, [])
+            let made: thermite.Plan = thermite.build_plan(state, pass, mut reads, true)
+            try { thermite.Store.save_plan(o.store, o.stack, o.stage, made.id, made.json)? } catch {
+                e => fail thermite.store_failed(e),
+            }
+            plan = made.json
+            // The locked planning pass already evaluated these rows and targets.
+            // Preview reads or a newly pinned target require a fresh evaluation.
+            if native && pass.cut.is_none() && jv.Json.get(plan, "pinning").items.len() == 0 { initial.push(move pass) }
+        },
+    }
+    let plan_name: str = jv.Json.get(plan, "plan").as_str() ?? ""
+    let ev = jv.obj()
+    jv.Json.set(mut ev, "plan", jv.s(plan_name))
+    jv.Json.set(mut ev, "complete", jv.Json.get(plan, "complete"))
+    jv.Json.set(mut ev, "summary", jv.Json.get(plan, "summary"))
+    jv.Json.set(mut ev, "pinning", jv.Json.get(plan, "pinning"))
+    thermite.run_event("plan", ev)
+    let diagnostics: jv.Json = jv.Json.get(plan, "diagnostics")
+    if diagnostics.items.len() > 0 {
+        let out = jv.obj()
+        jv.Json.set(mut out, "outcome", jv.s("failed"))
+        jv.Json.set(mut out, "plan", jv.s(plan_name))
+        jv.Json.set(mut out, "serial", jv.u(state.serial))
+        jv.Json.set(mut out, "applied", jv.arr())
+        jv.Json.set(mut out, "failed", jv.arr())
+        jv.Json.set(mut out, "blocked", jv.arr())
+        jv.Json.set(mut out, "next", jv.null())
+        jv.Json.set(mut out, "diagnostics", diagnostics)
+        return out
+    }
+    // The targets this plan pins for the first time are written before anything is created (O12).
+    for pin in jv.Json.get(plan, "pinning").items {
+        let instance: str = match jv.Json.get(pin, "instance").as_str() { .Some(s) => s, .None => continue }
+        let field: str = match jv.Json.get(pin, "field").as_str() { .Some(s) => s, .None => continue }
+        let entry: jv.Json = if jv.Json.has(state.targets, instance) { jv.Json.get(state.targets, instance) } else { jv.obj() }
+        jv.Json.set(mut entry, field, jv.Json.get(pin, "value"))
+        jv.Json.set(mut state.targets, instance, entry)
+    }
+    let recovering: Vec<str> = []
+    for row in state.rows {
+        match row.pending { .Some(intent) => if intent.run != run_id { recovering.push(row.key.clone()) }, .None => () }
+    }
+    let base: u64 = jv.Json.dig(plan, ["base", "serial"]).as_u64() ?? state.serial
+    state.run = .Some(thermite.RunRecord { id: run_id.clone(), plan: plan_name.clone(), base, outcome: "running" })
+    // A plan with nothing to do writes nothing: a no-op apply leaves the serial where it was.
+    // The saved plan already owns a copy on disk. Move its changes into
+    // the approval table instead of copying the whole array just to read it.
+    let changes = jv.Json.remove(mut plan, "changes") ?? jv.arr()
+    let idle: bool = changes.items.len() == 0 && jv.Json.get(plan, "cuts").items.len() == 0 && jv.Json.get(plan, "pinning").items.len() == 0
+    for row in state.rows { if row.pending.is_some() || row.replaced.len() > 0 { idle = false } }
+    let before: thermite.State = state.clone()
+    let run = thermite.Run { o: o.clone(), id: run_id.clone(), plan: plan_name.clone(), state, recovering, saves: 0 }
+    // With an unchanged evaluation and real changes the first intent checkpoint
+    // also publishes the running marker. Nothing can reach a driver between them.
+    let approved = jv.obj()
+    let entries = changes.items
+    for c in move entries {
+        match jv.Json.get(c, "key").as_str() { .Some(k) => jv.Json.set(mut approved, k, move c), .None => () }
+    }
+    if !idle && (initial.len() == 0 || approved.keys.len() == 0) { thermite.run_save(mut run)? }
+    let previews: jv.Json = jv.Json.dig(jv.Json.at(jv.Json.get(plan, "cuts"), 0), ["previews"])
+    if !jv.Json.is_arr(previews) { previews = jv.arr() }
+    let progress: thermite.Progress = thermite.drive(mut run, m, mut approved, previews, mut reads, mut initial)
+
+    if progress.halt == "journal" { fail progress.diagnostics[0].clone() }
+    // The last remote pass checked the lease with the abort bit. Both the
+    // final checkpoint and release (even on a no-op) fence it again by CAS.
+    if o.store.remote.is_none() && !thermite_owns_lock(o, run_id) { fail thermite_lost_lock(run_id) }
+    let outcome: str = "converged"
+    let extra = jv.obj()
+    if progress.halt == "diagnostics" {
+        outcome = "failed"
+        let ds = jv.arr()
+        for d in progress.diagnostics { ds.items.push(thermite.Diag.json(d)) }
+        jv.Json.set(mut extra, "diagnostics", ds)
+    } else if progress.failed.len() > 0 {
+        outcome = "failed"
+    } else if progress.halt == "aborted" {
+        // An abort that found nothing left to stop changes nothing: the run converged.
+        if progress.last.cut.is_some() || progress.remaining.len() > 0 {
+            outcome = "incomplete"
+            let next = jv.obj()
+            jv.Json.set(mut next, "why", jv.s("aborted: nothing new was dispatched and the calls in flight finished"))
+            jv.Json.set(mut extra, "next", next)
+        }
+    } else if progress.halt == "approval" {
+        outcome = "incomplete"
+    } else if progress.last.cut.is_some() || progress.remaining.len() > 0 {
+        // Nothing failed and nothing is ready: what is left waits on values no applied change produced.
+        outcome = "incomplete"
+        let waiting: Vec<str> = []
+        for c in progress.remaining { waiting.push(c.key.clone()) }
+        let next = jv.obj()
+        jv.Json.set(mut next, "why", jv.s("changes are left that wait on values this run could not produce"))
+        jv.Json.set(mut next, "waiting", jv.strs(waiting))
+        jv.Json.set(mut extra, "next", next)
+    }
+    // Sealing the outputs reads rows, so it happens before the last write.
+    if outcome == "converged" {
+        // A cut can hide the producer's output set until this last pass.
+        let consumers = try { thermite.Store.consumers(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+        for d in thermite_consumer_checks(progress.last, consumers) { fail d.clone() }
+        let finished: (jv.Json, jv.Json) = thermite_finish(run, before, progress.last)?
+        run.state.outputs = finished.0.clone()
+        thermite.commit_uses(mut run.state, progress.last, finished.1.clone())
+    }
+    match run.state.run {
+        .Some(r) => {
+            let record: thermite.RunRecord = r.clone()
+            record.outcome = outcome.clone()
+            run.state.run = .Some(record)
+        },
+        .None => (),
+    }
+    if outcome == "converged" { thermite.State.prune_recipes(mut run.state) }
+    let unchanged: bool = idle && progress.applied.len() == 0
+        && thermite_recipes_json(run.state) == thermite_recipes_json(before)
+        && thermite_rows_json(run.state) == thermite_rows_json(before)
+        && jv.Json.eq(run.state.outputs, before.outputs)
+        && jv.Json.eq(run.state.uses, before.uses)
+        && jv.Json.eq(run.state.use_generations, before.use_generations)
+    if unchanged {
+        run.state.run = before.run.clone()
+    } else {
+        thermite.run_save(mut run)?
+    }
+    if progress.halt == "approval" && outcome == "incomplete" {
+        // Bind the continuation to the serial of the final checkpoint, not the preceding intent.
+        let snapshot: thermite.State = run.state.clone()
+        let next_plan: thermite.Plan = thermite.build_plan(snapshot, progress.last, mut reads, true)
+        try { thermite.Store.save_plan(o.store, o.stack, o.stage, next_plan.id, next_plan.json)? } catch {
+            e => fail thermite.store_failed(e),
+        }
+        let why: str = match jv.Json.dig(jv.Json.at(jv.Json.get(plan, "cuts"), 0), ["at"]).as_str() {
+            .Some(at) => "the plan stopped at a cut at $at; what follows it was not shown and needs approval",
+            .None => "a later pass shows changes the approved plan did not",
+        }
+        let next = jv.obj()
+        jv.Json.set(mut next, "plan", jv.s(next_plan.id))
+        jv.Json.set(mut next, "why", jv.s(why))
+        jv.Json.set(mut next, "summary", jv.Json.get(next_plan.json, "summary"))
+        jv.Json.set(mut extra, "next", next)
+    }
+    thermite.result_json(run, outcome, progress.applied, progress.failed, progress.remaining, progress.rounds, extra)
+}
+
+/// thermite apply and thermite destroy: print their events and their result, and give the exit code (main.rs's
+/// "apply" | "destroy").
+fn thermite.cmd_apply(command: str, dir: str, args: thermite.Args, m: thermite.Machine, dir_flag: str) -> u8 needs { http.HostLookup, tls.Aes, std.sys.Host, thermite.JournalCache, rt.Backend } fails { thermite.Diag } {
+    if command == "destroy" { return thermite.cmd_destroy(dir, args, m, dir_flag)? }
+    let opened = try { thermite.open_stack(dir, args.stage)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
+    }
+    let seed: Vec<u8> = thermite.handle_seed()?
+    let ran: Option<jv.Json> = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {
+        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        thermite.EvalBox.put(thermite.eval_world(opened))
+        if args.json {
+            provide { thermite.JsonEvents } { thermite.apply_command(opened, m, args)? }
+        } else {
+            provide { thermite.TextEvents } { thermite.apply_command(opened, m, args)? }
+        }
+    }
+    let result: jv.Json = match ran { .Some(r) => r, .None => return thermite.EXIT_FAILED }
+    if args.json { thermite.line(result) } else { thermite.render_result(result) }
+    thermite.exit_of(result)
+}
+
+/// An apply as the command runs it: the question at a terminal, then the run under the stack's lock. None when the
+/// command stops before the run (a plan with diagnostics, or no to the question): it printed why.
+fn thermite.apply_command(o: thermite.Opened, m: thermite.Machine, args: thermite.Args) -> Option<jv.Json> needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    let plan: Option<str> = args.plan.clone()
+    if thermite.asks(args.yes, args.json) {
+        let asked: bool = true
+        if plan.is_none() {
+            // A plan --plan names was shown when it was made, and is applied as Terraform applies a saved plan:
+            // without asking.
+            let made: thermite.Plan = thermite.plan_stack(o)?
+            let refused = made.diagnostics.len() > 0
+            let shown: jv.Json = thermite.printable(made.json)
+            thermite.render_plan(shown)
+            if refused { return .None }
+            plan = jv.Json.get(shown, "plan").as_str()
+            // The question is about this plan, and it is the one applied: a change in between makes it stale.
+            let idle: bool = jv.Json.get(shown, "changes").items.len() == 0 && jv.Json.get(shown, "cuts").items.len() == 0 && jv.Json.get(shown, "pinning").items.len() == 0
+            asked = idle || thermite.confirm("Apply these changes?")
+        }
+        if !asked {
+            thermite.say("apply cancelled: nothing was changed")
+            return .None
+        }
+    }
+    .Some(thermite.engine_apply(o, m, plan)?)
+}
+
+/// thermite apply of an opened stack (Rust: `Engine::apply`): the plan `plan_id` names, or one made now, applied
+/// under the stack's lock, which it lets go of, with any abort asked of it, whatever happened. Its events go to
+/// `thermite.Events`. Running it again is always safe: it continues where the last run stopped.
+fn thermite.engine_apply(o: thermite.Opened, m: thermite.Machine, plan_id: Option<str>) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    thermite_locked_command(o, m, thermite.LockedCommand.Apply { plan: plan_id.clone() })?
+}
+
+priv enum thermite.LockedCommand {
+    Apply { plan: Option<str> },
+    Destroy,
+}
+
+priv fn thermite_locked_command(o: thermite.Opened, m: thermite.Machine, command: thermite.LockedCommand) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    let run_id = thermite_run_id(o.store)?
+    thermite.take_lock(o, run_id, thermite.now_ms(), m.lock_lease_ms)?
+    let done: jv.Json = try { thermite_renewing(o, m, command, run_id)? } catch {
+        e => {
+            let _ = try thermite_end_command(o, run_id)
+            fail e.clone()
+        },
+    }
+    thermite_end_command(o, run_id)?
+    done
+}
+
+// A pass may itself call a driver (a read, or recovery of a credential). Keep renewing during
+// those calls too, and join the renewer on every exit before the caller unlocks.
+priv fn thermite_renewing(o: thermite.Opened, m: thermite.Machine, command: thermite.LockedCommand, run_id: str) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+    let store = o.store.clone()
+    let stack = o.stack.clone()
+    let stage = o.stage.clone()
+    let lease = m.lock_lease_ms
+    let stop = std.sync.WaitFlag.new()
+    let done: Result<jv.Json, thermite.Diag> = provide { thermite.WorkerInbox, std.tasks.Tasks = std.tasks.BlockingTasks } {
+        scope {
+            let renewer = provide { thermite.LeaseEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals } {
+                fork { thermite_renew(store, stack, stage, lease, run_id, stop) }
+            }
+            let result: Result<jv.Json, thermite.Diag> = try {
+                match command {
+                    thermite.LockedCommand.Apply { plan } => .Ok(thermite.apply_locked(o, m, plan, run_id)?),
+                    .Destroy => .Ok(thermite.destroy_locked(o, m, run_id)?),
+                }
+            } catch { e => .Err(e.clone()) }
+            stop.notify_all()
+            match std.tasks.Task.join(move renewer) {
+                .Ok(ok) => if ok { result } else { .Err(thermite_lost_lock(run_id)) },
+                .Err(_) => .Err(thermite_lost_lock(run_id)),
+            }
+        }
+    }
+    stop.close()
+    match done { .Ok(value) => value.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn thermite_renew(store: thermite.Store, stack: str, stage: str, lease: u64, run_id: str, stop: std.sync.WaitFlag) -> bool needs { std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let tick: u64 = if lease < 3 { 1 } else if lease > 180000 { 60000 } else { lease / 3 }
+    while !stop.wait_timeout(tick * 1000000) {
+        try { thermite.Store.renew(store, stack, stage, run_id, thermite.now_ms(), lease)? } catch {
+            thermite.StoreError { .. } => return false,
+        }
+    }
+    true
+}
+
+priv fn thermite_owns_lock(o: thermite.Opened, id: str) -> bool needs { std.sys.Host, tls.Aes } {
+    thermite_held_by(thermite.Store.lock_holder(o.store, o.stack, o.stage) ?? .None, id)
+}
+
+priv fn thermite_held_by(lock: Option<thermite.LockRecord>, id: str) -> bool needs { std.sys.Host } {
+    match lock {
+        .Some(h) => h.holder == id && h.pid == thermite.store_pid() && h.expires > thermite.now_ms(),
+        .None => false,
+    }
+}
+
+// One fresh head per pass carries both answers. Never reuse it across a
+// driver call or as authorization to publish an intent.
+priv fn thermite_apply_aborted(run: thermite.Run) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    if run.o.store.remote is .Some(cfg) {
+        let stage = try { thermite_remote_meta(cfg, run.o.stack, run.o.stage)? } catch { e => fail thermite.store_failed(e) }
+        if stage.state.generation != run.state.generation || !thermite_held_by(stage.lock, run.id) {
+            fail thermite_lost_lock(run.id)
+        }
+        return stage.abort
+    }
+    thermite_aborted(run.o)?
+}
+
+priv fn thermite_lost_lock(id: str) -> thermite.Diag {
+    thermite.diag("E_STATE", "lock lost by $id", "run the same command again: it continues from what the journal says")
+}
+
+priv fn thermite_end_command(o: thermite.Opened, run_id: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    if o.store.remote.is_none() && thermite_owns_lock(o, run_id) { thermite.Store.clear_abort(o.store, o.stack, o.stage) }
+    try { thermite.Store.unlock(o.store, o.stack, o.stage, run_id)? } catch { e => fail thermite.store_failed(e) }
+}
+
+priv fn thermite_run_id(store: thermite.Store) -> str needs { std.sys.Host } fails { thermite.Diag } {
+    if store.remote.is_some() {
+        let id = try { thermite_remote_id()? } catch { e => fail thermite.store_failed(e) }
+        return "run-$id"
+    }
+    "run-${thermite.store_pid()}-${thermite.now_ms()}"
+}
+
+// The native AWS resolver reads the inherited process snapshot. Never ask
+// WorkerMail for environment variables: the coordinator may be joining us.
+layer thermite.LeaseEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> { .None }
+    fn arg(i: u64) -> Option<str> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+priv fn thermite_aborted(o: thermite.Opened) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    try { thermite.Store.abort_requested(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+}

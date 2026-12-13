@@ -1,0 +1,87 @@
+namespace thermite;
+
+// The plugins that ship with the binary (design.md, section 11): command, http and build, and random and file. They are
+// ordinary plugin folders: the binary carries their files (embedded.blood, generated), `thermite lock` resolves
+// "thermite:<name>" to them and pins their content hash like any other plugin's, and a pack that is missing from the
+// store is written again from here. Rust: builtin.rs.
+
+/// The files of an embedded plugin, as a folder's files.
+fn thermite.EmbeddedPlugin.files_of(p: thermite.EmbeddedPlugin) -> Vec<thermite.PackFile> {
+    let out: Vec<thermite.PackFile> = []
+    for f in p.files { out.push(thermite.PackFile { path: f.path.clone(), content: std.bytes.of_str(f.content) }) }
+    out
+}
+
+/// The content hash of the plugin's files: what a pin records, the same as for a folder with these files (Rust:
+/// `Builtin::hash`).
+fn thermite.EmbeddedPlugin.hash(p: thermite.EmbeddedPlugin) -> str {
+    thermite.hash_files(thermite.EmbeddedPlugin.files_of(p))
+}
+
+/// Writes the plugin's files into a folder: its pack in the store (Rust: `Builtin::unpack`).
+fn thermite.EmbeddedPlugin.unpack(p: thermite.EmbeddedPlugin, to: str) needs { std.sys.Host } fails { thermite.PluginError } {
+    thermite.plugin_write_files(to, thermite.EmbeddedPlugin.files_of(p))?
+}
+
+/// Every plugin the binary ships (Rust: `BUILTINS`).
+fn thermite.builtins() -> Vec<thermite.EmbeddedPlugin> { thermite.embedded_plugins() }
+
+/// The built-in plugin of a name (Rust: `builtin::find`).
+fn thermite.builtin_find(name: str) -> Option<thermite.EmbeddedPlugin> {
+    for p in thermite.embedded_plugins() { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+/// The built-in plugin whose files have a content hash (Rust: `builtin::by_hash`).
+fn thermite.builtin_by_hash(hash: str) -> Option<thermite.EmbeddedPlugin> {
+    for p in thermite.embedded_plugins() { if thermite.EmbeddedPlugin.hash(p) == hash { return .Some(p.clone()) } }
+    .None
+}
+
+/// The plugins a run can use: every pin of thermite.lock, loaded by hash from the pack store (Rust: `Plugins`).
+/// `by_source` is in source order and each plugin has its `source` set; `by_hash` is in hash order.
+struct thermite.Plugins {
+    by_source: Vec<thermite.Plugin>
+    by_hash: Vec<thermite.Plugin>
+}
+
+fn thermite.plugins_empty() -> thermite.Plugins { thermite.Plugins { by_source: [], by_hash: [] } }
+
+/// Adds a plugin under its source (when it has one) and its hash, replacing what was under either.
+fn thermite.Plugins.add(mut ps: thermite.Plugins, source: Option<str>, plugin: thermite.Plugin) {
+    match source {
+        .Some(s) => {
+            let named: thermite.Plugin = thermite.Plugin.with_source(plugin.clone(), s)
+            let lo: u64 = 0
+            let hi: u64 = ps.by_source.len()
+            let done: bool = false
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2
+                let c: Ordering = thermite.cmp_str(ps.by_source[mid].source, s)
+                if c is Ordering.Equal { ps.by_source[mid] = named.clone(); done = true; break }
+                if c is Ordering.Less { lo = mid + 1 } else { hi = mid }
+            }
+            if !done { ps.by_source.insert(lo, named.clone()) ?? () }
+        },
+        .None => (),
+    }
+    let lo: u64 = 0
+    let hi: u64 = ps.by_hash.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let c: Ordering = thermite.cmp_str(ps.by_hash[mid].hash, plugin.hash)
+        if c is Ordering.Equal { ps.by_hash[mid] = plugin.clone(); return }
+        if c is Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    ps.by_hash.insert(lo, plugin.clone()) ?? ()
+}
+
+fn thermite.Plugins.get_source(ps: thermite.Plugins, source: str) -> Option<thermite.Plugin> {
+    for p in ps.by_source { if p.source == source { return .Some(p.clone()) } }
+    .None
+}
+
+fn thermite.Plugins.get_hash(ps: thermite.Plugins, hash: str) -> Option<thermite.Plugin> {
+    for p in ps.by_hash { if p.hash == hash { return .Some(p.clone()) } }
+    .None
+}

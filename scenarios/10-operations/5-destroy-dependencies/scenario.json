@@ -1,0 +1,120 @@
+{
+  "id": "10-5",
+  "title": "Destroy with tricky dependencies",
+  "source": "10-operations-failure.md, scenario 5",
+  "verdict": "passes",
+  "notes": "Destroy works from state, in reverse dependency order, with the plugin's delete waiter riding out a security group that lambda network interfaces still hold. A kill -9 in the middle is recovered by running destroy again: what was deleted is gone from state, what was in flight is asked again, and already gone counts as deleted. A protected database with deletion protection is refused before anything is deleted, with both reasons; turning the two off is an edit and an apply first (there is no unlock step in the plugin contract). A bucket that still has objects fails alone with a typed error, and the destroy finishes once it is empty.",
+  "issues": [
+    "I8",
+    "I9"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 12
+      }
+    },
+    {
+      "name": "the bucket fills up",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.s3.Bucket:site/assets",
+            "set": {
+              "objectCount": 1200
+            }
+          }
+        }
+      ],
+      "run": "none"
+    },
+    {
+      "name": "destroy is refused before anything is deleted",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PLUGIN_REFUSED",
+          "E_PROTECTED"
+        ],
+        "live": 12
+      }
+    },
+    {
+      "name": "take both protections off: an edit and an apply",
+      "use": "unlocked",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "destroy; the security group is still held, and the run is killed after the CDN is deleted",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "delete",
+                "key": "fake.ec2.SecurityGroup:site/lambda"
+              },
+              "times": 3,
+              "fail": {
+                "tag": "fake.ec2.DependencyViolation",
+                "message": "resource sg has a dependent object",
+                "transient": true
+              }
+            },
+            {
+              "match": {
+                "kind": "delete",
+                "key": "fake.cloudfront.Distribution:site/cdn"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "destroy",
+      "expect": {
+        "exit": "crash"
+      }
+    },
+    {
+      "name": "destroy again: everything but the bucket",
+      "sleepMs": 1700,
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.s3.Bucket:site/assets": "fake.s3.BucketNotEmpty"
+        },
+        "live": 1,
+        "rows": 1
+      }
+    },
+    {
+      "name": "the bucket is emptied; destroy finishes",
+      "cloud": [
+        {
+          "live": {
+            "key": "fake.s3.Bucket:site/assets",
+            "set": {
+              "objectCount": 0
+            }
+          }
+        }
+      ],
+      "run": "teardown",
+      "expect": {
+        "live": 0,
+        "rows": 0
+      }
+    }
+  ]
+}

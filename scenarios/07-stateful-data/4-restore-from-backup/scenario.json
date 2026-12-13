@@ -1,0 +1,92 @@
+{
+  "id": "07-4",
+  "title": "Restore from backup as part of a deploy",
+  "source": "07-stateful-data.md, scenario 4",
+  "verdict": "passes",
+  "notes": "Restoring to a new name works: the restore, a verification with retries and the DNS flip are ordered by their edges, the branch on a created boolean is a cut whose outcome matches an approved preview, and a kill -9 during the restore is recovered by the physical name in the intent. Restoring under the same name is two keys, a create and a delete, and deletes run last, so the create fails with a typed NameInUse and nothing is lost. The design has no way to order a delete before a create of another key: the same-name restore has to be two deploys, with the old cluster gone before the restore is verified.",
+  "issues": [
+    "I15"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "restore to a new name; killed during the restore",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.rds.ClusterFromSnapshot:main-restore"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "live": 1
+      }
+    },
+    {
+      "name": "apply again: the restore in flight is found",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    },
+    {
+      "name": "the same-name variant: today's cluster",
+      "stage": "dr",
+      "use": "same-name-before",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 1
+      }
+    },
+    {
+      "name": "the plan is a create and a delete of two different keys",
+      "stage": "dr",
+      "use": "same-name",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.rds.ClusterFromSnapshot:main": "create",
+          "fake.rds.Cluster:main": "delete"
+        }
+      }
+    },
+    {
+      "name": "the create runs first and the name is taken",
+      "stage": "dr",
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.rds.ClusterFromSnapshot:main": "fake.NameInUse"
+        },
+        "live": 1
+      }
+    },
+    {
+      "stage": "dr",
+      "use": "same-name-before",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

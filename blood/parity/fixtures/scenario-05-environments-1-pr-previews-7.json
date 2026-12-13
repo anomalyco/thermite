@@ -1,0 +1,104 @@
+{
+ "about": "scenarios/05-environments/1-pr-previews as its runner leaves it before step 7 (the other PR closes).",
+ "scenario": "05-environments/1-pr-previews",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "pr-482",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "pr-482",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "pr-482",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.lambda.Function:app/api"
+      },
+      "crash": "after"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "pr-483",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "pr-483",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "pr-483",
+   "env": {}
+  },
+  {
+   "do": "rm",
+   "path": "thermite.js"
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "destroy",
+    "--stage",
+    "pr-482",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  }
+ ]
+}

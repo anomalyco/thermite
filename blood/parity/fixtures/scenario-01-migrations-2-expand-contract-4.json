@@ -1,0 +1,78 @@
+{
+ "about": "scenarios/01-migrations/2-expand-contract as its runner leaves it before step 4.",
+ "scenario": "01-migrations/2-expand-contract",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "effect",
+       "key": "fake.command.Command:backfill-names"
+      },
+      "times": 2,
+      "fail": {
+       "tag": "fake.command.NotReady",
+       "message": "rows left: 41233",
+       "transient": true
+      }
+     }
+    ]
+   }
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/01-migrations/2-expand-contract/v2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  }
+ ]
+}

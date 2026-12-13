@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/05-environments/1-pr-previews as its runner leaves it before step 1 (first plan).",
+ "scenario": "05-environments/1-pr-previews",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "pr-482",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "pr-482",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

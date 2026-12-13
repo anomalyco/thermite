@@ -1,0 +1,69 @@
+{
+ "about": "scenarios/07-stateful-data/1-pending-maintenance as its runner leaves it before step 2 (bump to 16.4; the platform accepts it and defers it).",
+ "scenario": "07-stateful-data/1-pending-maintenance",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/07-stateful-data/1-pending-maintenance/v2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "update",
+       "key": "fake.rds.Cluster:main"
+      },
+      "live": {
+       "engineVersion": "16.2"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

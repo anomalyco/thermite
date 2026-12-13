@@ -1,0 +1,643 @@
+namespace thermite;
+
+// The local backend (design.md, section 4): one store for every stack and stage of a project. Rust: `store.rs`.
+//
+// The layout under the project root is this engine's choice (O29):
+//
+// .thermite/key                         root dev key (D49)
+// .thermite/keys/<scope>/key           all other local stack and stage keys
+// .thermite/state/<stack>/<stage>.json  a stage's state: rows, serial, outputs, pinned targets
+// .thermite/state/<stack>/<stage>.json.bak  the version of the state before its last write (D26)
+// .thermite/state/<stack>/<stage>.lock  the stack's lock, with an expiry
+// .thermite/state/<stack>/<stage>.consumers  the stacks that read this one's outputs, and which outputs (O30)
+// .thermite/plans/<stack>/<stage>/      saved plans, by ID
+// .thermite/packs/<hash>/               plugin packs, by hash
+// .thermite/secrets.json                the local secret store, sealed
+//
+// The types the store serializes, and their JSON, are store_json.blood.
+
+/// A store failure, as Rust's `StoreError` displays it: "<path>: <message>", or "<path> is not a state file this
+/// version reads: <message>".
+struct thermite.StoreError { text: str }
+
+/// The store of one project: `root` is its `.thermite` folder.
+struct thermite.Store {
+    root: str
+    project: str
+    vault_generation: str
+    remote: Option<thermite.S3>
+}
+
+/// Who holds a stack's lock (Rust: `LockRecord`).
+struct thermite.LockRecord {
+    holder: str
+    pid: u64
+    /// Unix milliseconds. Past it, the lock can be taken over (D18).
+    expires: u64
+}
+
+/// A sealed secret output as a row keeps it: `{ "$sealed": cipher, "fingerprint": "fp:..." }`.
+struct thermite.Sealed {
+    cipher: str
+    fingerprint: str
+}
+
+/// Rust's `io::Error` as it displays an OS error: the C library's text and the code.
+fn thermite.store_io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        std.sys.IoKind.NotFound => "No such file or directory (os error 2)",
+        std.sys.IoKind.Denied => "Permission denied (os error 13)",
+        std.sys.IoKind.Exists => "File exists (os error 17)",
+        std.sys.IoKind.NotDir => "Not a directory (os error 20)",
+        std.sys.IoKind.IsDir => "Is a directory (os error 21)",
+        std.sys.IoKind.Invalid => "Invalid argument (os error 22)",
+        std.sys.IoKind.NotEmpty => "Directory not empty (os error 39)",
+        std.sys.IoKind.TimedOut => "Connection timed out (os error 110)",
+        std.sys.IoKind.BrokenPipe => "Broken pipe (os error 32)",
+        std.sys.IoKind.Other { code } => thermite_store_errno(code),
+    }
+}
+
+priv fn thermite_store_errno(code: i32) -> str {
+    let text: str = if code == 1i32 { "Operation not permitted" }
+        else if code == 5i32 { "Input/output error" }
+        else if code == 18i32 { "Invalid cross-device link" }
+        else if code == 24i32 { "Too many open files" }
+        else if code == 28i32 { "No space left on device" }
+        else if code == 30i32 { "Read-only file system" }
+        else if code == 36i32 { "File name too long" }
+        else if code == 40i32 { "Too many levels of symbolic links" }
+        else if code == 122i32 { "Disk quota exceeded" }
+        else { "Unknown error $code" }
+    "$text (os error $code)"
+}
+
+/// What Rust's `read_to_string` says of a file that isn't UTF-8.
+const thermite.STORE_NOT_UTF8: str = "stream did not contain valid UTF-8"
+
+priv fn thermite_store_io(path: str, e: std.sys.IoError) -> thermite.StoreError {
+    thermite.StoreError { text: "$path: ${thermite.store_io_text(e)}" }
+}
+
+/// Whether `path` is a file, following a symbolic link (Rust: `Path::is_file`).
+fn thermite.store_is_file(path: str) -> bool needs { std.sys.Host } {
+    thermite_store_kind(path) is .Some(std.sys.FileKind.File)
+}
+
+/// Whether `path` is a directory, following a symbolic link (Rust: `Path::is_dir`).
+fn thermite.store_is_dir(path: str) -> bool needs { std.sys.Host } {
+    thermite_store_kind(path) is .Some(std.sys.FileKind.Dir)
+}
+
+/// Whether anything is at `path`, following a symbolic link (Rust: `Path::exists`).
+fn thermite.store_exists(path: str) -> bool needs { std.sys.Host } { thermite_store_kind(path).is_some() }
+
+priv fn thermite_store_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Host } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind is std.sys.FileKind.Symlink {
+        let target: str = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+        let real: std.sys.Stat = try { std.sys.Fs.stat(target)? } catch { std.sys.IoError { .. } => return .None }
+        return .Some(real.kind)
+    }
+    .Some(st.kind)
+}
+
+/// A file's text: None when it isn't there (Rust: `read_to_string`, NotFound as None).
+fn thermite.store_read_text(path: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail thermite_store_io(path, std.sys.IoError { kind, path: p })
+        },
+        std.Malformed { .. } => fail thermite.StoreError { text: "$path: ${thermite.STORE_NOT_UTF8}" },
+    }
+}
+
+/// Removes a file. One that isn't there is removed already.
+fn thermite.store_remove_file(path: str) needs { std.sys.Host } fails { thermite.StoreError } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if !(kind is std.sys.IoKind.NotFound) { fail thermite_store_io(path, std.sys.IoError { kind, path: p }) }
+        },
+    }
+}
+
+/// Removes a folder and what is in it. One that isn't there is removed already.
+fn thermite.store_remove_dir_all(path: str) needs { std.sys.Host } fails { thermite.StoreError } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            if !(kind is std.sys.IoKind.NotFound) { fail thermite_store_io(path, std.sys.IoError { kind, path: p }) }
+        },
+    }
+}
+
+/// The folder of a stack's records: the stack's path with its separators made "__", "_root" for the root.
+fn thermite.store_file_name(stack: str) -> str {
+    if stack == "" || stack == "." { return "_root" }
+    stack.replace("/", "__").replace("\\", "__")
+}
+
+/// The store of the project whose root is `project_root`.
+fn thermite.Store.new(project_root: str) -> thermite.Store {
+    thermite.Store { root: thermite.join(project_root, ".thermite"), project: "", vault_generation: "", remote: .None }
+}
+
+/// Packs are cached locally even when the project's durable records live in S3.
+fn thermite.project_store(p: thermite.Project) -> thermite.Store needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    let remote = thermite.backend_of(p.lock)?
+    if remote is .Some(config) {
+        let cfg = config.clone()
+        let keys = try { thermite.backend_credentials(cfg)? } catch { e => fail thermite.store_failed(e) }
+        cfg.credentials = .Some(keys)
+        cfg.cache = thermite.join(p.root, ".thermite/objects")
+        remote = .Some(cfg)
+    }
+    thermite.Store { root: thermite.join(p.root, ".thermite"), project: p.lock.id.clone(), vault_generation: "", remote }
+}
+
+fn thermite.Store.pack_dir(s: thermite.Store, hash: str) -> str {
+    thermite.join(thermite.join(s.root, "packs"), hash.replace(":", "-"))
+}
+
+priv fn thermite_store_at(s: thermite.Store, stack: str, file: str) -> str {
+    thermite.join(thermite.join(thermite.join(s.root, "state"), thermite.store_file_name(stack)), file)
+}
+
+fn thermite.Store.state_path(s: thermite.Store, stack: str, stage: str) -> str { thermite_store_at(s, stack, "$stage.json") }
+fn thermite.Store.lock_path(s: thermite.Store, stack: str, stage: str) -> str { thermite_store_at(s, stack, "$stage.lock") }
+fn thermite.Store.abort_path(s: thermite.Store, stack: str, stage: str) -> str { thermite_store_at(s, stack, "$stage.abort") }
+fn thermite.Store.consumers_path(s: thermite.Store, stack: str, stage: str) -> str { thermite_store_at(s, stack, "$stage.consumers") }
+
+priv fn thermite_store_plans(s: thermite.Store, stack: str, stage: str) -> str {
+    thermite.join(thermite.join(thermite.join(s.root, "plans"), thermite.store_file_name(stack)), stage)
+}
+
+/// The process's ID, which temporary files and a lock record carry.
+fn thermite.store_pid() -> u64 needs { std.sys.Host } { std.sys.Process.pid().to_u64() }
+
+/// A stage's state, or None when the stage has none.
+fn thermite.Store.load(s: thermite.Store, stack: str, stage: str) -> Option<thermite.State> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        let _ = try { thermite.checked_stage(.Some(stage.clone()))? } catch {
+            thermite.Diag { .. } => fail thermite.StoreError { text: "invalid referenced stage name" },
+        }
+        match thermite_remote_read(cfg, thermite_remote_path(stack, stage))? {
+            .Some(r) => return .Some(r.state.clone()),
+            .None => return .None,
+        }
+    }
+    let path: str = thermite.Store.state_path(s, stack, stage)
+    match thermite.store_read_text(path)? {
+        .Some(content) => {
+            let state = thermite.local_state(s, path, content)?
+            if (s.project != "" && state.project != s.project) || state.stack != stack || state.stage != stage {
+                fail thermite.StoreError { text: "$path belongs to a different project, stack or stage; restore the matching state and lockfile" }
+            }
+            .Some(state)
+        },
+        .None => .None,
+    }
+}
+
+/// Writes a state. Every write raises the serial, and the version it replaces stays beside it as a ".bak" (D26).
+fn thermite.Store.save(s: thermite.Store, mut state: thermite.State) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    thermite.Store.save_owned(s, mut state, "")?
+}
+
+fn thermite.Store.save_owned(s: thermite.Store, mut state: thermite.State, holder: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    let path = thermite.Store.state_path(s, state.stack, state.stage)
+    if state.serial == 18446744073709551615u64 { fail thermite.StoreError { text: "$path: state serial exhausted" } }
+    let next = state.serial + 1
+    if s.remote is .Some(cfg) {
+        thermite_remote_save(cfg, mut state, holder)?
+        state.serial = next
+        return
+    }
+    let guard = thermite_store_guard(path)?
+    defer std.sys.close_quiet(move guard)
+    if thermite_store_held(thermite.Store.lock_path(s, state.stack, state.stage))? is .Some(h) {
+        if h.pid != thermite.store_pid() { fail thermite.StoreError { text: "$path: stage locked by ${h.holder}" } }
+    }
+    thermite.local_checkpoint(s, path, mut state, guard)?
+    state.serial = next
+}
+
+/// Whether a stack has a stage (D41): whether the stage's state is there, empty or not.
+fn thermite.Store.has_stage(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        return thermite_remote_head(cfg, thermite_remote_path(stack, stage))?.is_some()
+    }
+    thermite.store_is_file(thermite.Store.state_path(s, stack, stage))
+}
+
+/// Removes a stage and every record of it (D44): its state and the version before it, its lock, an abort asked of
+/// it, who reads its outputs, and its saved plans. The state goes last: a stage whose removal stopped half-way is
+/// still a stage, and is removed again.
+fn thermite.Store.remove_stage(s: thermite.Store, stack: str, stage: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        thermite_remote_remove(cfg, thermite_remote_stage(cfg, stack, stage)?)?
+        return
+    }
+    let state: str = thermite.Store.state_path(s, stack, stage)
+    let guard = thermite_store_guard(state)?
+    defer std.sys.close_quiet(move guard)
+    if thermite_store_held(thermite.Store.lock_path(s, stack, stage))? is .Some(h) {
+        if h.expires > thermite.now_ms() { fail thermite.StoreError { text: "$state: stage locked by ${h.holder}" } }
+    }
+    thermite.store_remove_file("$state.bak")?
+    thermite.store_remove_file(thermite.Store.lock_path(s, stack, stage))?
+    thermite.store_remove_file(thermite.Store.abort_path(s, stack, stage))?
+    thermite.store_remove_file(thermite.Store.consumers_path(s, stack, stage))?
+    thermite.store_remove_dir_all(thermite_store_plans(s, stack, stage))?
+    let vault = thermite.local_vault_store(s, stack, stage)
+    if thermite.store_exists(vault.root) {
+        let key = thermite.join(vault.root, "key")
+        let custody = thermite_store_guard(key)?
+        defer std.sys.close_quiet(move custody)
+        thermite.store_remove_file(thermite.join(vault.root, "secrets.json"))?
+        thermite.store_remove_file(key)?
+        try { std.sys.Fs.sync(custody, .Stable)? } catch { e => fail thermite_store_io(key, e) }
+    }
+    thermite.store_remove_file(state)?
+    try { std.sys.Fs.sync(guard, .Stable)? } catch { e => fail thermite_store_io(state, e) }
+    thermite.store_remove_dir_all(thermite.join(s.root, "journal/${thermite.local_generation(s.project, stack, stage)}"))?
+}
+
+/// The names in a folder, in the order the system lists them; none when it can't be listed.
+fn thermite.store_list_names(dir: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.name != "." && e.name != ".." { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// The stem of a file name whose extension is "json", as Rust's `file_stem` and `extension` read it.
+priv fn thermite_store_json_stem(name: str) -> Option<str> {
+    if !name.ends_with(".json") || name.len <= 5 { return .None }
+    let stem: str = name[0..(name.len - 5)].clone()
+    if stem.len == 0 { return .None }
+    .Some(stem)
+}
+
+/// Sorts text by byte order, as Rust sorts `String`s.
+fn thermite.store_sort_strs(mut v: Vec<str>) {
+    v.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+}
+
+/// A stack's stages, by name.
+fn thermite.Store.stages(s: thermite.Store, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        return thermite_remote_stages(cfg, stack)?
+    }
+    let folder: str = thermite.join(thermite.join(s.root, "state"), thermite.store_file_name(stack))
+    let out: Vec<str> = []
+    for name in thermite.store_list_names(folder) {
+        match thermite_store_json_stem(name) {
+            .Some(stem) => out.push(stem.clone()),
+            .None => (),
+        }
+    }
+    thermite.store_sort_strs(mut out)
+    out
+}
+
+/// Every stack and stage that has state, in the order the system lists them.
+fn thermite.Store.list(s: thermite.Store) -> Vec<thermite.State> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        let states: Vec<thermite.State> = []
+        for path in thermite.s3_list(cfg, "state/")? {
+            if path.ends_with(".json") {
+                if thermite_remote_read(cfg, path)? is .Some(r) { states.push(r.state.clone()) }
+            }
+        }
+        return states
+    }
+    let folder: str = thermite.join(s.root, "state")
+    let out: Vec<thermite.State> = []
+    for stack in thermite.store_list_names(folder) {
+        let dir: str = thermite.join(folder, stack)
+        if !thermite.store_is_dir(dir) { continue }
+        for name in thermite.store_list_names(dir) {
+            if thermite_store_json_stem(name).is_none() { continue }
+            match thermite.store_read_text(thermite.join(dir, name))? {
+                .Some(content) => {
+                    out.push(thermite.local_state(s, thermite.join(dir, name), content)?)
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+fn thermite.LockRecord.json(r: thermite.LockRecord) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "holder", jv.s(r.holder))
+    jv.Json.set(mut out, "pid", jv.u(r.pid))
+    jv.Json.set(mut out, "expires", jv.u(r.expires))
+    out
+}
+
+/// A lock record from its file's text, or None when it isn't one.
+fn thermite.LockRecord.parse(text: str) -> Option<thermite.LockRecord> {
+    let v: jv.Json = try { jv.parse(text)? } catch { jv.Bad { .. } => return .None }
+    if !jv.Json.is_obj(v) { return .None }
+    let holder: str = match jv.Json.get(v, "holder").as_str() { .Some(h) => h.clone(), .None => return .None }
+    let pid: u64 = match jv.Json.get(v, "pid").as_u64() { .Some(p) => p, .None => return .None }
+    if pid > 4294967295 { return .None }
+    let expires: u64 = match jv.Json.get(v, "expires").as_u64() { .Some(e) => e, .None => return .None }
+    .Some(thermite.LockRecord { holder, pid, expires })
+}
+
+priv fn thermite_store_record(holder: str, now: u64, lease: u64) -> thermite.LockRecord needs { std.sys.Host } {
+    thermite.LockRecord { holder: holder.clone(), pid: thermite.store_pid(), expires: thermite_store_expiry(now, lease) }
+}
+
+priv fn thermite_store_expiry(now: u64, lease: u64) -> u64 {
+    let max = 18446744073709551615u64
+    if lease > max - now { max } else { now + lease }
+}
+
+priv fn thermite_store_held(path: str) -> Option<thermite.LockRecord> needs { std.sys.Host } fails { thermite.StoreError } {
+    match thermite.store_read_text(path)? {
+        .Some(t) => thermite.LockRecord.parse(t),
+        .None => .None,
+    }
+}
+
+/// Publish only a complete record. Never unlink an expired record before replacing it.
+fn thermite.Store.lock(s: thermite.Store, stack: str, stage: str, holder: str, now: u64, lease: u64) -> Option<thermite.LockRecord> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        return thermite_remote_change(cfg, stack, stage, holder, thermite.RemoteChange.Acquire { record: thermite_store_record(holder, now, lease) })?
+    }
+    let path = thermite.Store.lock_path(s, stack, stage)
+    let guard = thermite_store_guard(path)?
+    defer std.sys.close_quiet(move guard)
+    let record = thermite_store_record(holder, now, lease)
+    let content = jv.Json.write(thermite.LockRecord.json(record))
+    match thermite.store_read_text(path)? {
+        .Some(text) => {
+            if thermite.LockRecord.parse(text) is .Some(h) {
+                if h.expires > now && (h.holder != holder || h.pid != record.pid) { return .Some(h.clone()) }
+            } else {
+                // A Rust create_new can still be filling this file. Give a torn
+                // record one lease from its mtime, then allow crash recovery.
+                let st = try { std.sys.Fs.stat(path)? } catch { e => fail thermite_store_io(path, e) }
+                let modified = if st.modified.ns > 0 { st.modified.ns.to_u64() / 1000000 } else { 0u64 }
+                if now < modified || now - modified < lease {
+                    return .Some(thermite.LockRecord { holder: "another run", pid: 0, expires: thermite_store_expiry(modified, lease) })
+                }
+            }
+            thermite_store_replace(path, std.bytes.of_str(content))?
+            return .None
+        },
+        .None => if thermite_store_publish(path, content)? { return .None },
+    }
+    .Some(thermite_store_held(path)? ?? thermite.LockRecord { holder: "another run", pid: 0, expires: record.expires })
+}
+
+fn thermite.Store.renew(s: thermite.Store, stack: str, stage: str, holder: str, now: u64, lease: u64) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        let _ = thermite_remote_change(cfg, stack, stage, holder, thermite.RemoteChange.Renew { record: thermite_store_record(holder, now, lease) })?
+        return
+    }
+    let path = thermite.Store.lock_path(s, stack, stage)
+    let guard = thermite_store_guard(path)?
+    defer std.sys.close_quiet(move guard)
+    let record = thermite_store_record(holder, now, lease)
+    if thermite_store_held(path)? is .Some(h) {
+        if h.holder == holder && h.pid == record.pid && h.expires > now {
+            if record.expires > h.expires { thermite_store_replace(path, std.bytes.of_str(jv.Json.write(thermite.LockRecord.json(record))))? }
+            return
+        }
+    }
+    fail thermite.StoreError { text: "$path: lock lost by $holder" }
+}
+
+fn thermite.Store.unlock(s: thermite.Store, stack: str, stage: str, holder: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        let _ = thermite_remote_change(cfg, stack, stage, holder, .Release)?
+        return
+    }
+    let path = thermite.Store.lock_path(s, stack, stage)
+    let guard = try { thermite_store_guard(path)? } catch { thermite.StoreError { .. } => return }
+    defer std.sys.close_quiet(move guard)
+    if thermite.Store.lock_holder(s, stack, stage)? is .Some(h) {
+        if h.holder == holder && h.pid == thermite.store_pid() {
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.sync(guard, .Stable)
+        }
+    }
+}
+
+fn thermite.Store.lock_holder(s: thermite.Store, stack: str, stage: str) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        return thermite_remote_meta(cfg, stack, stage)?.lock
+    }
+    thermite_store_held(thermite.Store.lock_path(s, stack, stage)) ?? .None
+}
+
+/// Asks the run that holds the stack's lock to stop dispatching (D18).
+fn thermite.Store.request_abort(s: thermite.Store, stack: str, stage: str, holder: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        let _ = thermite_remote_change(cfg, stack, stage, holder, .Abort)?
+        return
+    }
+    thermite.store_write_whole(thermite.Store.abort_path(s, stack, stage), "abort")?
+}
+
+fn thermite.Store.abort_requested(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        return thermite_remote_meta(cfg, stack, stage)?.abort
+    }
+    thermite.store_exists(thermite.Store.abort_path(s, stack, stage))
+}
+
+fn thermite.Store.clear_abort(s: thermite.Store, stack: str, stage: str) needs { std.sys.Host } {
+    if s.remote.is_some() {
+        return // Remote release clears the bit in the same CAS.
+    }
+    let _ = try std.sys.Fs.remove(thermite.Store.abort_path(s, stack, stage))
+}
+
+fn thermite.Store.plan_path(s: thermite.Store, stack: str, stage: str, id: str) -> str {
+    thermite.join(thermite_store_plans(s, stack, stage), "${id.replace(":", "-")}.json")
+}
+
+fn thermite.Store.save_plan(s: thermite.Store, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        thermite_remote_save_plan(cfg, stack, stage, id, plan)?
+        return
+    }
+    let path = thermite.Store.plan_path(s, stack, stage, id)
+    let content = jv.Json.pretty(plan)
+    if content.len >= 65536 {
+        let generation = thermite.local_generation(s.project, stack, stage)
+        let objects = thermite.local_objects(s, s.project, stack, stage)
+        let packed = thermite.pack_document(objects, generation, plan)?
+        if !jv.Json.eq(packed, plan) {
+            let envelope = jv.obj()
+            jv.Json.set(mut envelope, "planFormat", jv.u(1))
+            jv.Json.set(mut envelope, "generation", jv.s(generation))
+            jv.Json.set(mut envelope, "body", packed)
+            content = jv.Json.pretty(envelope)
+        }
+    }
+    // The ID is computed before $reads is attached. Compare the whole file,
+    // and never reuse a symlink or leave a legacy readable mode in place.
+    let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    if existing is .Some(st) {
+        if thermite_store_private(st) && st.len == content.len && (std.sys.Fs.read_text(path) ?? "") == content { return }
+    }
+    // This is a regenerable snapshot. A missing plan requires a new plan;
+    // recovery uses the durable journal. Readers still need atomic publication.
+    let dir = thermite_store_temp(path)
+    try {
+        thermite_store_mkdir(s.root, true)?
+        thermite_store_mkdir(thermite.parent(path), false)?
+        thermite_store_stage(dir, content, false)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.rename("$dir/data", path)?
+    } catch { e => fail thermite_store_io(path, e) }
+}
+
+/// A saved plan, by its ID or a prefix of it.
+fn thermite.Store.load_plan(s: thermite.Store, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote is .Some(cfg) {
+        return thermite_remote_load_plan(cfg, stack, stage, id)?
+    }
+    let folder: str = thermite_store_plans(s, stack, stage)
+    let wanted: str = id.replace(":", "-")
+    for name in thermite.store_list_names(folder) {
+        let bare: str = name.clone()
+        while bare.starts_with("sha256-") { bare = bare[7..bare.len].clone() }
+        if name.starts_with(wanted) || bare.starts_with(wanted) {
+            match thermite.store_read_text(thermite.join(folder, name))? {
+                .Some(content) => {
+                    let v: Option<jv.Json> = try { .Some(jv.parse(content)?) } catch { jv.Bad { .. } => .None }
+                    if v is .Some(doc) {
+                        if jv.Json.has(doc, "planFormat") {
+                            let generation = thermite.local_generation(s.project, stack, stage)
+                            if jv.Json.get(doc, "planFormat").as_u64() != .Some(1) || jv.Json.get(doc, "generation").text() != generation {
+                                fail thermite.StoreError { text: "$name: invalid saved plan envelope; plan again" }
+                            }
+                            return .Some(thermite.unpack_document(thermite.local_objects(s, s.project, stack, stage), generation, jv.Json.get(doc, "body"))?)
+                        }
+                    }
+                    return v
+                },
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+/// A map of names to lists of names from a file, as serde reads a `BTreeMap<String, Vec<String>>`: None when it
+/// isn't one. The keys come out sorted, the last of a key that is there twice kept.
+fn thermite.store_name_lists(text: str) -> Option<jv.Json> {
+    let v: jv.Json = try { jv.parse(text)? } catch { jv.Bad { .. } => return .None }
+    if !jv.Json.is_obj(v) { return .None }
+    for item in v.items {
+        if !jv.Json.is_arr(item) { return .None }
+        for name in item.items { if !jv.Json.is_str(name) { return .None } }
+    }
+    .Some(thermite.store_sorted_keys(v))
+}
+
+/// An object with its keys in byte order, as a `BTreeMap` writes them (one level: the values keep theirs).
+fn thermite.store_sorted_keys(v: jv.Json) -> jv.Json {
+    let order: Vec<u64> = []
+    for i in 0..v.keys.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering { thermite.cmp_str(v.keys[a], v.keys[b]) })
+    let out = jv.obj()
+    for i in order {
+        out.keys.push(v.keys[i].clone())
+        out.items.push(v.items[i].clone())
+    }
+    out
+}
+
+/// Who reads a stack's outputs: "<stack>@<stage>" to the output names it uses (O30), sorted.
+fn thermite.Store.consumers(s: thermite.Store, stack: str, stage: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    if s.remote.is_some() {
+        return thermite_remote_consumers(s, stack, stage)?
+    }
+    let text: Option<str> = thermite.store_read_text(thermite.Store.consumers_path(s, stack, stage)) ?? .None
+    match text {
+        .Some(t) => thermite.store_name_lists(t) ?? jv.obj(),
+        .None => jv.obj(),
+    }
+}
+
+/// Records, or with no names removes, what one consumer uses of a stack's outputs.
+fn thermite.Store.set_consumer(s: thermite.Store, stack: str, stage: str, consumer: str, names: Vec<str>) needs { std.sys.Host } fails { thermite.StoreError } {
+    if s.remote.is_some() {
+        // Remote edges are committed with the consumer’s state.
+        return
+    }
+    let path = thermite.Store.consumers_path(s, stack, stage)
+    let guard = thermite_store_guard(path)?
+    defer std.sys.close_quiet(move guard)
+    let consumers = match thermite.store_read_text(path)? {
+        .Some(t) => thermite.store_name_lists(t) ?? jv.obj(),
+        .None => jv.obj(),
+    }
+    if names.len() == 0 {
+        let _ = jv.Json.remove(mut consumers, consumer)
+    } else {
+        jv.Json.set(mut consumers, consumer, jv.strs(names))
+    }
+    if consumers.keys.len() == 0 {
+        // No consumers and no file say the same thing.
+        thermite.store_remove_file(path)?
+        try { std.sys.Fs.sync(guard, .Stable)? } catch { e => fail thermite_store_io(path, e) }
+        return
+    }
+    thermite.store_write_whole(path, jv.Json.pretty(thermite.store_sorted_keys(consumers)))?
+}
+
+/// The project key: 32 random bytes, made on first use and kept beside state in a file only its owner reads (O17).
+fn thermite.Store.key(s: thermite.Store) -> Vec<u8> needs { std.sys.Host } fails { thermite.StoreError } {
+    let path: str = thermite.join(s.root, "key")
+    match thermite.store_read_text(path)? {
+        .Some(content) => return thermite_store_parse_key(path, content)?,
+        .None => (),
+    }
+    let key: Vec<u8> = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno { code } => fail thermite.StoreError { text: "$path: ${thermite.store_io_text(std.sys.IoError { kind: std.sys.IoKind.Other { code }, path: path.clone() })}" },
+    }
+    try { thermite_store_mkdir(s.root, true)? } catch { e => fail thermite_store_io(path, e) }
+    if thermite_store_publish(path, thermite.hex(key))? { return key }
+    thermite_store_parse_key(path, thermite.store_read_text(path)? ?? "")?
+}
+
+priv fn thermite_store_parse_key(path: str, content: str) -> Vec<u8> fails { thermite.StoreError } {
+    match thermite.unhex(content.trim()) {
+        .Some(bytes) => if bytes.len() == 32 { return bytes.clone() },
+        .None => (),
+    }
+    fail thermite.StoreError { text: "$path is not a state file this version reads: it is not a project key. Without the key the sealed values in state can't be read" }
+}
+
+/// Writes the local secret store: an object of names to sealed values.
+fn thermite.Store.save_local_secrets(s: thermite.Store, secrets: jv.Json) needs { std.sys.Host } fails { thermite.StoreError } {
+    thermite.store_write_whole(thermite.join(s.root, "secrets.json"), jv.Json.pretty(thermite.store_sorted_keys(secrets)))?
+}
+
+/// A sealed secret output as a row keeps it.
+fn thermite.sealed(cipher: str, fingerprint: str) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "$$sealed", jv.s(cipher))
+    jv.Json.set(mut out, "fingerprint", jv.s(fingerprint))
+    out
+}
+
+/// The cipher and fingerprint of a sealed value, or None when it isn't one.
+fn thermite.as_sealed(v: jv.Json) -> Option<thermite.Sealed> {
+    if !jv.Json.is_obj(v) { return .None }
+    let cipher: str = match jv.Json.get(v, "$$sealed").as_str() { .Some(c) => c.clone(), .None => return .None }
+    .Some(thermite.Sealed { cipher, fingerprint: jv.Json.get(v, "fingerprint").text() })
+}

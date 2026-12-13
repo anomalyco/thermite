@@ -1,0 +1,835 @@
+namespace thermite;
+
+// Reading an OpenAPI description for "thermite plugin new": which of its operations make a resource, and what the
+// schemas of its requests and responses are in a plugin's own type language. Rust: scaffold/openapi.rs.
+//
+// Rust walks the description by reference. Blood can't return a borrow, so a place in the description is an OaNode:
+// the value (a clone) and its JSON pointer from the root, which is also what tells two views of one schema apart
+// (Rust compares addresses).
+
+/// How deep a schema is followed before what is below is "any": a description may be recursive.
+const thermite.OA_MAX_DEPTH: u64 = 6
+
+/// One operation: its method and its path.
+struct thermite.Operation {
+    method: str
+    path: str
+}
+
+fn thermite.Operation.json(o: thermite.Operation) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "method", jv.s(o.method))
+    jv.Json.set(mut out, "path", jv.s(o.path))
+    out
+}
+
+/// A resource the description has.
+struct thermite.Resource {
+    /// The name of its type, without the plugin's: "Widget".
+    name: str
+    create: thermite.Operation
+    read: thermite.Operation
+    update: Option<thermite.Operation>
+    delete: Option<thermite.Operation>
+    /// The collection's GET, when it has one: how a create that crashed is found again.
+    list: Option<thermite.Operation>
+    /// The path parameters above the item: props that say where it is.
+    params: Vec<str>
+    /// The parameter of the item path that names the item, and the field of the item that holds its value.
+    id_param: str
+    id_field: str
+    /// The props, in the form types.json takes: name to { type, required, replace, secret }.
+    props: jv.Json
+    /// The outputs: name to { type, stable }.
+    outputs: jv.Json
+    /// The item as the API reports it, as one type: what a read of it returns.
+    item: jv.Json
+    /// The field of an answer the item is in, when the API wraps what it answers: "result", "data".
+    envelope: Option<str>
+    /// Props for a first declaration, and the one prop an update changes, when one can be changed in place.
+    sample: jv.Json
+    has_changed: bool
+    changed_prop: str
+    changed_value: jv.Json
+}
+
+/// A place in the description: its value and its pointer from the root.
+struct thermite.OaNode {
+    v: jv.Json
+    at: str
+}
+
+/// The fields of an object schema by name, each with every schema that declares it, and which are required.
+struct thermite.OaDecl {
+    names: Vec<str>
+    schemas: Vec<Vec<thermite.OaNode>>
+    required: Vec<str>
+}
+
+priv fn oa_node(move v: jv.Json, at: str) -> thermite.OaNode { thermite.OaNode { v, at: at.clone() } }
+
+priv fn oa_esc(key: str) -> str { key.replace("~", "~0").replace("/", "~1") }
+
+priv fn oa_child(n: thermite.OaNode, key: str) -> thermite.OaNode {
+    oa_node(jv.Json.get(n.v, key), "${n.at}/${oa_esc(key)}")
+}
+
+priv fn oa_has(list: Vec<str>, name: str) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+/// Whether an object has a member that is an object, without copying it.
+priv fn oa_obj_at(v: jv.Json, key: str) -> bool {
+    match jv.Json.index(v, key) {
+        .Some(i) => v.items[i].kind is jv.Kind.Obj,
+        .None => false,
+    }
+}
+
+/// One of what a collection holds: "labels" is a label, "policies" a policy.
+fn thermite.oa_singular(word: str) -> str {
+    if word.ends_with("ies") { return "${word[0..(word.len - 3)]}y" }
+    for suffix in ["sses", "xes", "ches", "shes"] {
+        if word.ends_with(suffix) { return word[0..(word.len - 2)].clone() }
+    }
+    // "status" and "analysis" are one of themselves.
+    if word.ends_with("s") {
+        let stem: str = word[0..(word.len - 1)].clone()
+        if stem.len > 0 && !stem.ends_with("s") && !stem.ends_with("u") && !stem.ends_with("i") { return stem }
+    }
+    word.clone()
+}
+
+/// Words of letters and digits, each capitalized and joined: "dns_records" is "DnsRecords".
+fn thermite.oa_pascal(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start: bool = true
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        let alnum: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum { start = true; continue }
+        if start && c >= 'a' && c <= 'z' { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+        start = false
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The name of a path parameter: "{id}" is "id".
+priv fn oa_parameter(segment: str) -> Option<str> {
+    if segment.starts_with("{") && segment.ends_with("}") && segment.len >= 2 { return .Some(segment[1..(segment.len - 1)].clone()) }
+    .None
+}
+
+/// The place a "$ref" points at, as Rust's serde_json::Value::pointer finds it.
+priv fn oa_walk(v: jv.Json, tokens: Vec<str>, i: u64, at: str) -> Option<thermite.OaNode> {
+    if i == tokens.len() { return .Some(oa_node(v.clone(), at)) }
+    let token: str = tokens[i].replace("~1", "/").replace("~0", "~")
+    if v.kind is jv.Kind.Obj {
+        match jv.Json.index(v, token) {
+            .Some(j) => return oa_walk(v.items[j], tokens, i + 1, "$at/${oa_esc(token)}"),
+            .None => return .None,
+        }
+    }
+    if v.kind is jv.Kind.Arr {
+        if token.starts_with("+") || (token.starts_with("0") && token.len != 1) { return .None }
+        let n: u64 = std.num.parse_u64(token) ?? 18446744073709551615
+        if n >= v.items.len() { return .None }
+        return oa_walk(v.items[n], tokens, i + 1, "$at/$n")
+    }
+    .None
+}
+
+priv fn oa_pointer(d: jv.Json, path: str) -> Option<thermite.OaNode> {
+    if path.len == 0 { return .Some(oa_node(d.clone(), "")) }
+    if !path.starts_with("/") { return .None }
+    let tokens: Vec<str> = []
+    let parts = path.split("/")
+    let first: bool = true
+    for p in parts {
+        if first { first = false; continue }
+        tokens.push(p.clone())
+    }
+    oa_walk(d, tokens, 0, "")
+}
+
+/// Follows a "$ref" inside the description.
+priv fn oa_resolve(d: jv.Json, n: thermite.OaNode) -> thermite.OaNode {
+    let at: thermite.OaNode = n.clone()
+    for _i in 0..32 {
+        let pointer: jv.Json = jv.Json.get(at.v, "$$ref")
+        if !(pointer.kind is jv.Kind.Str) { break }
+        if !pointer.s.starts_with("#") { return oa_node(jv.null(), "") }
+        match oa_pointer(d, pointer.s[1..pointer.s.len].clone()) {
+            .Some(found) => { at = found },
+            .None => return oa_node(jv.null(), ""),
+        }
+    }
+    at
+}
+
+/// The JSON type of a schema: "string", "object" and so on, whatever way it is written.
+priv fn oa_kind(d: jv.Json, n: thermite.OaNode) -> str {
+    let s: thermite.OaNode = oa_resolve(d, n)
+    let ty: jv.Json = jv.Json.get(s.v, "type")
+    if ty.kind is jv.Kind.Str { return ty.s.clone() }
+    // OpenAPI 3.1 writes "nullable" as a list of types.
+    if ty.kind is jv.Kind.Arr {
+        for item in ty.items {
+            if item.kind is jv.Kind.Str && item.s != "null" { return item.s.clone() }
+        }
+    }
+    if jv.Json.has(s.v, "properties") || jv.Json.has(s.v, "additionalProperties") { return "object" }
+    for key in ["allOf", "oneOf", "anyOf"] {
+        match jv.Json.index(s.v, key) {
+            .Some(i) => {
+                if s.v.items[i].kind is jv.Kind.Arr {
+                    for j in 0..s.v.items[i].items.len() {
+                        let k: str = oa_kind(d, oa_node(s.v.items[i].items[j].clone(), "${s.at}/$key/$j"))
+                        if k.len > 0 && k != "null" { return k }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    ""
+}
+
+priv fn oa_add(mut decl: thermite.OaDecl, name: str, node: thermite.OaNode) {
+    for i in 0..decl.names.len() {
+        if decl.names[i] == name {
+            for known in decl.schemas[i] { if known.at == node.at { return } }
+            decl.schemas[i].push(node.clone())
+            return
+        }
+    }
+    decl.names.push(name.clone())
+    let one: Vec<thermite.OaNode> = []
+    one.push(node.clone())
+    decl.schemas.push(one)
+}
+
+priv fn oa_merge(mut decl: thermite.OaDecl, more: thermite.OaDecl) {
+    for i in 0..more.names.len() {
+        for node in more.schemas[i] { oa_add(mut decl, more.names[i], node) }
+    }
+}
+
+/// The fields of an object schema and which of them are required, with what "allOf" adds and with every field of
+/// every form of a "oneOf" or an "anyOf": a field only some forms have is not required. A field has every schema that
+/// declares it, in the order they are met: the forms of a "oneOf" may each say something else of the same field.
+priv fn oa_declared(d: jv.Json, n: thermite.OaNode, depth: u64) -> thermite.OaDecl {
+    let schema: thermite.OaNode = oa_resolve(d, n)
+    let out = thermite.OaDecl { names: [], schemas: [], required: [] }
+    if depth > thermite.OA_MAX_DEPTH { return out }
+    match jv.Json.index(schema.v, "properties") {
+        .Some(i) => {
+            if schema.v.items[i].kind is jv.Kind.Obj {
+                for j in 0..schema.v.items[i].keys.len() {
+                    let name: str = schema.v.items[i].keys[j].clone()
+                    oa_add(mut out, name, oa_node(schema.v.items[i].items[j].clone(), "${schema.at}/properties/${oa_esc(name)}"))
+                }
+            }
+        },
+        .None => (),
+    }
+    match jv.Json.index(schema.v, "required") {
+        .Some(i) => {
+            if schema.v.items[i].kind is jv.Kind.Arr {
+                for item in schema.v.items[i].items { if item.kind is jv.Kind.Str { out.required.push(item.s.clone()) } }
+            }
+        },
+        .None => (),
+    }
+    match jv.Json.index(schema.v, "allOf") {
+        .Some(i) => {
+            if schema.v.items[i].kind is jv.Kind.Arr {
+                for j in 0..schema.v.items[i].items.len() {
+                    let more: thermite.OaDecl = oa_declared(d, oa_node(schema.v.items[i].items[j].clone(), "${schema.at}/allOf/$j"), depth + 1)
+                    oa_merge(mut out, more)
+                    for r in more.required { out.required.push(r.clone()) }
+                }
+            }
+        },
+        .None => (),
+    }
+    for key in ["oneOf", "anyOf"] {
+        let everywhere: Vec<str> = []
+        let seen: bool = false
+        match jv.Json.index(schema.v, key) {
+            .Some(i) => {
+                if schema.v.items[i].kind is jv.Kind.Arr {
+                    for j in 0..schema.v.items[i].items.len() {
+                        let more: thermite.OaDecl = oa_declared(d, oa_node(schema.v.items[i].items[j].clone(), "${schema.at}/$key/$j"), depth + 1)
+                        oa_merge(mut out, more)
+                        if seen {
+                            let kept: Vec<str> = []
+                            for r in everywhere { if oa_has(more.required, r) { kept.push(r.clone()) } }
+                            everywhere = kept
+                        } else {
+                            everywhere = more.required.clone()
+                            seen = true
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        for r in everywhere { out.required.push(r.clone()) }
+    }
+    out
+}
+
+/// The fields of an object schema, each with the first schema that declares it.
+priv fn oa_fields(d: jv.Json, n: thermite.OaNode, depth: u64) -> thermite.OaDecl {
+    let decl: thermite.OaDecl = oa_declared(d, n, depth)
+    let out = thermite.OaDecl { names: [], schemas: [], required: decl.required.clone() }
+    for i in 0..decl.names.len() {
+        if decl.schemas[i].len() == 0 { continue }
+        out.names.push(decl.names[i].clone())
+        let one: Vec<thermite.OaNode> = []
+        one.push(decl.schemas[i][0].clone())
+        out.schemas.push(one)
+    }
+    out
+}
+
+/// One type for a field that several schemas declare: every value any of them takes. Forms that each allow a few
+/// values allow all of them together, text is text, and what has nothing in common is "any".
+priv fn oa_merged(d: jv.Json, schemas: Vec<thermite.OaNode>, depth: u64) -> jv.Json {
+    let specs: Vec<jv.Json> = []
+    for s in schemas {
+        let spec: jv.Json = oa_spec(d, s, depth)
+        let known: bool = false
+        for k in specs { if jv.Json.eq(k, spec) { known = true } }
+        if !known { specs.push(spec.clone()) }
+    }
+    if specs.len() == 1 { return specs[0].clone() }
+    let values: Vec<jv.Json> = []
+    let text: bool = specs.len() > 0
+    let listed: bool = specs.len() > 0
+    for spec in specs {
+        let allowed: jv.Json = jv.Json.get(spec, "enum")
+        if allowed.kind is jv.Kind.Arr {
+            for value in allowed.items {
+                let known: bool = false
+                for k in values { if jv.Json.eq(k, value) { known = true } }
+                if !known { values.push(value.clone()) }
+            }
+        } else {
+            listed = false
+            text = text && spec.kind is jv.Kind.Str && spec.s == "string"
+        }
+    }
+    if listed {
+        let out = jv.obj()
+        jv.Json.set(mut out, "enum", jv.list(values))
+        return out
+    }
+    if text { return jv.s("string") }
+    jv.s("any")
+}
+
+/// A schema in a plugin's type language.
+priv fn oa_spec(d: jv.Json, n: thermite.OaNode, depth: u64) -> jv.Json {
+    let resolved: thermite.OaNode = oa_resolve(d, n)
+    if depth > thermite.OA_MAX_DEPTH { return jv.s("any") }
+    let kind: str = oa_kind(d, n)
+    if kind == "string" {
+        let values: jv.Json = jv.Json.get(resolved.v, "enum")
+        let all: bool = values.kind is jv.Kind.Arr && values.items.len() > 0
+        if all { for v in values.items { if !(v.kind is jv.Kind.Str) { all = false } } }
+        if all {
+            let out = jv.obj()
+            jv.Json.set(mut out, "enum", values.clone())
+            return out
+        }
+        return jv.s("string")
+    }
+    if kind == "integer" || kind == "number" { return jv.s("number") }
+    if kind == "boolean" { return jv.s("boolean") }
+    if kind == "array" {
+        let out = jv.obj()
+        jv.Json.set(mut out, "list", oa_spec(d, oa_child(resolved, "items"), depth + 1))
+        return out
+    }
+    if kind == "object" {
+        let decl: thermite.OaDecl = oa_declared(d, n, depth)
+        if decl.names.len() == 0 {
+            let values: thermite.OaNode = oa_child(resolved, "additionalProperties")
+            let out = jv.obj()
+            if values.v.kind is jv.Kind.Obj {
+                jv.Json.set(mut out, "map", oa_spec(d, values, depth + 1))
+            } else {
+                jv.Json.set(mut out, "map", jv.s("any"))
+            }
+            return out
+        }
+        let object = jv.obj()
+        for i in 0..decl.names.len() {
+            let spec: jv.Json = oa_merged(d, decl.schemas[i].clone(), depth + 1)
+            if oa_has(decl.required, decl.names[i]) {
+                let field = jv.obj()
+                jv.Json.set(mut field, "type", spec)
+                jv.Json.set(mut field, "required", jv.b(true))
+                jv.Json.set(mut object, decl.names[i], field)
+            } else {
+                jv.Json.set(mut object, decl.names[i], spec)
+            }
+        }
+        let out = jv.obj()
+        jv.Json.set(mut out, "object", object)
+        return out
+    }
+    jv.s("any")
+}
+
+/// The schema of an operation's JSON request body.
+priv fn oa_body(d: jv.Json, op: thermite.OaNode) -> Option<thermite.OaNode> {
+    let request: thermite.OaNode = oa_resolve(d, oa_child(op, "requestBody"))
+    oa_json_schema(request)
+}
+
+/// The schema of the first JSON content a response or a request body has.
+priv fn oa_json_schema(holder: thermite.OaNode) -> Option<thermite.OaNode> {
+    match jv.Json.index(holder.v, "content") {
+        .Some(i) => {
+            if !(holder.v.items[i].kind is jv.Kind.Obj) { return .None }
+            for j in 0..holder.v.items[i].keys.len() {
+                let kind: str = holder.v.items[i].keys[j].clone()
+                if kind.contains("json") {
+                    let content: thermite.OaNode = oa_node(holder.v.items[i].items[j].clone(), "${holder.at}/content/${oa_esc(kind)}")
+                    return .Some(oa_child(content, "schema"))
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// The schema of what an operation answers with when it succeeds.
+priv fn oa_answer(d: jv.Json, op: thermite.OaNode) -> Option<thermite.OaNode> {
+    let responses: thermite.OaNode = oa_child(op, "responses")
+    if !(responses.v.kind is jv.Kind.Obj) { return .None }
+    for status in ["200", "201", "202"] {
+        match jv.Json.index(responses.v, status) {
+            .Some(i) => {
+                let response: thermite.OaNode = oa_resolve(d, oa_node(responses.v.items[i].clone(), "${responses.at}/$status"))
+                match oa_json_schema(response) {
+                    .Some(schema) => return .Some(schema),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Whether a value has a secret handle in it, as the engine's refs_of finds one.
+priv fn oa_has_secret(v: jv.Json) -> bool {
+    if v.kind is jv.Kind.Arr {
+        for item in v.items { if oa_has_secret(item) { return true } }
+        return false
+    }
+    if !(v.kind is jv.Kind.Obj) { return false }
+    if jv.Json.get(v, "$$secret").is_str() { return true }
+    let parts: jv.Json = jv.Json.get(v, "$$join")
+    if parts.kind is jv.Kind.Arr {
+        for p in parts.items { if jv.Json.get(p, "$$secret").is_str() { return true } }
+        return false
+    }
+    for item in v.items { if oa_has_secret(item) { return true } }
+    false
+}
+
+priv fn oa_marker(v: jv.Json) -> bool {
+    if !(v.kind is jv.Kind.Obj) { return false }
+    for k in v.keys { if k.starts_with("$$") { return true } }
+    false
+}
+
+/// Whether a value is one the type takes, as the engine's check of a declaration says it is (no problem found).
+priv fn oa_fits(spec: jv.Json, value: jv.Json) -> bool {
+    // A value that isn't known yet fits anything.
+    if jv.Json.get(value, "$$pending").is_str() { return true }
+    let joined: bool = value.kind is jv.Kind.Obj && jv.Json.has(value, "$$join")
+    if jv.Json.get(value, "$$secret").is_str() || joined {
+        if oa_has_secret(value) { return false }
+        let text: bool = (spec.kind is jv.Kind.Str && (spec.s == "any" || spec.s == "string")) || jv.Json.has(spec, "enum")
+        if joined && !text { return false }
+        return true
+    }
+    if oa_marker(value) { return true }
+    if spec.kind is jv.Kind.Str {
+        if spec.s == "any" { return !oa_has_secret(value) }
+        if spec.s == "string" { return value.kind is jv.Kind.Str }
+        if spec.s == "number" { return jv.Json.is_num(value) }
+        if spec.s == "boolean" { return value.kind is jv.Kind.Bool }
+        return false
+    }
+    let allowed: jv.Json = jv.Json.get(spec, "enum")
+    if allowed.kind is jv.Kind.Arr {
+        if !(value.kind is jv.Kind.Str) { return false }
+        for a in allowed.items { if a.kind is jv.Kind.Str && a.s == value.s { return true } }
+        return false
+    }
+    if jv.Json.has(spec, "list") {
+        if !(value.kind is jv.Kind.Arr) { return false }
+        let item: jv.Json = jv.Json.get(spec, "list")
+        for x in value.items { if !oa_fits(item, x) { return false } }
+        return true
+    }
+    if jv.Json.has(spec, "map") {
+        if !(value.kind is jv.Kind.Obj) { return false }
+        let item: jv.Json = jv.Json.get(spec, "map")
+        for x in value.items { if !oa_fits(item, x) { return false } }
+        return true
+    }
+    if jv.Json.has(spec, "object") {
+        if !(value.kind is jv.Kind.Obj) { return false }
+        let fields: jv.Json = jv.Json.get(spec, "object")
+        for i in 0..value.keys.len() {
+            match jv.Json.index(fields, value.keys[i]) {
+                .Some(j) => {
+                    let field: jv.Json = fields.items[j].clone()
+                    let inner: jv.Json = if field.kind is jv.Kind.Obj && jv.Json.has(field, "type") { jv.Json.get(field, "type") } else { field.clone() }
+                    if !oa_fits(inner, value.items[i]) { return false }
+                },
+                .None => return false,
+            }
+        }
+        for j in 0..fields.keys.len() {
+            let field: jv.Json = fields.items[j].clone()
+            if field.kind is jv.Kind.Obj && jv.Json.has(field, "type") && jv.Json.get(field, "required").as_bool() == .Some(true) {
+                if !jv.Json.has(value, fields.keys[j]) { return false }
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn oa_dashed(name: str) -> str { name.replace("_", "-") }
+
+/// A value a prop of a schema can have in a first declaration: its example when that is one the schema takes, or
+/// else one of its type.
+priv fn oa_sample(d: jv.Json, name: str, n: thermite.OaNode, depth: u64) -> jv.Json {
+    let resolved: thermite.OaNode = oa_resolve(d, n)
+    match jv.Json.field(resolved.v, "example") {
+        .Some(example) => {
+            if !jv.Json.is_null(example) && oa_fits(oa_spec(d, n, depth), example) { return example.clone() }
+        },
+        .None => (),
+    }
+    let kind: str = oa_kind(d, n)
+    if kind == "string" {
+        let values: jv.Json = jv.Json.get(resolved.v, "enum")
+        if values.kind is jv.Kind.Arr && values.items.len() > 0 { return values.items[0].clone() }
+        return jv.s("thermite-test-${oa_dashed(name)}")
+    }
+    if kind == "integer" || kind == "number" {
+        match jv.Json.field(resolved.v, "minimum") {
+            .Some(m) => return m.clone(),
+            .None => return jv.i(1),
+        }
+    }
+    if kind == "boolean" { return jv.b(true) }
+    if kind == "array" { return jv.arr() }
+    if kind == "object" && depth < thermite.OA_MAX_DEPTH {
+        let fields: thermite.OaDecl = oa_fields(d, n, depth)
+        let out = jv.obj()
+        for i in 0..fields.names.len() {
+            if oa_has(fields.required, fields.names[i]) {
+                jv.Json.set(mut out, fields.names[i], oa_sample(d, fields.names[i], fields.schemas[i][0].clone(), depth + 1))
+            }
+        }
+        return out
+    }
+    jv.obj()
+}
+
+/// What is wrong with a description that isn't an OpenAPI 3 one, or None.
+fn thermite.oa_check(root: jv.Json) -> Option<str> {
+    let version: str = jv.Json.get(root, "openapi").text()
+    if !version.starts_with("3.") {
+        if jv.Json.has(root, "swagger") { return .Some("it is a Swagger 2 description, and thermite reads OpenAPI 3") }
+        return .Some("it has no \"openapi\": \"3.x\" field: it is not an OpenAPI 3 description")
+    }
+    if !oa_obj_at(root, "paths") { return .Some("it has no paths") }
+    .None
+}
+
+/// Where the API is, when the description says.
+fn thermite.oa_server(root: jv.Json) -> Option<str> {
+    let url: jv.Json = jv.Json.at(jv.Json.get(root, "servers"), 0)
+    let text: jv.Json = jv.Json.get(url, "url")
+    if text.kind is jv.Kind.Str && text.s.starts_with("http") { return .Some(text.s.clone()) }
+    .None
+}
+
+/// The header a credential goes in and what stands before it there: an API key's own header, or a bearer token's.
+fn thermite.oa_auth(root: jv.Json) -> (str, str) {
+    let schemes: jv.Json = jv.Json.dig(root, ["components", "securitySchemes"])
+    let key: Option<str> = .None
+    let bearer: bool = false
+    if schemes.kind is jv.Kind.Obj {
+        for i in 0..schemes.items.len() {
+            let scheme: thermite.OaNode = oa_resolve(root, oa_node(schemes.items[i].clone(), ""))
+            let ty: jv.Json = jv.Json.get(scheme.v, "type")
+            if key.is_none() && ty.kind is jv.Kind.Str && ty.s == "apiKey" {
+                let place: jv.Json = jv.Json.get(scheme.v, "in")
+                if place.kind is jv.Kind.Str && place.s == "header" {
+                    match jv.Json.get(scheme.v, "name").as_str() {
+                        .Some(name) => { key = .Some(name) },
+                        .None => (),
+                    }
+                }
+            }
+            if ty.kind is jv.Kind.Str && (ty.s == "http" || ty.s == "oauth2") { bearer = true }
+        }
+    }
+    match key {
+        .Some(header) => { if !bearer { return (std.text.lower(header), "") } },
+        .None => (),
+    }
+    ("authorization", "Bearer ")
+}
+
+priv fn oa_operation(method: str, path: str) -> thermite.Operation {
+    thermite.Operation { method: method.clone(), path: path.clone() }
+}
+
+priv fn oa_named() -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "type", jv.s("string"))
+    jv.Json.set(mut out, "required", jv.b(true))
+    jv.Json.set(mut out, "replace", jv.b(true))
+    out
+}
+
+/// Every resource of the description whose paths hold one of the texts of "only", or all of them.
+fn thermite.oa_resources(root: jv.Json, only: Vec<str>) -> Vec<thermite.Resource> {
+    let found: Vec<thermite.Resource> = []
+    let paths: jv.Json = jv.Json.get(root, "paths")
+    if !(paths.kind is jv.Kind.Obj) { return found }
+    for p in 0..paths.keys.len() {
+        let item_path: str = paths.keys[p].clone()
+        // What isn't an item path is passed over before anything is copied.
+        let segments: Vec<str> = []
+        for part in item_path.split("/") { if part.len > 0 { segments.push(part.clone()) } }
+        if segments.len() == 0 { continue }
+        let last: str = segments[segments.len() - 1].clone()
+        let id_param: str = match oa_parameter(last) { .Some(name) => name, .None => continue }
+        let item: thermite.OaNode = oa_resolve(root, oa_node(paths.items[p].clone(), "/paths/${oa_esc(item_path)}"))
+        if !oa_obj_at(item.v, "get") { continue }
+        let above: Vec<str> = []
+        for i in 0..(segments.len() - 1) { above.push(segments[i].clone()) }
+        let noun: str = ""
+        let has_noun: bool = false
+        let k: u64 = above.len()
+        while k > 0 {
+            k -= 1
+            if oa_parameter(above[k]).is_none() { noun = above[k].clone(); has_noun = true; break }
+        }
+        if !has_noun { continue }
+        let wanted: bool = only.len() == 0
+        for text in only { if item_path.contains(text) { wanted = true } }
+        if !wanted { continue }
+        let collection_path: str = "/${std.text.join(above, "/")}"
+        let collection: Option<thermite.OaNode> = .None
+        match jv.Json.index(paths, collection_path) {
+            .Some(c) => { collection = .Some(oa_resolve(root, oa_node(paths.items[c].clone(), "/paths/${oa_esc(collection_path)}"))) },
+            .None => (),
+        }
+        // An item is made by the collection's POST, or by its own PUT when the client names it.
+        let made_by: Option<thermite.OaNode> = .None
+        let create: thermite.Operation = oa_operation("POST", collection_path)
+        let upsert: bool = false
+        match collection {
+            .Some(c) => {
+                let post: thermite.OaNode = oa_child(c, "post")
+                if oa_body(root, post).is_some() { made_by = .Some(post.clone()) }
+            },
+            .None => (),
+        }
+        if made_by.is_none() {
+            let put: thermite.OaNode = oa_child(item, "put")
+            if oa_body(root, put).is_some() {
+                made_by = .Some(put.clone())
+                create = oa_operation("PUT", item_path)
+                upsert = true
+            } else { continue }
+        }
+        let made: thermite.OaNode = match made_by { .Some(m) => m.clone(), .None => continue }
+        let update: Option<thermite.Operation> = .None
+        let updated_by: Option<thermite.OaNode> = .None
+        for key in ["patch", "put"] {
+            if update.is_some() { continue }
+            let candidate: thermite.OaNode = oa_child(item, key)
+            if oa_body(root, candidate).is_some() {
+                update = .Some(oa_operation(if key == "patch" { "PATCH" } else { "PUT" }, item_path))
+                updated_by = .Some(candidate.clone())
+            }
+        }
+        let params: Vec<str> = []
+        for part in above { match oa_parameter(part) { .Some(name) => params.push(name), .None => () } }
+        let body: thermite.OaNode = match oa_body(root, made) { .Some(b) => b, .None => continue }
+        let declared: thermite.OaDecl = oa_declared(root, body, 0)
+        // What the update takes can change in place. What only the create takes can't: a change replaces.
+        let has_changeable: bool = false
+        let changeable: Vec<str> = []
+        match updated_by {
+            .Some(u) => {
+                match oa_body(root, u) {
+                    .Some(b) => {
+                        has_changeable = true
+                        changeable = oa_fields(root, b, 0).names.clone()
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let props = jv.obj()
+        let sample = jv.obj()
+        let has_changed: bool = false
+        let changed_prop: str = ""
+        let changed_value: jv.Json = jv.null()
+        for name in params {
+            jv.Json.set(mut props, name, oa_named())
+            jv.Json.set(mut sample, name, jv.s("thermite-test"))
+        }
+        if upsert {
+            jv.Json.set(mut props, id_param, oa_named())
+            jv.Json.set(mut sample, id_param, jv.s("thermite-test-case"))
+        }
+        for i in 0..declared.names.len() {
+            if declared.schemas[i].len() == 0 { continue }
+            let name: str = declared.names[i].clone()
+            let field: thermite.OaNode = declared.schemas[i][0].clone()
+            let resolved: thermite.OaNode = oa_resolve(root, field)
+            if jv.Json.get(resolved.v, "readOnly").as_bool() == .Some(true) || jv.Json.has(props, name) { continue }
+            let prop = jv.obj()
+            jv.Json.set(mut prop, "type", oa_merged(root, declared.schemas[i].clone(), 1))
+            let needed: bool = oa_has(declared.required, name)
+            if needed { jv.Json.set(mut prop, "required", jv.b(true)) }
+            let stays: bool = !has_changeable || !oa_has(changeable, name)
+            if stays { jv.Json.set(mut prop, "replace", jv.b(true)) }
+            let format: jv.Json = jv.Json.get(resolved.v, "format")
+            if format.kind is jv.Kind.Str && format.s == "password" { jv.Json.set(mut prop, "secret", jv.b(true)) }
+            let secret: bool = jv.Json.has(prop, "secret")
+            jv.Json.set(mut props, name, prop)
+            if needed && !secret { jv.Json.set(mut sample, name, oa_sample(root, name, field, 1)) }
+            // The one prop a test changes in place: a string of the item's own that isn't one of a few values.
+            let free: bool = oa_kind(root, field) == "string" && !jv.Json.has(resolved.v, "enum")
+            if !has_changed && !stays && !secret && free {
+                has_changed = true
+                changed_prop = name.clone()
+                changed_value = jv.s("thermite-test-${oa_dashed(name)}-changed")
+            }
+        }
+        // The item as the API reports it: what isn't a prop is an output. An API that wraps every answer has the
+        // item in a field of it.
+        let whole: Option<thermite.OaNode> = oa_answer(root, oa_child(item, "get"))
+        let envelope: Option<str> = .None
+        let answer: Option<thermite.OaNode> = .None
+        match whole {
+            .Some(w) => {
+                answer = .Some(w.clone())
+                let inner: thermite.OaDecl = oa_fields(root, w, 0)
+                for i in 0..inner.names.len() {
+                    if envelope.is_some() { continue }
+                    if (inner.names[i] == "result" || inner.names[i] == "data") && oa_kind(root, inner.schemas[i][0]) == "object" {
+                        envelope = .Some(inner.names[i].clone())
+                        answer = .Some(inner.schemas[i][0].clone())
+                    }
+                }
+            },
+            .None => (),
+        }
+        let reported = thermite.OaDecl { names: [], schemas: [], required: [] }
+        match answer {
+            .Some(a) => { reported = oa_fields(root, a, 0) },
+            .None => (),
+        }
+        let id_field: str = id_param.clone()
+        if !oa_has(reported.names, id_param) && oa_has(reported.names, "id") { id_field = "id" }
+        let outputs = jv.obj()
+        for i in 0..reported.names.len() {
+            let name: str = reported.names[i].clone()
+            if jv.Json.has(props, name) { continue }
+            let output = jv.obj()
+            jv.Json.set(mut output, "type", oa_spec(root, reported.schemas[i][0].clone(), 1))
+            if name == id_field { jv.Json.set(mut output, "stable", jv.b(true)) }
+            jv.Json.set(mut outputs, name, output)
+        }
+        if !jv.Json.has(outputs, id_field) && !jv.Json.has(props, id_field) {
+            let output = jv.obj()
+            jv.Json.set(mut output, "type", jv.s("string"))
+            jv.Json.set(mut output, "stable", jv.b(true))
+            jv.Json.set(mut outputs, id_field, output)
+        }
+        let delete: Option<thermite.Operation> = .None
+        if oa_obj_at(item.v, "delete") { delete = .Some(oa_operation("DELETE", item_path)) }
+        let list: Option<thermite.Operation> = .None
+        match collection {
+            .Some(c) => { if oa_obj_at(c.v, "get") { list = .Some(oa_operation("GET", collection_path)) } },
+            .None => (),
+        }
+        let item_spec: jv.Json = jv.s("any")
+        match answer {
+            .Some(a) => { item_spec = oa_spec(root, a, 0) },
+            .None => (),
+        }
+        found.push(thermite.Resource {
+            name: thermite.oa_pascal(thermite.oa_singular(noun)),
+            create,
+            read: oa_operation("GET", item_path),
+            update,
+            delete,
+            list,
+            params: params.clone(),
+            id_param: id_param.clone(),
+            id_field,
+            props,
+            outputs,
+            item: item_spec,
+            envelope,
+            sample,
+            has_changed,
+            changed_prop,
+            changed_value,
+        })
+    }
+    // Two collections of one name are told apart by what they are under: a repository's hooks and an organization's.
+    let counts: Vec<u64> = []
+    for r in found {
+        let n: u64 = 0
+        for other in found { if other.name == r.name { n += 1 } }
+        counts.push(n)
+    }
+    for i in 0..found.len() {
+        if counts[i] > 1 {
+            let above: Vec<str> = []
+            for part in found[i].read.path.split("/") {
+                if part.len > 0 && oa_parameter(part).is_none() { above.push(part.clone()) }
+            }
+            if above.len() >= 2 {
+                let parent: str = above[above.len() - 2].clone()
+                found[i].name = "${thermite.oa_pascal(thermite.oa_singular(parent))}${found[i].name}"
+            }
+        }
+    }
+    // Whatever is still the same name twice keeps its first.
+    let kept: Vec<thermite.Resource> = []
+    for r in found {
+        let seen: bool = false
+        for k in kept { if k.name == r.name { seen = true } }
+        if !seen { kept.push(r.clone()) }
+    }
+    kept.sort_by(|a: thermite.Resource, b: thermite.Resource| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    kept
+}

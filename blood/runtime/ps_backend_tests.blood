@@ -1,0 +1,15 @@
+namespace rt;
+
+test "HTTPS signed requests leave authority and framing to the transport" {
+    let headers: Vec<ps.FetchHeader> = [
+        ps.FetchHeader { name: "Host", value: "example.com" },
+        ps.FetchHeader { name: "Authorization", value: "signed" },
+        ps.FetchHeader { name: "content-length", value: "3" },
+        ps.FetchHeader { name: "TRANSFER-ENCODING", value: "chunked" },
+    ]
+    let url = http.parse_url("https://example.com/")?
+    let head = http.format_request_head(http.Method.Post, url, "*/*", rt_ps_headers(headers), 3, false)?
+    assert head.contains("Host: example.com\r\n")
+    assert head.contains("Authorization: signed\r\n")
+    assert head.contains("Content-Length: 3\r\n")
+}

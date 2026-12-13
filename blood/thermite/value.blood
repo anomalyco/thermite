@@ -1,0 +1,196 @@
+namespace thermite;
+
+// The forms a value takes in a plan and in state (Rust: value.rs; api.md, section 6.3). Inside props, diffs, outputs
+// and instance config a value is plain JSON or one of:
+//
+// - { "$pending": "<key>.<path>" }: known after apply;
+// - { "$secret": "<handle id>", "fingerprint": "fp:..." }: a secret handle. With "json": n, the handle stands inside
+//   n JSON strings a program made with JSON.stringify: its bytes are escaped that many times when the host puts them in;
+// - { "$join": [ ... ] }: a string built from literal parts, pending values and handles;
+// - { "$asset": "<path>", "hash": "sha256:..." }: an asset.
+
+/// What a value refers to that isn't plain data: refs of pending values ("<key>.<path>", "read:<id>" or
+/// "read!:<id>") and handle IDs, each sorted and without duplicates (Rust: `Refs`, two BTreeSets).
+struct thermite.Refs {
+    pending: Vec<str>
+    secrets: Vec<str>
+    /// A join inspects only immediate parts. Keep the full decoration and mint
+    /// checks for joins even when those parts contain no direct handle.
+    joined: bool
+}
+
+fn thermite.no_refs() -> thermite.Refs { thermite.Refs { pending: [], secrets: [], joined: false } }
+
+fn thermite.Refs.is_pending(r: thermite.Refs) -> bool { r.pending.len() > 0 }
+
+/// Whether the value holds the result of a read this pass hasn't fetched yet.
+fn thermite.Refs.waits_on_read(r: thermite.Refs) -> bool {
+    for p in r.pending { if p.starts_with("read!:") { return true } }
+    false
+}
+
+/// Inserts into a sorted set of strings (Rust's BTreeSet order).
+fn thermite.set_insert(mut set: Vec<str>, item: str) {
+    let i = thermite_graph_slot(set.len(), |j: u64| -> Ordering { thermite.cmp_str(set[j], item) })
+    if i < set.len() && set[i] == item { return }
+    let _ = try set.insert(i, item.clone())
+}
+
+fn thermite.pending_marker(reference: str) -> jv.Json {
+    let m = jv.obj()
+    jv.Json.set(mut m, "$$pending", jv.s(reference))
+    m
+}
+
+fn thermite.secret_marker(id: str) -> jv.Json {
+    let m = jv.obj()
+    jv.Json.set(mut m, "$$secret", jv.s(id))
+    m
+}
+
+fn thermite.as_pending(v: jv.Json) -> Option<str> {
+    if !jv.Json.is_obj(v) { return .None }
+    jv.Json.get(v, "$$pending").as_str()
+}
+
+fn thermite.as_secret(v: jv.Json) -> Option<str> {
+    if !jv.Json.is_obj(v) { return .None }
+    jv.Json.get(v, "$$secret").as_str()
+}
+
+/// A handle that stands inside `layers` JSON strings.
+fn thermite.secret_in_json(id: str, layers: u64) -> jv.Json {
+    let m = thermite.secret_marker(id)
+    if layers > 0 { jv.Json.set(mut m, "json", jv.u(layers)) }
+    m
+}
+
+/// How many JSON strings a handle's marker says it stands inside.
+fn thermite.json_layers(marker: jv.Json) -> u64 { jv.Json.get(marker, "json").as_u64() ?? 0 }
+
+fn thermite_note(part: jv.Json, mut refs: thermite.Refs) {
+    match thermite.as_pending(part) { .Some(r) => thermite.set_insert(mut refs.pending, r), .None => () }
+    match thermite.as_secret(part) { .Some(id) => thermite.set_insert(mut refs.secrets, id), .None => () }
+}
+
+/// What a plan-form value refers to (Rust: `refs_of`).
+fn thermite.refs_of(v: jv.Json) -> thermite.Refs {
+    let refs = thermite.no_refs()
+    thermite_collect(v, mut refs)
+    refs
+}
+
+priv fn thermite_collect(v: jv.Json, mut refs: thermite.Refs) {
+    if jv.Json.is_arr(v) {
+        for item in v.items { thermite_collect(item, mut refs) }
+        return
+    }
+    if !jv.Json.is_obj(v) { return }
+    thermite_note(v, mut refs)
+    match jv.Json.index(v, "$$join") {
+        .Some(i) => {
+            let parts = v.items[i]
+            if jv.Json.is_arr(parts) {
+                refs.joined = true
+                for part in parts.items { thermite_note(part, mut refs) }
+                return
+            }
+        },
+        .None => (),
+    }
+    for inner in v.items { thermite_collect(inner, mut refs) }
+}
+
+/// Applies `f` to every secret marker in a plan-form value, inside joins too; what a handle stands inside (`json`)
+/// stays with it (Rust: `map_secrets`).
+fn thermite.map_secrets(v: jv.Json, f: |str| -> jv.Json) -> jv.Json {
+    if jv.Json.is_arr(v) {
+        let out = jv.arr()
+        for item in v.items { out.items.push(thermite.map_secrets(item, f)) }
+        return out
+    }
+    if !jv.Json.is_obj(v) { return v.clone() }
+    match thermite.as_secret(v) {
+        .Some(id) => {
+            let owned: str = id.clone()
+            let marker: jv.Json = f(owned).clone()
+            let layers: jv.Json = jv.Json.get(v, "json")
+            if jv.Json.has(v, "json") && jv.Json.is_obj(marker) { jv.Json.set(mut marker, "json", layers) }
+            return marker.clone()
+        },
+        .None => (),
+    }
+    let out = jv.obj()
+    for i in 0..v.keys.len() {
+        out.keys.push(v.keys[i].clone())
+        out.items.push(thermite.map_secrets(v.items[i], f))
+    }
+    out
+}
+
+/// Whether two plan-form values are the same once everything pending in `shown` may be anything: how a change that
+/// was planned with pending inputs is compared with what a later pass makes of it (Rust: `matches_shown`).
+fn thermite.matches_shown(shown: jv.Json, now: jv.Json) -> bool {
+    if thermite.as_pending(shown).is_some() { return true }
+    match thermite.as_secret(shown) {
+        .Some(id) => {
+            // A secret that didn't exist yet had no fingerprint to show. One that did has to be the same one.
+            let fp = jv.Json.field(shown, "fingerprint")
+            if thermite.as_secret(now) != .Some(id.clone()) { return false }
+            return match fp {
+                .None => true,
+                .Some(f) => match jv.Json.field(now, "fingerprint") { .Some(g) => jv.Json.eq(f, g), .None => false },
+            }
+        },
+        .None => (),
+    }
+    let parts = jv.Json.get(shown, "$$join")
+    if jv.Json.is_arr(parts) {
+        // A string with a pending part becomes whatever it becomes. Otherwise its parts are compared one by one.
+        for part in parts.items { if thermite.as_pending(part).is_some() { return true } }
+        let after = jv.Json.get(now, "$$join")
+        if !jv.Json.is_arr(after) || after.items.len() != parts.items.len() { return false }
+        for i in 0..parts.items.len() { if !thermite.matches_shown(parts.items[i], after.items[i]) { return false } }
+        return true
+    }
+    if jv.Json.is_obj(shown) && jv.Json.is_obj(now) {
+        if shown.keys.len() != now.keys.len() { return false }
+        for i in 0..shown.keys.len() {
+            match jv.Json.index(now, shown.keys[i]) {
+                .Some(j) => if !thermite.matches_shown(shown.items[i], now.items[j]) { return false },
+                .None => return false,
+            }
+        }
+        return true
+    }
+    if jv.Json.is_arr(shown) && jv.Json.is_arr(now) {
+        if shown.items.len() != now.items.len() { return false }
+        for i in 0..shown.items.len() { if !thermite.matches_shown(shown.items[i], now.items[i]) { return false } }
+        return true
+    }
+    jv.Json.eq(shown, now)
+}
+
+test "refs are what a plan-form value points at" {
+    let v = jv.parse("{\"a\":{\"$$pending\":\"x.b\"},\"c\":[{\"$$secret\":\"local:k\"}],\"d\":{\"$$join\":[\"p\",{\"$$pending\":\"read!:r\"},{\"$$pending\":\"a.z\"}]}}")?
+    let refs = thermite.refs_of(v)
+    assert refs.pending.len() == 3
+    assert refs.pending[0] == "a.z"
+    assert refs.pending[1] == "read!:r"
+    assert refs.pending[2] == "x.b"
+    assert refs.secrets.len() == 1
+    assert thermite.Refs.waits_on_read(refs)
+}
+
+test "a secret keeps what it stands inside when it is mapped" {
+    let v = jv.parse("{\"p\":{\"$$secret\":\"a\",\"json\":2}}")?
+    let out = thermite.map_secrets(v, |id: str| -> jv.Json { thermite.secret_marker("new-$id") })
+    assert jv.Json.write(out) == "{\"p\":{\"$$secret\":\"new-a\",\"json\":2}}"
+}
+
+test "a shown value matches what a later pass makes of it" {
+    let shown = jv.parse("{\"name\":{\"$$pending\":\"b.name\"},\"url\":{\"$$join\":[\"https://\",{\"$$pending\":\"b.host\"}]},\"n\":1}")?
+    let now = jv.parse("{\"name\":\"x\",\"url\":\"https://h\",\"n\":1}")?
+    assert thermite.matches_shown(shown, now)
+    assert !thermite.matches_shown(jv.parse("{\"n\":1}")?, jv.parse("{\"n\":2}")?)
+}

@@ -1,0 +1,420 @@
+namespace thermite;
+
+// Values crossing between the host and a program's VM (Rust: labels/crossing.rs). Into the VM (`to_vm`), plan form
+// becomes program values with labels. Out of it (`from_vm`), what a host call got becomes plan form again, with what
+// its labels say: where its known parts came from, and whether a part was computed from a pending value or a handle
+// rather than passed on whole.
+
+/// A known output as the host hands it to a program: every leaf of it is labeled with the resource it came from.
+fn thermite.known(key: str, value: jv.Json) -> jv.Json {
+    let m = jv.obj()
+    jv.Json.set(mut m, "$$from", jv.s(key))
+    jv.Json.set(mut m, "$$v", value.clone())
+    m
+}
+
+/// A value in plan form as a program gets it.
+fn thermite.to_vm(value: jv.Json, mut places: thermite.Placeholders) -> rt.Value {
+    thermite_into(value, mut places, .None)
+}
+
+priv fn thermite_leaf(move v: rt.Value, from: Option<rt.Labels>) -> rt.Value {
+    match from {
+        .Some(l) => rt.labeled(v, l.clone()),
+        .None => v,
+    }
+}
+
+priv fn thermite_into(value: jv.Json, mut places: thermite.Placeholders, from: Option<rt.Labels>) -> rt.Value {
+    if value.kind is jv.Kind.Arr {
+        let items: Vec<rt.Value> = []
+        for item in value.items { items.push(thermite_into(item, mut places, from)) }
+        return rt.Value.Array { items }
+    }
+    if value.kind is jv.Kind.Null { return rt.Value.Null }
+    if !(value.kind is jv.Kind.Obj) { return thermite_leaf(thermite.vm_of_json(value), from) }
+    match jv.Json.field_view(value, "$$from") {
+        .Some(key) => if key.kind is jv.Kind.Str {
+            match jv.Json.field_view(value, "$$v") {
+                .Some(v) => return thermite_into(v, mut places, .Some(rt.Labels { items: ["${thermite.FROM}${key.s}"] })),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    // A declaration already supplied the reference and its shape. Borrow both
+    // until the placeholder table needs to retain them.
+    match jv.Json.field_view(value, "$$pending") {
+        .Some(reference) => if reference.kind is jv.Kind.Str {
+            let nullable = match jv.Json.field_view(value, "$$n") {
+                .Some(n) => n.as_bool() ?? false,
+                .None => false,
+            }
+            let made = match jv.Json.field_view(value, "$$t") {
+                .Some(shape) => {
+                    let v = thermite.Placeholders.value(mut places, reference.s, shape, nullable)
+                    if thermite.is_container(shape) { return v }
+                    v
+                },
+                .None => thermite.Placeholders.value(mut places, reference.s, jv.s("any"), nullable),
+            }
+            return thermite_leaf(made, from)
+        },
+        .None => (),
+    }
+    match thermite.as_secret(value) {
+        .Some(id) => return thermite_leaf(thermite.Placeholders.handle(mut places, id, thermite.json_layers(value)), from),
+        .None => (),
+    }
+    let parts: jv.Json = jv.Json.get(value, "$$join")
+    if parts.kind is jv.Kind.Arr {
+        let joined: str = ""
+        let labels: Vec<str> = []
+        for part in parts.items {
+            match thermite.as_pending(part) {
+                .Some(reference) => {
+                    let index: u64 = thermite.Placeholders.pending(mut places, reference, jv.s("any"), false)
+                    joined.push(thermite.placeholder_pending(index))
+                    labels.push("${thermite.PENDING}$reference")
+                    continue
+                },
+                .None => (),
+            }
+            match thermite.as_secret(part) {
+                .Some(id) => {
+                    let index: u64 = thermite.Placeholders.secret(mut places, id)
+                    joined.push(thermite.placeholder_secret(index, thermite.json_layers(part)))
+                    labels.push("${thermite.SECRET}$id")
+                    continue
+                },
+                .None => (),
+            }
+            if part.kind is jv.Kind.Str { joined.push(part.s) }
+        }
+        return thermite_leaf(rt.labeled(rt.str(joined), rt.labels(labels)), from)
+    }
+    if jv.Json.has(value, "$$asset") { return thermite.vm_of_json(value) }
+    let keys: Vec<str> = value.keys.clone()
+    let values = Vec.with_capacity<rt.Value>(value.items.len())
+    for item in value.items { values.push(thermite_into(item, mut places, from)) }
+    rt.Value.Object { keys, values }
+}
+
+/// A value computed from a pending value (its ref) or from a handle (its ID), rather than passed on whole.
+struct thermite.Derived {
+    secret: bool
+    name: str
+}
+
+/// A value that crossed out of a program's VM, and what its labels say.
+struct thermite.Crossed {
+    /// The value in plan form.
+    value: jv.Json
+    /// The resources its known parts came from, sorted.
+    from: Vec<str>
+    /// A part computed from a pending value or a handle. Its place in the value holds null.
+    derived: Option<thermite.Derived>
+    /// Text that looks like a placeholder and isn't one the host made for this value.
+    forged: bool
+    /// A string holds "[object Object]": an object was turned into text.
+    object_text: bool
+}
+
+fn thermite.crossed_empty() -> thermite.Crossed {
+    thermite.Crossed { value: jv.null(), from: [], derived: .None, forged: false, object_text: false }
+}
+
+/// A value a host call got, in plan form.
+fn thermite.from_vm(value: rt.Value, places: thermite.Placeholders) -> thermite.Crossed {
+    let out = thermite.crossed_empty()
+    let v: jv.Json = thermite_walk(value, places, mut out)
+    out.value = v
+    out
+}
+
+priv fn thermite_left_out(v: rt.Value) -> bool {
+    match v {
+        rt.Value.Undefined => true,
+        rt.Value.Function => true,
+        _ => false,
+    }
+}
+
+priv fn thermite_note_text(text: str, mut out: thermite.Crossed) {
+    if text.contains("[object Object]") { out.object_text = true }
+}
+
+priv fn thermite_walk(value: rt.Value, places: thermite.Placeholders, mut out: thermite.Crossed) -> jv.Json {
+    match value {
+        rt.Value.Labeled { value: inner, labels, parts } => {
+            if parts.len() > 0 {
+                match thermite_joined(inner, labels, parts, places, mut out) {
+                    .Some(j) => return j,
+                    .None => (),
+                }
+            }
+            thermite_labeled(inner, labels, places, mut out)
+        },
+        rt.Value.Str { value: text, .. } => {
+            thermite_note_text(text, mut out)
+            if text.contains(thermite.OPEN) || text.contains(thermite.CLOSE) { out.forged = true }
+            jv.s(text)
+        },
+        rt.Value.Array { items } => {
+            let a = jv.arr()
+            for item in items {
+                match item {
+                    rt.Value.Hole => a.items.push(jv.null()),
+                    _ => a.items.push(thermite_walk(item, places, mut out)),
+                }
+            }
+            a
+        },
+        rt.Value.Set { items } => {
+            let a = jv.arr()
+            for item in items { a.items.push(thermite_walk(item, places, mut out)) }
+            a
+        },
+        rt.Value.Object { keys, values } => {
+            let m = jv.obj()
+            for i in 0..keys.len() {
+                if thermite_left_out(values[i]) { continue }
+                let k: str = keys[i].clone()
+                if k.contains(thermite.OPEN) || k.contains(thermite.CLOSE) { out.forged = true }
+                let inner: jv.Json = thermite_walk(values[i], places, mut out)
+                jv.Json.set(mut m, k, inner)
+            }
+            let path: jv.Json = jv.Json.get(m, "$$asset")
+            if jv.Json.has(m, "$$asset") && path.kind is jv.Kind.Str {
+                let a = jv.obj()
+                jv.Json.set(mut a, "$$asset", path)
+                jv.Json.set(mut a, "hash", jv.Json.get(m, "hash"))
+                return a
+            }
+            m
+        },
+        other => thermite.vm_to_json(other) ?? jv.null(),
+    }
+}
+
+priv fn thermite_whole(refs: Vec<str>, found: str) -> bool {
+    for r in refs { if r != found && !thermite.is_under(found, r) { return false } }
+    true
+}
+
+priv fn thermite_labeled(inner: rt.Value, labels: rt.Labels, places: thermite.Placeholders, mut out: thermite.Crossed) -> jv.Json {
+    let refs: Vec<str> = []
+    let secrets: Vec<str> = []
+    for name in labels.items {
+        if name.starts_with(thermite.FROM) {
+            thermite.set_insert(mut out.from, name[thermite.FROM.len..name.len].clone())
+        } else if name.starts_with(thermite.PENDING) {
+            refs.push(name[thermite.PENDING.len..name.len].clone())
+        } else if name.starts_with(thermite.SECRET) {
+            secrets.push(name[thermite.SECRET.len..name.len].clone())
+        }
+    }
+    if refs.len() == 0 && secrets.len() == 0 { return thermite_walk(inner, places, mut out) }
+    let found: Option<jv.Json> = .None
+    match inner {
+        rt.Value.Str { value: text, .. } => { found = thermite_text(text, refs, secrets, places, mut out) },
+        rt.Value.Number { value } => if secrets.len() == 0 {
+            match thermite.Placeholders.number_ref(places, value) {
+                .Some(r) => if thermite_whole(refs, r) { found = .Some(thermite.pending_marker(r)) },
+                .None => (),
+            }
+        },
+        rt.Value.Bool { value } => if value && secrets.len() == 0 {
+            for r in refs {
+                if found.is_none() && thermite.Placeholders.shape_word(places, r, "boolean") && thermite_whole(refs, r) {
+                    found = .Some(thermite.pending_marker(r))
+                }
+            }
+        },
+        rt.Value.Object { .. } => if secrets.len() == 0 {
+            for r in refs {
+                if found.is_none() && thermite.Placeholders.shape_container(places, r) && thermite_whole(refs, r) {
+                    found = .Some(thermite.pending_marker(r))
+                }
+            }
+        },
+        _ => (),
+    }
+    match found {
+        .Some(v) => v.clone(),
+        .None => {
+            if out.derived.is_none() {
+                if secrets.len() > 0 {
+                    out.derived = .Some(thermite.Derived { secret: true, name: secrets[0].clone() })
+                } else {
+                    out.derived = .Some(thermite.Derived { secret: false, name: refs[0].clone() })
+                }
+            }
+            jv.null()
+        },
+    }
+}
+
+priv fn thermite_stands(label: str) -> bool { label.starts_with(thermite.PENDING) || label.starts_with(thermite.SECRET) }
+
+/// A piece of labeled text: its text, and the labels of the part it is, if it is one.
+struct thermite.Piece {
+    text: str
+    labels: Option<rt.Labels>
+}
+
+/// Text split at its labeled parts (psychoscript's `LabeledValue::pieces`). None when it isn't text.
+fn thermite.pieces(inner: rt.Value, parts: Vec<rt.Part>) -> Option<Vec<thermite.Piece>> {
+    let units: Vec<u16> = match inner {
+        rt.Value.Str { value, utf16 } => if utf16.len() > 0 { utf16.clone() } else { std.utf16.utf8_to_utf16(value) },
+        _ => return .None,
+    }
+    if parts.len() == 0 { return .None }
+    let n: u64 = units.len()
+    let out: Vec<thermite.Piece> = []
+    let at: u64 = 0
+    for p in parts {
+        if p.start > at { out.push(thermite.Piece { text: thermite_units(units, at, p.start), labels: .None }) }
+        out.push(thermite.Piece { text: thermite_units(units, p.start, p.end), labels: .Some(p.labels.clone()) })
+        at = p.end
+    }
+    if at < n { out.push(thermite.Piece { text: thermite_units(units, at, n), labels: .None }) }
+    .Some(out)
+}
+
+priv fn thermite_units(units: Vec<u16>, from: u64, to: u64) -> str {
+    let n: u64 = units.len()
+    let a: u64 = if from < n { from } else { n }
+    let b: u64 = if to < n { to } else { n }
+    if b <= a { return "" }
+    let slice: Vec<u16> = []
+    for i in a..b { slice.push(units[i]) }
+    rt.utf16_lossy(slice)
+}
+
+priv fn thermite_joined(inner: rt.Value, labels: rt.Labels, parts: Vec<rt.Part>, places: thermite.Placeholders, mut out: thermite.Crossed) -> Option<jv.Json> {
+    let any: bool = false
+    for l in labels.items { if thermite_stands(l) { any = true } }
+    // Text joined from known values only is text.
+    if !any { return .None }
+    let pieces: Vec<thermite.Piece> = match thermite.pieces(inner, parts) { .Some(p) => p, .None => return .None }
+    let made: Vec<jv.Json> = []
+    let held: rt.Labels = rt.no_labels()
+    for piece in pieces {
+        match piece.labels {
+            .None => {
+                thermite_note_text(piece.text, mut out)
+                if piece.text.len > 0 { made.push(jv.s(piece.text)) }
+            },
+            .Some(l) => {
+                held = rt.Labels.union(held, l)
+                let part: jv.Json = thermite_labeled(rt.str(piece.text), l, places, mut out)
+                if jv.Json.has(part, "$$join") {
+                    for item in jv.Json.get(part, "$$join").items { made.push(item.clone()) }
+                } else if part.kind is jv.Kind.Null {
+                    return .None
+                } else {
+                    made.push(part)
+                }
+            },
+        }
+    }
+    for l in labels.items {
+        if thermite_stands(l) && !rt.Labels.contains(held, l) { return .None }
+    }
+    // Plain text next to plain text is one piece.
+    let merged: Vec<jv.Json> = []
+    for piece in made {
+        let n: u64 = merged.len()
+        if n > 0 && merged[n - 1].kind is jv.Kind.Str && piece.kind is jv.Kind.Str {
+            merged[n - 1].s.push(piece.s)
+        } else {
+            merged.push(piece.clone())
+        }
+    }
+    if merged.len() == 1 { return .Some(merged[0].clone()) }
+    let j = jv.obj()
+    jv.Json.set(mut j, "$$join", jv.list(merged))
+    .Some(j)
+}
+
+/// Where the first of `numbers` (texts) is in `rest`, and which one: the leftmost, the first listed of equals.
+priv fn thermite_first_number(rest: str, texts: Vec<str>) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..texts.len() {
+        match thermite.find_from(rest, texts[i], 0) {
+            .Some(at) => {
+                let better: bool = match best { .Some(b) => at < b.0, .None => true }
+                if better { best = .Some((at, i)) }
+            },
+            .None => (),
+        }
+    }
+    best
+}
+
+priv fn thermite_text(value: str, refs: Vec<str>, secrets: Vec<str>, places: thermite.Placeholders, mut out: thermite.Crossed) -> Option<jv.Json> {
+    thermite_note_text(value, mut out)
+    let parts: Vec<thermite.TextPart> = match thermite.text_parts(value) { .Some(p) => p, .None => return .None }
+    // A pending number stands in text as its own digits.
+    let texts: Vec<str> = []
+    let owners: Vec<str> = []
+    for r in refs {
+        match thermite.Placeholders.number_text(places, r) {
+            .Some(t) => {
+                texts.push(t.clone())
+                owners.push(r.clone())
+            },
+            .None => (),
+        }
+    }
+    let made: Vec<jv.Json> = []
+    let held: Vec<str> = []
+    for part in parts {
+        match part {
+            thermite.TextPart.Text { text } => {
+                let rest: str = text.clone()
+                loop {
+                    let found: (u64, u64) = match thermite_first_number(rest, texts) { .Some(f) => f, .None => break }
+                    let at: u64 = found.0
+                    let which: u64 = found.1
+                    if at > 0 { made.push(jv.s(rest[0..at].clone())) }
+                    made.push(thermite.pending_marker(owners[which]))
+                    held.push(owners[which].clone())
+                    rest = rest[(at + texts[which].len)..rest.len].clone()
+                }
+                if rest.len > 0 { made.push(jv.s(rest)) }
+            },
+            thermite.TextPart.Pending { index } => {
+                let r: str = match thermite.Placeholders.reference(places, index) { .Some(r) => r, .None => "" }
+                if r.len == 0 || !thermite.has_str(refs, r) {
+                    out.forged = true
+                    return .Some(jv.null())
+                }
+                made.push(thermite.pending_marker(r))
+                held.push(r)
+            },
+            thermite.TextPart.Secret { index, layers } => {
+                let id: str = match thermite.Placeholders.secret_id(places, index) { .Some(i) => i, .None => "" }
+                if id.len == 0 || !thermite.has_str(secrets, id) {
+                    out.forged = true
+                    return .Some(jv.null())
+                }
+                made.push(thermite.secret_in_json(id, layers))
+                held.push("${thermite.SECRET}$id")
+            },
+        }
+    }
+    for r in refs {
+        let ok: bool = false
+        for part in held { if part == r || thermite.is_under(part, r) { ok = true } }
+        if !ok { return .None }
+    }
+    for id in secrets {
+        if !thermite.has_str(held, "${thermite.SECRET}$id") { return .None }
+    }
+    if made.len() == 1 { return .Some(made[0].clone()) }
+    let j = jv.obj()
+    jv.Json.set(mut j, "$$join", jv.list(made))
+    .Some(j)
+}

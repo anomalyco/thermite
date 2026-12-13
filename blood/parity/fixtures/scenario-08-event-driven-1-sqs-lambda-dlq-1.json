@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/08-event-driven/1-sqs-lambda-dlq as its runner leaves it before step 1 (one plan).",
+ "scenario": "08-event-driven/1-sqs-lambda-dlq",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

@@ -1,0 +1,154 @@
+{
+  "$defaults": {
+    "errors": [],
+    "delete": {
+      "kind": "none"
+    },
+    "recovery": "upsert",
+    "plan": true
+  },
+  "random.Id": {
+    "props": {
+      "byteLength": {
+        "type": "number",
+        "required": true,
+        "replace": true
+      },
+      "prefix": {
+        "type": "string",
+        "replace": true
+      },
+      "keepers": {
+        "type": "any",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "hex": {
+        "type": "string",
+        "stable": true
+      },
+      "base64url": {
+        "type": "string",
+        "stable": true
+      }
+    }
+  },
+  "random.String": {
+    "props": {
+      "length": {
+        "type": "number",
+        "required": true,
+        "replace": true
+      },
+      "upper": {
+        "type": "boolean",
+        "replace": true
+      },
+      "lower": {
+        "type": "boolean",
+        "replace": true
+      },
+      "numeric": {
+        "type": "boolean",
+        "replace": true
+      },
+      "special": {
+        "type": "boolean",
+        "replace": true
+      },
+      "overrideSpecial": {
+        "type": "string",
+        "replace": true
+      },
+      "keepers": {
+        "type": "any",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "result": {
+        "type": "string",
+        "stable": true
+      }
+    }
+  },
+  "random.Password": {
+    "props": {
+      "length": {
+        "type": "number",
+        "required": true,
+        "replace": true
+      },
+      "upper": {
+        "type": "boolean",
+        "replace": true
+      },
+      "lower": {
+        "type": "boolean",
+        "replace": true
+      },
+      "numeric": {
+        "type": "boolean",
+        "replace": true
+      },
+      "special": {
+        "type": "boolean",
+        "replace": true
+      },
+      "overrideSpecial": {
+        "type": "string",
+        "replace": true
+      },
+      "keepers": {
+        "type": "any",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "result": {
+        "type": "string",
+        "stable": true,
+        "secret": true
+      }
+    }
+  },
+  "random.Uuid": {
+    "props": {
+      "keepers": {
+        "type": "any",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "result": {
+        "type": "string",
+        "stable": true
+      }
+    }
+  },
+  "random.Integer": {
+    "props": {
+      "min": {
+        "type": "number",
+        "required": true,
+        "replace": true
+      },
+      "max": {
+        "type": "number",
+        "required": true,
+        "replace": true
+      },
+      "keepers": {
+        "type": "any",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "result": {
+        "type": "number",
+        "stable": true
+      }
+    }
+  }
+}

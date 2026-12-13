@@ -1,0 +1,37 @@
+namespace thermite;
+
+priv struct ConsumerIndex {
+    id: str
+    uses: jv.Json
+    generations: jv.Json
+}
+
+// LIST is mandatory on every pass. Only an exact strong validator for this
+// object can stand in for a GET of a previously decoded head in this command.
+priv fn thermite_consumer_index(cfg: thermite.S3, entry: BackendEntry) -> Option<ConsumerIndex> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let key = ""
+    if entry.etag != "" {
+        let parts = jv.strs([cfg.endpoint.clone(), cfg.r#region.clone(), cfg.bucket.clone(), backend_root(cfg), entry.path.clone(), entry.etag.clone()])
+        key = "consumer:${jv.Json.write(parts)}"
+        if thermite.JournalCache.get(key) is .Some(content) {
+            let v = try { jv.parse(content)? } catch { jv.Bad { .. } => fail thermite.StoreError { text: "invalid cached consumer index; retry the command" } }
+            return .Some(ConsumerIndex {
+                id: jv.Json.get(v, "id").text(),
+                uses: jv.Json.get(v, "uses"),
+                generations: jv.Json.get(v, "generations"),
+            })
+        }
+    }
+    let head = thermite_remote_head(cfg, entry.path)? ?? { return .None }
+    let id = "${head.state.stack}@${head.state.stage}"
+    // A sibling can change between LIST and GET. Use the newer observation,
+    // but never publish its projection under the older validator.
+    if key != "" && head.etag == entry.etag {
+        let v = jv.obj()
+        jv.Json.set(mut v, "id", jv.s(id))
+        jv.Json.set(mut v, "uses", head.state.uses.clone())
+        jv.Json.set(mut v, "generations", head.state.use_generations.clone())
+        thermite.JournalCache.remember(key, jv.Json.write(v))
+    }
+    .Some(ConsumerIndex { id, uses: head.state.uses, generations: head.state.use_generations })
+}

@@ -1,0 +1,60 @@
+{
+  "command.Command": {
+    "props": {
+      "run": {
+        "type": {
+          "list": "string"
+        },
+        "required": true
+      },
+      "cwd": {
+        "type": "string"
+      },
+      "env": {
+        "type": {
+          "map": "string"
+        },
+        "secret": "allowed"
+      },
+      "inherit": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "stdin": {
+        "type": "string",
+        "secret": "allowed"
+      },
+      "triggers": {
+        "type": "any"
+      },
+      "destroy": {
+        "type": {
+          "list": "string"
+        }
+      }
+    },
+    "outputs": {
+      "exitCode": {
+        "type": "number"
+      },
+      "stdout": {
+        "type": "string"
+      },
+      "stderr": {
+        "type": "string"
+      }
+    },
+    "effect": true,
+    "errors": [
+      "command.Failed",
+      "command.NotFound",
+      "command.TimedOut"
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "upsert",
+    "plan": true
+  }
+}

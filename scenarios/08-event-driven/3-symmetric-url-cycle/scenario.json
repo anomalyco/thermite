@@ -1,0 +1,49 @@
+{
+  "id": "08-3",
+  "title": "Two services that reference each other's URLs",
+  "source": "08-event-driven-cycles.md, scenario 3",
+  "verdict": "passes",
+  "notes": "v2 printed a green plan for the cycle and then hung at apply. In v3 the cycle can't be written: resource calls are synchronous and return records, so a program can only use a record below the line that declares it, and the naive program fails at plan with JavaScript's own error at the line that reads the URL too early. No cycle detection is needed. Breaking the cycle is a catalog matter: a type that sets one side's environment after both exist. The error an agent gets for the naive program is JavaScript's, with no thermite fix attached.",
+  "issues": [
+    "I19"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "the naive program fails at plan, at the line that reads a URL too early",
+      "use": "naive",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROGRAM"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "the program that breaks the cycle: one complete plan",
+      "use": "fixed",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 6
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

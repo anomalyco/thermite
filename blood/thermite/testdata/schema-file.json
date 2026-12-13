@@ -1,0 +1,87 @@
+{
+  "plugin": "file",
+  "source": "./plugins/file",
+  "hash": "sha256:88e656622f95ffb28b5101dfdaf50b76011db63564ecdaee7af3e5340bb7262c",
+  "config": {},
+  "types": {
+    "file.File": {
+      "kind": "resource",
+      "props": {
+        "content": {
+          "type": "string",
+          "required": true,
+          "secret": "allowed"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "required": true,
+          "replace": true
+        }
+      },
+      "outputs": {
+        "path": {
+          "type": "string",
+          "echo": "path"
+        }
+      },
+      "replace": "create-first",
+      "errors": [
+        {
+          "tag": "file.NotAFile",
+          "transient": false
+        },
+        {
+          "tag": "file.AccessDenied",
+          "transient": false
+        },
+        {
+          "tag": "file.Failed",
+          "transient": false
+        }
+      ],
+      "delete": "delete",
+      "effect": false,
+      "stateful": true
+    },
+    "file.findFile": {
+      "kind": "read",
+      "args": {
+        "path": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "result": {
+        "object": {
+          "content": "string",
+          "path": "string",
+          "size": "number"
+        }
+      },
+      "secret": false,
+      "ephemeral": false
+    },
+    "file.getFile": {
+      "kind": "read",
+      "args": {
+        "path": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "result": {
+        "object": {
+          "content": "string",
+          "path": "string",
+          "size": "number"
+        }
+      },
+      "secret": false,
+      "ephemeral": false
+    }
+  },
+  "components": []
+}

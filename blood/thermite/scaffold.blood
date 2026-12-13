@@ -1,0 +1,317 @@
+namespace thermite;
+
+// thermite plugin new: a plugin folder from an API's OpenAPI description (D10). Rust: scaffold/mod.rs.
+//
+// What the description says is taken from it (openapi.blood); what it can't say is left to whoever owns the plugin,
+// in files that say where. The folder is a plugin whose tests pass as it is, and a place to start.
+
+/// What Rust's `Debug` writes for a string: the text in quotes, with `\"`, `\\`, `\n`, `\r`, `\t`, `\0` and other
+/// control characters escaped.
+priv fn sc_debug(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == 0u8 { out.push_str("\\0") }
+        else if c < 32u8 || c == 127u8 {
+            out.push_str("\\u{")
+            let hex: str = thermite.hex([c])
+            out.push_str(if hex.byte(0) == '0' { hex[1..2].clone() } else { hex.clone() })
+            out.push_str("}")
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What Rust's `std::io::Error` says for a failure, as the C library words it.
+priv fn sc_io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "No such file or directory (os error 2)",
+        std.sys.IoKind.Denied => "Permission denied (os error 13)",
+        std.sys.IoKind.Exists => "File exists (os error 17)",
+        std.sys.IoKind.NotDir => "Not a directory (os error 20)",
+        std.sys.IoKind.IsDir => "Is a directory (os error 21)",
+        std.sys.IoKind.Invalid => "Invalid argument (os error 22)",
+        std.sys.IoKind.NotEmpty => "Directory not empty (os error 39)",
+        std.sys.IoKind.TimedOut => "Connection timed out (os error 110)",
+        std.sys.IoKind.BrokenPipe => "Broken pipe (os error 32)",
+        std.sys.IoKind.Other { code } => "Unknown error ${code} (os error ${code})",
+    }
+}
+
+/// The largest description that is downloaded.
+priv const SC_MAX_DESCRIPTION: u64 = 268435456
+
+/// The description, from a file or a URL.
+priv fn sc_description(dir: str, from: str) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let path: str = thermite.join(dir, from)
+    let text: str = if from.starts_with("https://") || from.starts_with("http://") {
+        let body: Vec<u8> = try { thermite.download(from, ["accept: application/json\r\n"], "thermite/${thermite.VERSION}", SC_MAX_DESCRIPTION)? } catch {
+            e => fail thermite.diag("E_SPEC", "$from can't be fetched: ${thermite.DownloadError.text(e)}", "check the URL, or download the description and name the file"),
+        }
+        std.text.from_utf8_lossy(body)
+    } else { try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path } => fail thermite.diag("E_SPEC", "$path: ${sc_io_text(kind)}", "name the file of the API's OpenAPI description, or its URL"),
+        std.Malformed { .. } => fail thermite.diag("E_SPEC", "$path: stream did not contain valid UTF-8", "name the file of the API's OpenAPI description, or its URL"),
+    } }
+    try { jv.parse(text)? } catch {
+        jv.Bad { message, line, column } => fail thermite.diag("E_SPEC", "$from is not JSON (${jv.Bad.text(jv.Bad { message, line, column })}): thermite reads an OpenAPI description as JSON", "convert a YAML description first, with yq -o json or the like"),
+    }
+}
+
+/// What a resource's driver is told about it: its operations, the props that say where it is and the field that
+/// names it.
+priv fn sc_operations(resource: thermite.Resource) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "create", thermite.Operation.json(resource.create))
+    jv.Json.set(mut out, "read", thermite.Operation.json(resource.read))
+    match resource.update { .Some(o) => jv.Json.set(mut out, "update", thermite.Operation.json(o)), .None => () }
+    match resource.delete { .Some(o) => jv.Json.set(mut out, "delete", thermite.Operation.json(o)), .None => () }
+    match resource.list { .Some(o) => jv.Json.set(mut out, "list", thermite.Operation.json(o)), .None => () }
+    jv.Json.set(mut out, "params", jv.strs(resource.params.clone()))
+    let id = jv.obj()
+    jv.Json.set(mut id, "param", jv.s(resource.id_param))
+    jv.Json.set(mut id, "field", jv.s(resource.id_field))
+    jv.Json.set(mut out, "id", id)
+    // The client names the item when its own PUT makes it.
+    jv.Json.set(mut out, "upsert", jv.b(resource.create.method == "PUT"))
+    match resource.envelope { .Some(e) => jv.Json.set(mut out, "envelope", jv.s(e)), .None => () }
+    out
+}
+
+/// A case of the plugin's tests: a program that declares one resource of a type.
+priv fn sc_case(plugin: str, resource: thermite.Resource, props: jv.Json) -> str {
+    let declared: str = jv.Json.pretty(props)
+    let returned: str = if jv.Json.has(resource.outputs, resource.id_field) { "{ ${resource.id_field}: made.${resource.id_field} }" } else { "{}" }
+    let out: str = "// A case of \"thermite plugin test\": it is planned and applied, planned again to see that nothing is left to do,\n"
+    out.push("// refreshed to see that what is live is what was declared, and destroyed. With a .update.js file beside it, the\n")
+    out.push("// program of that file is applied in between. Written from the API's description: make the props real ones.\n\n")
+    out.push("const $plugin = thermite.plugin(\"./plugins/$plugin\", {})\n\n")
+    out.push("const made = $plugin.${resource.name}(\"case\", $declared)\n\n")
+    out.push("return $returned\n")
+    out
+}
+
+priv fn sc_readme(plugin: str, env: str, from: str, types: u64, reads: u64) -> str {
+    let out: str = "# $plugin\n\n"
+    out.push("A thermite plugin, written by `thermite plugin new $plugin --from $from` from the API's OpenAPI description.\n")
+    out.push("It loads and its tests pass as it is. It is a place to start, and everything in it is yours to change.\n\n")
+    out.push("```js\nconst $plugin = thermite.plugin(\"./plugins/$plugin\", {})\n```\n\n")
+    out.push("| File | What it is |\n|---|---|\n")
+    out.push("| `manifest.json` | The name and the config: `baseUrl`, where the API is, and `token`, a secret handle. Without them the driver uses `${env}_BASE_URL` and `${env}_TOKEN` |\n")
+    out.push("| `types.json` | Every type and read, with its props and outputs as the description has them, and under `driver` the operations a type is made of |\n")
+    out.push("| `driver.js`, `lib/api.js` | The driver. It handles every type the same way, from its operations |\n")
+    out.push("| `plan.js` | `plan()`, which says nothing yet. Set `\"plan\": true` on a type to have it called |\n")
+    out.push("| `tests/` | A program per type, and `fake.js`, a fake of the API that `thermite plugin test` serves |\n\n")
+    out.push("What to look at first:\n\n")
+    out.push("- **The types.** $types resource types and $reads reads. Delete the ones the plugin shouldn't have.\n")
+    out.push("- **`replace`.** A prop the API's update doesn't take is marked as replacing the resource. The description doesn't always say what really can't change.\n")
+    out.push("- **Secrets.** Only a field the description calls a password is marked `secret`. Mark every prop and output that is one.\n")
+    out.push("- **Errors.** Every type declares `$plugin.Failed`, `$plugin.Unauthorized` and `$plugin.Unavailable`. Give the failures an agent can act on tags of their own.\n")
+    out.push("- **The tests.** The props of `tests/*.js` are made up from the description. `thermite plugin test plugins/$plugin` runs them against the fake, and with `--live` against the API itself, with the credentials of this machine.\n")
+    out
+}
+
+/// create_dir_all, which Rust's std answers "Not a directory" when a step above the path is a file where Blood's
+/// mkdir_all answers "exists" for any of the two (BLOOD-FINDINGS.md).
+priv fn sc_make_dir_all(path: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is std.sys.IoKind.Exists {
+                let steps: Vec<str> = []
+                for step in path.split("/") { if step.len > 0 { steps.push(step.clone()) } }
+                let prefix: str = if path.starts_with("/") { "" } else { "." }
+                for i in 0..steps.len() {
+                    prefix = "$prefix/${steps[i]}"
+                    if i + 1 == steps.len() { break }
+                    let blocks: bool = try {
+                        let found = std.sys.Fs.stat(prefix)?
+                        found.kind is std.sys.FileKind.File || found.kind is std.sys.FileKind.Other
+                    } catch { std.sys.IoError { .. } => false }
+                    if blocks { fail std.sys.io(std.sys.IoKind.NotDir, at) }
+                }
+            }
+            fail std.sys.io(kind, at)
+        },
+    }
+}
+
+struct thermite.ScFile {
+    path: str
+    content: str
+}
+
+priv fn sc_pretty(v: jv.Json) -> str { "${jv.Json.pretty(v)}\n" }
+
+priv fn sc_type_args(resource: thermite.Resource) -> jv.Json {
+    let args = jv.obj()
+    let names: Vec<str> = resource.params.clone()
+    names.push(resource.id_param.clone())
+    for parameter in names {
+        let one = jv.obj()
+        jv.Json.set(mut one, "type", jv.s("string"))
+        jv.Json.set(mut one, "required", jv.b(true))
+        jv.Json.set(mut args, parameter, one)
+    }
+    args
+}
+
+/// thermite plugin new: writes the folder plugins/<name> under a directory, from a description.
+fn thermite.cmd_plugin_new(dir: str, name: str, from: str, only: Vec<str>, m: thermite.Machine) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let fine: bool = name.len > 0 && name.byte(0) >= 'a' && name.byte(0) <= 'z'
+    for i in 0..name.len {
+        let c: u8 = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { fine = false }
+    }
+    if !fine {
+        fail thermite.diag("E_PLUGIN_NAME", "${sc_debug(name)} is not a plugin name", "use lower-case letters, digits and _, beginning with a letter: the name is the first part of every type's")
+    }
+    let folder: str = thermite.join(thermite.join(dir, "plugins"), name)
+    if std.sys.Fs.exists(folder) ?? false {
+        fail thermite.diag("E_PLUGIN_EXISTS", "$folder already exists", "remove the folder, or give the plugin another name")
+    }
+    let root: jv.Json = sc_description(dir, from)?
+    match thermite.oa_check(root) {
+        .Some(why) => fail thermite.diag("E_SPEC", "$from can't be read as an API's description: $why", "name an OpenAPI 3 description, as JSON"),
+        .None => (),
+    }
+    let resources: Vec<thermite.Resource> = thermite.oa_resources(root, only)
+    if resources.len() == 0 {
+        let under: str = if only.len() == 0 { "" } else { " under the paths --only names" }
+        fail thermite.diag("E_SPEC", "$from describes no resource a type can be made of$under: a path with a POST that makes an item and a path under it with a GET, or a path with a PUT and a GET", "name other paths with --only, or write the plugin by hand: plugins/README.md has the format")
+    }
+    let env: str = std.text.upper(name)
+    let auth: (str, str) = thermite.oa_auth(root)
+    let errors = jv.arr()
+    jv.Json.push(mut errors, jv.s("$name.Failed"))
+    jv.Json.push(mut errors, jv.s("$name.Unauthorized"))
+    let unavailable = jv.obj()
+    jv.Json.set(mut unavailable, "tag", jv.s("$name.Unavailable"))
+    jv.Json.set(mut unavailable, "transient", jv.b(true))
+    jv.Json.push(mut errors, unavailable)
+    let types = jv.obj()
+    let defaults = jv.obj()
+    jv.Json.set(mut defaults, "errors", errors)
+    let on_delete = jv.obj()
+    jv.Json.set(mut on_delete, "kind", jv.s("delete"))
+    jv.Json.set(mut defaults, "delete", on_delete)
+    jv.Json.set(mut defaults, "recovery", jv.s("read-by-query"))
+    jv.Json.set(mut types, "$$defaults", defaults)
+    let type_names: Vec<str> = []
+    let read_names: Vec<str> = []
+    let fake = jv.arr()
+    let files: Vec<thermite.ScFile> = []
+    for resource in resources {
+        let type_name: str = "$name.${resource.name}"
+        let driver: jv.Json = sc_operations(resource)
+        let def = jv.obj()
+        jv.Json.set(mut def, "props", resource.props.clone())
+        jv.Json.set(mut def, "outputs", resource.outputs.clone())
+        if jv.Json.get(driver, "upsert").as_bool() == .Some(true) { jv.Json.set(mut def, "recovery", jv.s("upsert")) }
+        jv.Json.set(mut def, "driver", driver.clone())
+        jv.Json.set(mut types, type_name, def)
+        // A read of one item, by what its path names: get is an error when nothing is there, and find is null.
+        let args: jv.Json = sc_type_args(resource)
+        for prefix in ["get", "find"] {
+            let read: str = "$name.$prefix${resource.name}"
+            let entry = jv.obj()
+            jv.Json.set(mut entry, "kind", jv.s("read"))
+            jv.Json.set(mut entry, "args", args.clone())
+            jv.Json.set(mut entry, "result", resource.item.clone())
+            let reads = jv.obj()
+            jv.Json.set(mut reads, "read", jv.Json.get(driver, "read"))
+            match resource.envelope { .Some(e) => jv.Json.set(mut reads, "envelope", jv.s(e)), .None => jv.Json.set(mut reads, "envelope", jv.null()) }
+            jv.Json.set(mut entry, "driver", reads)
+            jv.Json.set(mut types, read, entry)
+            read_names.push(read.clone())
+        }
+        let number: bool = jv.Json.get(jv.Json.get(resource.outputs, resource.id_field), "type").as_str() == .Some("number")
+        let row = jv.obj()
+        jv.Json.set(mut row, "name", jv.s(resource.name))
+        jv.Json.set(mut row, "create", jv.Json.get(driver, "create"))
+        jv.Json.set(mut row, "read", jv.Json.get(driver, "read"))
+        jv.Json.set(mut row, "params", jv.strs(resource.params.clone()))
+        let id = jv.obj()
+        jv.Json.set(mut id, "param", jv.s(resource.id_param))
+        jv.Json.set(mut id, "field", jv.s(resource.id_field))
+        jv.Json.set(mut id, "number", jv.b(number))
+        jv.Json.set(mut row, "id", id)
+        jv.Json.set(mut row, "upsert", jv.Json.get(driver, "upsert"))
+        match resource.envelope { .Some(e) => jv.Json.set(mut row, "envelope", jv.s(e)), .None => jv.Json.set(mut row, "envelope", jv.null()) }
+        jv.Json.push(mut fake, row)
+        let file: str = std.text.lower(resource.name)
+        files.push(thermite.ScFile { path: "tests/$file.js", content: sc_case(name, resource, resource.sample) })
+        if resource.has_changed {
+            let edited: jv.Json = resource.sample.clone()
+            jv.Json.set(mut edited, resource.changed_prop, resource.changed_value.clone())
+            files.push(thermite.ScFile { path: "tests/$file.update.js", content: sc_case(name, resource, edited) })
+        }
+        type_names.push(type_name.clone())
+    }
+    let manifest = jv.obj()
+    jv.Json.set(mut manifest, "name", jv.s(name))
+    jv.Json.set(mut manifest, "contract", jv.i(1))
+    let config = jv.obj()
+    let base = jv.obj()
+    jv.Json.set(mut base, "type", jv.s("string"))
+    jv.Json.set(mut base, "class", jv.s("target"))
+    jv.Json.set(mut config, "baseUrl", base)
+    let token = jv.obj()
+    jv.Json.set(mut token, "type", jv.s("string"))
+    jv.Json.set(mut token, "class", jv.s("access"))
+    jv.Json.set(mut token, "secret", jv.b(true))
+    jv.Json.set(mut config, "token", token)
+    jv.Json.set(mut manifest, "config", config)
+    jv.Json.set(mut manifest, "ctx", jv.s(name))
+    let api: str = thermite.SCAFFOLD_API.replace("__BASE__", thermite.oa_server(root) ?? "https://api.example.com").replace("__ENV__", env).replace("__AUTH_HEADER__", auth.0).replace("__AUTH_PREFIX__", auth.1).replace("__NAME__", name)
+    let harness = jv.obj()
+    jv.Json.set(mut harness, "base", jv.s("${env}_BASE_URL"))
+    jv.Json.set(mut harness, "token", jv.s("${env}_TOKEN"))
+    files.push(thermite.ScFile { path: "manifest.json", content: sc_pretty(manifest) })
+    files.push(thermite.ScFile { path: "types.json", content: sc_pretty(types) })
+    files.push(thermite.ScFile { path: "driver.js", content: thermite.SCAFFOLD_DRIVER.clone() })
+    files.push(thermite.ScFile { path: "plan.js", content: thermite.SCAFFOLD_PLAN.clone() })
+    files.push(thermite.ScFile { path: "lib/api.js", content: api })
+    files.push(thermite.ScFile { path: "tests/fake.js", content: thermite.SCAFFOLD_FAKE.replace("__RESOURCES__", jv.Json.pretty(fake)) })
+    files.push(thermite.ScFile { path: "tests/test.json", content: sc_pretty(harness) })
+    files.push(thermite.ScFile { path: "README.md", content: sc_readme(name, env, from, type_names.len(), read_names.len()) })
+    files.sort_by(|a: thermite.ScFile, b: thermite.ScFile| -> Ordering {
+        let c = thermite.cmp_str(a.path, b.path)
+        if c is Ordering.Equal { thermite.cmp_str(a.content, b.content) } else { c }
+    })
+    for file in files {
+        let target: str = thermite.join(folder, file.path)
+        try {
+            let parent: str = thermite.parent(target)
+            if parent.len > 0 { sc_make_dir_all(parent)? }
+            std.sys.Fs.write(target, std.bytes.of_str(file.content))?
+        } catch {
+            std.sys.IoError { kind, path } => fail thermite.diag("E_PLUGIN_WRITE", "$target: ${sc_io_text(kind)}", "make the directory writable"),
+        }
+    }
+    // What was written has to be a plugin: a manifest and full schemas (Rust: Plugin::load; compiling its files waits
+    // for the runtime, plugin.blood).
+    try { let _ = thermite.plugin_load_raw(folder, "sha256:new")? } catch {
+        e => fail thermite.diag("E_INTERNAL", "the plugin that was written doesn't load: ${thermite.PluginError.text(e)}", "report it, with the description"),
+    }
+    let written: Vec<str> = []
+    for file in files { written.push(file.path.clone()) }
+    let out = jv.obj()
+    jv.Json.set(mut out, "plugin", jv.s(name))
+    jv.Json.set(mut out, "folder", jv.s("plugins/$name"))
+    jv.Json.set(mut out, "source", jv.s("./plugins/$name"))
+    jv.Json.set(mut out, "types", jv.strs(type_names))
+    jv.Json.set(mut out, "reads", jv.strs(read_names))
+    jv.Json.set(mut out, "files", jv.strs(written))
+    let next: Vec<str> = []
+    next.push("thermite plugin test plugins/$name")
+    next.push("read plugins/$name/README.md: what the description couldn't say is yours to add")
+    jv.Json.set(mut out, "next", jv.strs(next))
+    out
+}

@@ -1,0 +1,119 @@
+{
+  "id": "06-1",
+  "title": "ACM certificate validated through Cloudflare, then CloudFront",
+  "source": "06-secrets-certs-dns.md, scenario 1",
+  "verdict": "passes",
+  "notes": "The first plan stops at a plain cut on the list of validation records and shows two creates. The first apply creates them and ends incomplete, naming the next plan; the second apply converges. Later plans are complete. When the certificate is replaced the cut opens again, and the plan lists every existing row behind it as undetermined and touches none of them (property 7). The cost is real: a list whose length is known after apply is one extra approval round on a first deploy.",
+  "issues": [
+    "I10"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-anomaly",
+          "name": "anoma.ly"
+        }
+      ]
+    },
+    "secrets": [
+      {
+        "id": "shared/cloudflare",
+        "version": "v1",
+        "fields": {
+          "apiToken": "cf-PLANTED-token-1a2b"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "the first plan stops at the list",
+      "run": "plan",
+      "expect": {
+        "complete": false,
+        "changes": {
+          "fake.s3.Bucket:site": "create",
+          "fake.acm.Certificate:site": "create"
+        },
+        "cut": {
+          "kind": "plain",
+          "at": "thermite.js:24",
+          "previews": 0,
+          "undetermined": []
+        },
+        "outputs": {}
+      }
+    },
+    {
+      "name": "the first apply ends incomplete and names the next plan",
+      "run": "apply",
+      "expect": {
+        "exit": 3,
+        "outcome": "incomplete",
+        "next": true,
+        "applied": [
+          "fake.acm.Certificate:site",
+          "fake.s3.Bucket:site"
+        ]
+      }
+    },
+    {
+      "name": "the continuation, planned",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 5
+        }
+      }
+    },
+    {
+      "name": "the second apply converges",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 7
+      }
+    },
+    {
+      "name": "a name is added: the certificate is replaced and the cut opens again",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": false,
+        "changes": {
+          "fake.acm.Certificate:site": "replace"
+        },
+        "cut": {
+          "kind": "plain",
+          "undetermined": [
+            "fake.dns.Record:site-cert-0",
+            "fake.dns.Record:site-cert-1",
+            "fake.acm.CertificateValidation:site",
+            "fake.cloudfront.Distribution:web",
+            "fake.dns.Record:site"
+          ]
+        }
+      }
+    },
+    {
+      "name": "two applies again",
+      "run": "deploy",
+      "expect": {
+        "applies": 2,
+        "live": 8
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

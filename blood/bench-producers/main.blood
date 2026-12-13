@@ -1,0 +1,29 @@
+namespace thermite;
+
+struct thermite.PassState {
+    planned: Vec<thermite.PlannedEntry>
+    deferred: Vec<thermite.NamesEntry>
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        for n in [1000u64, 3000u64, 6000u64, 12000u64] {
+            let s = thermite.PassState { planned: [], deferred: [] }
+            let refs: Vec<str> = []
+            for i in 0..n {
+                let key: str = "stack/component:fake:node-${100000+i}"
+                refs.push("$key.host")
+                s.planned.push(thermite.PlannedEntry { key, planned: thermite.planned_none() })
+            }
+            let hits: u64 = 0
+            let start = std.time.wall_ns()
+            for reference in refs {
+                let result = thermite.PassState.producers(s, reference)
+                if result.len() == 1 && result[0] == reference[0..(reference.len - 5)] { hits += 1 }
+            }
+            let ns = std.time.wall_ns() - start
+            std.sys.Stdio.eprintln("$n $ns $hits")
+        }
+    }
+    0u8
+}

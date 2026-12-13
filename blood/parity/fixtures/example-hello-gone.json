@@ -1,0 +1,34 @@
+{
+ "about": "examples/hello applied, with out/hello.txt removed by hand, with its project key.",
+ "copy": [
+  [
+   "examples/hello",
+   "."
+  ]
+ ],
+ "steps": [
+  [
+   "lock"
+  ],
+  [
+   "stage",
+   "new",
+   "dev"
+  ],
+  [
+   "status",
+   "--stage",
+   "dev"
+  ],
+  [
+   "apply",
+   "--stage",
+   "dev",
+   "--yes"
+  ],
+  {
+   "do": "rm",
+   "path": "out/hello.txt"
+  }
+ ]
+}

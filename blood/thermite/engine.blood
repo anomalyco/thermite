@@ -1,0 +1,219 @@
+namespace thermite;
+
+// Opening a stack, and the commands that read one without running anything: status and abort. Rust: engine.rs
+// (usable_project is project.blood's), apply/destroy.rs's abort.
+
+/// An opened stack and stage (Rust: `Engine`, what the commands here need of it): the project, the stage, the
+/// store and the plugins the lock pins.
+struct thermite.Opened {
+    root: str
+    lock: thermite.Lock
+    stack: str
+    stage: str
+    /// The stack's directory.
+    stack_dir: str
+    store: thermite.Store
+    /// The pinned plugins, then the packs no pin names that load (rows record the hash they were written with).
+    plugins: Vec<thermite.LoadedPlugin>
+}
+
+/// Opens the stack in "dir" for one of its stages (Rust: `Engine::open`).
+fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    let project = thermite.usable_project(dir)?
+    let name: str = thermite.checked_stage(stage)?
+    let stack: str = thermite.stack_of(dir, project.root)
+    let store = thermite.project_store(project)?
+    // A stage is made before anything runs for it (D41).
+    thermite.pin_vault(mut store, stack, name)?
+    let plugins: Vec<thermite.LoadedPlugin> = thermite.pinned_plugins(store, project.lock)?
+    // Packs of plugins the lock no longer names are still needed: rows record the hash they were written with.
+    let packs: str = thermite.join(store.root, "packs")
+    for entry in thermite.store_list_names(packs) {
+        // The folder's name is the hash with its first "-" for the ":".
+        let hash: str = entry.clone()
+        for i in 0..entry.len {
+            if entry.byte(i) == '-' {
+                hash = "${entry[0..i]}:${entry[(i + 1)..entry.len]}"
+                break
+            }
+        }
+        let known: bool = false
+        for p in plugins { if p.plugin.hash == hash { known = true } }
+        if known { continue }
+        let loaded: Option<thermite.Plugin> = try { .Some(thermite.plugin_load(thermite.join(packs, entry), hash)?) } catch { thermite.Diag { .. } => .None }
+        match loaded {
+            .Some(plugin) => plugins.push(thermite.LoadedPlugin { source: .None, plugin: plugin.clone() }),
+            .None => (),
+        }
+    }
+    let stack_dir: str = if stack == "." { project.root.clone() } else { thermite.join(project.root, stack) }
+    thermite.Opened { root: project.root.clone(), lock: project.lock.clone(), stack, stage: name, stack_dir, store, plugins }
+}
+
+/// The stage's state: an empty one when it has none yet.
+fn thermite.Opened.state(o: thermite.Opened) -> thermite.State needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let loaded: Option<thermite.State> = try { thermite.Store.load(o.store, o.stack, o.stage)? } catch {
+        thermite.StoreError { text } => fail thermite.diag("E_STATE", text, "repair or remove the state file"),
+    }
+    match loaded {
+        .Some(s) => {
+            if s.generation != o.store.vault_generation {
+                fail thermite.diag("E_STATE", "stage was recreated while opening it", "retry against the current stage")
+            }
+            s.clone()
+        },
+        .None => if o.store.remote.is_some() { fail thermite.stage_unknown(o.store, o.stack, o.stage)? } else { thermite.State.new(o.lock.id, o.stack, o.stage) },
+    }
+}
+
+/// The lock of the stage, when a run holds it now.
+priv fn thermite_engine_held(o: thermite.Opened, now: u64) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    let held = try { thermite.Store.lock_holder(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+    match held {
+        .Some(lock) => if lock.expires > now { .Some(lock.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// thermite status: the stack's state and the commands that are legal next (api.md, section 5.7).
+fn thermite.Opened.status(o: thermite.Opened, now: u64) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    // Status should describe one observation. The S3 head already contains
+    // the lease associated with the exact journal being replayed.
+    let held: Option<thermite.LockRecord> = .None
+    let state = if o.store.remote is .Some(cfg) {
+        let r = try { thermite_remote_stage(cfg, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+        if r.state.generation != o.store.vault_generation {
+            fail thermite.diag("E_STATE", "stage was recreated while opening it", "retry against the current stage")
+        }
+        if r.lock is .Some(lock) { if lock.expires > now { held = .Some(lock.clone()) } }
+        r.state
+    } else {
+        held = thermite_engine_held(o, now)?
+        thermite.Opened.state(o)?
+    }
+    let pending: Vec<str> = []
+    let deferred = jv.arr()
+    let resources: u64 = 0
+    for row in state.rows {
+        if row.pending.is_some() { pending.push(row.key.clone()) }
+        if row.deferred.len() > 0 {
+            let d = jv.obj()
+            jv.Json.set(mut d, "key", jv.s(row.key))
+            jv.Json.set(mut d, "fields", jv.strs(row.deferred))
+            jv.Json.push(mut deferred, d)
+        }
+        if !thermite.Row.is_stub(row) { resources += 1 }
+    }
+    let next: Vec<str> = ["thermite plan", "thermite apply"]
+    if state.rows.len() > 0 { next.push("thermite destroy") }
+    if held.is_some() { next = ["thermite abort"] }
+    let out = jv.obj()
+    let project = jv.obj()
+    jv.Json.set(mut project, "id", jv.s(o.lock.id))
+    jv.Json.set(mut project, "name", jv.s(o.lock.name))
+    jv.Json.set(mut out, "project", project)
+    jv.Json.set(mut out, "stack", jv.s(o.stack))
+    jv.Json.set(mut out, "stage", jv.s(o.stage))
+    jv.Json.set(mut out, "backend", jv.s(o.lock.backend))
+    jv.Json.set(mut out, "serial", jv.u(state.serial))
+    jv.Json.set(mut out, "resources", jv.u(resources))
+    match held {
+        .Some(lock) => {
+            let l = jv.obj()
+            jv.Json.set(mut l, "holder", jv.s(lock.holder))
+            jv.Json.set(mut l, "expires", jv.u(lock.expires))
+            jv.Json.set(mut out, "lock", l)
+        },
+        .None => jv.Json.set(mut out, "lock", jv.null()),
+    }
+    jv.Json.set(mut out, "pending", jv.strs(pending))
+    jv.Json.set(mut out, "deferred", deferred)
+    jv.Json.set(mut out, "outputs", thermite.shown_outputs("${o.stack}@${o.stage}", state.outputs))
+    match state.run {
+        .Some(run) => {
+            let r = jv.obj()
+            jv.Json.set(mut r, "plan", jv.s(run.plan))
+            jv.Json.set(mut r, "outcome", jv.s(run.outcome))
+            jv.Json.set(mut out, "lastRun", r)
+        },
+        .None => jv.Json.set(mut out, "lastRun", jv.null()),
+    }
+    jv.Json.set(mut out, "consumers", try { thermite.Store.consumers(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) })
+    jv.Json.set(mut out, "next", jv.strs(next))
+    out
+}
+
+/// thermite abort: asks the run that holds the stack's lock to stop dispatching. Calls in flight finish (D18).
+fn thermite.Opened.abort(o: thermite.Opened, now: u64) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let out = jv.obj()
+    match thermite_engine_held(o, now)? {
+        .Some(holder) => {
+            try { thermite.Store.request_abort(o.store, o.stack, o.stage, holder.holder)? } catch {
+                e => fail thermite.store_failed(e),
+            }
+            jv.Json.set(mut out, "requested", jv.b(true))
+            jv.Json.set(mut out, "holder", jv.s(holder.holder))
+        },
+        .None => {
+            jv.Json.set(mut out, "requested", jv.b(false))
+            jv.Json.set(mut out, "why", jv.s("no run holds the lock"))
+        },
+    }
+    out
+}
+
+/// A stack's outputs as a command prints them: what the entry file returned at the last apply that converged. A
+/// secret is the handle another stack would get and its fingerprint, never its ciphertext.
+fn thermite.shown_outputs(stack: str, outputs: jv.Json) -> jv.Json {
+    let out = jv.obj()
+    for i in 0..outputs.keys.len() {
+        let name: str = outputs.keys[i]
+        jv.Json.set(mut out, name, thermite_engine_shown("stack:$stack.$name", outputs.items[i]))
+    }
+    out
+}
+
+priv fn thermite_engine_shown(handle: str, v: jv.Json) -> jv.Json {
+    match thermite.as_sealed(v) {
+        .Some(sealed) => {
+            let out = jv.obj()
+            jv.Json.set(mut out, "$$secret", jv.s(handle))
+            jv.Json.set(mut out, "fingerprint", jv.s(sealed.fingerprint))
+            return out
+        },
+        .None => (),
+    }
+    if jv.Json.is_arr(v) {
+        let out = jv.arr()
+        for item in v.items { out.items.push(thermite_engine_shown(handle, item)) }
+        return out
+    }
+    if jv.Json.is_obj(v) {
+        let out = jv.obj()
+        for i in 0..v.keys.len() { jv.Json.set(mut out, v.keys[i], thermite_engine_shown(handle, v.items[i])) }
+        return out
+    }
+    v.clone()
+}
+
+/// thermite status --stage <stage>.
+fn thermite.cmd_status(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let opened = try { thermite.open_stack(dir, stage)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
+    }
+    // Validate an existing local vault without creating a key. S3 status
+    // reads redacted metadata and requires no KMS permission.
+    if opened.store.remote.is_none() {
+        let key = thermite.existing_key(thermite.key_scope(opened))? ?? []
+        std.crypto.Wipe.wipe_in_place(mut key)
+    }
+    thermite.Opened.status(opened, thermite.now_ms())?
+}
+
+/// thermite abort --stage <stage>.
+fn thermite.cmd_abort(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let opened = try { thermite.open_stack(dir, stage)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
+    }
+    thermite.Opened.abort(opened, thermite.now_ms())?
+}

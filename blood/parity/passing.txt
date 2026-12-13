@@ -1,0 +1,979 @@
+# Cases the Blood host answers as the Rust one does: CI fails when one of them stops (parity.mjs).
+apply/hello json, then plan and apply
+apply/hello
+apply/hello yes
+apply/services json, then plan
+apply/services prod json
+apply/probe json, then apply and plan
+apply/site json, then plan
+apply/plugin json, then plan
+apply/stacks shared then app json
+apply/the plan named json
+apply/a stale plan json
+apply/an unknown plan json
+apply/nothing to do json
+apply/an update, a delete and a create json
+apply/a file changed by hand json
+apply/a plan with diagnostics json
+apply/a program that throws json
+apply/no stage json
+apply/a timeout and a failed command json, then apply again
+apply/a timeout and a failed command
+apply/scenario 00-model/2-pending-values step 21 (the first program applies and converges)
+apply/scenario 00-model/3-plugin-contract step 4 (a driver that breaks what plan() promised)
+apply/scenario 00-model/3-plugin-contract step 5 (an error the type didn't declare is a plugin bug)
+apply/scenario 00-model/3-plugin-contract step 6 (the program again)
+apply/scenario 00-model/4-secret-handles step 10 (the program again)
+apply/scenario 01-migrations/1-migrate-then-deploy step 2 (first deploy)
+apply/scenario 01-migrations/1-migrate-then-deploy step 4 (the migration fails)
+apply/scenario 01-migrations/1-migrate-then-deploy step 5 (fixed, applied again)
+apply/scenario 01-migrations/1-migrate-then-deploy step 7 (apply again: the interrupted migration runs again)
+apply/scenario 01-migrations/2-expand-contract step 1 (release N)
+apply/scenario 01-migrations/2-expand-contract step 3 (apply the drop)
+apply/scenario 01-migrations/3-half-applied-ddl step 1 (first deploy)
+apply/scenario 01-migrations/3-half-applied-ddl step 2 (a 5-statement migration fails on statement 3)
+apply/scenario 01-migrations/3-half-applied-ddl step 3 (applying again fails again: nothing retried it in between)
+apply/scenario 01-migrations/3-half-applied-ddl step 4 (a human repaired it)
+apply/scenario 01-migrations/3-half-applied-ddl step 6 (apply again: the interrupted batch runs again, then the one after it)
+apply/scenario 01-migrations/4-private-vpc-runner step 2 (deploy)
+apply/scenario 01-migrations/4-private-vpc-runner step 4 (the task exits non-zero)
+apply/scenario 01-migrations/4-private-vpc-runner step 5 (fixed)
+apply/scenario 01-migrations/5-deploy-requests step 1 (deploy N: branch and request)
+apply/scenario 01-migrations/5-deploy-requests step 3 (cut over)
+apply/scenario 01-migrations/5-deploy-requests step 4 (revert after the window closed)
+apply/scenario 01-migrations/5-deploy-requests step 5 (keep the cutover)
+apply/scenario 01-migrations/6-shared-database step 2 (core)
+apply/scenario 01-migrations/6-shared-database step 3 (checkout)
+apply/scenario 01-migrations/6-shared-database step 4 (billing)
+apply/scenario 02-rollouts/1-lambda-canary step 1 (first deploy: no alias yet, everything on the new version)
+apply/scenario 02-rollouts/1-lambda-canary step 3 (the alarm fires during the bake and the platform rolls back)
+apply/scenario 02-rollouts/1-lambda-canary step 5 (the fix shipped, the bake passes)
+apply/scenario 02-rollouts/1-lambda-canary step 7
+apply/scenario 02-rollouts/2-ecs-rolling step 1 (first deploy)
+apply/scenario 02-rollouts/2-ecs-rolling step 3 (the platform rolls the deployment back)
+apply/scenario 02-rollouts/2-ecs-rolling step 6 (apply again)
+apply/scenario 02-rollouts/3-codedeploy-blue-green step 2 (apply again: no second deployment)
+apply/scenario 02-rollouts/3-codedeploy-blue-green step 4 (the bake alarm fires)
+apply/scenario 02-rollouts/3-codedeploy-blue-green step 5 (promote again)
+apply/scenario 02-rollouts/4-workers-gradual step 2
+apply/scenario 02-rollouts/4-workers-gradual step 4
+apply/scenario 02-rollouts/4-workers-gradual step 5 (100%)
+apply/scenario 02-rollouts/4-workers-gradual step 7
+apply/scenario 02-rollouts/5-pipeline-bake-abort step 1 (baseline)
+apply/scenario 02-rollouts/5-pipeline-bake-abort step 2 (the candidate at 10%; the bake is the platform's and outlives the apply)
+apply/scenario 03-containers-k8s/1-build-ecr-fargate step 2 (deploy; the health check answers on the third try)
+apply/scenario 03-containers-k8s/1-build-ecr-fargate step 4 (the rollout isn't stable)
+apply/scenario 03-containers-k8s/1-build-ecr-fargate step 6 (apply again)
+apply/scenario 03-containers-k8s/2-eks-in-one-program step 2 (one apply)
+apply/scenario 03-containers-k8s/3-helm-crds-operators step 2
+apply/scenario 03-containers-k8s/3-helm-crds-operators step 4
+apply/scenario 03-containers-k8s/4-nodegroup-replace step 1 (first deploy)
+apply/scenario 03-containers-k8s/4-nodegroup-replace step 4 (apply again: one group left, the new one)
+apply/scenario 03-containers-k8s/4-nodegroup-replace step 5 (protect the group)
+apply/scenario 03-containers-k8s/5-gitops-handoff step 1 (bootstrap)
+apply/scenario 03-containers-k8s/5-gitops-handoff step 2 (handoff, step 1: retain what Argo will own)
+apply/scenario 03-containers-k8s/5-gitops-handoff step 4
+apply/scenario 04-frontends-edge/1-atomic-static-deploy step 2
+apply/scenario 04-frontends-edge/1-atomic-static-deploy step 3 (new content; the build fails)
+apply/scenario 04-frontends-edge/1-atomic-static-deploy step 5 (apply again: the purge fires, once)
+apply/scenario 04-frontends-edge/1-atomic-static-deploy step 7
+apply/scenario 04-frontends-edge/2-nextjs-opennext step 2
+apply/scenario 04-frontends-edge/2-nextjs-opennext step 5 (apply again: the purge runs once)
+apply/scenario 04-frontends-edge/3-preview-deploys step 1 (core)
+apply/scenario 04-frontends-edge/3-preview-deploys step 2 (PR 101; Neon is rate-limited at first)
+apply/scenario 04-frontends-edge/4-durable-objects step 1
+apply/scenario 04-frontends-edge/4-durable-objects step 4
+apply/scenario 04-frontends-edge/4-durable-objects step 5 (deploy 2 of 2: a retired class may go)
+apply/scenario 04-frontends-edge/5-link-canary-rollback step 1 (first deploy)
+apply/scenario 04-frontends-edge/5-link-canary-rollback step 3
+apply/scenario 04-frontends-edge/5-link-canary-rollback step 4 (to 100%)
+apply/scenario 04-frontends-edge/5-link-canary-rollback step 6 (apply again: the migration doesn't run again)
+apply/scenario 04-frontends-edge/5-link-canary-rollback step 8
+apply/scenario 04-frontends-edge/6-volatile-reads step 3 (the PR falls behind; the saved plan is applied as approved)
+apply/scenario 04-frontends-edge/6-volatile-reads step 5
+apply/scenario 05-environments/1-pr-previews step 2 (first deploy)
+apply/scenario 05-environments/1-pr-previews step 4 (the same command again)
+apply/scenario 05-environments/2-artifact-promotion step 1 (dev builds)
+apply/scenario 05-environments/2-artifact-promotion step 2 (staging promotes: no build)
+apply/scenario 05-environments/2-artifact-promotion step 3 (prod promotes: no build)
+apply/scenario 05-environments/2-artifact-promotion step 4 (dev ships v2)
+apply/scenario 05-environments/2-artifact-promotion step 7 (staging promotes v2)
+apply/scenario 05-environments/2-artifact-promotion step 8 (the old prod plan is stale: what it pinned moved)
+apply/scenario 05-environments/3-cross-stack-refs step 1 (core)
+apply/scenario 05-environments/3-cross-stack-refs step 2 (apps)
+apply/scenario 05-environments/3-cross-stack-refs step 5
+apply/scenario 05-environments/4-multi-account-org step 2
+apply/scenario 05-environments/4-multi-account-org step 5
+apply/scenario 05-environments/5-backend-bootstrap step 2
+apply/scenario 05-environments/6-monorepo-multi-region step 1
+apply/scenario 05-environments/6-monorepo-multi-region step 2
+apply/scenario 05-environments/6-monorepo-multi-region step 4
+apply/scenario 06-secrets-certs-dns/1-acm-dns-validation step 2 (the first apply ends incomplete and names the next plan)
+apply/scenario 06-secrets-certs-dns/1-acm-dns-validation step 4 (the second apply converges)
+apply/scenario 06-secrets-certs-dns/1-acm-dns-validation step 6 (two applies again)
+apply/scenario 06-secrets-certs-dns/2-wildcard-dns01 step 2 (the resolver answers on the fourth try)
+apply/scenario 06-secrets-certs-dns/3-cross-account-delegation step 2
+apply/scenario 06-secrets-certs-dns/3-cross-account-delegation step 4
+apply/scenario 06-secrets-certs-dns/4-password-rotation step 1
+apply/scenario 06-secrets-certs-dns/4-password-rotation step 3 (it rotates again before the plan is applied)
+apply/scenario 06-secrets-certs-dns/4-password-rotation step 4 (plan again, apply)
+apply/scenario 06-secrets-certs-dns/4-password-rotation step 5 (the new password doesn't verify)
+apply/scenario 06-secrets-certs-dns/4-password-rotation step 6
+apply/scenario 06-secrets-certs-dns/5-kms-keys-grants step 1
+apply/scenario 06-secrets-certs-dns/5-kms-keys-grants step 3
+apply/scenario 06-secrets-certs-dns/5-kms-keys-grants step 5 (unprotect: a deploy of its own that calls no plugin)
+apply/scenario 06-secrets-certs-dns/6-oauth-app-credentials step 3 (apply again: one app, not installed, converged)
+apply/scenario 06-secrets-certs-dns/6-oauth-app-credentials step 5
+apply/scenario 07-stateful-data/1-pending-maintenance step 1
+apply/scenario 07-stateful-data/1-pending-maintenance step 2 (bump to 16.4; the platform accepts it and defers it)
+apply/scenario 07-stateful-data/2-major-upgrade step 1 (15.7)
+apply/scenario 07-stateful-data/2-major-upgrade step 4 (the upgrade fails)
+apply/scenario 07-stateful-data/2-major-upgrade step 6
+apply/scenario 07-stateful-data/3-destructive-replace step 1
+apply/scenario 07-stateful-data/3-destructive-replace step 3
+apply/scenario 07-stateful-data/3-destructive-replace step 5 (unprotect it, as a deploy of its own)
+apply/scenario 07-stateful-data/3-destructive-replace step 7
+apply/scenario 07-stateful-data/3-destructive-replace step 10
+apply/scenario 07-stateful-data/4-restore-from-backup step 2 (apply again: the restore in flight is found)
+apply/scenario 07-stateful-data/4-restore-from-backup step 4 (the same-name variant: today's cluster)
+apply/scenario 07-stateful-data/4-restore-from-backup step 6 (the create runs first and the name is taken)
+apply/scenario 07-stateful-data/5-brownfield-import step 5 (apply makes no cloud call)
+apply/scenario 07-stateful-data/5-brownfield-import step 6 (the bucket, adopted by its first stack)
+apply/scenario 07-stateful-data/5-brownfield-import step 7 (move it, step 1: retain)
+apply/scenario 07-stateful-data/5-brownfield-import step 8 (step 2: out of this stack)
+apply/scenario 07-stateful-data/5-brownfield-import step 9 (step 3: adopted by the other stack)
+apply/scenario 07-stateful-data/6-retained-resources step 1
+apply/scenario 07-stateful-data/6-retained-resources step 2 (the database stops being retained...)
+apply/scenario 07-stateful-data/6-retained-resources step 4 (back to retained)
+apply/scenario 08-event-driven/1-sqs-lambda-dlq step 2 (the mapping fails while IAM propagates, past its retries)
+apply/scenario 08-event-driven/1-sqs-lambda-dlq step 3 (apply again: only the mapping)
+apply/scenario 08-event-driven/2-sns-sqs-grant-ordering step 3 (the ordered program, deployed)
+apply/scenario 08-event-driven/3-symmetric-url-cycle step 3
+apply/scenario 08-event-driven/4-stripe-webhook-secret step 3 (apply again: one endpoint)
+apply/scenario 08-event-driven/4-stripe-webhook-secret step 5
+apply/scenario 08-event-driven/5-step-functions step 2 (one apply; the role takes two tries to be assumable)
+apply/scenario 08-event-driven/6-cross-account-backbone step 1
+apply/scenario 08-event-driven/6-cross-account-backbone step 2
+apply/scenario 08-event-driven/6-cross-account-backbone step 4 (the hub replaces its rule)
+apply/scenario 08-event-driven/6-cross-account-backbone step 6
+apply/scenario 09-saas/1-stripe-catalog step 1 (first deploy; Stripe rate-limits twice)
+apply/scenario 09-saas/1-stripe-catalog step 4 (apply again: the old price is archived, the new one is the price)
+apply/scenario 09-saas/1-stripe-catalog step 6
+apply/scenario 09-saas/2-github-repo-secrets step 2 (apply again: no second repository, no 422)
+apply/scenario 09-saas/2-github-repo-secrets step 4
+apply/scenario 09-saas/2-github-repo-secrets step 6
+apply/scenario 09-saas/2-github-repo-secrets step 7 (a reviewer is added)
+apply/scenario 09-saas/3-vercel-cloudflare-domain step 2 (Vercel hasn't verified the domain when the retries run out)
+apply/scenario 09-saas/3-vercel-cloudflare-domain step 3 (later: apply again)
+apply/scenario 09-saas/4-sso-two-phase step 2 (first deploy: the connection is unlinked, so no directory user)
+apply/scenario 09-saas/4-sso-two-phase step 4
+apply/scenario 09-saas/4-sso-two-phase step 6
+apply/scenario 09-saas/5-neon-planetscale-flags step 2
+apply/scenario 09-saas/5-neon-planetscale-flags step 4
+apply/scenario 09-saas/5-neon-planetscale-flags step 5 (ops turns the flag on in the UI: the plan is empty and an apply leaves it on)
+apply/scenario 09-saas/5-neon-planetscale-flags step 7 (and applying it turns the flag off again, unannounced)
+apply/scenario 09-saas/6-slack-app-notify step 3 (apply again: the notification is sent, once)
+apply/scenario 09-saas/6-slack-app-notify step 5
+apply/scenario 10-operations/1-drift step 1
+apply/scenario 10-operations/1-drift step 7 (an apply puts the declared values back)
+apply/scenario 10-operations/1-drift step 9 (an update of a resource that is gone stops with E_RESOURCE_GONE)
+apply/scenario 10-operations/1-drift step 11
+apply/scenario 10-operations/2-kill-9-resume step 4 (machine B: the same plan, after the dead run's lock expired; there is no capacity for the jobs)
+apply/scenario 10-operations/2-kill-9-resume step 6 (the fallback is an edit)
+apply/scenario 10-operations/3-long-creates-throttling step 3 (apply again: everything exists once)
+apply/scenario 10-operations/4-concurrent-agents step 1
+apply/scenario 10-operations/5-destroy-dependencies step 1
+apply/scenario 10-operations/5-destroy-dependencies step 4 (take both protections off: an edit and an apply)
+apply/scenario 10-operations/6-lost-state step 1
+apply/scenario 10-operations/6-lost-state step 6 (apply: every create finds a resource this state doesn't own, and creates nothing)
+apply/scenario 10-operations/6-lost-state step 9 (apply: four rows again, and the secret sent twice)
+bridge/lock loads a plugin: ok
+bridge/lock loads a plugin: syntax
+bridge/lock loads a plugin: unterminated
+bridge/lock loads a plugin: import-broken
+bridge/lock loads a plugin: import-missing
+bridge/lock loads a plugin: import-leaves
+bridge/lock loads a plugin: import-node
+bridge/lock loads a plugin: plan-clock
+bridge/lock loads a plugin: driver-clock
+bridge/lock loads a plugin: top-return
+bridge/lock loads a plugin: big-import
+bridge/lock loads a plugin: let-as-name
+bridge/lock loads a plugin: duplicate-params
+bridge/lock loads a plugin: bad-regex
+bridge/lock loads a plugin: top-await
+bridge/lock loads a plugin: super-call
+bridge/lock loads a plugin: stray-break
+bridge/lock loads a plugin: let-twice
+bridge/lock loads a plugin: strict-octal
+bridge/lock loads the repository's plugins
+cli/help
+cli/help short
+cli/help word
+cli/help after a command
+cli/version
+cli/version short
+cli/version word
+cli/no command
+cli/unknown command
+cli/unknown flag
+cli/flag without value
+cli/dir without value
+cli/too many words
+cli/plugin new without from
+cli/plugin new without from json
+crash/scenario 01-migrations/1-migrate-then-deploy step 6 (killed after the migration ran, before the row was written)
+crash/scenario 01-migrations/3-half-applied-ddl step 5 (two more batches; killed during the first)
+crash/scenario 02-rollouts/2-ecs-rolling step 5 (a fixed image; killed while the waiter waits)
+crash/scenario 02-rollouts/3-codedeploy-blue-green step 1 (killed right after the deployment was created)
+crash/scenario 03-containers-k8s/1-build-ecr-fargate step 5 (a fixed build; killed after the push)
+crash/scenario 03-containers-k8s/4-nodegroup-replace step 3 (killed after the new group exists, before the old one is deleted)
+crash/scenario 04-frontends-edge/1-atomic-static-deploy step 4 (the build is fixed; killed after the upload, before the purge)
+crash/scenario 04-frontends-edge/2-nextjs-opennext step 4 (killed after the alias moved)
+crash/scenario 04-frontends-edge/5-link-canary-rollback step 5 (a new release; killed after the migration, before the alias)
+crash/scenario 05-environments/1-pr-previews step 3 (second PR, killed after a create)
+crash/scenario 06-secrets-certs-dns/6-oauth-app-credentials step 2 (killed right after the app was created)
+crash/scenario 07-stateful-data/4-restore-from-backup step 1 (restore to a new name; killed during the restore)
+crash/scenario 08-event-driven/4-stripe-webhook-secret step 2 (killed right after Stripe registered the endpoint)
+crash/scenario 09-saas/1-stripe-catalog step 3 (killed after the new price exists, before the old one is archived)
+crash/scenario 09-saas/2-github-repo-secrets step 1 (killed right after the repository was created)
+crash/scenario 09-saas/6-slack-app-notify step 2 (killed just before the notification is sent)
+crash/scenario 10-operations/2-kill-9-resume step 2 (machine A applies it: a kill -9 right after the load balancer was created)
+crash/scenario 10-operations/3-long-creates-throttling step 2 (apply under throttling; killed mid-way)
+destroy/hello json
+destroy/hello
+destroy/hello file gone json
+destroy/fresh json
+destroy/services json
+destroy/site json
+destroy/plugin json
+destroy/probe json
+destroy/stacks shared with a consumer json
+destroy/stacks app json
+destroy/no stage
+destroy/scenario 00-model/2-pending-values step 22
+destroy/scenario 00-model/3-plugin-contract step 7
+destroy/scenario 00-model/4-secret-handles step 11
+destroy/scenario 01-migrations/1-migrate-then-deploy step 8 (destroy keeps the database)
+destroy/scenario 01-migrations/2-expand-contract step 4
+destroy/scenario 01-migrations/3-half-applied-ddl step 7
+destroy/scenario 01-migrations/4-private-vpc-runner step 7
+destroy/scenario 01-migrations/5-deploy-requests step 6 (destroy is refused: the database is protected)
+destroy/scenario 01-migrations/6-shared-database step 5 (core can't go while it has consumers)
+destroy/scenario 02-rollouts/1-lambda-canary step 8
+destroy/scenario 02-rollouts/2-ecs-rolling step 7
+destroy/scenario 02-rollouts/3-codedeploy-blue-green step 6
+destroy/scenario 02-rollouts/4-workers-gradual step 8
+destroy/scenario 03-containers-k8s/1-build-ecr-fargate step 7
+destroy/scenario 03-containers-k8s/2-eks-in-one-program step 3 (destroy without the program)
+destroy/scenario 03-containers-k8s/3-helm-crds-operators step 5
+destroy/scenario 03-containers-k8s/4-nodegroup-replace step 7 (destroy is refused as well)
+destroy/scenario 03-containers-k8s/5-gitops-handoff step 5 (destroy waits for the finalizer)
+destroy/scenario 04-frontends-edge/1-atomic-static-deploy step 8
+destroy/scenario 04-frontends-edge/2-nextjs-opennext step 6
+destroy/scenario 04-frontends-edge/4-durable-objects step 6 (destroy: the Worker is protected)
+destroy/scenario 04-frontends-edge/5-link-canary-rollback step 9 (destroy is refused: the database is protected)
+destroy/scenario 04-frontends-edge/6-volatile-reads step 6
+destroy/scenario 05-environments/1-pr-previews step 6 (PR closed: the branch is gone)
+destroy/scenario 05-environments/1-pr-previews step 7 (the other PR closes)
+destroy/scenario 05-environments/2-artifact-promotion step 9 (dev can't be destroyed while staging promotes from it)
+destroy/scenario 05-environments/2-artifact-promotion step 10
+destroy/scenario 05-environments/2-artifact-promotion step 11
+destroy/scenario 05-environments/2-artifact-promotion step 12
+destroy/scenario 05-environments/4-multi-account-org step 6 (destroy leaves the accounts)
+destroy/scenario 05-environments/5-backend-bootstrap step 3 (nothing stops a destroy of the backend)
+destroy/scenario 05-environments/6-monorepo-multi-region step 8
+destroy/scenario 05-environments/6-monorepo-multi-region step 9
+destroy/scenario 05-environments/6-monorepo-multi-region step 10
+destroy/scenario 06-secrets-certs-dns/1-acm-dns-validation step 7
+destroy/scenario 06-secrets-certs-dns/2-wildcard-dns01 step 4
+destroy/scenario 06-secrets-certs-dns/3-cross-account-delegation step 5 (the child can't be destroyed while the parent delegates to it)
+destroy/scenario 06-secrets-certs-dns/3-cross-account-delegation step 6
+destroy/scenario 06-secrets-certs-dns/3-cross-account-delegation step 7
+destroy/scenario 06-secrets-certs-dns/4-password-rotation step 7
+destroy/scenario 06-secrets-certs-dns/5-kms-keys-grants step 4 (destroy is refused: the key is protected)
+destroy/scenario 06-secrets-certs-dns/5-kms-keys-grants step 6 (destroy: the key is scheduled for deletion and the row is gone)
+destroy/scenario 06-secrets-certs-dns/6-oauth-app-credentials step 6
+destroy/scenario 07-stateful-data/1-pending-maintenance step 8 (destroy is refused: protected)
+destroy/scenario 07-stateful-data/2-major-upgrade step 7 (destroy is refused: protected)
+destroy/scenario 07-stateful-data/3-destructive-replace step 11
+destroy/scenario 07-stateful-data/4-restore-from-backup step 3
+destroy/scenario 07-stateful-data/4-restore-from-backup step 7
+destroy/scenario 07-stateful-data/5-brownfield-import step 10 (destroy is refused for both: protected)
+destroy/scenario 07-stateful-data/6-retained-resources step 5 (destroy: both rows are dropped, both resources survive)
+destroy/scenario 08-event-driven/1-sqs-lambda-dlq step 4
+destroy/scenario 08-event-driven/2-sns-sqs-grant-ordering step 4
+destroy/scenario 08-event-driven/3-symmetric-url-cycle step 4
+destroy/scenario 08-event-driven/4-stripe-webhook-secret step 6
+destroy/scenario 08-event-driven/5-step-functions step 4
+destroy/scenario 08-event-driven/6-cross-account-backbone step 7 (the hub can't be destroyed under its consumer)
+destroy/scenario 08-event-driven/6-cross-account-backbone step 8
+destroy/scenario 08-event-driven/6-cross-account-backbone step 9
+destroy/scenario 09-saas/1-stripe-catalog step 7 (destroy: the endpoint is deleted, the prices archived, the product kept)
+destroy/scenario 09-saas/2-github-repo-secrets step 8 (destroy stops at the protected repository)
+destroy/scenario 09-saas/3-vercel-cloudflare-domain step 4
+destroy/scenario 09-saas/4-sso-two-phase step 7
+destroy/scenario 09-saas/5-neon-planetscale-flags step 8
+destroy/scenario 09-saas/6-slack-app-notify step 6
+destroy/scenario 10-operations/2-kill-9-resume step 7
+destroy/scenario 10-operations/3-long-creates-throttling step 4
+destroy/scenario 10-operations/5-destroy-dependencies step 3 (destroy is refused before anything is deleted)
+destroy/scenario 10-operations/5-destroy-dependencies step 6 (destroy again: everything but the bucket)
+destroy/scenario 10-operations/5-destroy-dependencies step 7 (the bucket is emptied; destroy finishes)
+destroy/scenario 10-operations/6-lost-state step 11 (destroy stops at the protected database)
+fetch/github folder at a ref
+fetch/github pin stands while the tag moves
+fetch/github pack fetched again at the pinned commit
+fetch/github pinned commit gives other content
+fetch/github update follows the tag
+fetch/github update human
+fetch/github lock human
+fetch/github update with the packs gone
+fetch/github a pack somebody edited is fetched again
+fetch/github private repository with a token
+fetch/github token of gh
+fetch/github empty token is none
+fetch/github server with a trailing slash
+fetch/github ref that is a commit
+fetch/github comment that is not a commit
+fetch/github ref with a slash
+fetch/github default branch
+fetch/url release tarball
+fetch/url folder of an archive
+fetch/url archive that is the plugin itself
+fetch/url pin stands, pack gone, content the same
+fetch/url pin stands, pack gone, content changed
+fetch/url update takes the new content
+fetch/url redirected
+fetch/url redirected twice
+fetch/url redirected with 301
+fetch/url redirected with 303
+fetch/url redirected with 307
+fetch/url redirected with 308
+fetch/github redirected to another origin loses the token
+fetch/github redirected within the origin keeps the token
+fetch/url redirects without end
+fetch/url redirected twenty times
+fetch/url redirected twenty-one times
+fetch/url redirect to a plain http server that is not local
+fetch/url redirect to nowhere
+fetch/url subdir that isn't in the wrapped folder either
+fetch/url subdir with a trailing slash
+fetch/url with a port and a query
+fetch/two sources, one fetched and one not there
+fetch/two sources, both fetched
+fetch/a failing source leaves the lock as it was
+fetch/a source named by two files is fetched once
+fetch/a source named by a program in a folder
+fetch/github not there, human
+fetch/a plugin that isn't one, human
+fetch/a url over plain http, human
+fetch/a server that answers 500, human
+fetch/update of a source that is not there
+fetch/registry name at a version
+fetch/registry version that isn't there
+fetch/registry name with no version
+fetch/registry shipped plugin at another version
+fetch/registry shipped plugin
+fetch/github repository that is not there
+fetch/github folder that is not there
+fetch/github folder that is not there, 404
+fetch/github archive that holds no plugin
+fetch/github archive that holds no folder
+fetch/github archive that holds nothing
+fetch/github archive with a manifest that isn't one
+fetch/github archive with a manifest and no driver
+fetch/github server answers 500
+fetch/github server answers 403
+fetch/github server answers 401
+fetch/github server answers 204
+fetch/url that is 404
+fetch/url plain http that is not local
+fetch/url plain http on another port of a local name
+fetch/url plain http on a name that starts local
+fetch/url nothing is listening
+fetch/a bare name
+fetch/a folder that is not there
+fetch/archive that is not gzip
+fetch/archive that is empty
+fetch/archive cut in the gzip
+fetch/archive cut in the header
+fetch/archive cut at byte 1
+fetch/archive cut at byte 5
+fetch/archive cut at byte 9
+fetch/archive cut at byte 10
+fetch/archive cut at byte 11
+fetch/archive cut at byte 12
+fetch/archive with its last 1 bytes gone
+fetch/archive with its last 4 bytes gone
+fetch/archive with its last 7 bytes gone
+fetch/archive with its last 8 bytes gone
+fetch/archive with its last 9 bytes gone
+fetch/archive with byte 0 inverted
+fetch/archive with byte 1 inverted
+fetch/archive with byte 2 inverted
+fetch/archive with byte 3 inverted
+fetch/archive with byte 9 inverted
+fetch/archive with byte 14 inverted
+fetch/archive with byte 20 inverted
+fetch/archive with byte 8 from the end inverted
+fetch/archive with byte 5 from the end inverted
+fetch/archive with byte 1 from the end inverted
+fetch/archive gzipped with a file name
+fetch/archive gzipped with an extra field
+fetch/archive gzipped with a comment
+fetch/archive gzipped with every field
+fetch/archive gzipped with a header checksum
+fetch/archive gzipped with a header checksum that is wrong
+fetch/archive gzipped with a reserved flag
+fetch/archive gzipped with a text flag
+fetch/archive gzipped with a method that is not deflate
+fetch/archive gzipped followed by garbage
+fetch/archive gzipped followed by zeros
+fetch/archive gzipped followed by another member
+fetch/archive gzipped with a file name and followed by garbage
+fetch/archive sent in chunks
+fetch/archive sent until the connection closes
+fetch/archive of twenty megabytes
+fetch/archive of twenty megabytes in chunks
+fetch/archive of more than the largest download
+fetch/archive that ends before its length
+fetch/archive that ends before its length, none of it
+fetch/archive cut near the end
+fetch/archive with a path out of it
+fetch/archive with an absolute path
+fetch/archive with a dot dot in the middle
+fetch/archive with dots and doubled slashes
+fetch/archive with directories and links passed over
+fetch/archive with a pax path
+fetch/archive with a gnu long name
+fetch/archive with a pax header that names a path out
+fetch/archive with a pax header that isn't whole
+fetch/archive with a pax header before a directory
+fetch/archive with a global pax header and a comment
+fetch/archive with a long path in the ustar prefix
+fetch/archive with a size that is not a number
+fetch/archive of several plugins by folder
+fetch/archive wrapped in two folders
+fetch/archive wrapped in a folder and a file at the top
+fetch/archive that holds a manifest at the top and a folder
+fetch/archive file in a folder named like the prefix
+fetch/archive plugin with every file kind
+fetch/plugin new from a URL
+fetch/plugin new from a URL, human
+fetch/plugin new from a URL with only
+fetch/plugin new from a redirect
+fetch/plugin new from a URL that is 404
+fetch/plugin new from a URL that is 500
+fetch/plugin new from a URL that is not JSON
+fetch/plugin new from a URL that is empty
+fetch/plugin new from a URL that is not OpenAPI
+fetch/plugin new from a URL that is not UTF-8
+fetch/plugin new from a URL nothing is listening on
+fetch/plugin new from a URL when the plugin is there
+plan/hello json
+plan/hello
+plan/services json
+plan/services
+plan/probe json
+plan/probe
+plan/site json
+plan/site
+plan/plugin json
+plan/plugin
+plan/services prod json
+plan/stacks shared json
+plan/stacks app before shared json
+plan/hello after apply json
+plan/services after apply json
+plan/stacks app after shared json
+plan/probe after apply json
+plan/site after apply json
+plan/plugin after apply json
+plan/hello after apply
+plan/stacks app after shared
+plan/error no project json
+plan/error no stage json
+plan/error no stage dir
+plan/error no program json
+plan/error two entries json
+plan/error syntax json
+plan/error syntax
+plan/error cut on a throw json
+plan/error clock json
+plan/typescript json
+plan/typescript
+plan/scenario 00-model/1-authoring-errors step 1 (the program as it should be)
+plan/scenario 00-model/1-authoring-errors step 3 (a misspelt type)
+plan/scenario 00-model/1-authoring-errors step 4 (a prop the type doesn't have)
+plan/scenario 00-model/1-authoring-errors step 5 (a required prop is missing)
+plan/scenario 00-model/1-authoring-errors step 6 (a prop of the wrong type)
+plan/scenario 00-model/1-authoring-errors step 7 (an output the type doesn't have)
+plan/scenario 00-model/1-authoring-errors step 8 (an output the type doesn't have, read and never used)
+plan/scenario 00-model/1-authoring-errors step 9 (an output the type doesn't have, read on one line and used on another)
+plan/scenario 00-model/1-authoring-errors step 10 (an ID built from a resource output)
+plan/scenario 00-model/1-authoring-errors step 11 (the same key twice)
+plan/scenario 00-model/1-authoring-errors step 12 (an option that doesn't exist)
+plan/scenario 00-model/1-authoring-errors step 13 (.with() is gone (D22))
+plan/scenario 00-model/1-authoring-errors step 14 (a clock read)
+plan/scenario 00-model/1-authoring-errors step 15 (a clock read the source doesn't show)
+plan/scenario 00-model/1-authoring-errors step 16 (an import of a file that isn't there)
+plan/scenario 00-model/1-authoring-errors step 17 (a plain JavaScript error)
+plan/scenario 00-model/1-authoring-errors step 18 (outputs that aren't an object)
+plan/scenario 00-model/1-authoring-errors step 19 (the program again)
+plan/scenario 00-model/2-pending-values step 1 (data positions: one complete plan)
+plan/scenario 00-model/2-pending-values step 2 (a branch on a pending boolean)
+plan/scenario 00-model/2-pending-values step 3 (a comparison)
+plan/scenario 00-model/2-pending-values step 4 (questions about one value share one assumption)
+plan/scenario 00-model/2-pending-values step 5 (a loop over a pending list)
+plan/scenario 00-model/2-pending-values step 6 (a method)
+plan/scenario 00-model/2-pending-values step 7 (a computed key)
+plan/scenario 00-model/2-pending-values step 8 (arithmetic)
+plan/scenario 00-model/2-pending-values step 9 (a try/catch can't swallow a cut)
+plan/scenario 00-model/2-pending-values step 10 (+ with a number)
+plan/scenario 00-model/2-pending-values step 11 (a built-in that looks inside a value)
+plan/scenario 00-model/2-pending-values step 12 (a question about text with a pending part)
+plan/scenario 00-model/2-pending-values step 13 (a template is a string, and a prop that takes a number says so)
+plan/scenario 00-model/2-pending-values step 14 (a string operation that goes through a pending part)
+plan/scenario 00-model/2-pending-values step 15 (a typeof used as data is answered from the declared type)
+plan/scenario 00-model/2-pending-values step 16 (arithmetic that gives the placeholder's own number back is a cut where it is)
+plan/scenario 00-model/2-pending-values step 17 (a spread of a pending list is pending)
+plan/scenario 00-model/2-pending-values step 18 (a string method that gives the placeholder back is a cut where it is)
+plan/scenario 00-model/2-pending-values step 19 (a built-in whose answer's type depends on the text is a cut where it is)
+plan/scenario 00-model/2-pending-values step 20 (a branch on text with something around its part is no cut, however the name was bound)
+plan/scenario 00-model/3-plugin-contract step 1 (components from a plugin: keys are namespaced by the component's ID)
+plan/scenario 00-model/3-plugin-contract step 2 (a components-only plugin takes no config)
+plan/scenario 00-model/3-plugin-contract step 3 (a plugin with types needs a config)
+plan/scenario 00-model/4-secret-handles step 1 (a handle in a prop, in a template and in the outputs)
+plan/scenario 00-model/4-secret-handles step 2 (a branch on a handle)
+plan/scenario 00-model/4-secret-handles step 3 (a comparison)
+plan/scenario 00-model/4-secret-handles step 4 (a method)
+plan/scenario 00-model/4-secret-handles step 5 (a method that gives the handle back as it was is looking at it, where it is)
+plan/scenario 00-model/4-secret-handles step 6 (a prop that doesn't take secrets)
+plan/scenario 00-model/4-secret-handles step 7 (a logical ID)
+plan/scenario 00-model/4-secret-handles step 8 (a literal where a secret belongs)
+plan/scenario 00-model/4-secret-handles step 9 (a secret that doesn't exist)
+plan/scenario 01-migrations/1-migrate-then-deploy step 1 (first plan)
+plan/scenario 01-migrations/1-migrate-then-deploy step 3 (new migration, new code)
+plan/scenario 01-migrations/2-expand-contract before its steps
+plan/scenario 01-migrations/2-expand-contract step 2 (release N+3: the drop)
+plan/scenario 01-migrations/3-half-applied-ddl before its steps
+plan/scenario 01-migrations/4-private-vpc-runner step 1 (plan)
+plan/scenario 01-migrations/4-private-vpc-runner step 3 (a new migration)
+plan/scenario 01-migrations/4-private-vpc-runner step 6 (the handle in a prop that doesn't accept secrets)
+plan/scenario 01-migrations/5-deploy-requests before its steps
+plan/scenario 01-migrations/5-deploy-requests step 2 (deploy N+1 plan: the cutover alone)
+plan/scenario 01-migrations/6-shared-database step 1 (a consumer before its producer)
+plan/scenario 02-rollouts/1-lambda-canary before its steps
+plan/scenario 02-rollouts/1-lambda-canary step 2 (new code at 10%)
+plan/scenario 02-rollouts/1-lambda-canary step 4 (the next plan proposes it again)
+plan/scenario 02-rollouts/1-lambda-canary step 6 (promote: one constant, one update)
+plan/scenario 02-rollouts/2-ecs-rolling before its steps
+plan/scenario 02-rollouts/2-ecs-rolling step 2 (new image)
+plan/scenario 02-rollouts/2-ecs-rolling step 4 (not a false no-op)
+plan/scenario 02-rollouts/3-codedeploy-blue-green before its steps
+plan/scenario 02-rollouts/3-codedeploy-blue-green step 3 (promote)
+plan/scenario 02-rollouts/4-workers-gradual step 1 (upload and 5%)
+plan/scenario 02-rollouts/4-workers-gradual step 3 (25%)
+plan/scenario 02-rollouts/4-workers-gradual step 6 (rollback: everything back on the previous version)
+plan/scenario 02-rollouts/5-pipeline-bake-abort before its steps
+plan/scenario 02-rollouts/5-pipeline-bake-abort step 3 (a commit lands mid-bake: the plan is a routine update, nothing says a bake is running)
+plan/scenario 03-containers-k8s/1-build-ecr-fargate step 1 (plan runs no build)
+plan/scenario 03-containers-k8s/1-build-ecr-fargate step 3 (a code change)
+plan/scenario 03-containers-k8s/2-eks-in-one-program step 1 (one plan shows the cluster and what goes in it)
+plan/scenario 03-containers-k8s/3-helm-crds-operators step 1 (no cut: the hostname is data)
+plan/scenario 03-containers-k8s/3-helm-crds-operators step 3 (a chart upgrade is one opaque update)
+plan/scenario 03-containers-k8s/4-nodegroup-replace before its steps
+plan/scenario 03-containers-k8s/4-nodegroup-replace step 2 (a new AMI is published)
+plan/scenario 03-containers-k8s/4-nodegroup-replace step 6 (the next AMI can't roll out: protect refuses a replace too)
+plan/scenario 03-containers-k8s/5-gitops-handoff before its steps
+plan/scenario 03-containers-k8s/5-gitops-handoff step 3 (handoff, step 2: the plan drops the row and leaves the resource)
+plan/scenario 04-frontends-edge/1-atomic-static-deploy step 1 (plan runs no build)
+plan/scenario 04-frontends-edge/1-atomic-static-deploy step 6 (rollback: revert the source)
+plan/scenario 04-frontends-edge/2-nextjs-opennext step 1 (plan)
+plan/scenario 04-frontends-edge/2-nextjs-opennext step 3 (a new build)
+plan/scenario 04-frontends-edge/3-preview-deploys before its steps
+plan/scenario 04-frontends-edge/3-preview-deploys step 3 (the plan pins only what the preview used)
+plan/scenario 04-frontends-edge/4-durable-objects before its steps
+plan/scenario 04-frontends-edge/4-durable-objects step 2 (an edit drops the Hits class)
+plan/scenario 04-frontends-edge/4-durable-objects step 3 (retire it instead: deploy 1 of 2)
+plan/scenario 04-frontends-edge/5-link-canary-rollback before its steps
+plan/scenario 04-frontends-edge/5-link-canary-rollback step 2 (canary to 5%: one update)
+plan/scenario 04-frontends-edge/5-link-canary-rollback step 7 (rollback: pin version 1)
+plan/scenario 04-frontends-edge/6-volatile-reads step 1 (plan)
+plan/scenario 04-frontends-edge/6-volatile-reads step 2 (plan again, nothing moved: the same plan)
+plan/scenario 04-frontends-edge/6-volatile-reads step 4 (a new plan reads again and sees the PR blocked)
+plan/scenario 05-environments/1-pr-previews step 1 (first plan)
+plan/scenario 05-environments/1-pr-previews step 5 (other credentials can't move the stage)
+plan/scenario 05-environments/2-artifact-promotion before its steps
+plan/scenario 05-environments/2-artifact-promotion step 5 (staging's plan is one hash moving)
+plan/scenario 05-environments/2-artifact-promotion step 6 (a prod plan against staging as it is now)
+plan/scenario 05-environments/3-cross-stack-refs before its steps
+plan/scenario 05-environments/3-cross-stack-refs step 3 (an apps plan, saved)
+plan/scenario 05-environments/3-cross-stack-refs step 4 (core replaces its VPC: its plan doesn't mention the consumer)
+plan/scenario 05-environments/4-multi-account-org step 1 (every change says where it lands)
+plan/scenario 05-environments/4-multi-account-org step 3 (credentials that don't reach the org account)
+plan/scenario 05-environments/4-multi-account-org step 4 (an account is added later)
+plan/scenario 05-environments/5-backend-bootstrap step 1
+plan/scenario 05-environments/6-monorepo-multi-region before its steps
+plan/scenario 05-environments/6-monorepo-multi-region step 3 (one plan, three regions)
+plan/scenario 05-environments/6-monorepo-multi-region step 6 (a stack that imports it sees the change)
+plan/scenario 05-environments/6-monorepo-multi-region step 7 (a stack that doesn't is untouched)
+plan/scenario 06-secrets-certs-dns/1-acm-dns-validation step 1 (the first plan stops at the list)
+plan/scenario 06-secrets-certs-dns/1-acm-dns-validation step 3 (the continuation, planned)
+plan/scenario 06-secrets-certs-dns/1-acm-dns-validation step 5 (a name is added: the certificate is replaced and the cut opens again)
+plan/scenario 06-secrets-certs-dns/2-wildcard-dns01 step 1 (one complete plan)
+plan/scenario 06-secrets-certs-dns/2-wildcard-dns01 step 3 (the certificate renews by itself: an empty plan)
+plan/scenario 06-secrets-certs-dns/3-cross-account-delegation step 1 (the parent before the child)
+plan/scenario 06-secrets-certs-dns/3-cross-account-delegation step 3 (four NS records, in one complete plan)
+plan/scenario 06-secrets-certs-dns/4-password-rotation before its steps
+plan/scenario 06-secrets-certs-dns/4-password-rotation step 2 (the store rotates the password)
+plan/scenario 06-secrets-certs-dns/5-kms-keys-grants before its steps
+plan/scenario 06-secrets-certs-dns/5-kms-keys-grants step 2 (an operation is added to the grant)
+plan/scenario 06-secrets-certs-dns/6-oauth-app-credentials step 1 (first plan: the branch is a cut, with both answers previewed)
+plan/scenario 06-secrets-certs-dns/6-oauth-app-credentials step 4 (someone installs the app)
+plan/scenario 07-stateful-data/1-pending-maintenance before its steps
+plan/scenario 07-stateful-data/1-pending-maintenance step 3 (state says done; the output says 16.2 is still live; the plan is empty)
+plan/scenario 07-stateful-data/1-pending-maintenance step 7 (it is an ordinary change: what takes the live version runs again)
+plan/scenario 07-stateful-data/2-major-upgrade before its steps
+plan/scenario 07-stateful-data/2-major-upgrade step 2 (the version is bumped without the allow flag: it would be a replace, and protect refuses it)
+plan/scenario 07-stateful-data/2-major-upgrade step 3 (with the flag: a snapshot, a new parameter group, an update in place)
+plan/scenario 07-stateful-data/2-major-upgrade step 5 (the same update is still planned)
+plan/scenario 07-stateful-data/3-destructive-replace before its steps
+plan/scenario 07-stateful-data/3-destructive-replace step 2 (commit 1: nothing is deleted)
+plan/scenario 07-stateful-data/3-destructive-replace step 4 (commit 2: the old bucket is protected)
+plan/scenario 07-stateful-data/3-destructive-replace step 6 (commit 2)
+plan/scenario 07-stateful-data/3-destructive-replace step 8 (a refactor moves the bucket into a component)
+plan/scenario 07-stateful-data/3-destructive-replace step 9 (with renamedFrom it is a rename: the row moves and no plugin is called)
+plan/scenario 07-stateful-data/4-restore-from-backup before its steps
+plan/scenario 07-stateful-data/4-restore-from-backup step 5 (the plan is a create and a delete of two different keys)
+plan/scenario 07-stateful-data/5-brownfield-import before its steps
+plan/scenario 07-stateful-data/5-brownfield-import step 1 (a wrong ID is an error, not a create)
+plan/scenario 07-stateful-data/5-brownfield-import step 2 (one prop is off: the plan shows the update the import would make)
+plan/scenario 07-stateful-data/5-brownfield-import step 3 (the engine is off: the import would replace a protected database, and the plan refuses)
+plan/scenario 07-stateful-data/5-brownfield-import step 4 (the declaration matches: a pure adoption)
+plan/scenario 07-stateful-data/6-retained-resources before its steps
+plan/scenario 07-stateful-data/6-retained-resources step 3 (...and leaves the program: refused at plan while deletion protection is on)
+plan/scenario 08-event-driven/1-sqs-lambda-dlq step 1 (one plan)
+plan/scenario 08-event-driven/2-sns-sqs-grant-ordering step 1 (with dependsOn the plan shows the edge)
+plan/scenario 08-event-driven/2-sns-sqs-grant-ordering step 2 (without it the plan is just as green)
+plan/scenario 08-event-driven/3-symmetric-url-cycle before its steps
+plan/scenario 08-event-driven/3-symmetric-url-cycle step 1 (the naive program fails at plan, at the line that reads a URL too early)
+plan/scenario 08-event-driven/3-symmetric-url-cycle step 2 (the program that breaks the cycle: one complete plan)
+plan/scenario 08-event-driven/4-stripe-webhook-secret step 1 (plan)
+plan/scenario 08-event-driven/4-stripe-webhook-secret step 4 (the domain changes: a replace, and the handler's secret follows it)
+plan/scenario 08-event-driven/5-step-functions step 1 (prod: everything before the branch, and a preview of each answer)
+plan/scenario 08-event-driven/5-step-functions step 3 (dev: the plan is complete, the branch is decided at plan)
+plan/scenario 08-event-driven/6-cross-account-backbone before its steps
+plan/scenario 08-event-driven/6-cross-account-backbone step 3 (the hub reads the member too: a cycle)
+plan/scenario 08-event-driven/6-cross-account-backbone step 5 (the member's next plan is not a no-op)
+plan/scenario 09-saas/1-stripe-catalog before its steps
+plan/scenario 09-saas/1-stripe-catalog step 2 (a price bump is a create-first replace)
+plan/scenario 09-saas/1-stripe-catalog step 5 (more events: one update, the secret is not touched)
+plan/scenario 09-saas/2-github-repo-secrets before its steps
+plan/scenario 09-saas/2-github-repo-secrets step 3 (the Stripe key rotates in the store)
+plan/scenario 09-saas/2-github-repo-secrets step 5 (a rename is an update in place)
+plan/scenario 09-saas/3-vercel-cloudflare-domain step 1 (one complete plan across four instances)
+plan/scenario 09-saas/4-sso-two-phase step 1 (first plan)
+plan/scenario 09-saas/4-sso-two-phase step 3 (days later the customer finishes the setup)
+plan/scenario 09-saas/4-sso-two-phase step 5 (rotate the client secret: the store that holds it is in the same plan)
+plan/scenario 09-saas/5-neon-planetscale-flags step 1 (one complete plan; the adoption waits for the project)
+plan/scenario 09-saas/5-neon-planetscale-flags step 3 (a PR opens and another closes)
+plan/scenario 09-saas/5-neon-planetscale-flags step 6 (an unrelated edit of the same resource: the plan shows only the targets)
+plan/scenario 09-saas/6-slack-app-notify step 1 (plan)
+plan/scenario 09-saas/6-slack-app-notify step 4 (a new scope: the app is updated; the worker's secret is not)
+plan/scenario 10-operations/1-drift before its steps
+plan/scenario 10-operations/1-drift step 2 (console edits: the security group opened to the world, the database resized. A plan doesn't look)
+plan/scenario 10-operations/1-drift step 6 (the next plan shows the drift as ordinary changes)
+plan/scenario 10-operations/2-kill-9-resume step 1 (plan, approved)
+plan/scenario 10-operations/2-kill-9-resume step 5 (a try/catch around the declaration plans exactly what the try block declares)
+plan/scenario 10-operations/3-long-creates-throttling step 1 (one plan)
+plan/scenario 10-operations/4-concurrent-agents before its steps
+plan/scenario 10-operations/4-concurrent-agents step 2 (pA)
+plan/scenario 10-operations/4-concurrent-agents step 3 (pB)
+plan/scenario 10-operations/5-destroy-dependencies before its steps
+plan/scenario 10-operations/6-lost-state before its steps
+plan/scenario 10-operations/6-lost-state step 3 (the state is lost, and the stage with it, as a Pulumi stack goes with its checkpoint: a command for it says how to make it again)
+plan/scenario 10-operations/6-lost-state step 5 (a plan never reads the cloud, so it shows four creates)
+plan/scenario 10-operations/6-lost-state step 7 (adopt each by the ID its error names: the plan shows where the code and the cloud differ)
+plan/scenario 10-operations/6-lost-state step 8 (keep reality: the code takes the console's value; what is left to update is what can't be read)
+project/status outside a project
+project/status outside a project json
+project/init
+project/init json
+project/init ts
+project/init keeps a gitignore
+project/init twice
+project/init twice json
+project/init under a project
+project/init with a broken lock
+project/lock
+project/lock json
+project/lock in a stack
+project/lock a local plugin
+project/lock a local plugin json
+project/lock a local plugin again
+project/lock removes a source
+project/lock from the wrong place
+project/lock from the wrong place json
+project/lock from another place
+project/lock a bare name
+project/lock a variable
+project/lock a missing folder
+project/lock a registry name without a version
+project/lock a built-in at another version
+project/lock a broken lock
+project/lock an extra field
+project/lock a missing field
+project/rename
+project/rename json
+project/rename a bad name
+project/rename a bad name json
+project/rename outside a project
+project/rename then lock
+project/backend set local
+project/backend set local json
+project/backend set another
+project/backend set another json
+project/backend set outside a project
+project/stage ls
+project/stage ls json
+project/stage list
+project/stage ls outside a project
+project/stage ls in a stack
+project/stage new
+project/stage new json
+project/stage new in a stack
+project/stage new that exists
+project/stage new that exists json
+project/stage new that exists with dir
+project/stage new bad name
+project/stage new outside a project
+project/stage new without a program
+project/stage new two entries
+project/stage new another backend
+project/stage new another version
+project/stage rm
+project/stage rm json
+project/stage rm unknown
+project/stage rm unknown json
+project/stage rm unknown with dir
+project/stage rm not empty
+project/stage rm not empty json
+project/stage rm force
+project/stage rm force json
+project/stage rm force with uses
+project/stage rm locked
+project/stage rm bad state
+project/status
+project/status applied
+project/status of a state
+project/status locked
+project/status unknown stage
+project/status unknown stage json
+project/status unknown stage with dir
+project/status without a stage
+project/status without a stage json
+project/status bad stage name
+project/status broken lock
+project/status another backend
+project/status another version
+project/status bad state
+project/status bad key
+project/status in a stack
+project/abort
+project/abort json
+project/abort locked
+project/abort unknown stage
+project/abort outside a project
+project/lock refuses lock-type
+project/lock refuses lock-map
+project/lock refuses lock-plugins-list
+project/lock refuses lock-pin-type
+project/lock refuses lock-pin-missing
+project/lock refuses lock-pin-extra
+project/lock refuses lock-not-object
+project/lock refuses lock-duplicate
+project/status refuses state-type
+project/status refuses state-row
+project/status refuses state-missing
+project/status refuses state-timeouts
+reference/text
+reference/json
+refresh/hello clean json
+refresh/hello clean
+refresh/hello drifted json
+refresh/hello drifted
+refresh/hello drifted check
+refresh/hello drifted write json
+refresh/hello gone json
+refresh/hello gone write json
+refresh/services json
+refresh/site json
+refresh/plugin json
+refresh/probe json
+refresh/stacks shared json
+refresh/fresh json
+refresh/no stage
+refresh/scenario 07-stateful-data/1-pending-maintenance step 4 (refresh: nothing drifted, and the version is listed as accepted and not live)
+refresh/scenario 07-stateful-data/1-pending-maintenance step 5 (the platform's automatic minor upgrade moves it to 16.5: a plan doesn't notice, refresh does)
+refresh/scenario 07-stateful-data/1-pending-maintenance step 6 (written to state)
+refresh/scenario 10-operations/1-drift step 3 (refresh reports the drift and changes nothing)
+refresh/scenario 10-operations/1-drift step 4 (refresh --check says it with the exit code)
+refresh/scenario 10-operations/1-drift step 5 (the route table is deleted by hand; refresh --write records what it found, in state only)
+refresh/scenario 10-operations/1-drift step 8 (clean again)
+refresh/scenario 10-operations/1-drift step 10 (refresh, and the plan shows a create)
+refresh/scenario 10-operations/2-kill-9-resume step 3 (a refresh between the two checks nothing: the deploy was interrupted)
+scaffold/shop
+scaffold/shop human
+scaffold/widgets
+scaffold/widgets only projects
+scaffold/widgets only two
+scaffold/rules
+scaffold/wide
+scaffold/wide hooks only
+scaffold/bearer
+scaffold/keyed
+scaffold/odd text and numbers
+scaffold/odd only accents
+scaffold/byte order mark
+scaffold/text after the json
+scaffold/plugins is a file
+scaffold/cloudflare
+scaffold/cloudflare r2
+scaffold/cloudflare dns
+scaffold/from a subdirectory
+scaffold/dir flag
+scaffold/file not there
+scaffold/file not there human
+scaffold/from is a directory
+scaffold/not json
+scaffold/yaml
+scaffold/empty file
+scaffold/json array
+scaffold/swagger 2
+scaffold/no openapi field
+scaffold/no paths
+scaffold/paths is an array
+scaffold/no resources
+scaffold/no resources human
+scaffold/only matches nothing
+scaffold/name taken
+scaffold/name taken before the file is read
+scaffold/name with capitals
+scaffold/name with a dash
+scaffold/name starting with a digit
+scaffold/name with a quote
+scaffold/name with an accent
+scaffold/only empty text
+scaffold/dir that is not there
+scaffold/name with a slash
+scaffold/name with an underscore and digits
+scaffold/no from
+scaffold/empty from
+schema/all plugins
+schema/all plugins json
+schema/a plugin
+schema/a built-in plugin json
+schema/a resource type
+schema/a read
+schema/a built-in type
+schema/a type with no source
+schema/an unknown name
+schema/an unknown name json
+schema/a name near types
+schema/no lock
+source/lock of a program that does not parse
+source/lock of a program that does not parse json
+source/lock of a plugin source that is not a literal
+source/lock of a typescript program
+source/lock of typescript that is not a type
+tape/plan of a fresh project json
+tape/plan of a fresh project
+vault/secret set
+vault/secret set json
+vault/secret set strips trailing newlines
+vault/secret set keeps inner newlines
+vault/secret set empty value
+vault/secret set non-ascii and quotes
+vault/secret set a long value
+vault/secret set adds to a store
+vault/secret set replaces a value
+vault/secret set the same value again
+vault/secret set outside a project
+vault/secret set without a name
+plugintest/fake http: hooks through their life
+plugintest/fake http: as a proxy, a tunnel and the query
+plugintest/fake http: state put and an answer lost
+plugintest/fake github: a repository and its label
+plugintest/fake cloudflare: a few requests
+plugintest/fake latitude: a project
+plugintest/fake aws: a few requests
+plugintest/fake: not a plugin's folder
+plugintest/fake: a plugin without a fake
+plugintest/fake: a manifest without a name
+plugintest/fake: a fake that imports
+plugintest/fake: a fake without handle
+plugintest/fake: a fake that doesn't parse
+plugintest/fake: a fake that throws and answers oddly
+plugintest/test http: the folder's checks, with no case
+plugintest/test github: the folder's checks, with no case
+plugintest/test cloudflare: the folder's checks, with no case
+plugintest/test latitude: the folder's checks, with no case
+plugintest/test aws: the folder's checks, with no case
+plugintest/test random: the folder's checks, with no case
+plugintest/test command: the folder's checks, with no case
+plugintest/test build: the folder's checks, with no case
+plugintest/test file: the folder's checks, with no case
+plugintest/test github: the checks, text, quick
+plugintest/test: not a plugin's folder
+plugintest/test: a manifest that doesn't load
+plugintest/test: a manifest that doesn't load, text
+plugintest/test: config, driver and plan checks fail
+plugintest/test: config, driver and plan checks fail, text
+plugintest/test: --quick doesn't look at plan.js
+plugintest/test: test.json with an unknown field
+plugintest/test: test.json with base not a string
+plugintest/test: test.json with fakeOnly not a list
+plugintest/test: test.json with a fakeOnly item not a string
+plugintest/test: test.json with env not a map
+plugintest/test: test.json with an env value not a string
+plugintest/test: test.json with local not a boolean
+plugintest/test: test.json with history not a map of maps
+plugintest/test: test.json with not JSON
+plugintest/test: test.json with not an object
+plugintest/test: test.json with a field twice
+plugintest/test: a fake and no base
+plugintest/test: cases and no fake
+plugintest/test: a fake that doesn't load
+plugintest/test: --only finds no case
+plugintest/test: --only finds no case of a shipped plugin
+plugintest/test: local and no case
+plugintest/test: a fake and no case
+plugintest/test: a case that doesn't lock, on this machine
+plugintest/test: a case that doesn't lock, against the fake
+plugintest/test: random's case doesn't lock
+plugintest/life random: the whole life and every check
+plugintest/life random: text
+plugintest/life random: --quick
+plugintest/life file: the whole life and every check
+plugintest/life file: text
+plugintest/life file: --quick
+plugintest/life command: the whole life and every check
+plugintest/life command: text
+plugintest/life command: --quick
+plugintest/life build: the whole life and every check
+plugintest/life build: text
+plugintest/life build: --quick
+plugintest/life random: its scratch under TMPDIR, and nothing left
+plugintest/life http: the whole life and every check, against its fake
+plugintest/life http: text
+plugintest/life http: --quick
+plugintest/life http: its scratch under TMPDIR, and nothing left
+plugintest/life github --only named
+plugintest/life github --only issues.Milestone
+plugintest/life github --only repos.DeployKey
+plugintest/life latitude --only networks.Firewall
+plugintest/life cloudflare --only zones.AutoOriginTlsKex
+plugintest/life aws --only cloudwatch.LogGroup
+plugintest/life aws --only iam.Policy

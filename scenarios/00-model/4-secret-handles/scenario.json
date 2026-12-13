@@ -1,0 +1,147 @@
+{
+  "id": "00-4",
+  "title": "Secret handles: they flow, and nothing reads them",
+  "source": "executable model",
+  "verdict": "passes",
+  "notes": "A secret read returns a handle. The handle goes into a prop that accepts secrets, into a template and into the stack's outputs, and the plan shows a fingerprint and never the value. Everything that would look at it is an error at the line that tries: a branch, a comparison, a method, a prop that doesn't take secrets, a logical ID. A literal where a secret belongs and a secret that doesn't exist are errors too. The runner checks every output and every file under .thermite for the planted value.",
+  "issues": [],
+  "stage": "dev",
+  "seed": {
+    "secrets": [
+      {
+        "id": "app/api",
+        "version": "v1",
+        "fields": {
+          "apiKey": "sk_live_PLANTED_model_check"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "a handle in a prop, in a template and in the outputs",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "summary": {
+          "create": 2
+        },
+        "outputs": {
+          "apiKey": "$secret"
+        }
+      }
+    },
+    {
+      "name": "a branch on a handle",
+      "use": "branch",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_BRANCH"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a comparison",
+      "use": "compare",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_OP"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a method",
+      "use": "method",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_OP"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a method that gives the handle back as it was is looking at it, where it is",
+      "use": "trim",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_OP"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "a prop that doesn't take secrets",
+      "use": "leak",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_LEAK"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a logical ID",
+      "use": "id",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_LEAK"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a literal where a secret belongs",
+      "use": "literal",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_LITERAL"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a secret that doesn't exist",
+      "use": "missing",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_MISSING"
+        ],
+        "at": "thermite.js:4"
+      }
+    },
+    {
+      "name": "the program again",
+      "use": "base",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 2
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

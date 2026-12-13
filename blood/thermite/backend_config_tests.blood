@@ -1,0 +1,91 @@
+namespace thermite;
+
+test "native backend: CLI flags and URL grammar" {
+    let url = "s3://state-bucket/team%20one%2Finfra/?kms=alias%2Fthermite&region=us-east-1"
+    let args = thermite.parse_args(["--dir", "stack", "backend", "set", url.clone(), "--json"])?
+    assert args.json && (args.dir ?? "") == "stack" && args.command.len() == 3
+    assert args.command[2] == url
+    assert thermite_backend_parse("local", "prj_1")?.is_none()
+    let remote = thermite_backend_parse(url, "prj_1")?
+    assert remote.is_some()
+    if remote is .Some(s) {
+        assert s.bucket == "state-bucket" && s.prefix == "team one/infra"
+        assert s.region == "us-east-1" && s.kms == "alias/thermite"
+        assert s.project == "prj_1" && s.endpoint == "" && s.kms_endpoint == ""
+    }
+    let id = "12345678-1234-abcd-1234-0123456789ab"
+    for key in [id, "mrk-0123456789abcdef0123456789abcdef", "arn%3Aaws%3Akms%3Aus-east-1%3A123456789012%3Akey%2F$id", "arn:aws:kms:us-east-1:123456789012:alias/test"] {
+        assert thermite_backend_parse("s3://state-bucket?region=us-east-1&kms=$key", "prj_1")?.is_some()
+    }
+}
+
+test "native backend: reject malformed and ambiguous URLs without echoing input" {
+    let query = "region=us-east-1&kms=alias/test"
+    for url in [
+        "", "s3", "file:///tmp", "s3://bucket", "s3://bucket?region=us-east-1", "s3://bucket?kms=alias/test",
+        "s3://user:private@bucket?$query", "s3://bucket:443?$query", "s3://127.0.0.1?$query", "s3://a..b?$query",
+        "s3://bucket/?$query&endpoint=private", "s3://bucket?$query&%72egion=us-west-2", "s3://bucket?$query&kms=alias/b",
+        "s3://bucket?$query#private", "s3://bucket?$query&", "s3://bucket/a/%2e%2e?$query", "s3://bucket//b?$query",
+        "s3://bucket/%FF?$query", "s3://bucket/%0a?$query", "s3://bucket/%xx?$query", "s3://bucket/%?$query",
+        "s3://bucket?region=us-east-1&kms=alias/", "s3://bucket?region=us-east-1&kms=bad",
+        "s3://bucket?region=us-east-1&kms=arn:aws:kms:us-west-2:123456789012:alias/test",
+    ] {
+        let refused = try { let _ = thermite_backend_parse(url, "prj_1")?; false } catch {
+            thermite.Diag { code, message, fix, .. } => code == "E_BACKEND" && !message.contains("private") && fix.len > 0,
+        }
+        assert refused
+    }
+}
+
+test "native backend: loopback overrides are paired and strict" {
+    let url = "s3://bucket?region=us-east-1&kms=alias/test"
+    let remote = thermite_backend_parse(url, "prj_1")?
+    let local = "http://127.0.0.1:8080"
+    if remote is .Some(config) {
+        let s = config.clone()
+        let partial = try { thermite_backend_endpoints(mut s, .Some(local.clone()), .None)?; false } catch { _ => true }
+        assert partial
+        for bad in ["", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:80@host", "http://127.0.0.1.example:80", "http://127.0.0.1:80/path", "https://example.org"] {
+            assert !thermite_backend_loopback(bad)
+        }
+        thermite_backend_endpoints(mut s, .Some(local.clone()), .Some("http://127.0.0.1:9090"))?
+        assert s.endpoint == local && s.kms_endpoint == "http://127.0.0.1:9090"
+    }
+}
+
+priv fn thermite_backend_refused(root: str, url: str) -> bool needs { std.sys.Host } {
+    try { let _ = thermite.cmd_backend_set(root, url)?; false } catch { thermite.Diag { code, .. } => code == "E_BACKEND" }
+}
+
+test "native backend: switch only an unused project, preserving identity and pins" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+        let root = thermite_store_test_root()
+        let store = thermite.Store.new(root)
+        let stage = thermite.State.new("prj_1", ".", "dev")
+        thermite.Store.save(store, mut stage)?
+        let pin = thermite.Pin { name: "file", version: .None, hash: "sha256:test", commit: .None }
+        let lock = thermite.Lock { id: "prj_1", name: "one", thermite: thermite.VERSION, backend: "local", plugins: [thermite.PinEntry { source: "thermite:file", pin }] }
+        thermite_project_write_lock(root, lock)?
+        let url = "s3://bucket?region=us-east-1&kms=alias/test"
+        for name in ["key", "keys/dev", "secrets/dev", "secrets.json", "state/_root/dev.lock", "state/_root/dev.json.bak", "state/another/prod.lock"] {
+            let path = thermite.join(store.root, name)
+            std.sys.Fs.make_dir_all(thermite.parent(path))?
+            std.sys.Fs.write(path, std.bytes.of_str("held"))?
+            assert thermite_backend_refused(root, url)
+            std.sys.Fs.remove(path)?
+        }
+        assert thermite.read_lock(root)?.backend == "local"
+        let _ = thermite.cmd_backend_set(root, url)?
+        let after = thermite.read_lock(root)?
+        assert after.id == "prj_1" && after.backend == url && after.plugins[0].pin.hash == "sha256:test"
+        let _ = thermite.cmd_backend_set(root, "s3://bucket/?kms=alias%2Ftest&region=us-east-1")?
+        assert thermite_backend_refused(root, "local")
+        assert thermite_backend_refused(root, "s3://bucket/other?region=us-east-1&kms=alias/test")
+        thermite_project_write_lock(root, lock)?
+        jv.Json.set(mut stage.outputs, "result", jv.s("value"))
+        thermite.Store.save(store, mut stage)?
+        std.sys.Fs.remove("$root/.thermite/state/_root/dev.json.bak")?
+        assert thermite_backend_refused(root, url)
+        std.sys.Fs.remove_tree(root)?
+    }
+}

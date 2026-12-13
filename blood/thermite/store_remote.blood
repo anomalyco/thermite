@@ -1,0 +1,235 @@
+namespace thermite;
+
+// The state, lease and abort bit have ONE ETag. A takeover changes that ETag even
+// when it hasn't written an intent yet. A delayed checkpoint can therefore never
+// overwrite its successor. Lease traffic does not advance the journal serial.
+struct thermite.RemoteStage {
+    path: str
+    etag: str
+    state: thermite.State
+    lock: Option<thermite.LockRecord>
+    abort: bool
+}
+
+priv fn thermite_remote_prefix(stack: str) -> str {
+    // Unlike flattening '/' to '__', this also distinguishes a/b and a__b.
+    let folder = if stack == "." { "_root" } else { thermite.hex(std.bytes.of_str(stack)) }
+    "state/$folder/"
+}
+
+priv fn thermite_remote_path(stack: str, stage: str) -> str {
+    "${thermite_remote_prefix(stack)}$stage.json"
+}
+
+priv fn thermite_remote_id() -> str needs { std.sys.Host } fails { thermite.StoreError } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => fail thermite.StoreError { text: "cannot generate a random stage or lease identity" },
+    }
+    thermite.hex(bytes)
+}
+
+priv fn thermite_remote_stage(cfg: thermite.S3, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    match thermite_remote_read(cfg, thermite_remote_path(stack, stage))? {
+        .Some(r) => r,
+        .None => fail thermite.StoreError { text: "$stack@$stage: stage no longer exists" },
+    }
+}
+
+priv fn thermite_remote_owner(r: thermite.RemoteStage, holder: str, now: u64) fails { thermite.StoreError } {
+    if r.lock is .Some(h) {
+        if h.holder == holder && h.expires > now { return }
+    }
+    fail thermite.StoreError { text: "${r.path}: lock lost by $holder" }
+}
+
+enum thermite.RemoteChange {
+    Acquire { record: thermite.LockRecord },
+    Renew { record: thermite.LockRecord },
+    Release,
+    Abort,
+    Save { state: thermite.State },
+}
+
+priv fn thermite_remote_transition(mut r: thermite.RemoteStage, holder: str, now: u64, change: thermite.RemoteChange) -> Option<thermite.LockRecord> fails { thermite.StoreError } {
+    match change {
+        thermite.RemoteChange.Acquire { record } => {
+            if r.lock is .Some(h) {
+                if h.expires > now { return .Some(h.clone()) }
+            }
+            r.lock = .Some(record.clone())
+            r.abort = false
+        },
+        thermite.RemoteChange.Renew { record } => {
+            thermite_remote_owner(r, holder, now)?
+            r.lock = .Some(record.clone())
+        },
+        .Release => {
+            thermite_remote_owner(r, holder, now)?
+            r.lock = .None
+            r.abort = false
+        },
+        .Abort => {
+            thermite_remote_owner(r, holder, now)?
+            r.abort = true
+        },
+        thermite.RemoteChange.Save { state: next } => {
+            thermite_remote_owner(r, holder, now)?
+            if r.state.generation != next.generation || r.state.serial != next.serial { fail thermite.StoreError { text: "${r.path}: stale state serial ${next.serial}" } }
+            r.state = next.clone()
+            r.state.serial += 1
+        },
+    }
+    .None
+}
+
+// Retry only a definite precondition failure. A transport error may mean
+// that the write landed; the next command must observe the authoritative head.
+priv fn thermite_remote_change(cfg: thermite.S3, stack: str, stage: str, holder: str, change: thermite.RemoteChange) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let head = thermite_remote_require(cfg, stack, stage)?
+    if change is thermite.RemoteChange.Save { .. } { fail thermite.StoreError { text: "a checkpoint requires journal data" } }
+    let generation = head.stage.state.generation.clone()
+    for _attempt in 0..8 {
+        if thermite_remote_transition(mut head.stage, holder, thermite.now_ms(), change)? is .Some(held) { return .Some(held.clone()) }
+        if head.snapshot == "" {
+            // Convert under the old object's ETag. A failed conversion leaves
+            // the entire previous state, lease and abort request intact.
+            let packed = thermite.pack_state(thermite.remote_objects(cfg), head.stage.state)?
+            thermite.journal_checkpoint(thermite.remote_objects(cfg), mut head, jv.null(), packed)?
+        }
+        if thermite_remote_cas(cfg, head)? { return .None }
+        head = thermite_remote_retry(cfg, head.stage.path, generation)?
+        // Acquisition has no concurrent renewer of its own. Never retry it
+        // against a different checkpoint or a recreated stage.
+        if change is thermite.RemoteChange.Acquire { .. } {
+            if head.stage.lock is .Some(h) {
+                if h.expires > thermite.now_ms() { return .Some(h.clone()) }
+            }
+            fail thermite.StoreError { text: "${head.stage.path}: stage changed while acquiring the lock" }
+        }
+    }
+    fail thermite.StoreError { text: "$stack@$stage: too many concurrent stage updates" }
+}
+
+priv fn thermite_remote_metadata(state: thermite.State) -> thermite.State {
+    let meta = thermite.State.new(state.project, state.stack, state.stage)
+    meta.generation = state.generation.clone()
+    meta.serial = state.serial
+    meta.uses = state.uses.clone()
+    meta.use_generations = state.use_generations.clone()
+    meta
+}
+
+// Pack at the serial that will be published. Store.save advances its caller's
+// serial only after the conditional write succeeds.
+fn thermite.journal_pack(objects: thermite.Objects, mut state: thermite.State, generation: str) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let previous = state.generation.clone()
+    state.generation = generation.clone()
+    state.serial += 1
+    defer {
+        state.serial -= 1
+        state.generation = previous
+    }
+    thermite.pack_state(objects, state)?
+}
+
+priv fn thermite_remote_save(cfg: thermite.S3, mut state: thermite.State, holder: str) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if state.project != cfg.project { fail thermite.StoreError { text: "state belongs to a different project" } }
+    let path = thermite_remote_path(state.stack, state.stage)
+    let meta = thermite_remote_metadata(state)
+    if state.serial == 0 {
+        meta.generation = thermite_remote_id()?
+        meta.serial = 1
+        let packed = thermite.journal_pack(thermite.remote_objects(cfg), mut state, meta.generation)?
+        let stage = thermite.RemoteStage { path: path.clone(), etag: "*", state: meta, lock: .None, abort: false }
+        let head = RemoteHead { stage, snapshot: "", deltas: [], active: jv.null() }
+        thermite.journal_checkpoint(thermite.remote_objects(cfg), mut head, jv.null(), packed)?
+        if !thermite_remote_cas(cfg, head)? {
+            thermite_remove_objects(cfg, head.stage.state.generation)?
+            fail thermite.StoreError { text: "$path: stage already exists" }
+        }
+        state.generation = head.stage.state.generation.clone()
+        state.journal_id = thermite_journal_identity(head)
+        state.remote_base = packed
+        return
+    }
+
+    let head = thermite_remote_require(cfg, state.stack, state.stage)?
+    let save = thermite.RemoteChange.Save { state: meta }
+    let _ = thermite_remote_transition(mut head.stage, holder, thermite.now_ms(), save)?
+    let packed = thermite.journal_pack(thermite.remote_objects(cfg), mut state, head.stage.state.generation)?
+    let expected = thermite_journal_identity(head)
+    if state.journal_id != "" && expected != state.journal_id {
+        fail thermite.StoreError { text: "$path: journal changed before publication" }
+    }
+    thermite.journal_checkpoint(thermite.remote_objects(cfg), mut head, state.remote_base, packed)?
+    for _attempt in 0..8 {
+        if thermite_remote_cas(cfg, head)? {
+            state.journal_id = thermite_journal_identity(head)
+            if jv.Json.is_null(head.active) { state.remote_base = packed }
+            return
+        }
+        // Reuse the unpublished immutable data only on the exact same base.
+        // A concurrent renewal or abort changes the lease fields and ETag.
+        let latest = thermite_remote_retry(cfg, path, state.generation)?
+        let _ = thermite_remote_transition(mut latest.stage, holder, thermite.now_ms(), save)?
+        if thermite_journal_identity(latest) != expected {
+            fail thermite.StoreError { text: "$path: journal changed during publication" }
+        }
+        head.stage = latest.stage
+    }
+    fail thermite.StoreError { text: "$path: too many concurrent stage updates" }
+}
+
+priv fn thermite_remote_stages(cfg: thermite.S3, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let prefix = thermite_remote_prefix(stack)
+    let names: Vec<str> = []
+    for path in thermite.s3_list(cfg, prefix)? {
+        if !path.starts_with(prefix) { continue }
+        let name = path[prefix.len..path.len].clone()
+        if !std.text.contains(name, "/") {
+            if thermite_store_json_stem(name) is .Some(stage) { names.push(stage.clone()) }
+        }
+    }
+    thermite.store_sort_strs(mut names)
+    names
+}
+
+// Bind only outputs actually used, to the producer seen by this pass. Looking
+// it up again here could attach an old read to a newly recreated stage.
+fn thermite.commit_uses(mut state: thermite.State, pass: thermite.PassOutput, uses: jv.Json) {
+    state.uses = uses.clone()
+    state.use_generations = jv.obj()
+    if state.generation == "" { return }
+    for id in uses.keys {
+        jv.Json.set(mut state.use_generations, id, jv.Json.get(pass.stacks_read, id))
+    }
+}
+
+// Remote consumer records are the reverse index of the committed uses maps.
+// This costs a project listing, but a crash, stage removal or lease takeover
+// cannot leave an orphaned edge, or edit a different writer's journal.
+priv fn thermite_remote_consumers(s: thermite.Store, stack: str, stage: str) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    let out = jv.obj()
+    if s.remote is .Some(cfg) {
+        let producer = thermite_remote_path(stack, stage)
+        // The caller already opened and pinned this producer. Do not
+        // accidentally match consumers of a newer incarnation.
+        let generation = s.vault_generation.clone()
+        if generation == "" { generation = thermite_remote_meta(cfg, stack, stage)?.state.generation.clone() }
+        let id = "$stack@$stage"
+        let seen: Map<str, bool> = Map.new()
+        for entry in backend_s3_entries(cfg, "state/")? {
+            if !entry.path.ends_with(".json") { continue }
+            if seen.lookup_str(entry.path).is_some() { fail backend_bad_xml() }
+            let _ = seen.put(entry.path.clone(), true)
+            if entry.path == producer { continue }
+            if thermite_consumer_index(cfg, entry)? is .Some(consumer) {
+                if jv.Json.get(consumer.generations, id).text() != generation { continue }
+                if jv.Json.field(consumer.uses, id) is .Some(names) {
+                    if names.items.len() > 0 { jv.Json.set(mut out, consumer.id, names.clone()) }
+                }
+            }
+        }
+    }
+    thermite.store_sorted_keys(out)
+}

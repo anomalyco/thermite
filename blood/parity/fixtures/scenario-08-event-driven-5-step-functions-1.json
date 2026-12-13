@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/08-event-driven/5-step-functions as its runner leaves it before step 1 (prod: everything before the branch, and a preview of each answer).",
+ "scenario": "08-event-driven/5-step-functions",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

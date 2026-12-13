@@ -1,0 +1,68 @@
+{
+  "id": "01-2",
+  "title": "Expand/contract across two applies, with a backfill",
+  "source": "01-migrations.md, scenario 2",
+  "verdict": "passes",
+  "notes": "Expand, backfill and the dual-write handler are one deploy; the drop is another deploy whose plan is a single create. The backfill's NotReady polling is the retry option. There are no hazard classes and no approval gate in code (D7): the review surface for the destructive step is that one-entry plan.",
+  "issues": [
+    "I6"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "release N",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.command.Command:backfill-names"
+              },
+              "times": 2,
+              "fail": {
+                "tag": "fake.command.NotReady",
+                "message": "rows left: 41233",
+                "transient": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "events": [
+          "retry"
+        ],
+        "effects": 2,
+        "live": 5
+      }
+    },
+    {
+      "name": "release N+3: the drop",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.command.Command:drop-full-name": "create"
+        }
+      }
+    },
+    {
+      "name": "apply the drop",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

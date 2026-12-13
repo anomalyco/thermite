@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/08-event-driven/3-symmetric-url-cycle as its runner leaves it before before its steps.",
+ "scenario": "08-event-driven/3-symmetric-url-cycle",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

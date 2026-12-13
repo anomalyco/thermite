@@ -1,0 +1,386 @@
+namespace thermite;
+
+// Plugin archives: a gzipped tar file, as a git host and a release page serve one (Rust: `archive.rs`). Only what a
+// plugin folder is made of is read: regular files, by their paths. Directories come with their files, and links,
+// devices and everything else a tar file can hold are passed over. The names of ustar, pax and GNU tar are
+// understood, which is what "git archive" and the common tools write. This is not pkg/tar: that refuses the types
+// passed over here, and has no `comment` of a global pax header, where git archive writes its commit.
+
+/// The largest archive, unpacked.
+const thermite.MAX_UNPACKED: u64 = 268435456
+
+priv const ARCHIVE_BLOCK: u64 = 512
+
+/// What a tar file holds: the comment of the archive's global header (git archive writes the commit there, so an
+/// archive of a branch says which commit it is), and every regular file by its path with "/" between its parts.
+struct thermite.Archive {
+    comment: Option<str>
+    tar: Vec<u8>
+    files: Vec<ArchiveEntry>
+}
+
+// Keep offsets until the caller picks a folder. A repository can be much larger than its plugin.
+struct ArchiveEntry {
+    path: str
+    start: u64
+    end: u64
+}
+
+/// Why an archive can't be read, as Rust words it.
+struct thermite.ArchiveError {
+    text: str
+}
+
+priv fn archive_error(text: str) -> thermite.ArchiveError { thermite.ArchiveError { text: text.clone() } }
+
+/// Unpacks a gzipped tar file.
+fn thermite.unpack(move gzipped: Vec<u8>) -> thermite.Archive fails { thermite.ArchiveError } {
+    let tar: Vec<u8> = try { archive_gunzip(gzipped)? } catch {
+        std.compress.gzip.GzipError.OutputTooLarge => fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes"),
+        e => fail archive_error("it is not a gzipped archive: ${archive_gzip_text(gzipped, e)}"),
+    }
+    if tar.len() > thermite.MAX_UNPACKED { fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes") }
+    thermite.read_tar(move tar)?
+}
+
+/// The decoded bytes of a gzip stream, as flate2's reader gives them: of the first member, whatever follows it
+/// (padding, another member, garbage) not being its to read. The decoder reads concatenated members, so what fails
+/// after a whole member is the end of what is wanted.
+priv fn archive_gunzip(input: [u8]) -> Vec<u8> fails { std.compress.gzip.GzipError } {
+    let d = std.compress.gzip.GzipDecoder.with_options(std.compress.gzip.GzipOptions { max_out: thermite.MAX_UNPACKED + 1 })
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    try {
+        while at < input.len {
+            let end: u64 = if input.len - at > 65536 { at + 65536 } else { input.len }
+            let _ = std.compress.gzip.GzipDecoder.push_bounded(mut d, input[at..end], 0, mut out)?
+            at = end
+        }
+        let _ = std.compress.gzip.GzipDecoder.finish(mut d, mut out)?
+    } catch {
+        std.compress.gzip.GzipError.OutputTooLarge => fail std.compress.gzip.GzipError.OutputTooLarge,
+        e => if std.compress.gzip.GzipDecoder.members(d) == 0 { fail e },
+    }
+    out
+}
+
+/// What flate2 says of a gzip stream the decoder refused. flate2 reads the header first, and says of it what it finds
+/// (the input ends: "unexpected end of file"; the magic, the method or a reserved flag is wrong: "invalid gzip header"; its
+/// own checksum doesn't hold: the checksum message), and then of the data what the decoder found.
+priv fn archive_gzip_text(input: [u8], e: std.compress.gzip.GzipError) -> str {
+    let header: (u64, u64) = archive_gzip_header(input)
+    if header.0 == 1 { return "unexpected end of file" }
+    if header.0 == 2 { return "invalid gzip header" }
+    if header.0 == 3 { return "corrupt gzip stream does not have a matching checksum" }
+    match e {
+        std.compress.gzip.GzipError.BadMagic => "invalid gzip header",
+        std.compress.gzip.GzipError.Corrupt => "corrupt deflate stream",
+        std.compress.gzip.GzipError.ChecksumMismatch => "corrupt gzip stream does not have a matching checksum",
+        std.compress.gzip.GzipError.Truncated => archive_cut_text(input),
+        std.compress.gzip.GzipError.OutputTooLarge => "corrupt deflate stream",
+    }
+}
+
+/// The gzip header of a member as flate2 reads it (RFC 1952): its status (0 whole, 1 the input ends in it, 2 not a gzip
+/// header, 3 its checksum doesn't hold) and how many bytes it takes.
+priv fn archive_gzip_header(input: [u8]) -> (u64, u64) {
+    if input.len < 10 { return (1, 0) }
+    if input[0] != 0x1f || input[1] != 0x8b || input[2] != 8 || input[3] & 0xe0 != 0 { return (2, 0) }
+    let flags: u8 = input[3]
+    let at: u64 = 10
+    if flags & 4 != 0 {
+        if input.len < at + 2 { return (1, 0) }
+        at += 2 + input[at].to_u64() + input[at + 1].to_u64() * 256
+        if at > input.len { return (1, 0) }
+    }
+    for bit in [8u8, 16u8] {
+        if flags & bit != 0 {
+            while at < input.len && input[at] != 0 { at += 1 }
+            if at >= input.len { return (1, 0) }
+            at += 1
+        }
+    }
+    if flags & 2 != 0 {
+        if at + 2 > input.len { return (1, 0) }
+        let sum: u32 = std.hash.crc32_from(0, input[0..at])
+        let held: u32 = input[at].to_u32() + input[at + 1].to_u32() * 256
+        if sum & 65535 != held { return (3, 0) }
+        at += 2
+    }
+    (0, at)
+}
+
+/// What flate2 says of a gzip stream that ends too soon after a whole header: "unexpected end of file" when it is the
+/// trailer that is cut, "incomplete deflate stream" when it is the data. The decoder doesn't say which. Whether the
+/// data was whole is found by giving the stream the trailer its own output has, in place of the last bytes of it (none
+/// to seven): a stream whose data was whole ends well, and one that was cut doesn't.
+priv fn archive_cut_text(input: [u8]) -> str {
+    // Every candidate shares the stream up to its last seven bytes. Replay that prefix once,
+    // keeping only a decoder checkpoint and the running CRC, then try the small tails.
+    let prefix = std.compress.gzip.GzipDecoder.with_options(std.compress.gzip.GzipOptions { max_out: thermite.MAX_UNPACKED + 1 })
+    let split: u64 = if input.len > 7 { input.len - 7 } else { 0 }
+    let at: u64 = 0
+    let chunk: Vec<u8> = []
+    let sum: u32 = 0
+    while at < split {
+        let end: u64 = if split - at > 65536 { at + 65536 } else { split }
+        let _ = std.compress.gzip.GzipDecoder.push_bounded(mut prefix, input[at..end], 0, mut chunk) ?? return "incomplete deflate stream"
+        sum = std.hash.crc32_from(sum, chunk)
+        chunk.clear()
+        at = end
+    }
+    for t in 0..8 {
+        if t > input.len { break }
+        let tail: [u8] = input[split..(input.len - t)]
+        let d = prefix.clone()
+        let out: Vec<u8> = []
+        // What the data decodes to, with whatever it fails on at the end (the trailer is not there, or is wrong) set aside.
+        let pushed: bool = try { let _ = std.compress.gzip.GzipDecoder.push_bounded(mut d, tail, 0, mut out)?; true } catch { _ => false }
+        if !pushed { continue }
+        let _ = try { std.compress.gzip.GzipDecoder.finish(mut d, mut out)? }
+        let trailer: Vec<u8> = []
+        let crc: u32 = std.hash.crc32_from(sum, out)
+        let size: u64 = std.compress.gzip.GzipDecoder.bytes_out(prefix) + out.len()
+        for k in 0..4 { trailer.push(((crc >> (k * 8).to_u32()) & 255).to_u8()) }
+        for k in 0..4 { trailer.push(((size >> (k * 8)) & 255).to_u8()) }
+        let held: [u8] = input[(input.len - t)..input.len]
+        let fits: bool = true
+        for i in 0..t { if held[i] != trailer[i] { fits = false } }
+        if !fits { continue }
+        let check = prefix.clone()
+        let whole: Vec<u8> = tail.to_vec()
+        whole.push_bytes(trailer)
+        let scratch: Vec<u8> = []
+        let ends: bool = try {
+            let _ = std.compress.gzip.GzipDecoder.push_bounded(mut check, whole, 0, mut scratch)?
+            let _ = std.compress.gzip.GzipDecoder.finish(mut check, mut scratch)?
+            true
+        } catch { _ => false }
+        if ends { return "unexpected end of file" }
+    }
+    "incomplete deflate stream"
+}
+
+/// Text in a header field: up to the first NUL.
+priv fn archive_text(field: [u8]) -> str {
+    let end: u64 = std.bytes.find_byte(field, 0, field.len, 0u8)
+    std.text.from_utf8_lossy(field[0..end])
+}
+
+/// A number in a header field: octal digits, as tar writes them.
+priv fn archive_octal(field: [u8]) -> Option<u64> {
+    let digits: str = archive_text(field).trim().clone()
+    if digits.len == 0 { return .Some(0) }
+    try { .Some(std.num.parse_u64_radix(digits, 8u8)?) } catch { _ => .None }
+}
+
+/// A pax record is "<length> <key>=<value>\n", length counting the whole record. Keep the
+/// first local path or last global comment, without allocating the unrelated metadata.
+priv fn archive_pax(data: [u8], key: str) -> Option<str> {
+    let out: Option<str> = .None
+    let at: u64 = 0
+    while at < data.len {
+        let space: u64 = std.bytes.find_byte(data, at, data.len, ' ')
+        if space >= data.len { break }
+        let digits: str = std.text.from_utf8_lossy(data[at..space])
+        let length: u64 = std.num.parse_u64(digits) ?? break
+        // The length counts the whole record, from where it starts.
+        if length <= space - at || length > data.len - at { break }
+        let end: u64 = at + length
+        while end > space + 1 && data[end - 1] == '\n' { end -= 1 }
+        let eq: u64 = std.bytes.find_byte(data, space + 1, end, '=')
+        if eq < end && eq - (space + 1) == key.len && std.text.from_utf8_lossy(data[(space + 1)..eq]) == key {
+            out = .Some(std.text.from_utf8_lossy(data[(eq + 1)..end]))
+            if key == "path" { break }
+        }
+        at += length
+    }
+    out
+}
+
+/// A path of an archive, with its "." steps and doubled slashes gone. None for one that leaves the archive.
+priv fn archive_tidy(path: str) -> Option<str> {
+    if path.starts_with("/") { return .None }
+    let clean: str = ""
+    let at: u64 = 0
+    while at < path.len {
+        let end: u64 = std.text.find_byte_in(path, at, path.len, '/')
+        if path[at..end] == ".." { return .None }
+        if end > at && path[at..end] != "." {
+            if clean.len > 0 { clean.push("/") }
+            clean.push(path[at..end])
+        }
+        at = end + 1
+    }
+    if clean.len == 0 { .None } else { .Some(clean) }
+}
+
+priv fn archive_zero(block: [u8]) -> bool {
+    for i in 0..block.len { if block[i] != 0 { return false } }
+    true
+}
+
+/// The files of a tar file, with the comment of its global header.
+fn thermite.read_tar(move bytes: Vec<u8>) -> thermite.Archive fails { thermite.ArchiveError } {
+    let tar: [u8] = bytes.view_of()
+    let comment: Option<str> = .None
+    let files: Vec<ArchiveEntry> = []
+    let at: u64 = 0
+    // What a header before an entry said about it: a long name, in pax's way or in GNU tar's.
+    let named: Option<str> = .None
+    while at + ARCHIVE_BLOCK <= tar.len {
+        let header: [u8] = tar[at..(at + ARCHIVE_BLOCK)]
+        if archive_zero(header) { break }
+        let size: u64 = match archive_octal(header[124..136]) { .Some(n) => n, .None => fail archive_error("an entry's size is not a number") }
+        let from: u64 = at + ARCHIVE_BLOCK
+        if size > tar.len - from { fail archive_error("the archive ends in the middle of an entry") }
+        let data: [u8] = tar[from..(from + size)]
+        let blocks: u64 = size / ARCHIVE_BLOCK
+        if size % ARCHIVE_BLOCK != 0 { blocks += 1 }
+        at = from + blocks * ARCHIVE_BLOCK
+        let kind: u8 = header[156]
+        if kind == 'g' {
+            let found = archive_pax(data, "comment")
+            if found.is_some() { comment = found }
+        } else if kind == 'x' {
+            named = archive_pax(data, "path")
+        } else if kind == 'L' {
+            named = .Some(archive_text(data))
+        } else if kind == '0' || kind == 0 {
+            let name: str = match named {
+                .Some(n) => n.clone(),
+                .None => {
+                    let short: str = archive_text(header[0..100])
+                    // ustar splits a long path into a prefix and a name.
+                    let prefix: str = archive_text(header[345..500])
+                    if header[257] == 'u' && header[258] == 's' && header[259] == 't' && header[260] == 'a' && header[261] == 'r' && prefix.len > 0 { "$prefix/$short" } else { short }
+                },
+            }
+            named = .None
+            let path: str = match archive_tidy(name) { .Some(p) => p.clone(), .None => fail archive_error("the path $name leaves the archive") }
+            files.push(ArchiveEntry { path, start: from, end: from + size })
+        } else {
+            // A directory, a link, a device: not a file of a plugin.
+            named = .None
+        }
+    }
+    thermite.Archive { tar: bytes, comment, files }
+}
+
+/// The files of a folder of an archive, by their paths in that folder. "strip" says how many leading folders every
+/// path loses first: a git host puts a repository's files under one folder named after the commit.
+fn thermite.archive_folder(archive: thermite.Archive, strip: u64, subdir: str) -> Vec<thermite.PackFile> {
+    let prefix: str = match archive_tidy(subdir) { .Some(f) => "$f/", .None => "" }
+    let out: Vec<thermite.PackFile> = []
+    for f in archive.files {
+        // splitn(strip + 1, '/').nth(strip): what is left after "strip" folders, when there are that many.
+        let at: u64 = 0
+        let seen: u64 = 0
+        let ok: bool = true
+        while seen < strip {
+            let slash: u64 = std.text.find_byte_in(f.path, at, f.path.len, '/')
+            if slash >= f.path.len { ok = false; break }
+            at = slash + 1
+            seen += 1
+        }
+        if !ok { continue }
+        if !f.path[at..f.path.len].starts_with(prefix) { continue }
+        let path: str = f.path[(at + prefix.len)..f.path.len].clone()
+        out.push(thermite.PackFile { path, content: archive.tar.view_of()[f.start..f.end].to_vec() })
+    }
+    out
+}
+
+/// How many leading folders the files of an archive share that isn't a plugin folder itself: one when everything is
+/// under a single folder and nothing at the top is a manifest, as a release tarball has it.
+fn thermite.archive_wrapped(archive: thermite.Archive) -> u64 {
+    if archive.files.len() == 0 { return 0 }
+    let slash: u64 = archive.files[0].path.find("/") ?? return 0
+    let prefix: str = archive.files[0].path[0..(slash + 1)].clone()
+    for f in archive.files {
+        if !f.path.starts_with(prefix) { return 0 }
+    }
+    1
+}
+
+/// A tar file of some files, gzipped: what a test serves (Rust: `archive::pack`).
+fn thermite.archive_pack(files: Vec<thermite.PackFile>, comment: Option<str>) -> Vec<u8> {
+    let tar: Vec<u8> = []
+    match comment {
+        .Some(c) => {
+            // A pax record counts its own length.
+            let body: str = " comment=$c\n"
+            let length: u64 = body.len + 1
+            while "${length}".len + body.len != length { length = "${length}".len + body.len }
+            archive_entry(mut tar, "pax_global_header", std.bytes.of_str("${length}$body"), 'g')
+        },
+        .None => (),
+    }
+    for f in files { archive_entry(mut tar, f.path, f.content, '0') }
+    for _i in 0..(ARCHIVE_BLOCK * 2) { tar.push(0u8) }
+    std.compress.gzip.compress(tar)
+}
+
+priv fn archive_entry(mut tar: Vec<u8>, name: str, data: [u8], kind: u8) {
+    let block: [u8; 512] = [0u8; 512]
+    // A long path goes into ustar's prefix and name.
+    let prefix: str = ""
+    let short: str = name.clone()
+    if name.len > 100 {
+        let limit: u64 = if name.len < 155 { name.len } else { 155 }
+        let cut: u64 = limit
+        let found: bool = false
+        let i: u64 = limit
+        while i > 0 {
+            i -= 1
+            if name.byte(i) == '/' { cut = i; found = true; break }
+        }
+        if found {
+            prefix = name[0..cut].clone()
+            short = name[(cut + 1)..name.len].clone()
+        }
+    }
+    let sb: Vec<u8> = std.bytes.of_str(short)
+    let n: u64 = if sb.len() < 100 { sb.len() } else { 100 }
+    for i in 0..n { block[i] = sb[i] }
+    archive_put(mut block, 100, "0000644\0")
+    archive_put(mut block, 108, "0000000\0")
+    archive_put(mut block, 116, "0000000\0")
+    archive_put(mut block, 124, "${archive_octal_text(data.len, 11)}\0")
+    archive_put(mut block, 136, "00000000000\0")
+    archive_put(mut block, 148, "        ")
+    block[156] = kind
+    archive_put(mut block, 257, "ustar\0")
+    archive_put(mut block, 263, "00")
+    archive_put(mut block, 345, prefix)
+    let sum: u64 = 0
+    for i in 0..512 { sum += block[i].to_u64() }
+    archive_put(mut block, 148, "${archive_octal_text(sum, 6)}\0 ")
+    tar.push_bytes(block)
+    tar.push_bytes(data)
+    while tar.len() % ARCHIVE_BLOCK != 0 { tar.push(0u8) }
+}
+
+priv fn archive_put(mut block: [u8; 512], at: u64, text: str) {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    for i in 0..b.len() { block[at + i] = b[i] }
+}
+
+/// `{n:0width$o}`.
+priv fn archive_octal_text(n: u64, width: u64) -> str {
+    let digits: Vec<u8> = []
+    let v: u64 = n
+    if v == 0 { digits.push('0') }
+    while v > 0 {
+        digits.push('0' + (v % 8).to_u8())
+        v = v / 8
+    }
+    let out: str = ""
+    for _i in digits.len()..width { out.push("0") }
+    let i: u64 = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(std.text.from_utf8_lossy(digits.view_of()[i..(i + 1)]))
+    }
+    out
+}

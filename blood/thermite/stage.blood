@@ -1,0 +1,201 @@
+namespace thermite;
+
+// Stages (D41). Rust: stage.rs. A stage exists once thermite stage new makes it, and thermite init makes the stage
+// dev. A command for a stage the stack doesn't have is E_STAGE_UNKNOWN, whose fix is the command that makes it. A
+// destroy empties a stage and leaves it, and thermite stage rm removes it (D44).
+//
+// "flag" is how the command named the stack's directory, " --dir <dir>" or nothing: a fix that is a command is the
+// command as it runs from where the failed one ran.
+
+/// The stage a command names, if it is a stage's name: letters, digits, - and _ (Rust: `stage::checked`).
+fn thermite.checked_stage(stage: Option<str>) -> str fails { thermite.Diag } {
+    let name: str = match stage {
+        .Some(s) => s.clone(),
+        .None => fail thermite.diag("E_NO_STAGE", "no stage was given, and there is no default stage", "pass --stage <name>"),
+    }
+    let valid: bool = name.len > 0
+    for i in 0..name.len {
+        let c: u8 = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { valid = false }
+    }
+    if !valid { fail thermite.diag("E_NO_STAGE", "$name is not a stage name", "use letters, digits, - and _") }
+    name
+}
+
+/// The stack a directory is: its path from the project's root, "." for the root itself.
+fn thermite.stack_of(dir: str, root: str) -> str {
+    match thermite.strip_prefix(dir, root) {
+        .Some(rel) => if rel.len == 0 { "." } else { rel.clone() },
+        .None => ".",
+    }
+}
+
+/// A stack as a message names it.
+fn thermite.stack_named(stack: str) -> str {
+    if stack == "." { return "the stack at the project's root" }
+    "stack $stack"
+}
+
+priv fn thermite_stage_exists(store: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    try { thermite.Store.has_stage(store, stack, stage)? } catch { e => fail thermite.store_failed(e) }
+}
+
+priv fn thermite_stage_names(store: thermite.Store, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    try { thermite.Store.stages(store, stack)? } catch { e => fail thermite.store_failed(e) }
+}
+
+/// What stages a stack has, as a message says it.
+priv fn thermite_stage_has(store: thermite.Store, stack: str) -> str needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    let names: Vec<str> = thermite_stage_names(store, stack)?
+    if names.len() == 0 { return "it has no stage yet" }
+    if names.len() == 1 { return "its one stage is ${names[0]}" }
+    "its stages are ${std.text.join(names, ", ")}"
+}
+
+/// A command for a stage the stack doesn't have.
+fn thermite.stage_unknown(store: thermite.Store, stack: str, stage: str) -> thermite.Diag needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    thermite.diag("E_STAGE_UNKNOWN", "${thermite.stack_named(stack)} has no stage $stage: ${thermite_stage_has(store, stack)?}", "run thermite stage new $stage")
+}
+
+/// A store that couldn't be written.
+fn thermite.store_failed(e: thermite.StoreError) -> thermite.Diag {
+    thermite.diag("E_STATE", e.text, "check the configured state backend and its read and write permissions, then retry")
+}
+
+/// The entry file of the stack in a directory: one of thermite.js and thermite.ts (Rust: `eval::entry_of`, here
+/// until the eval port has it).
+fn thermite.stage_entry_of(stack_dir: str) -> str needs { std.sys.Host } fails { thermite.Diag } {
+    let found: Vec<str> = []
+    for name in thermite.project_entries() {
+        if thermite.store_is_file(thermite.join(stack_dir, name)) { found.push(name.clone()) }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    if found.len() == 0 {
+        fail thermite.diag("E_NO_PROGRAM", "$stack_dir has no thermite.js or thermite.ts", "run the command in a stack's directory: one with a thermite.js")
+    }
+    fail thermite.diag("E_ENTRY_AMBIGUOUS", "$stack_dir has a thermite.js and a thermite.ts: a stack has one entry file", "remove one of the two")
+}
+
+/// thermite stage new: makes a stage of the stack in "dir", with nothing in it.
+fn thermite.cmd_stage_new(dir: str, name: str, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let stage: str = thermite.checked_stage(.Some(name.clone()))?
+    let project = thermite.usable_project(dir)?
+    let _ = thermite.stage_entry_of(dir)?
+    let stack: str = thermite.stack_of(dir, project.root)
+    let store = thermite.project_store(project)?
+    if thermite_stage_exists(store, stack, stage)? {
+        fail thermite.diag("E_STAGE_EXISTS", "${thermite.stack_named(stack)} has a stage $stage already", "run thermite plan --stage $stage$dir_flag")
+    }
+    // Once creation succeeds, init must not roll back the source because
+    // a subsequent list failed. The conditional save still decides races.
+    let stages = thermite_stage_names(store, stack)?
+    thermite.set_insert(mut stages, stage)
+    let state = thermite.State.new(project.lock.id, stack, stage)
+    try { thermite.Store.save(store, mut state)? } catch { thermite.StoreError { text } => fail thermite.store_failed(thermite.StoreError { text }) }
+    let out = jv.obj()
+    jv.Json.set(mut out, "stack", jv.s(stack))
+    jv.Json.set(mut out, "stage", jv.s(stage))
+    jv.Json.set(mut out, "stages", jv.strs(stages))
+    jv.Json.set(mut out, "next", jv.strs(["thermite plan --stage $stage", "thermite apply --stage $stage"]))
+    out
+}
+
+/// thermite stage rm: removes a stage of the stack in "dir" and every record thermite keeps of it (D44). A stage
+/// that holds resources is refused unless "force", and then its resources are forgotten, never deleted: the result
+/// says so, and lists them by the physical IDs an adopt takes them back by. A stage a run holds the lock of is
+/// refused either way.
+fn thermite.cmd_stage_rm(dir: str, name: str, force: bool, now: u64, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let stage: str = thermite.checked_stage(.Some(name.clone()))?
+    let project = thermite.usable_project(dir)?
+    let stack: str = thermite.stack_of(dir, project.root)
+    let store = thermite.project_store(project)?
+    let snapshot: Option<thermite.RemoteStage> = match store.remote {
+        .Some(cfg) => try { thermite_remote_read(cfg, thermite_remote_path(stack, stage))? } catch { e => fail thermite.store_failed(e) },
+        .None => .None,
+    }
+    let loaded: Option<thermite.State> = try {
+        match snapshot {
+            .Some(r) => .Some(r.state.clone()),
+            .None => if store.remote.is_some() { .None } else { thermite.Store.load(store, stack, stage)? },
+        }
+    } catch {
+        thermite.StoreError { text } => fail thermite.diag("E_STATE", text, "repair or remove the state file"),
+    }
+    let state: thermite.State = match loaded {
+        .Some(s) => s.clone(),
+        .None => fail thermite.diag("E_STAGE_UNKNOWN", "${thermite.stack_named(stack)} has no stage $stage to remove: ${thermite_stage_has(store, stack)?}", "name one of its stages: thermite stage ls$dir_flag lists them"),
+    }
+    let held = match snapshot {
+        .Some(r) => r.lock.clone(),
+        .None => try { thermite.Store.lock_holder(store, stack, stage)? } catch { e => fail thermite.store_failed(e) },
+    }
+    match held {
+        .Some(lock) => if lock.expires > now {
+            fail thermite.diag("E_APPLY_IN_PROGRESS", "a run holds the lock of stage $stage: removing the stage under it would lose what it writes", "wait for the run to end, or stop it with thermite abort --stage $stage$dir_flag")
+        },
+        .None => (),
+    }
+    let left = jv.arr()
+    for row in state.rows {
+        jv.Json.push(mut left, thermite_stage_left(row, row.physical))
+        for old in row.replaced { jv.Json.push(mut left, thermite_stage_left(row, old.physical)) }
+    }
+    let n: u64 = left.items.len()
+    if n > 0 && !force {
+        fail thermite.diag("E_STAGE_NOT_EMPTY", "stage $stage of ${thermite.stack_named(stack)} still holds $n resources: removing it would leave them in the cloud with nothing to manage them", "run thermite destroy --stage $stage$dir_flag first. Or thermite stage rm $stage --force$dir_flag, which forgets them and leaves them in the cloud")
+    }
+    // The stage no longer reads other stacks: their records of it go, as a destroy's do.
+    let own: str = "$stack@$stage"
+    for producer in state.uses.keys {
+        let at: Option<u64> = .None
+        for i in 0..producer.len { if producer.byte(i) == '@' { at = .Some(i) } }
+        match at {
+            .Some(i) => {
+                let other: str = producer[0..i].clone()
+                let other_stage: str = producer[(i + 1)..producer.len].clone()
+                try { thermite.Store.set_consumer(store, other, other_stage, own, [])? } catch { thermite.StoreError { text } => fail thermite.store_failed(thermite.StoreError { text }) }
+            },
+            .None => (),
+        }
+    }
+    try {
+        match snapshot {
+            .Some(r) => if store.remote is .Some(cfg) { thermite_remote_remove(cfg, r)? },
+            .None => thermite.Store.remove_stage(store, stack, stage)?,
+        }
+    } catch { e => fail thermite.store_failed(e) }
+    let out = jv.obj()
+    jv.Json.set(mut out, "stack", jv.s(stack))
+    jv.Json.set(mut out, "stage", jv.s(stage))
+    jv.Json.set(mut out, "removed", jv.b(true))
+    jv.Json.set(mut out, "stages", jv.strs(thermite_stage_names(store, stack)?))
+    if n > 0 {
+        jv.Json.set(mut out, "left", left)
+        jv.Json.set(mut out, "note", jv.s("--force removed thermite's records of stage $stage and nothing else: the $n resources it held are still in the cloud, and nothing manages them. An adopt by its physical ID takes one back"))
+    }
+    out
+}
+
+priv fn thermite_stage_left(row: thermite.Row, physical: str) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "key", jv.s(row.key))
+    jv.Json.set(mut out, "physical", jv.s(physical))
+    jv.Json.set(mut out, "ctx", jv.s(row.ctx))
+    out
+}
+
+/// thermite stage ls: the stages of the stack in "dir".
+fn thermite.cmd_stage_list(dir: str) -> jv.Json needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+    let project = try { thermite.usable_project(dir)? } catch {
+        d => {
+            if d.code == "E_NO_LOCK" { fail thermite.diag(d.code, d.message, "run thermite init, or thermite lock at the project root") }
+            fail d.clone()
+        },
+    }
+    let store = thermite.project_store(project)?
+    let stack: str = thermite.stack_of(dir, project.root)
+    let out = jv.obj()
+    jv.Json.set(mut out, "stack", jv.s(stack))
+    jv.Json.set(mut out, "stages", jv.strs(thermite_stage_names(store, stack)?))
+    out
+}

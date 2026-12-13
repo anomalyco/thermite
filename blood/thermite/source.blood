@@ -1,0 +1,442 @@
+namespace thermite;
+
+// Program files before they run: what can be known without running them, and the module syntax psychoscript doesn't
+// have yet (Rust: source.rs).
+//
+// A file is parsed once (js_parse.blood) and two things happen to it:
+//
+// - what can be known statically is collected: the plugin sources "thermite lock" pins, the stacks a program reads
+//   outputs from, relative imports, and calls that would make a plan nondeterministic (O27);
+// - import and export become a call and a trailing return, because a named module hands back its top-level return and
+//   psychoscript has no export (O37).
+//
+// Every edit adds text on the line it applies to, so every line number stays the file's own.
+
+/// What a file is to the program: the stack's entry file, whose top-level return is the stack's outputs, or a file
+/// another one imports, which hands back its exports. A plugin's files are modules.
+copy enum thermite.FileKind { Entry, Module }
+
+/// A file ready to compile, with what was found in it without running it.
+struct thermite.Prepared {
+    code: str
+    /// Every literal source of a "thermite.plugin" call, as the file writes it: both arms of a conditional count, and
+    /// a constant at the top of the file bound to a literal is that literal.
+    plugin_sources: Vec<str>
+    /// Every literal path of a "thermite.outputs" call, the same way.
+    output_paths: Vec<str>
+    /// Every relative import.
+    imports: Vec<str>
+    /// The names the file exports, in order. A re-export of everything ("export * from") isn't among them.
+    exports: Vec<str>
+    diagnostics: Vec<thermite.Diag>
+}
+
+/// Prepares one file. A file that doesn't parse comes back unchanged with an E_SYNTAX diagnostic. A TypeScript file
+/// has its types erased first, in place, so every line stays where it was (typescript.blood).
+fn thermite.prepare(source: str, file: str, kind: thermite.FileKind) -> thermite.Prepared {
+    if !thermite.is_typescript(file) { return thermite_source_prepare_js(source, file, kind) }
+    try {
+        let p = thermite.js_new(source, true)
+        let root: u64 = thermite_ts_parse(mut p, file)?
+        // Only reparse when erasure changed the tokens: blanking can change JS grouping and ASI.
+        if p.blanks.len() == 0 { return thermite_source_scan(p, root, file, kind) }
+        let erased: str = thermite_ts_erase(p)
+        thermite_source_prepare_js(erased, file, kind)
+    } catch {
+        e => thermite.Prepared {
+            code: source.clone(), plugin_sources: [], output_paths: [], imports: [], exports: [],
+            diagnostics: e.diagnostics.clone(),
+        },
+    }
+}
+
+/// The line of a byte offset, 1-based.
+fn thermite.js_line_of(source: str, offset: u64) -> u64 {
+    let end: u64 = if offset < source.len { offset } else { source.len }
+    let n: u64 = 1
+    for i in 0..end { if source.byte(i) == 10u8 { n += 1 } }
+    n
+}
+
+/// One change to the text: a range replaced.
+struct thermite.SourceEdit {
+    start: u64
+    end: u64
+    text: str
+}
+
+/// The pass over a file that collects its static facts and turns its module syntax into calls.
+struct thermite.SourceScan {
+    file: str
+    edits: Vec<thermite.SourceEdit>
+    /// (exported name, local name).
+    exported: Vec<str>
+    locals: Vec<str>
+    /// Locals whose every field is exported ("export * from").
+    spreads: Vec<str>
+    temp: u64
+    /// The constants at the top of the file that stand for literals.
+    root: u64
+    resolved: bool
+    consts: Map<str, Vec<str>>
+    out: thermite.Prepared
+}
+
+priv fn thermite_source_prepare_js(source: str, file: str, kind: thermite.FileKind) -> thermite.Prepared {
+    let p = thermite.js_new(source, false)
+    let root: u64 = try { thermite.js_program(mut p)? } catch {
+        e => {
+            let out = thermite.Prepared { code: source.clone(), plugin_sources: [], output_paths: [], imports: [], exports: [], diagnostics: [] }
+            out.diagnostics.push(thermite.Diag.at(
+                thermite.diag("E_SYNTAX", "$file does not parse: ${e.message}", "fix the syntax. A .js file is plain JavaScript: name the file .ts to have TypeScript's types taken off it"),
+                "$file:${thermite.js_line_of(source, e.at)}",
+            ))
+            return out
+        },
+    }
+    thermite_source_scan(p, root, file, kind)
+}
+
+priv fn thermite_source_scan(p: thermite.Js, root: u64, file: str, kind: thermite.FileKind) -> thermite.Prepared {
+    let out = thermite.Prepared { code: "", plugin_sources: [], output_paths: [], imports: [], exports: [], diagnostics: [] }
+    let scan = thermite.SourceScan {
+        file: file.clone(), edits: [], exported: [], locals: [], spreads: [], temp: 0,
+        root, resolved: false, consts: Map.new(), out,
+    }
+    thermite_source_visit(p, root, mut scan)
+    let code: str = thermite_source_apply(p.src, mut scan.edits)
+    if !(kind is thermite.FileKind.Entry) {
+        code.push("\n;return {")
+        for i in 0..scan.exported.len() {
+            code.push(" ${thermite_source_property_name(scan.exported[i])}: ${scan.locals[i]},")
+        }
+        for local in scan.spreads { code.push(" ...$local,") }
+        code.push(" };\n")
+    }
+    let result: thermite.Prepared = scan.out
+    result.exports = scan.exported
+    result.code = code
+    result
+}
+
+/// Every binding identifier of the tree, and how many times each name is bound.
+fn thermite.js_count_bindings(p: thermite.Js, n: u64, mut out: Map<str, u64>) {
+    let node: thermite.JsNode = p.nodes[n]
+    if node.kind == thermite.JN_BIND {
+        let had: u64 = out.lookup(node.text) ?? 0
+        out.insert(node.text.clone(), had + 1)
+    }
+    for k in node.kids { thermite.js_count_bindings(p, k, mut out) }
+}
+
+priv fn thermite_source_apply(source: str, mut edits: Vec<thermite.SourceEdit>) -> str {
+    if edits.len() == 0 { return source.clone() }
+    edits.sort_by(|a: thermite.SourceEdit, b: thermite.SourceEdit| -> Ordering {
+        if a.start < b.start { Ordering.Less } else { if a.start > b.start { Ordering.Greater } else { Ordering.Equal } }
+    })
+    let out: str = ""
+    let cursor: u64 = 0
+    for e in edits {
+        if e.start < cursor { continue }
+        out.push(source[cursor..e.start].clone())
+        out.push(e.text)
+        cursor = e.end
+    }
+    if cursor < source.len { out.push(source[cursor..source.len].clone()) }
+    out
+}
+
+/// An export's name as an object key.
+priv fn thermite_source_property_name(name: str) -> str {
+    let plain: bool = name.len > 0 && !thermite.js_digit(name.byte(0))
+    for i in 0..name.len {
+        let c: u8 = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') { plain = false }
+    }
+    if plain { return name.clone() }
+    jv.Json.write(jv.s(name))
+}
+
+priv fn thermite_source_at(p: thermite.Js, scan: thermite.SourceScan, offset: u64) -> str {
+    "${scan.file}:${thermite.js_line_of(p.src, offset)}"
+}
+
+priv fn thermite_source_replace(mut scan: thermite.SourceScan, start: u64, end: u64, text: str) {
+    scan.edits.push(thermite.SourceEdit { start, end, text: text.clone() })
+}
+
+/// Replaces a whole statement with text on one line, keeping the line count of what it replaces.
+priv fn thermite_source_replace_statement(p: thermite.Js, mut scan: thermite.SourceScan, n: u64, text: str) {
+    let start: u64 = p.nodes[n].start
+    let end: u64 = p.nodes[n].end
+    let t: str = text.clone()
+    for i in start..end { if p.src.byte(i) == 10u8 { t.push("\n") } }
+    thermite_source_replace(mut scan, start, end, t)
+}
+
+priv fn thermite_source_temp(mut scan: thermite.SourceScan, prefix: str) -> str {
+    scan.temp += 1
+    "__$prefix${scan.temp}"
+}
+
+priv fn thermite_source_import_call(p: thermite.Js, mut scan: thermite.SourceScan, specifier: str, start: u64) -> str {
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        scan.out.imports.push(specifier.clone())
+    } else {
+        let at: str = thermite_source_at(p, scan, start)
+        scan.out.diagnostics.push(thermite.Diag.at(
+            thermite.diag("E_IMPORT", "\"$specifier\" is not a file of this program. There are no packages", "import program files by relative path. A plugin is a value: thermite.plugin(source, config)"),
+            at,
+        ))
+    }
+    "__t.im(${jv.Json.write(jv.s(specifier))})"
+}
+
+priv fn thermite_source_nondeterministic(p: thermite.Js, mut scan: thermite.SourceScan, what: str, start: u64) {
+    let at: str = thermite_source_at(p, scan, start)
+    scan.out.diagnostics.push(thermite.Diag.at(
+        thermite.diag("E_NONDETERMINISTIC", "$what gives a different value on every run, and a program runs many times per plan", "remove the call. Take times and random values from a resource output or a read"),
+        at,
+    ))
+}
+
+/// The constants at the top of a file that stand for literals: `const source = "./plugins/aws"`, or a conditional
+/// between literals, which a "thermite.plugin" or a "thermite.outputs" call may name in place of the literal (D32). A
+/// name the file binds more than once is left out: a parameter or an inner variable of that name could be what a call
+/// names.
+priv fn thermite_source_literal_consts(p: thermite.Js, root: u64, bindings: Map<str, u64>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for s in p.nodes[root].kids {
+        let d: u64 = s
+        if p.nodes[d].kind == thermite.JN_EXPORT_DECL { d = p.nodes[d].kids[0] }
+        if p.nodes[d].kind != thermite.JN_VAR || p.nodes[d].text != "const" { continue }
+        for decl in p.nodes[d].kids {
+            let dn: thermite.JsNode = p.nodes[decl]
+            if dn.flags != 1 || p.nodes[dn.kids[0]].kind != thermite.JN_BIND { continue }
+            let name: str = p.nodes[dn.kids[0]].text.clone()
+            let found: Vec<str> = []
+            if (bindings.lookup(name) ?? 0) == 1 && thermite_source_literals(p, dn.kids[1], out, mut found) {
+                out.insert(name, found)
+            }
+        }
+    }
+    out
+}
+
+/// The literal strings an argument can be: a string, a conditional between literals, or a constant that stands for
+/// them.
+priv fn thermite_source_literals(p: thermite.Js, n: u64, consts: Map<str, Vec<str>>, mut out: Vec<str>) -> bool {
+    let node: thermite.JsNode = p.nodes[n]
+    let k: u8 = node.kind
+    if k == thermite.JN_IDENT {
+        match consts.lookup(node.text) {
+            .Some(found) => {
+                for f in found { out.push(f.clone()) }
+                return true
+            },
+            .None => return false,
+        }
+    }
+    if k == thermite.JN_STR {
+        out.push(node.text.clone())
+        return true
+    }
+    if k == thermite.JN_TPL {
+        if node.kids.len() == 0 && (node.flags & 2) != 0 {
+            out.push(node.text.clone())
+            return true
+        }
+        return false
+    }
+    if k == thermite.JN_COND {
+        return thermite_source_literals(p, node.kids[1], consts, mut out) && thermite_source_literals(p, node.kids[2], consts, mut out)
+    }
+    if k == thermite.JN_PAREN { return thermite_source_literals(p, node.kids[0], consts, mut out) }
+    false
+}
+
+/// The names a pattern binds.
+fn thermite.js_binding_names(p: thermite.Js, n: u64, mut out: Vec<str>) {
+    let k: u8 = p.nodes[n].kind
+    if k == thermite.JN_BIND {
+        out.push(p.nodes[n].text.clone())
+        return
+    }
+    if k == thermite.JN_OPAT || k == thermite.JN_APAT {
+        for c in p.nodes[n].kids { thermite.js_binding_names(p, c, mut out) }
+        return
+    }
+    if k == thermite.JN_PPROP {
+        let last: u64 = p.nodes[n].kids[p.nodes[n].kids.len() - 1]
+        thermite.js_binding_names(p, last, mut out)
+        return
+    }
+    if k == thermite.JN_REST || k == thermite.JN_DEFAULT { thermite.js_binding_names(p, p.nodes[n].kids[0], mut out) }
+}
+
+priv fn thermite_source_walk(p: thermite.Js, n: u64, mut scan: thermite.SourceScan) {
+    for k in p.nodes[n].kids { thermite_source_visit(p, k, mut scan) }
+}
+
+/// The visitor: a node, then (for most) its children, in source order.
+priv fn thermite_source_visit(p: thermite.Js, n: u64, mut scan: thermite.SourceScan) {
+    let k: u8 = p.nodes[n].kind
+    let start: u64 = p.nodes[n].start
+    if k == thermite.JN_MEMBER {
+        let object: u64 = p.nodes[n].kids[0]
+        if p.nodes[object].kind == thermite.JN_IDENT {
+            let o: str = p.nodes[object].text.clone()
+            let prop: str = p.nodes[n].text.clone()
+            if o == "Math" && prop == "random" { thermite_source_nondeterministic(p, mut scan, "Math.random()", start) }
+            if o == "Date" && prop == "now" { thermite_source_nondeterministic(p, mut scan, "Date.now()", start) }
+            if o == "performance" && prop == "now" { thermite_source_nondeterministic(p, mut scan, "performance.now()", start) }
+            if o == "crypto" { thermite_source_nondeterministic(p, mut scan, "crypto", start) }
+        }
+    }
+    if k == thermite.JN_NEW {
+        let callee: u64 = p.nodes[n].kids[0]
+        if p.nodes[callee].kind == thermite.JN_IDENT && p.nodes[callee].text == "Date" && p.nodes[n].kids.len() == 1 {
+            thermite_source_nondeterministic(p, mut scan, "new Date()", start)
+        }
+    }
+    if k == thermite.JN_CALL {
+        thermite_source_call(p, n, mut scan)
+    }
+    if k == thermite.JN_IMPORT {
+        thermite_source_import(p, n, mut scan)
+        return
+    }
+    if k == thermite.JN_EXPORT_DECL {
+        let decl: u64 = p.nodes[n].kids[0]
+        let names: Vec<str> = []
+        let dk: u8 = p.nodes[decl].kind
+        if dk == thermite.JN_VAR {
+            for d in p.nodes[decl].kids { thermite.js_binding_names(p, p.nodes[d].kids[0], mut names) }
+        }
+        if (dk == thermite.JN_FUNC || dk == thermite.JN_CLASS) && (p.nodes[decl].flags & 1) != 0 {
+            names.push(p.nodes[p.nodes[decl].kids[0]].text.clone())
+        }
+        for name in names {
+            scan.exported.push(name.clone())
+            scan.locals.push(name.clone())
+        }
+        thermite_source_replace(mut scan, start, p.nodes[decl].start, "")
+        thermite_source_walk(p, n, mut scan)
+        return
+    }
+    if k == thermite.JN_EXPORT_NAMED {
+        for s in p.nodes[n].kids {
+            scan.exported.push(p.nodes[s].text2.clone())
+            scan.locals.push(p.nodes[s].text.clone())
+        }
+        thermite_source_replace_statement(p, mut scan, n, "")
+        return
+    }
+    if k == thermite.JN_EXPORT_FROM {
+        let call: str = thermite_source_import_call(p, mut scan, p.nodes[n].text, start)
+        let fields: Vec<str> = []
+        for s in p.nodes[n].kids {
+            let local: str = thermite_source_temp(mut scan, "re")
+            fields.push("${thermite_source_property_name(p.nodes[s].text)}: $local")
+            scan.exported.push(p.nodes[s].text2.clone())
+            scan.locals.push(local)
+        }
+        thermite_source_replace_statement(p, mut scan, n, "const { ${std.text.join(fields, ", ")} } = $call;")
+        return
+    }
+    if k == thermite.JN_EXPORT_ALL {
+        let call: str = thermite_source_import_call(p, mut scan, p.nodes[n].text, start)
+        let local: str = thermite_source_temp(mut scan, "all")
+        if p.nodes[n].flags == 1 {
+            scan.exported.push(p.nodes[n].text2.clone())
+            scan.locals.push(local.clone())
+        } else {
+            scan.spreads.push(local.clone())
+        }
+        thermite_source_replace_statement(p, mut scan, n, "const $local = $call;")
+        return
+    }
+    if k == thermite.JN_EXPORT_DEFAULT {
+        let decl: u64 = p.nodes[n].kids[0]
+        let dk: u8 = p.nodes[decl].kind
+        if (dk == thermite.JN_FUNC || dk == thermite.JN_CLASS) && (p.nodes[decl].flags & 1) != 0 {
+            scan.exported.push("default")
+            scan.locals.push(p.nodes[p.nodes[decl].kids[0]].text.clone())
+            thermite_source_replace(mut scan, start, p.nodes[decl].start, "")
+        } else {
+            scan.exported.push("default")
+            scan.locals.push("__default")
+            thermite_source_replace(mut scan, start, p.nodes[decl].start, "const __default = ")
+        }
+        thermite_source_walk(p, n, mut scan)
+        return
+    }
+    thermite_source_walk(p, n, mut scan)
+}
+
+priv fn thermite_source_call(p: thermite.Js, n: u64, mut scan: thermite.SourceScan) {
+    let start: u64 = p.nodes[n].start
+    let callee: u64 = p.nodes[n].kids[0]
+    if p.nodes[callee].kind == thermite.JN_IDENT && p.nodes[callee].text == "Date" {
+        thermite_source_nondeterministic(p, mut scan, "Date()", start)
+    }
+    if p.nodes[callee].kind != thermite.JN_MEMBER { return }
+    let object: u64 = p.nodes[callee].kids[0]
+    if p.nodes[object].kind != thermite.JN_IDENT || p.nodes[object].text != "thermite" { return }
+    let plugin: bool = p.nodes[callee].text == "plugin"
+    if !plugin && p.nodes[callee].text != "outputs" { return }
+    let found: Vec<str> = []
+    let literal = false
+    if p.nodes[n].kids.len() > 1 {
+        let arg: u64 = p.nodes[n].kids[1]
+        // Most files (drivers, plans, helpers) need no binding table. Count the whole
+        // tree on first use so even a later shadowing parameter disqualifies a name.
+        if !scan.resolved && p.nodes[arg].kind != thermite.JN_STR && p.nodes[arg].kind != thermite.JN_TPL {
+            let bindings: Map<str, u64> = Map.new()
+            thermite.js_count_bindings(p, scan.root, mut bindings)
+            scan.consts = thermite_source_literal_consts(p, scan.root, bindings)
+            scan.resolved = true
+        }
+        literal = thermite_source_literals(p, arg, scan.consts, mut found)
+    }
+    if literal {
+        for v in found {
+            if plugin {
+                if !scan.out.plugin_sources.contains(v) { scan.out.plugin_sources.push(v.clone()) }
+            } else {
+                if !scan.out.output_paths.contains(v) { scan.out.output_paths.push(v.clone()) }
+            }
+        }
+    } else {
+        let code: str = if plugin { "E_PLUGIN_SOURCE" } else { "E_OUTPUTS_PATH" }
+        let what: str = if plugin { "the source of thermite.plugin" } else { "the path of thermite.outputs" }
+        let at: str = thermite_source_at(p, scan, start)
+        scan.out.diagnostics.push(thermite.Diag.at(
+            thermite.diag(code, "$what must be a string literal, or a constant at the top of the file bound to one, so that it can be found without running the program", "write the string in the call, or bind it once at the top of the file (const source = \"./plugins/name\") and name the constant. A conditional between two literals is fine"),
+            at,
+        ))
+    }
+}
+
+priv fn thermite_source_import(p: thermite.Js, n: u64, mut scan: thermite.SourceScan) {
+    let call: str = thermite_source_import_call(p, mut scan, p.nodes[n].text, p.nodes[n].start)
+    let ns: str = ""
+    let has_ns = false
+    let fields: Vec<str> = []
+    for s in p.nodes[n].kids {
+        let spec: thermite.JsNode = p.nodes[s]
+        if spec.flags == 0 { fields.push("${thermite_source_property_name(spec.text)}: ${spec.text2}") }
+        if spec.flags == 1 { fields.push("default: ${spec.text2}") }
+        if spec.flags == 2 {
+            ns = spec.text2.clone()
+            has_ns = true
+        }
+    }
+    let text: str = ""
+    if has_ns {
+        if fields.len() == 0 { text = "const $ns = $call;" } else { text = "const $ns = $call; const { ${std.text.join(fields, ", ")} } = $ns;" }
+    } else {
+        if fields.len() == 0 { text = "$call;" } else { text = "const { ${std.text.join(fields, ", ")} } = $call;" }
+    }
+    thermite_source_replace_statement(p, mut scan, n, text)
+}

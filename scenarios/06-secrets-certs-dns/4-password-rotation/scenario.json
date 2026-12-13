@@ -1,0 +1,145 @@
+{
+  "id": "06-4",
+  "title": "Database password rotation with zero downtime",
+  "source": "06-secrets-certs-dns.md, scenario 4",
+  "verdict": "passes",
+  "notes": "v2's rotation silently no-opped because only the handle was hashed. Here the fingerprint is in every row that takes the secret: after a rotation in the store the plan shows an update, with the rotation as its cause, on exactly the resources that hold it, and the function that only holds the ARN is untouched. A rotation between plan and apply is E_SECRET_ROTATED. thermite rotates nothing itself, so a dual-password window is a property of the store.",
+  "issues": [],
+  "stage": "prod",
+  "seed": {
+    "secrets": [
+      {
+        "id": "db/app",
+        "version": "v1",
+        "fields": {
+          "password": "app-password-PLANTED-v1"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "live": 7
+      }
+    },
+    {
+      "name": "the store rotates the password",
+      "cloud": [
+        {
+          "secret": {
+            "id": "db/app",
+            "version": "v2",
+            "fields": {
+              "password": "app-password-PLANTED-v2"
+            }
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.secretsmanager.Secret:db-app-user": "update",
+          "fake.command.Command:create-user": "update",
+          "fake.http.Request:verify-app": "update"
+        },
+        "includes": [
+          "rotated",
+          "\"status\": \"rotated\""
+        ]
+      }
+    },
+    {
+      "name": "it rotates again before the plan is applied",
+      "cloud": [
+        {
+          "secret": {
+            "id": "db/app",
+            "version": "v3",
+            "fields": {
+              "password": "app-password-PLANTED-v3"
+            }
+          }
+        }
+      ],
+      "run": "apply",
+      "args": [
+        "--plan",
+        "$plan"
+      ],
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_ROTATED"
+        ],
+        "mutations": 0
+      }
+    },
+    {
+      "name": "plan again, apply",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2
+      }
+    },
+    {
+      "name": "the new password doesn't verify",
+      "cloud": [
+        {
+          "secret": {
+            "id": "db/app",
+            "version": "v4",
+            "fields": {
+              "password": "app-password-PLANTED-v4"
+            }
+          }
+        },
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.http.Request:verify-app"
+              },
+              "times": -1,
+              "fail": {
+                "tag": "fake.http.Failed",
+                "message": "dbConnected: false"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "outcome": "failed",
+        "failed": {
+          "fake.http.Request:verify-app": "fake.http.Failed"
+        }
+      }
+    },
+    {
+      "cloud": [
+        {
+          "chaos": []
+        }
+      ],
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,183 @@
+{
+  "plugin": "random",
+  "source": "./plugins/random",
+  "hash": "sha256:3460af1b43329627ad9e4ee1d15d7a1d24eb1cb63dc7918795d0b09199aff35c",
+  "config": {},
+  "types": {
+    "random.Id": {
+      "kind": "resource",
+      "props": {
+        "byteLength": {
+          "type": "number",
+          "required": true,
+          "replace": true
+        },
+        "keepers": {
+          "type": "any",
+          "replace": true
+        },
+        "prefix": {
+          "type": "string",
+          "replace": true
+        }
+      },
+      "outputs": {
+        "base64url": {
+          "type": "string",
+          "stable": true
+        },
+        "hex": {
+          "type": "string",
+          "stable": true
+        }
+      },
+      "replace": "create-first",
+      "errors": [],
+      "delete": "none",
+      "effect": false,
+      "stateful": false
+    },
+    "random.Integer": {
+      "kind": "resource",
+      "props": {
+        "keepers": {
+          "type": "any",
+          "replace": true
+        },
+        "max": {
+          "type": "number",
+          "required": true,
+          "replace": true
+        },
+        "min": {
+          "type": "number",
+          "required": true,
+          "replace": true
+        }
+      },
+      "outputs": {
+        "result": {
+          "type": "number",
+          "stable": true
+        }
+      },
+      "replace": "create-first",
+      "errors": [],
+      "delete": "none",
+      "effect": false,
+      "stateful": false
+    },
+    "random.Password": {
+      "kind": "resource",
+      "props": {
+        "keepers": {
+          "type": "any",
+          "replace": true
+        },
+        "length": {
+          "type": "number",
+          "required": true,
+          "replace": true
+        },
+        "lower": {
+          "type": "boolean",
+          "replace": true
+        },
+        "numeric": {
+          "type": "boolean",
+          "replace": true
+        },
+        "overrideSpecial": {
+          "type": "string",
+          "replace": true
+        },
+        "special": {
+          "type": "boolean",
+          "replace": true
+        },
+        "upper": {
+          "type": "boolean",
+          "replace": true
+        }
+      },
+      "outputs": {
+        "result": {
+          "type": "string",
+          "stable": true,
+          "secret": true
+        }
+      },
+      "replace": "create-first",
+      "errors": [],
+      "delete": "none",
+      "effect": false,
+      "stateful": false
+    },
+    "random.String": {
+      "kind": "resource",
+      "props": {
+        "keepers": {
+          "type": "any",
+          "replace": true
+        },
+        "length": {
+          "type": "number",
+          "required": true,
+          "replace": true
+        },
+        "lower": {
+          "type": "boolean",
+          "replace": true
+        },
+        "numeric": {
+          "type": "boolean",
+          "replace": true
+        },
+        "overrideSpecial": {
+          "type": "string",
+          "replace": true
+        },
+        "special": {
+          "type": "boolean",
+          "replace": true
+        },
+        "upper": {
+          "type": "boolean",
+          "replace": true
+        }
+      },
+      "outputs": {
+        "result": {
+          "type": "string",
+          "stable": true
+        }
+      },
+      "replace": "create-first",
+      "errors": [],
+      "delete": "none",
+      "effect": false,
+      "stateful": false
+    },
+    "random.Uuid": {
+      "kind": "resource",
+      "props": {
+        "keepers": {
+          "type": "any",
+          "replace": true
+        }
+      },
+      "outputs": {
+        "result": {
+          "type": "string",
+          "stable": true
+        }
+      },
+      "replace": "create-first",
+      "errors": [],
+      "delete": "none",
+      "effect": false,
+      "stateful": false
+    }
+  },
+  "components": []
+}

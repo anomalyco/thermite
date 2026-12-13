@@ -1,0 +1,459 @@
+namespace thermite;
+
+// What apply and destroy share (Rust: apply/mod.rs `Run`, `Failed`, `result_json`, `delete_marker`, and of
+// apply/change.rs `run_delete`, `destroy_physical`, `timed_out`, `row_for_driver`; crash.rs's switch is crash.blood).
+// A run holds its journal (the state) and writes it whole after every step; the command's eval world, with the plugins
+// and what the command cached, is in `thermite.EvalBox`, taken out for the length of a step that needs it.
+
+/// A resource that failed at apply or destroy: data, not an exception (D5).
+struct thermite.Failed {
+    key: str
+    at: Option<str>
+    tag: str
+    message: str
+    transient: bool
+    attempts: u64
+    fix: Option<str>
+}
+
+fn thermite.Failed.json(f: thermite.Failed) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "key", jv.s(f.key))
+    match f.at { .Some(a) => jv.Json.set(mut out, "at", jv.s(a)), .None => () }
+    jv.Json.set(mut out, "tag", jv.s(f.tag))
+    jv.Json.set(mut out, "message", jv.s(f.message))
+    jv.Json.set(mut out, "transient", jv.b(f.transient))
+    jv.Json.set(mut out, "attempts", jv.u(f.attempts))
+    match f.fix { .Some(x) => jv.Json.set(mut out, "fix", jv.s(x)), .None => () }
+    out
+}
+
+fn thermite.failed_of(key: str, tag: str, message: str, transient: bool) -> thermite.Failed {
+    thermite.Failed { key: key.clone(), at: .None, tag: tag.clone(), message: message.clone(), transient, attempts: 1, fix: .None }
+}
+
+fn thermite.failed_store(key: str, d: thermite.Diag) -> thermite.Failed {
+    thermite.Failed { key: key.clone(), at: .None, tag: d.code.clone(), message: d.message.clone(), transient: false, attempts: 1, fix: .Some(d.fix.clone()) }
+}
+
+/// What a run that was killed on purpose says of the write it didn't make (crate::crash).
+fn thermite.crashed() -> thermite.Diag {
+    thermite.diag("E_CRASHED", "the run was killed as a crash kills one: it writes nothing more", "run the same command again: it continues from what the journal says")
+}
+
+/// One run of apply or destroy (Rust: `Run`): the stack, its journal, and what it prints as it goes.
+struct thermite.Run {
+    o: thermite.Opened
+    id: str
+    plan: str
+    state: thermite.State
+    /// Rows that held an intent when the run started: a call may have been in flight when an earlier run died.
+    recovering: Vec<str>
+    /// How many times the run has written the journal: what the tape's notes of saves are matched against.
+    saves: u64
+}
+
+/// Where a run's events go (Rust: the `events` sink an apply and a destroy take): printed as lines of JSON
+/// (`thermite.JsonEvents`) or as text (`thermite.TextEvents`) by the CLI, or kept or dropped by plugin test.
+service thermite.Events {
+    fn event(e: jv.Json);
+}
+
+layer thermite.JsonEvents: thermite.Events needs { std.sys.Stdio } {
+    fn event(e: jv.Json) { thermite.line(e) }
+}
+
+layer thermite.TextEvents: thermite.Events needs { std.sys.Stdio } {
+    fn event(e: jv.Json) { thermite.say(thermite.event_text(e)) }
+}
+
+/// What nobody listens to (Rust: plugintest's `quiet`).
+layer thermite.QuietEvents: thermite.Events {
+    fn event(e: jv.Json) { () }
+}
+
+/// One event of a run, `{ event: name, ...fields }`, to wherever events go.
+fn thermite.run_event(name: str, fields: jv.Json) needs { thermite.Events } {
+    let out = jv.obj()
+    jv.Json.set(mut out, "event", jv.s(name))
+    for i in 0..fields.keys.len() { jv.Json.set(mut out, fields.keys[i], fields.items[i].clone()) }
+    thermite.Events.event(out)
+}
+
+/// An event as the CLI prints it without --json: "<name>: <what>" (main.rs's `events`).
+fn thermite.event_text(out: jv.Json) -> str {
+    let name: str = jv.Json.get(out, "event").text()
+    let what: str = ""
+    if name == "preview" { what = "as previewed, ${jv.Json.write(jv.Json.get(out, "approved"))}" }
+    else if name == "retry" { what = "${jv.Json.get(out, "key").text()} after ${jv.Json.get(out, "tag").text()} (attempt ${jv.Json.write(jv.Json.get(out, "attempt"))})" }
+    else { what = jv.Json.get(out, "key").as_str() ?? (jv.Json.get(out, "plan").as_str() ?? "") }
+    "$name: $what"
+}
+
+/// Writes the journal (Rust: `Run::save`). A run that was killed writes nothing more.
+fn thermite.run_save(mut run: thermite.Run) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    if thermite.Crash.dead() { fail thermite.crashed() }
+    // Remote save checks ownership against the very ETag it replaces.
+    if run.o.store.remote.is_none() && run.plan.len > 0 && !thermite_owns_lock(run.o, run.id) { fail thermite_lost_lock(run.id) }
+    try { thermite.Store.save_owned(run.o.store, mut run.state, run.id)? } catch {
+        e => fail thermite.store_failed(e),
+    }
+    run.saves += 1
+}
+
+/// Makes sure the host holds the bytes of a handle a call is about to use (Rust: `Run::ensure_secret`).
+fn thermite.run_ensure_secret(run: thermite.Run, id: str) -> bool needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    if thermite.HandleStore.has_value(id) { return true }
+    let w: thermite.World = thermite.EvalBox.take()
+    let ok: bool = false
+    if id.starts_with("out:") {
+        ok = thermite.hold_secret(w.ctx, run.state.rows, id)
+    } else if thermite.hold_secret(w.ctx, [], id) {
+        ok = true
+    } else {
+        // A secret that came from a read the program no longer makes: the read is run again, as its recipe says.
+        let has: bool = false
+        for e in run.state.recipes { if e.id == id { has = true } }
+        let rows: Vec<thermite.Row> = if has { run.state.rows.clone() } else { [] }
+        let recipes: Vec<thermite.RecipeEntry> = if has { run.state.recipes.clone() } else { [] }
+        ok = thermite.hold(mut w.ctx, rows, recipes, id, 0)
+    }
+    thermite.EvalBox.put(w)
+    ok
+}
+
+/// The config a row's driver gets when the row is deleted (Rust: `Run::row_config`).
+fn thermite.run_row_config(run: thermite.Run, plugin: thermite.PluginRef) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let all: bool = true
+    for id in thermite.refs_of(plugin.config).secrets { if !thermite.HandleStore.has_value(id) { all = false } }
+    if all { return thermite.driver_config(plugin.config, plugin.target) }
+    let w: thermite.World = thermite.EvalBox.take()
+    let out: jv.Json = thermite.row_config(mut w.ctx, run.state.rows, run.state.recipes, plugin)
+    thermite.EvalBox.put(w)
+    out
+}
+
+/// What an error about a row's credentials adds (Rust: `Run::credential_note`).
+fn thermite.run_credential_note(run: thermite.Run, plugin: thermite.PluginRef) -> str needs { thermite.EvalBox, thermite.HandleStore } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let note: str = thermite.credential_note(w.ctx, run.state.recipes, plugin)
+    thermite.EvalBox.put(w)
+    note
+}
+
+/// A plugin of the command, by hash.
+fn thermite.run_plugin(hash: str) -> Option<thermite.Plugin> needs { thermite.EvalBox } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let found: Option<thermite.Plugin> = match thermite.ctx_plugin_by_hash(w.ctx, hash) { .Some(i) => .Some(thermite.ctx_plugin(w.ctx, i)), .None => .None }
+    thermite.EvalBox.put(w)
+    found
+}
+
+/// The stack's directory: where a driver's relative paths are.
+fn thermite.run_cwd(run: thermite.Run) -> str { run.o.stack_dir.clone() }
+
+/// A row as a driver gets it: its inputs, and its outputs with every sealed one as its handle.
+fn thermite.row_for_driver(run: thermite.Run, key: str, inputs: jv.Json, outputs: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    for id in thermite.refs_of(inputs).secrets { let _ = thermite.run_ensure_secret(run, id) }
+    let shown: jv.Json = outputs.clone()
+    if jv.Json.is_obj(outputs) {
+        shown = jv.obj()
+        for i in 0..outputs.keys.len() {
+            let name: str = outputs.keys[i]
+            if thermite.as_sealed(outputs.items[i]).is_some() {
+                let handle: str = thermite.output_handle(key, name)
+                let _ = thermite.run_ensure_secret(run, handle)
+                jv.Json.set(mut shown, name, thermite.secret_marker(handle))
+            } else {
+                jv.Json.set(mut shown, name, outputs.items[i].clone())
+            }
+        }
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "inputs", inputs.clone())
+    jv.Json.set(mut out, "outputs", shown)
+    out
+}
+
+/// Outputs without the sealed ones.
+fn thermite.plain_outputs(outputs: jv.Json) -> jv.Json {
+    if !jv.Json.is_obj(outputs) { return outputs.clone() }
+    let out = jv.obj()
+    for i in 0..outputs.keys.len() {
+        if thermite.as_sealed(outputs.items[i]).is_none() { jv.Json.set(mut out, outputs.keys[i], outputs.items[i].clone()) }
+    }
+    out
+}
+
+/// A call that ran past its timeout (D40). Nobody knows what it did, so its intent stays.
+fn thermite.timed_out(key: str, at: Option<str>, operation: str, bound: Option<thermite.Bound>) -> thermite.Failed {
+    let limit: str = thermite.duration_render(thermite.DRIVER_CALL_TIMEOUT_MS)
+    let by: str = "the longest one call may take"
+    let ms: u64 = thermite.DRIVER_CALL_TIMEOUT_MS
+    match bound {
+        .Some(b) => {
+            limit = b.text.clone()
+            by = if b.set_by == "program" { "the timeout its option timeouts.$operation sets" } else { "the timeout its type sets" }
+            ms = b.ms
+        },
+        .None => (),
+    }
+    let doubled: u64 = if ms > thermite.U64_MAX / 2 { thermite.U64_MAX } else { ms * 2 }
+    let longer: str = thermite.duration_render(doubled)
+    thermite.Failed {
+        key: key.clone(), at: at.clone(), tag: "E_TIMEOUT",
+        message: "the $operation of $key ran past $limit, $by",
+        transient: false, attempts: 1,
+        fix: .Some("run the command again: it picks up what this one started. To wait longer, give $key the option timeouts: { $operation: \"$longer\" }"),
+    }
+}
+
+/// The program's option timeouts as the timeouts module takes them.
+fn thermite.timeouts_of_store(t: thermite.StoreTimeouts) -> thermite.Timeouts {
+    thermite.Timeouts { create: t.create.clone(), update: t.update.clone(), delete: t.delete.clone() }
+}
+
+/// The program's option timeouts as a row keeps them.
+fn thermite.store_timeouts(t: thermite.Timeouts) -> thermite.StoreTimeouts {
+    thermite.StoreTimeouts { create: t.create.clone(), update: t.update.clone(), delete: t.delete.clone() }
+}
+
+/// Whether a typed error is one the type declares.
+fn thermite.declared_error(def: Option<thermite.ResourceDef>, tag: str) -> Option<bool> {
+    match def {
+        .Some(d) => {
+            for x in d.errors { if x.tag == tag { return .Some(x.transient) } }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// A driver's input: the type, its data and the defaults, then the call's own fields (Rust: `driver_input`).
+fn thermite.driver_input(plugin: thermite.Plugin, type_name: str, fields: jv.Json) -> jv.Json {
+    let input = jv.obj()
+    jv.Json.set(mut input, "type", jv.s(type_name))
+    jv.Json.set(mut input, "def", thermite.Plugin.raw_type(plugin, type_name))
+    jv.Json.set(mut input, "defaults", plugin.raw_defaults.clone())
+    for i in 0..fields.keys.len() { jv.Json.set(mut input, fields.keys[i], fields.items[i].clone()) }
+    input
+}
+
+/// Deletes one physical resource through its plugin, within the delete's timeout (Rust: `destroy_physical`).
+priv fn thermite_prepare_delete(run: thermite.Run, key: str, type_name: str, plugin_ref: thermite.PluginRef, physical: str, row: jv.Json, timeouts: thermite.StoreTimeouts) -> thermite.DeleteCall needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    let plugin: thermite.Plugin = match thermite.run_plugin(plugin_ref.hash) {
+        .Some(p) => p,
+        .None => fail thermite.failed_of(key, "E_PLUGIN_MISSING", "the pack of plugin ${plugin_ref.name} (${plugin_ref.hash}) is not in the store", false),
+    }
+    let fields = jv.obj()
+    jv.Json.set(mut fields, "key", jv.s(key))
+    jv.Json.set(mut fields, "physical", jv.s(physical))
+    jv.Json.set(mut fields, "row", row.clone())
+    // No program gives the config here: its handles are resolved again.
+    jv.Json.set(mut fields, "config", thermite.run_row_config(run, plugin_ref))
+    let input: jv.Json = thermite.driver_input(plugin, type_name, fields)
+    let def: Option<thermite.ResourceDef> = thermite.Plugin.resource(plugin, type_name)
+    let bound: Option<thermite.Bound> = match def { .Some(d) => thermite.timeouts_bound("delete", thermite.timeouts_of_store(timeouts), d.timeouts), .None => .None }
+    thermite.DeleteCall { plugin, input, def, bound, note: thermite.run_credential_note(run, plugin_ref), type_name: type_name.clone() }
+}
+
+priv fn thermite_execute_delete(key: str, cwd: str, call: thermite.DeleteCall) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    let ms: Option<u64> = match call.bound { .Some(b) => .Some(b.ms), .None => .None }
+    try { let _ = thermite_bounded_call(call.plugin, cwd, "destroy", call.input, ms)? } catch {
+        e => match e {
+            thermite.DriverError.Coded { code, message, .. } => {
+                if code == "E_TIMEOUT" { fail thermite.timed_out(key, .None, "delete", call.bound) }
+                // Already gone is what a delete is for.
+                if code == "E_RESOURCE_GONE" { return }
+                fail thermite.failed_of(key, code, message, false)
+            },
+            thermite.DriverError.Typed { tag, message, transient } => {
+                match thermite.declared_error(call.def, tag) {
+                    .Some(_) => fail thermite.failed_of(key, tag, "$message${call.note}", transient),
+                    .None => fail thermite.failed_of(key, "E_PLUGIN_UNDECLARED_ERROR", "${call.type_name} returned $tag, which its error set doesn't declare: $message", false),
+                }
+            },
+            thermite.DriverError.Bug { message } => fail thermite.failed_of(key, "E_PLUGIN_ERROR", message, false),
+        },
+    }
+}
+
+/// Deletes one row's resource, and the old ones of its earlier replaces (Rust: `run_delete`). With `cleanup` only the
+/// old ones go, and the row stays.
+fn thermite.run_delete(mut run: thermite.Run, key: str, cleanup: bool) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Failed } {
+    let batch = thermite_immediate()
+    let row: Option<thermite.Row> = thermite.run_delete_start(mut run, mut batch, key, cleanup)?
+    match row {
+        .Some(r) => thermite.run_delete_finish(mut run, key, cleanup, r)?,
+        .None => (),
+    }
+}
+
+/// The first step of a delete: a retained row dropped, or the intent written. The row to delete, when there is one
+/// left to delete.
+fn thermite.run_delete_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool) -> Option<thermite.Row> needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    let row: thermite.Row = match thermite.rows_get(run.state.rows, key) { .Some(r) => r, .None => return .None }
+    if !cleanup && row.retain && !thermite.Row.is_stub(row) {
+        // Retained: the row is dropped and the resource is left alone (D16).
+        let _ = thermite.State.remove_row(mut run.state, key)
+        try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite.failed_store(key, d) }
+        return .None
+    }
+    if !cleanup {
+        match thermite.State.row_index(run.state, key) {
+            .Some(i) => {
+                let creating: bool = match run.state.rows[i].pending { .Some(intent) => intent.op == "create", .None => false }
+                if !creating {
+                    run.state.rows[i].pending = .Some(thermite.Intent { op: "delete", plan: run.plan.clone(), run: run.id.clone(), physical: run.state.rows[i].physical.clone(), inputs: jv.null(), nonce: .None })
+                }
+            },
+            .None => (),
+        }
+        try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite.failed_store(key, d) }
+    }
+    .Some(row)
+}
+
+/// The second step of a delete: the plugin calls, and the row's removal.
+fn thermite.run_delete_finish(mut run: thermite.Run, key: str, cleanup: bool, row: thermite.Row) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Failed } {
+    let failure: Option<thermite.Failed> = try {
+        let calls = thermite_prepare_deletes(run, key, cleanup, row)?
+        for call in calls { thermite_execute_delete(key, run.o.stack_dir, call)? }
+        .None
+    } catch { f => .Some(f.clone()) }
+    let batch = thermite_immediate()
+    thermite_commit_delete(mut run, mut batch, key, cleanup, failure)?
+}
+
+priv fn thermite_prepare_deletes(run: thermite.Run, key: str, cleanup: bool, row: thermite.Row) -> Vec<thermite.DeleteCall> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    let calls: Vec<thermite.DeleteCall> = []
+    let shown: jv.Json = thermite.row_for_driver(run, key, row.inputs, row.outputs)
+    for old in row.replaced {
+        // A retained resource is left alone when it leaves, and so are the ones it replaced.
+        if !row.retain {
+            let old_row = jv.obj()
+            jv.Json.set(mut old_row, "inputs", old.inputs.clone())
+            jv.Json.set(mut old_row, "outputs", thermite.plain_outputs(old.outputs))
+            calls.push(thermite_prepare_delete(run, key, row.type_name, old.plugin, old.physical, old_row, row.timeouts)?)
+        }
+    }
+    if !cleanup {
+        calls.push(thermite_prepare_delete(run, key, row.type_name, row.plugin, row.physical, shown, row.timeouts)?)
+    }
+    calls
+}
+
+priv fn thermite_commit_delete(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool, failure: Option<thermite.Failed>) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+    if failure.is_none() && !cleanup && thermite.Crash.after(key, "delete", jv.null()) {
+        fail thermite.failed_store(key, thermite.crashed())
+    }
+    match failure {
+        .Some(f) => {
+            // The plugin answered, and the answer was no: nothing is in flight, so the intent goes. A delete that ran
+            // past its timeout may still be going on: its intent stays.
+            if f.tag != "E_TIMEOUT" {
+                match thermite.State.row_index(run.state, key) {
+                    .Some(i) => {
+                        let deleting: bool = match run.state.rows[i].pending { .Some(intent) => intent.op == "delete", .None => false }
+                        if deleting { run.state.rows[i].pending = .None }
+                    },
+                    .None => (),
+                }
+                try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite.failed_store(key, d) }
+            }
+            fail f.clone()
+        },
+        .None => (),
+    }
+    if cleanup {
+        match thermite.State.row_index(run.state, key) {
+            .Some(i) => { run.state.rows[i].replaced = [] },
+            .None => (),
+        }
+    } else {
+        let _ = thermite.State.remove_row(mut run.state, key)
+    }
+    try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite.failed_store(key, d) }
+}
+
+/// A delete as a plan's change shows it (Rust: `delete_marker`).
+fn thermite.delete_marker(row: thermite.Row) -> thermite.PlanChange {
+    thermite.PlanChange {
+        key: row.key.clone(), type_name: row.type_name.clone(), component: "", id: "", actions: [thermite.Action.Delete],
+        instance: row.instance.clone(), ctx: row.ctx.clone(), at: .None, cause: .None, props: .None, diff: [],
+        has_replace: false, replace_order: thermite.ReplaceOrder.CreateFirst, replace_because: [], renamed_from: .None,
+        adopt: .None, uncompared: [], deps: [], protect: row.protect, retain: row.retain, physical: .Some(row.physical.clone()),
+    }
+}
+
+/// A key and what was done to it, as a result lists them.
+struct thermite.AppliedEntry {
+    key: str
+    actions: Vec<thermite.Action>
+}
+
+/// The result of an apply or a destroy (Rust: `result_json`).
+fn thermite.result_json(run: thermite.Run, outcome: str, applied: Vec<thermite.AppliedEntry>, failed: Vec<thermite.Failed>, remaining: Vec<thermite.PlanChange>, rounds: u64, extra: jv.Json) -> jv.Json {
+    let sorted: Vec<thermite.Failed> = failed.clone()
+    sorted.sort_by(|a: thermite.Failed, b: thermite.Failed| -> Ordering { thermite.cmp_str(a.key, b.key) })
+    let failed_keys: Vec<str> = []
+    for f in sorted { failed_keys.push(f.key.clone()) }
+    let blocked = jv.arr()
+    for c in remaining {
+        if thermite.has_str(failed_keys, c.key) { continue }
+        let by: Vec<str> = []
+        for d in c.deps { if thermite.has_str(failed_keys, d) { by.push(d.clone()) } }
+        if by.len() > 0 {
+            let b = jv.obj()
+            jv.Json.set(mut b, "key", jv.s(c.key))
+            jv.Json.set(mut b, "by", jv.strs(by))
+            blocked.items.push(b)
+        }
+    }
+    let out = jv.obj()
+    jv.Json.set(mut out, "outcome", jv.s(outcome))
+    jv.Json.set(mut out, "plan", jv.s(run.plan))
+    jv.Json.set(mut out, "serial", jv.u(run.state.serial))
+    let shown = jv.arr()
+    for a in applied {
+        let e = jv.obj()
+        jv.Json.set(mut e, "key", jv.s(a.key))
+        let names = jv.arr()
+        for x in a.actions { names.items.push(jv.s(thermite.Action.name(x))) }
+        jv.Json.set(mut e, "actions", names)
+        shown.items.push(e)
+    }
+    jv.Json.set(mut out, "applied", shown)
+    let fs = jv.arr()
+    for f in sorted { fs.items.push(thermite.Failed.json(f)) }
+    jv.Json.set(mut out, "failed", fs)
+    jv.Json.set(mut out, "blocked", blocked)
+    jv.Json.set(mut out, "rounds", jv.u(rounds))
+    jv.Json.set(mut out, "next", jv.null())
+    for i in 0..extra.keys.len() { jv.Json.set(mut out, extra.keys[i], extra.items[i].clone()) }
+    out
+}
+
+/// Whether the command asks before it changes anything (Rust: `ask::asks`): of a person at a terminal, and of nobody
+/// else.
+fn thermite.asks(yes: bool, json: bool) -> bool needs { std.sys.Host } {
+    let terminal: bool = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+    let ci_value: str = thermite.env("CI") ?? ""
+    let ci: bool = ci_value.len > 0 && ci_value != "false" && ci_value != "0"
+    !yes && !json && terminal && !ci
+}
+
+/// Asks, and reads the answer. Only "yes" goes on, as with Terraform.
+fn thermite.confirm(question: str) -> bool needs { std.sys.Stdio } {
+    thermite.out("$question Only 'yes' will be accepted: ")
+    let b = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Stdio.read_in(mut b) ?? 0
+        if got == 0 { break }
+        let text: str = std.text.from_utf8_lossy(b.view_of())
+        if thermite.has_text(text, "\n") { break }
+    }
+    let answer: str = std.text.from_utf8_lossy(b.view_of())
+    let line: str = match thermite.find_from(answer, "\n", 0) { .Some(i) => answer[0..i].clone(), .None => answer.clone() }
+    line.trim() == "yes"
+}

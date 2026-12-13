@@ -1,0 +1,87 @@
+{
+  "id": "06-3",
+  "title": "Cross-account domain delegation",
+  "source": "06-secrets-certs-dns.md, scenario 3",
+  "verdict": "passes",
+  "notes": "The seam v2 wired by hand is thermite.outputs: the parent reads the child's name servers from state as plain data and loops over them. Planning the parent first is E_STACK_GONE, and destroying the child while the parent delegates to it is E_HAS_CONSUMERS. Each stack verifies its own credentials against its own account.",
+  "issues": [],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly,222222222222"
+  },
+  "seed": {
+    "data": {
+      "zones": [
+        {
+          "id": "zone-anomaly",
+          "name": "anoma.ly"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "the parent before the child",
+      "dir": "apex",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_STACK_GONE"
+        ]
+      }
+    },
+    {
+      "dir": "us",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 2
+      }
+    },
+    {
+      "name": "four NS records, in one complete plan",
+      "dir": "apex",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 4
+        }
+      }
+    },
+    {
+      "dir": "apex",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 6
+      }
+    },
+    {
+      "name": "the child can't be destroyed while the parent delegates to it",
+      "dir": "us",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_HAS_CONSUMERS"
+        ]
+      }
+    },
+    {
+      "dir": "apex",
+      "run": "teardown",
+      "expect": {
+        "live": 2
+      }
+    },
+    {
+      "dir": "us",
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

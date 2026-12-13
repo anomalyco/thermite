@@ -1,0 +1,108 @@
+{
+ "about": "scenarios/10-operations/3-long-creates-throttling as its runner leaves it before step 4.",
+ "scenario": "10-operations/3-long-creates-throttling",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create"
+      },
+      "every": 7,
+      "times": -1,
+      "fail": {
+       "tag": "fake.Throttled",
+       "message": "Rate exceeded",
+       "transient": true
+      }
+     },
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.rds.Instance:main"
+      },
+      "times": 2,
+      "fail": {
+       "tag": "fake.rds.InsufficientCapacity",
+       "message": "InsufficientDBInstanceCapacity",
+       "transient": true
+      }
+     },
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.cloudfront.Distribution:cdn"
+      },
+      "latencyMs": 300
+     },
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.ec2.RouteTableAssociation:b-17"
+      },
+      "crash": "after"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": []
+   }
+  }
+ ]
+}

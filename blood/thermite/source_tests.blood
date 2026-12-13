@@ -1,0 +1,170 @@
+namespace thermite;
+
+// source.rs's, site.rs's and typescript.rs's own tests, ported.
+
+priv fn thermite_source_test_program(source: str) -> str {
+    let prepared = thermite.prepare(source, "thermite.js", thermite.FileKind.Entry)
+    if prepared.diagnostics.len() > 0 { return "<diagnostics>" }
+    prepared.code
+}
+
+/// The 1-based line of the first line holding a needle, or 0.
+priv fn thermite_source_test_line(text: str, needle: str) -> u64 {
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() { if lines[i].contains(needle) { return i + 1 } }
+    0
+}
+
+priv fn thermite_source_test_codes(d: Vec<thermite.Diag>) -> str {
+    let parts: Vec<str> = []
+    for x in d { parts.push("${x.code}@${x.at ?? ""}") }
+    std.text.join(parts, " ")
+}
+
+test "a program runs as it is written" {
+    assert thermite_source_test_program("const x = a.b.c") == "const x = a.b.c"
+    assert thermite_source_test_program("if (x) y()") == "if (x) y()"
+    assert thermite_source_test_program("const z = x ? a === b : typeof c") == "const z = x ? a === b : typeof c"
+    assert thermite_source_test_program("const z = x ?? y + 1") == "const z = x ?? y + 1"
+    assert thermite_source_test_program("for (const k in o) {}") == "for (const k in o) {}"
+}
+
+test "every line keeps its number" {
+    let source: str = "import {\n  aws,\n} from \"./plugins.js\"\nconst value = record\n  .output\n  .field\nexport const last = value\n"
+    let code: str = thermite.prepare(source, "site.js", thermite.FileKind.Module).code
+    assert thermite_source_test_line(source, "const last") == 7
+    assert thermite_source_test_line(code, "const last") == 7
+    assert thermite_source_test_line(code, "const value") == 4
+    assert code.contains("__t.im(\"./plugins.js\")")
+    assert code.trim_end().ends_with("return { last: last, };")
+}
+
+test "a plugin file gets its exports" {
+    let prepared = thermite.prepare(
+        "import { sign } from \"./lib/sign.js\"\nexport async function apply(input) { if (input.props.a) return sign(input.props.a.b) }\nexport const read = 1\n",
+        "plugin:x/driver.js",
+        thermite.FileKind.Module,
+    )
+    assert prepared.diagnostics.len() == 0
+    assert prepared.code.contains("if (input.props.a) return sign(input.props.a.b)")
+    assert std.text.join(prepared.exports, ",") == "apply,read"
+    assert std.text.join(prepared.imports, ",") == "./lib/sign.js"
+}
+
+test "a constant at the top of the file stands for its literal" {
+    let prepared = thermite.prepare(
+        "const source = \"./plugins/aws\"\nexport const remote = thermite.stage === \"prod\" ? \"thermite:aws@2026.12\" : source\nconst aws = thermite.plugin(source, {})\nconst other = thermite.plugin(remote, {})\nconst core = \"../core\"\nconst outputs = thermite.outputs(core, { stage: thermite.stage })\n",
+        "thermite.js",
+        thermite.FileKind.Entry,
+    )
+    assert prepared.diagnostics.len() == 0
+    assert std.text.join(prepared.plugin_sources, ",") == "./plugins/aws,thermite:aws@2026.12"
+    assert std.text.join(prepared.output_paths, ",") == "../core"
+    // A name bound twice may be the other binding where a call uses it, and a let can change.
+    let again = thermite.prepare(
+        "const source = \"./plugins/aws\"\nfunction make(source) { return thermite.plugin(source, {}) }\nlet moving = \"./plugins/x\"\nconst x = thermite.plugin(moving, {})\n",
+        "thermite.js",
+        thermite.FileKind.Entry,
+    )
+    assert thermite_source_test_codes(again.diagnostics) == "E_PLUGIN_SOURCE@thermite.js:2 E_PLUGIN_SOURCE@thermite.js:4"
+}
+
+test "what can be known without running is collected" {
+    let prepared = thermite.prepare(
+        "const aws = thermite.plugin(thermite.stage === \"prod\" ? \"thermite:aws@2026.12\" : \"./plugins/aws\", {})\nconst core = thermite.outputs(\"../core\", { stage: thermite.stage })\nconst bad = thermite.plugin(name, {})\nconst now = Date.now()\n",
+        "thermite.js",
+        thermite.FileKind.Entry,
+    )
+    assert std.text.join(prepared.plugin_sources, ",") == "thermite:aws@2026.12,./plugins/aws"
+    assert std.text.join(prepared.output_paths, ",") == "../core"
+    assert thermite_source_test_codes(prepared.diagnostics) == "E_PLUGIN_SOURCE@thermite.js:3 E_NONDETERMINISTIC@thermite.js:4"
+}
+
+// ---- site.rs ----
+
+priv fn thermite_site_test(s: thermite.Sites, line: u64, column: u64, logical: bool) -> str {
+    match thermite.Sites.find(s, line, column, logical) {
+        .Some(site) => "${thermite_site_test_construct(site.construct)}/${thermite_site_test_question(site.question)}",
+        .None => "none",
+    }
+}
+
+priv fn thermite_site_test_construct(c: thermite.Construct) -> str {
+    match c { .Branch => "Branch", .Loop => "Loop", .Switch => "Switch", .Logical => "Logical" }
+}
+
+priv fn thermite_site_test_question(q: thermite.Question) -> str {
+    match q { .Type => "Type", .Null => "Null", .Compare => "Compare", .Text => "Text", .Plain => "Plain" }
+}
+
+test "a decision is found where it starts" {
+    let sites = thermite.sites_of("const a = x\nif (typeof a === \"number\") {}\nconst b = a !== null ? 1 : 2\nconst c = a === \"q\" && b\nwhile (a) {}\nswitch (a) {}\nconst f = () => { return a }\nreturn { b }")
+    assert thermite_site_test(sites, 2, 1, false) == "Branch/Type"
+    assert thermite_site_test(sites, 3, 11, false) == "Branch/Null"
+    assert thermite_site_test(sites, 4, 11, true) == "Logical/Compare"
+    assert thermite_site_test(sites, 5, 1, false) == "Loop/Plain"
+    assert thermite_site_test(sites, 6, 1, false) == "Switch/Plain"
+    assert thermite_site_test(sites, 4, 11, false) == "none"
+    assert (sites.returns ?? 0) == 8
+}
+
+test "text with something around its parts is never empty" {
+    let sites = thermite.sites_of("const url = `https://$${host}/`\nconst a = url ? 1 : 2\nconst b = host ? 1 : 2\nconst c = (\"x-\" + host) ? 1 : 2\nconst d = `$${host}` ? 1 : 2")
+    assert thermite_site_test(sites, 2, 11, false) == "Branch/Text"
+    assert thermite_site_test(sites, 3, 11, false) == "Branch/Plain"
+    assert thermite_site_test(sites, 4, 11, false) == "Branch/Text"
+    assert thermite_site_test(sites, 5, 11, false) == "Branch/Plain"
+    // A name the file binds twice could be either.
+    let shadowed = thermite.sites_of("const url = `https://$${host}/`\nfunction f(url) { return url ? 1 : 2 }")
+    assert thermite_site_test(shadowed, 2, 26, false) == "Branch/Plain"
+}
+
+// Cases checked with the Rust engine (scripts/prepdump).
+test "source literals cook escapes and distinguish tagged templates" {
+    let p = thermite.prepare(
+        "thermite.plugin(`\\x74hermite:file`); thermite.outputs('../\\uD83D\\uDE80'); thermite.plugin('./\\141\\8'); tag`\\xZZ`",
+        "thermite.js", thermite.FileKind.Entry,
+    )
+    assert p.diagnostics.len() == 0
+    assert std.text.join(p.plugin_sources, ",") == "thermite:file,./a8"
+    assert std.text.join(p.output_paths, ",") == "../🚀"
+    let invalid = thermite.prepare("const x = `a$${x\n}\\xGG`", "bad.ts", thermite.FileKind.Entry)
+    assert thermite_source_test_codes(invalid.diagnostics) == "E_SYNTAX@bad.ts:2"
+    assert invalid.diagnostics[0].message == "bad.ts does not parse: Bad escape sequence in untagged template literal"
+    let high = thermite.prepare("thermite.plugin('\\u{110000}')", "bad.js", thermite.FileKind.Entry)
+    assert thermite_source_test_codes(high.diagnostics) == "E_SYNTAX@bad.js:1"
+}
+
+test "source visits computed keys, spreads and later shadowing method parameters" {
+    let p = thermite.prepare(
+        "const src = './x'\nconst data = { [thermite.plugin('./a')]: thermite.outputs('../b'), ...thermite.plugin('./c'), x: thermite.plugin(src), method(src) {} }",
+        "thermite.ts", thermite.FileKind.Entry,
+    )
+    assert std.text.join(p.plugin_sources, ",") == "./a,./c"
+    assert std.text.join(p.output_paths, ",") == "../b"
+    assert thermite_source_test_codes(p.diagnostics) == "E_PLUGIN_SOURCE@thermite.ts:2"
+}
+
+test "source rejects private abstract members before erasure" {
+    let p = thermite.prepare("abstract class C {\n private abstract m(): void;\n}", "bad.ts", thermite.FileKind.Entry)
+    assert thermite_source_test_codes(p.diagnostics) == "E_SYNTAX@bad.ts:2"
+    assert p.diagnostics[0].message == "bad.ts does not parse: 'private' modifier cannot be used with 'abstract' modifier."
+}
+
+test "source sites preserve shared offsets and UTF-16 columns" {
+    let sites = thermite.sites_of("'🚀'; a && b ? c : d;\nreturn x || y")
+    assert thermite_site_test(sites, 1, 7, true) == "Logical/Plain"
+    assert thermite_site_test(sites, 1, 7, false) == "Branch/Plain"
+    assert thermite_site_test(sites, 2, 8, true) == "Logical/Plain"
+    assert (sites.returns ?? 0) == 2
+}
+
+test "source reports the missing delimiter at EOF in a parenthesized expression" {
+    for code in ["export const y = ((\n", "return ( /* incomplete */\n", "f((a,\n"] {
+        let p = thermite.prepare(code, "lib.js", thermite.FileKind.Module)
+        assert thermite_source_test_codes(p.diagnostics) == "E_SYNTAX@lib.js:2"
+        assert p.diagnostics[0].message == "lib.js does not parse: Expected `)` but found `EOF`"
+    }
+    let incomplete = thermite.prepare("return (x +", "lib.js", thermite.FileKind.Module)
+    assert incomplete.diagnostics[0].message == "lib.js does not parse: Unexpected token"
+}

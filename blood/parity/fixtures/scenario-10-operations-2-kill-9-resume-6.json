@@ -1,0 +1,159 @@
+{
+ "about": "scenarios/10-operations/2-kill-9-resume as its runner leaves it before step 6 (the fallback is an edit).",
+ "scenario": "10-operations/2-kill-9-resume",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "plan",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.ecs.Service:jobs"
+      },
+      "times": -1,
+      "fail": {
+       "tag": "fake.ecs.InsufficientCapacity",
+       "message": "no capacity for 4 tasks"
+      }
+     },
+     {
+      "match": {
+       "kind": "create",
+       "key": "fake.elb.LoadBalancer:web/main"
+      },
+      "crash": "after"
+     }
+    ]
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json",
+    "--plan",
+    "$plan"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "refresh",
+    "--stage",
+    "prod",
+    "--json",
+    "--check"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "sleep",
+   "ms": 1700
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "apply",
+    "--stage",
+    "prod",
+    "--json",
+    "--plan",
+    "$plan"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/10-operations/2-kill-9-resume/trycatch",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": []
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "plan",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/10-operations/2-kill-9-resume/fallback",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  }
+ ]
+}

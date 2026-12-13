@@ -1,0 +1,69 @@
+{
+ "about": "scenarios/02-rollouts/5-pipeline-bake-abort as its runner leaves it before step 2 (the candidate at 10%; the bake is the platform's and outlives the apply).",
+ "scenario": "02-rollouts/5-pipeline-bake-abort",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "copy",
+   "from": "scenarios/02-rollouts/5-pipeline-bake-abort/v2",
+   "to": "."
+  },
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "chaos": [
+     {
+      "match": {
+       "kind": "update",
+       "key": "fake.lambda.Alias:live"
+      },
+      "live": {
+       "rollout": "IN_PROGRESS"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

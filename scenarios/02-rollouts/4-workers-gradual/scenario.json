@@ -1,0 +1,101 @@
+{
+  "id": "02-4",
+  "title": "Cloudflare Workers gradual deployments",
+  "source": "02-rollouts.md, S4",
+  "verdict": "passes",
+  "notes": "5%, 25% and 100% are three deploys of one edited list, each a plan with a single update; the rollback is a fourth that points everything at the previous version, which a read gave at plan. v2 needed a fork level per step and hit its path budget. The bake between steps is a human's or the platform's, not the engine's (D9).",
+  "issues": [
+    "I2"
+  ],
+  "stage": "prod",
+  "env": {
+    "FAKE_ACCOUNTS": "cf-anomaly"
+  },
+  "seed": {
+    "data": {
+      "workerVersions": [
+        {
+          "id": "v-prev-41",
+          "scriptName": "anoma-api"
+        }
+      ]
+    },
+    "secrets": [
+      {
+        "id": "cloudflare/api",
+        "version": "v1",
+        "fields": {
+          "token": "cf-token-PLANTED-9f2"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "upload and 5%",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 3
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 3
+      }
+    },
+    {
+      "name": "25%",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.workers.Deployment:live": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "100%",
+      "use": "v3",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "name": "rollback: everything back on the previous version",
+      "use": "v4",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.workers.Deployment:live": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 1
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

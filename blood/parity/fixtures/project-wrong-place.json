@@ -1,0 +1,9 @@
+{
+ "about": "A stack in app/ that names the plugin folder by its path from the root.",
+ "files": {
+  "plugins/shop/manifest.json": "{ \"name\": \"shop\", \"contract\": 1, \"config\": {}, \"ctx\": \"local\" }",
+  "plugins/shop/types.json": "{\n  \"shop.store.Bucket\": {\n    \"props\": { \"name\": { \"type\": \"string\", \"required\": true }, \"site\": { \"type\": \"any\" } },\n    \"outputs\": { \"id\": \"string\" },\n    \"recovery\": \"upsert\"\n  }\n}",
+  "plugins/shop/driver.js": "\nexport async function apply({ physical }) {\n  return { outputs: { id: physical } }\n}\nexport async function read({ row }) {\n  return { props: row.inputs, outputs: row.outputs }\n}\nexport async function destroy() {}\n",
+  "app/thermite.js": "const shop = thermite.plugin(\"./plugins/shop\", {})\n"
+ }
+}

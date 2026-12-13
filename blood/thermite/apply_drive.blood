@@ -1,0 +1,535 @@
+namespace thermite;
+
+// The apply loop (Rust: apply/mod.rs `drive`): dispatch every change that is ready, evaluate the program again when
+// calls land, stop when nothing is ready and nothing is in flight. Rust runs each call on a thread of its own: its first
+// step (the intent), the call, then its row. Which threads wrote the journal when, and which calls had landed when the
+// next pass started, is the threads' doing; on a tape (THERMITE_RUNTIME_TAPE) Rust's notes say, and this host makes the
+// same writes in the same order and lands the same calls before each pass (`thermite.Schedule`). A tape that ends before
+// the next pass is a run that was killed there (a crash point): this one makes the writes the Rust run made and is
+// killed as it was.
+
+/// How many times the program may be evaluated in one apply before it is called a loop (O20).
+const thermite.MAX_ROUNDS: u64 = 2000
+
+/// What the calls in flight did before the next pass: the writes of the journal their threads made, in order, by the
+/// key of their change ("" for the run's own), and the calls whose end the run took, in order. `died`: the run was
+/// killed after those writes, before its next pass.
+struct thermite.Interval {
+    saves: Vec<str>
+    landed: Vec<str>
+    died: bool
+}
+
+/// The order of what the calls in flight do.
+service thermite.Schedule {
+    /// Whether a recording says it: then a dispatched change waits for its first step until the recording's writes
+    /// reach it.
+    fn follows() -> bool;
+    fn next(in_flight: Vec<str>) -> thermite.Interval;
+}
+
+/// Each call is made at once when it is dispatched, and every call in flight lands before the next pass, in order.
+layer thermite.AllLand: thermite.Schedule {
+    fn follows() -> bool { false }
+    fn next(in_flight: Vec<str>) -> thermite.Interval { thermite.Interval { saves: [], landed: in_flight.clone(), died: false } }
+}
+
+/// One note of a tape: a write of the journal (`saved`, by `key`), or what landed before a pass.
+struct thermite.Note {
+    saved: bool
+    key: str
+    landed: Vec<str>
+}
+
+struct thermite.ScheduleState {
+    loaded: bool
+    notes: Vec<thermite.Note>
+    next: u64
+}
+
+/// The notes of the tape THERMITE_RUNTIME_TAPE names (crate::tape), in order. A tape without notes is `AllLand`'s.
+layer thermite.TapeSchedule: thermite.Schedule needs { std.sys.Host } {
+    let state: std.sync.Shared<std.sync.Mutex<thermite.ScheduleState>> = std.sync.Shared.new_mutex<thermite.ScheduleState>(thermite.ScheduleState { loaded: false, notes: [], next: 0 })
+    fn follows() -> bool {
+        thermite_schedule_load(state)
+        std.sync.Shared.with_mutex<thermite.ScheduleState, bool>(state, |mut s: thermite.ScheduleState| -> bool { s.notes.len() > 0 })
+    }
+    fn next(in_flight: Vec<str>) -> thermite.Interval {
+        thermite_schedule_load(state)
+        let recorded: bool = std.sync.Shared.with_mutex<thermite.ScheduleState, bool>(state, |mut s: thermite.ScheduleState| -> bool { s.notes.len() > 0 })
+        if !recorded { return thermite.Interval { saves: [], landed: in_flight.clone(), died: false } }
+        let notes: Vec<thermite.Note> = std.sync.Shared.with_mutex<thermite.ScheduleState, Vec<thermite.Note>>(state, |mut s: thermite.ScheduleState| -> Vec<thermite.Note> {
+            let out: Vec<thermite.Note> = []
+            while s.next < s.notes.len() {
+                s.next += 1
+                out.push(s.notes[s.next - 1].clone())
+                if !s.notes[s.next - 1].saved { break }
+            }
+            out
+        })
+        // Past the last note, the Rust run was dead: killed in its last pass, or after it dispatched.
+        thermite.interval_of(notes, in_flight)
+    }
+}
+
+priv fn thermite_schedule_load(state: std.sync.Shared<std.sync.Mutex<thermite.ScheduleState>>) needs { std.sys.Host } {
+    let loaded: bool = std.sync.Shared.with_mutex<thermite.ScheduleState, bool>(state, |mut s: thermite.ScheduleState| -> bool { s.loaded })
+    if loaded { return }
+    let notes: Vec<thermite.Note> = thermite.tape_notes()
+    std.sync.Shared.with_mutex<thermite.ScheduleState, ()>(state, |mut s: thermite.ScheduleState| {
+        s.notes = notes.clone()
+        s.loaded = true
+    })
+}
+
+/// The interval the notes up to a pass's describe: their writes, and what landed of what is in flight (at least one, as
+/// a run waits for one). Notes that end without a pass are a run that was killed.
+fn thermite.interval_of(notes: Vec<thermite.Note>, in_flight: Vec<str>) -> thermite.Interval {
+    let saves: Vec<str> = []
+    let landed: Vec<str> = []
+    let died: bool = true
+    for n in notes {
+        if n.saved {
+            saves.push(n.key.clone())
+            continue
+        }
+        died = false
+        for k in n.landed { if thermite.has_str(in_flight, k) && !thermite.has_str(landed, k) { landed.push(k.clone()) } }
+    }
+    if !died && landed.len() == 0 && in_flight.len() > 0 { landed.push(in_flight[0].clone()) }
+    thermite.Interval { saves, landed, died }
+}
+
+/// The notes of the tape THERMITE_RUNTIME_TAPE names, in order.
+fn thermite.tape_notes() -> Vec<thermite.Note> needs { std.sys.Host } {
+    let path: str = thermite.env("THERMITE_RUNTIME_TAPE") ?? ""
+    if path.len == 0 { return [] }
+    let found: Option<str> = thermite.store_read_text(path) ?? .None
+    let text: str = found ?? ""
+    let out: Vec<thermite.Note> = []
+    for line in thermite.lines_of(text) {
+        if !line.starts_with("{\"note\"") { continue }
+        let j: jv.Json = try { jv.parse(line)? } catch { jv.Bad { .. } => continue }
+        let note: jv.Json = jv.Json.get(j, "note")
+        if jv.Json.has(note, "saved") {
+            out.push(thermite.Note { saved: true, key: jv.Json.get(note, "saved").as_str() ?? "", landed: [] })
+        } else if jv.Json.has(note, "landed") {
+            out.push(thermite.Note { saved: false, key: "", landed: thermite.texts(jv.Json.get(note, "landed")) })
+        }
+    }
+    out
+}
+
+/// Ends this process as SIGKILL ended the Rust run the tape recorded: nothing more is written, nothing is let go of.
+fn thermite.die() needs { std.sys.Host } {
+    let _ = try std.sys.Process.kill(thermite.store_pid(), 9)
+    std.sys.Process.exit(137)
+}
+
+/// A change in flight: its job, whether its first step was taken and what it left, and how many writes of the journal
+/// it made here and the tape says it made.
+struct thermite.Flight {
+    job: thermite.Job
+    started: bool
+    state: thermite.JobState
+    saved: u64
+    noted: u64
+}
+
+/// What ends a run before everything is applied: "approval", "aborted" or "diagnostics" (Rust: `Halt`).
+struct thermite.Progress {
+    applied: Vec<thermite.AppliedEntry>
+    failed: Vec<thermite.Failed>
+    halt: str
+    diagnostics: Vec<thermite.Diag>
+    last: thermite.PassOutput
+    remaining: Vec<thermite.PlanChange>
+    rounds: u64
+}
+
+priv fn thermite_progress_failed(p: thermite.Progress, key: str) -> bool {
+    for f in p.failed { if f.key == key { return true } }
+    false
+}
+
+priv fn thermite_flying(in_flight: Vec<thermite.Flight>, key: str) -> bool {
+    for f in in_flight { if f.job.change.key == key { return true } }
+    false
+}
+
+/// Whether what a pass adds beyond the approved plan is exactly what an approved preview showed (D3).
+fn thermite.preview_covers(preview: jv.Json, added: Vec<thermite.PlanChange>, complete: bool) -> bool {
+    let shown: jv.Json = jv.Json.get(preview, "changes")
+    if jv.Json.get(preview, "complete").as_bool() != .Some(complete) { return false }
+    if shown.items.len() != added.len() { return false }
+    for c in added {
+        let now: jv.Json = thermite.PlanChange.json(c)
+        let found: bool = false
+        for before in shown.items {
+            if jv.Json.eq(jv.Json.get(before, "key"), jv.Json.get(now, "key")) && thermite.covers(before, now) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// How every handle that came from a read of a pass can be had again (Rust: `recipes_of`).
+fn thermite.recipes_of(pass: thermite.PassOutput, reads: Vec<thermite.ReadEntry>) -> Vec<thermite.RecipeEntry> needs { thermite.EvalBox } {
+    let out: Vec<thermite.RecipeEntry> = []
+    let w: thermite.World = thermite.EvalBox.take()
+    for e in reads {
+        if e.result.handles.len() == 0 { continue }
+        let instance: thermite.Instance = match thermite.PassOutput.instance(pass, e.result.instance) { .Some(i) => i, .None => continue }
+        let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)
+        for handle in e.result.handles {
+            let recipe = thermite.Recipe {
+                type_name: e.result.type_name.clone(), args: e.result.args.clone(), instance: instance.id.clone(),
+                plugin: thermite.PluginRef { name: plugin.name.clone(), hash: plugin.hash.clone(), config: instance.config.clone(), target: instance.target.clone() },
+            }
+            let placed: bool = false
+            for i in 0..out.len() {
+                if out[i].id == handle {
+                    out[i].recipe = recipe.clone()
+                    placed = true
+                }
+            }
+            if !placed { out.push(thermite.RecipeEntry { id: handle.clone(), recipe }) }
+        }
+    }
+    thermite.EvalBox.put(w)
+    out.sort_by(|a: thermite.RecipeEntry, b: thermite.RecipeEntry| -> Ordering { thermite.cmp_str(a.id, b.id) })
+    out
+}
+
+/// A change dispatched: its first step taken at once, unless a recording says when.
+fn thermite.flight_dispatch(mut run: thermite.Run, mut batch: thermite.Checkpoint, move job: thermite.Job) -> thermite.Flight needs { thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    let f = thermite.Flight { job: move job, started: false, state: thermite.JobState { prep: .None, over: false, failure: .None }, saved: 0, noted: 0 }
+    if !thermite.Schedule.follows() {
+        f.started = true
+        f.state = thermite_start(mut run, mut batch, f.job)
+    }
+    f
+}
+
+/// Takes the next step of a change in flight: its first (the start of `run_job`, before its call), or its call and
+/// what it writes after. False when there is none left.
+fn thermite.flight_step(mut run: thermite.Run, mut f: thermite.Flight) -> bool needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    let before: u64 = run.saves
+    if !f.started {
+        f.started = true
+        let batch = thermite_immediate()
+        f.state = thermite_start(mut run, mut batch, f.job)
+    } else if !f.state.over {
+        thermite_work(mut run, mut f)
+    } else {
+        return false
+    }
+    f.saved += run.saves - before
+    true
+}
+
+/// Every step a change in flight has left.
+fn thermite.flight_finish(mut run: thermite.Run, mut f: thermite.Flight) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    while thermite.flight_step(mut run, mut f) { () }
+}
+
+/// The writes of an interval, made in the tape's order: each of a change's takes its next step until it has made as
+/// many as the Rust run's thread had. Then, when the Rust run was killed, this one is.
+fn thermite.flights_follow(mut run: thermite.Run, mut in_flight: Vec<thermite.Flight>, iv: thermite.Interval) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    for key in iv.saves {
+        if key.len == 0 { continue }
+        for i in 0..in_flight.len() {
+            if in_flight[i].job.change.key != key { continue }
+            in_flight[i].noted += 1
+            while in_flight[i].saved < in_flight[i].noted {
+                if !thermite.flight_step(mut run, mut in_flight[i]) { break }
+            }
+        }
+    }
+    if iv.died { thermite.die() }
+}
+
+/// A change's first step, and its start (Rust: the start of `run_job`).
+priv fn thermite_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job) -> thermite.JobState needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    let start = jv.obj()
+    jv.Json.set(mut start, "key", jv.s(job.change.key))
+    let names = jv.arr()
+    for a in job.change.actions { names.items.push(jv.s(thermite.Action.name(a))) }
+    jv.Json.set(mut start, "actions", names)
+    thermite.run_event("start", start)
+    if job.cleanup || thermite.PlanChange.has(job.change, thermite.Action.Delete) {
+        return try {
+            match thermite.run_delete_start(mut run, mut batch, job.change.key, job.cleanup)? {
+                .Some(row) => thermite.JobState { prep: .Some(thermite.ChangePrep { delete_row: .Some(row), op: "delete", physical: "", generation: 0, nonce: .None, deps: [], prior: jv.null(), replace: false, existing: .None }), over: false, failure: .None },
+                .None => thermite.JobState { prep: .None, over: true, failure: .None },
+            }
+        } catch {
+            f => thermite.JobState { prep: .None, over: true, failure: .Some(f.clone()) },
+        }
+    }
+    thermite.change_start(mut run, mut batch, job)
+}
+
+/// Makes a change's call and writes its result, once (Rust: the rest of `run_job`, before it reports).
+priv fn thermite_work(mut run: thermite.Run, mut f: thermite.Flight) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    if f.state.over { return }
+    let answer: thermite.DriverAnswer = try {
+        let work = thermite_prepare(run, f)?
+        thermite_execute(work)
+    } catch {
+        e => {
+            let failed = thermite_answer(f.job.change.key)
+            failed.failure = .Some(e.clone())
+            failed
+        },
+    }
+    let batch = thermite_immediate()
+    thermite_commit(mut run, mut batch, mut f, answer)
+}
+
+/// Lands a change in flight: the event that says how it went.
+fn thermite.flight_land(f: thermite.Flight) -> Option<thermite.Failed> needs { thermite.Events } {
+    let key: str = f.job.change.key.clone()
+    let failure: Option<thermite.Failed> = f.state.failure.clone()
+    match failure {
+        .Some(e) => thermite.run_event("failed", thermite.Failed.json(e)),
+        .None => {
+            let done = jv.obj()
+            jv.Json.set(mut done, "key", jv.s(key))
+            thermite.run_event("done", done)
+        },
+    }
+    failure
+}
+
+/// Stable within each class. Eligibility and delete ordering still come from
+/// the full pass; this changes only which already-ready job gets a slot first.
+priv fn thermite_dispatch_order(changes: Vec<thermite.PlanChange>, slots: u64, prioritize: bool) -> Vec<u64> {
+    let parents: Map<str, bool> = Map.new()
+    if prioritize && changes.len() > slots {
+        for change in changes {
+            for dep in change.deps { let _ = parents.put(dep.clone(), true) }
+        }
+    }
+    let order: Vec<u64> = []
+    let leaves: Vec<u64> = []
+    for i in 0..changes.len() {
+        if parents.len() == 0 || parents.lookup_str(changes[i].key).is_some() { order.push(i) } else { leaves.push(i) }
+    }
+    for i in leaves { order.push(i) }
+    order
+}
+
+/// The loop (Rust: `drive`).
+priv fn thermite_drive_loop(input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+    let replay: bool = rt.Engine.kind() is rt.BackendKind.Tape
+    // Calls made here, one after the other, with this thread's backend (Machine.inline): no worker sees them.
+    let inline: bool = !replay && m.inline
+    let progress = thermite.Progress { applied: [], failed: [], halt: "", diagnostics: [], last: thermite.pass_output_none(), remaining: [], rounds: 0 }
+    let preview_open: bool = previews.items.len() > 0
+    let in_flight: Vec<thermite.Flight> = []
+    let parallel: u64 = if m.parallel > 0 { m.parallel } else { 1 }
+    loop {
+        progress.rounds += 1
+        // Only this thread changes the journal, and only after ready has been chosen.
+        let rows: Vec<thermite.Row> = thermite.rows_for_eval(run.state)
+        let pass: thermite.PassOutput = initial.pop() ?? thermite.evaluate(rows, run.state.targets, mut reads, [])
+        let changes: Vec<thermite.PlanChange> = thermite.changes_of(pass, rows)
+        // Diagnostics and an abort stop the dispatching. A continuation that needs approval doesn't.
+        let stop: bool = progress.halt == "aborted" || progress.halt == "diagnostics"
+        let aborted = try { thermite_apply_aborted(run)? } catch {
+            e => {
+                progress.halt = "journal"
+                progress.diagnostics = [e.clone()]
+                return progress
+            },
+        }
+        if pass.diagnostics.len() > 0 {
+            progress.halt = "diagnostics"
+            progress.diagnostics = pass.diagnostics.clone()
+            stop = true
+        } else if aborted {
+            progress.halt = "aborted"
+            stop = true
+        } else if thermite.Crash.dead() {
+            // Killed: nothing new starts.
+            stop = true
+        } else if progress.rounds > thermite.MAX_ROUNDS {
+            progress.halt = "diagnostics"
+            progress.diagnostics = [thermite.diag("E_APPLY_LOOP", "the program was evaluated ${thermite.MAX_ROUNDS} times and the apply still hasn't settled", "report it: a plugin keeps returning outputs that change the plan")]
+            stop = true
+        }
+        // Keep the first coverage decision. Rebuilding every change's JSON again to
+        // dispatch a handful of jobs is particularly costly on a wide pass.
+        let cleared: Vec<bool> = []
+        if !stop {
+            // What this pass shows beyond what was approved.
+            let added: Vec<thermite.PlanChange> = []
+            for c in changes {
+                if thermite_flying(in_flight, c.key) || thermite_progress_failed(progress, c.key) {
+                    cleared.push(false)
+                    continue
+                }
+                let covered: bool = match jv.Json.index(approved, c.key) { .Some(i) => thermite.covers(approved.items[i], thermite.PlanChange.json(c)), .None => false }
+                cleared.push(covered)
+                if !covered { added.push(c.clone()) }
+            }
+            if added.len() > 0 && progress.halt.len == 0 {
+                let matched: bool = false
+                if preview_open {
+                    for p in previews.items { if !matched && thermite.preview_covers(p, added, pass.cut.is_none()) { matched = true } }
+                }
+                // A preview is matched once, by the first pass that goes past the cut.
+                preview_open = false
+                if matched {
+                    // What happened equals an approved preview exactly: the preview counts as approval (D3).
+                    let keys: Vec<str> = []
+                    for c in added { keys.push(c.key.clone()) }
+                    let ev = jv.obj()
+                    jv.Json.set(mut ev, "approved", jv.strs(keys))
+                    thermite.run_event("preview", ev)
+                    for c in added { jv.Json.set(mut approved, c.key, thermite.PlanChange.json(c)) }
+                    for i in 0..changes.len() {
+                        if thermite.has_str(keys, changes[i].key) { cleared[i] = true }
+                    }
+                } else {
+                    progress.halt = "approval"
+                }
+            }
+        }
+        let pending: Vec<str> = []
+        let deleting: Vec<str> = []
+        for c in changes {
+            if thermite.PlanChange.has(c, thermite.Action.Delete) { deleting.push(c.key.clone()) } else { pending.push(c.key.clone()) }
+        }
+        let declared: Vec<str> = []
+        for e in pass.planned { declared.push(e.key.clone()) }
+        let recipes: Vec<thermite.RecipeEntry> = thermite.recipes_of(pass, reads)
+        let settled: bool = pending.len() == 0 && progress.failed.len() == 0 && pass.cut.is_none()
+        if !stop {
+            let ready: Vec<thermite.Job> = []
+            let slots = parallel - in_flight.len()
+            // When the frontier exceeds the pool, start prerequisites before
+            // leaves. Otherwise a final parent can strand an entire extra pass.
+            let order = thermite_dispatch_order(changes, slots, !replay && !inline)
+            for i in order {
+                if ready.len() >= slots { break }
+                if !cleared[i] { continue }
+                let c = changes[i]
+                let key: str = c.key.clone()
+                if thermite.PlanChange.has(c, thermite.Action.Delete) {
+                    // Deletes go last, and in reverse dependency order: a row waits for the rows that depend on it.
+                    let waits: bool = false
+                    for row in run.state.rows {
+                        if thermite.has_str(deleting, row.key) && row.key != key && thermite.has_str(row.deps, key) { waits = true }
+                    }
+                    if settled && !waits {
+                        ready.push(thermite.Job { change: c.clone(), decl: .None, planned: .None, instance: .None, declared: declared.clone(), waited: [], cleanup: false, recipes: recipes.clone() })
+                    }
+                    continue
+                }
+                let decl: thermite.Decl = match thermite.PassOutput.decl(pass, key) { .Some(d) => d, .None => continue }
+                let planned: thermite.Planned = match thermite.planned_get(pass.planned, key) { .Some(p) => p, .None => continue }
+                let instance: thermite.Instance = match thermite.PassOutput.instance(pass, decl.instance) { .Some(i) => i, .None => continue }
+                let adopt_known: bool = match decl.options.adopt { .Some(a) => !thermite.Refs.is_pending(thermite.refs_of(a)), .None => true }
+                let known: bool = !thermite.Refs.is_pending(decl.refs) && !instance.pending && adopt_known
+                let free: bool = true
+                for d in decl.deps { if thermite.has_str(pending, d) { free = false } }
+                if known && free {
+                    let waited: Vec<str> = match jv.Json.index(approved, key) { .Some(at) => thermite.texts(jv.Json.get(approved.items[at], "deps")), .None => [] }
+                    ready.push(thermite.Job { change: c.clone(), decl: .Some(decl), planned: .Some(planned), instance: .Some(instance), declared: declared.clone(), waited, cleanup: false, recipes: recipes.clone() })
+                }
+            }
+            if settled && deleting.len() == 0 {
+                // Everything has moved to the new resources: the old ones of create-first replaces go now.
+                for row in run.state.rows {
+                    if ready.len() >= slots { break }
+                    if row.replaced.len() == 0 || thermite_flying(in_flight, row.key) { continue }
+                    let change: thermite.PlanChange = thermite.delete_marker(row)
+                    change.cause = .Some("the old resource of a create-first replace")
+                    ready.push(thermite.Job { change, decl: .None, planned: .None, instance: .None, declared: declared.clone(), waited: [], cleanup: true, recipes: recipes.clone() })
+                }
+            }
+            let first = in_flight.len()
+            // Cleanup-only calls need the running marker even without an intent.
+            let batch = thermite.Checkpoint { group: !replay, dirty: run.saves == 0 && ready.len() > 0 }
+            ready.reverse()
+            while ready.len() > 0 {
+                // A dirty remote batch must pass a fresh ownership check and
+                // conditional write in flush before any worker can start.
+                let fenced = run.o.store.remote.is_some() && batch.group && batch.dirty
+                if !fenced && !thermite_owns_lock(run.o, run.id) {
+                    progress.halt = "journal"
+                    progress.diagnostics = [thermite_lost_lock(run.id)]
+                    return progress
+                }
+                let job = try { ready.pop()? } catch { _ => break }
+                in_flight.push(thermite.flight_dispatch(mut run, mut batch, move job))
+            }
+            // The entire ready set is durable before even the first worker can observe it.
+            if !thermite_flush(mut run, batch, mut progress) { return progress }
+            if !replay && !inline {
+                for i in first..in_flight.len() {
+                    thermite_submit(mut run, mut in_flight[i], input)
+                }
+            }
+        }
+        if in_flight.len() == 0 {
+            progress.remaining = changes
+            progress.last = pass
+            break
+        }
+        // Which calls land before the next pass.
+        let landed: Vec<str> = []
+        if replay {
+            let keys: Vec<str> = []
+            for f in in_flight { keys.push(f.job.change.key.clone()) }
+            let iv: thermite.Interval = thermite.Schedule.next(keys)
+            thermite.flights_follow(mut run, mut in_flight, iv)
+            for key in iv.landed {
+                for i in 0..in_flight.len() {
+                    if in_flight[i].job.change.key == key { thermite.flight_finish(mut run, mut in_flight[i]) }
+                }
+            }
+            landed = iv.landed.clone()
+        } else if inline {
+            // Each call in flight is made and written now, in dispatch order, as a pool of one would make them.
+            for i in 0..in_flight.len() {
+                thermite.flight_finish(mut run, mut in_flight[i])
+                landed.push(in_flight[i].job.change.key.clone())
+            }
+        } else {
+            let batch = thermite.Checkpoint { group: true, dirty: false }
+            landed = thermite_collect_answers(mut run, mut batch, mut in_flight)
+            if !thermite_flush(mut run, batch, mut progress) { return progress }
+        }
+        for key in landed {
+            let at: Option<u64> = .None
+            for i in 0..in_flight.len() { if at.is_none() && in_flight[i].job.change.key == key { at = .Some(i) } }
+            let i: u64 = match at { .Some(i) => i, .None => continue }
+            let flight: thermite.Flight = try { in_flight.remove(i)? } catch { _ => continue }
+            match thermite.flight_land(flight) {
+                .Some(f) => progress.failed.push(f.clone()),
+                .None => progress.applied.push(thermite.AppliedEntry { key: key.clone(), actions: flight.job.change.actions.clone() }),
+            }
+        }
+    }
+    progress
+}
+
+priv fn thermite_saved_note(key: str) -> thermite.Note { thermite.Note { saved: true, key: key.clone(), landed: [] } }
+
+test "the notes up to a pass are its interval, and notes that end without one are a run that died" {
+    let notes: Vec<thermite.Note> = [thermite_saved_note(""), thermite_saved_note("t:a"), thermite_saved_note("t:b"), thermite_saved_note("t:a"), thermite.Note { saved: false, key: "", landed: ["t:a", "t:gone"] }]
+    let iv = thermite.interval_of(notes, ["t:a", "t:b"])
+    assert iv.saves == ["", "t:a", "t:b", "t:a"]
+    assert iv.landed == ["t:a"]
+    assert !iv.died
+    // A pass that names nothing in flight still lands one: the run waited for it.
+    let some = thermite.interval_of([thermite.Note { saved: false, key: "", landed: [] }], ["t:b"])
+    assert some.landed == ["t:b"]
+    let dead = thermite.interval_of([thermite_saved_note("t:b")], ["t:b"])
+    assert dead.died
+    assert dead.landed.len() == 0
+    assert thermite.interval_of([], ["t:b"]).died
+}

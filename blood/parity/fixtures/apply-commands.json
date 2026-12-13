@@ -1,0 +1,21 @@
+{
+ "about": "A program of commands: one that runs past its timeout, one that fails.",
+ "steps": [
+  [
+   "init"
+  ],
+  {
+   "do": "write",
+   "path": "thermite.js",
+   "text": "const command = thermite.plugin(\"thermite:command\", {})\nconst slow = command.Command(\"slow\", { run: [\"sleep\", \"2\"] }, { timeouts: { create: \"200ms\" } })\nconst fails = command.Command(\"fails\", { run: [\"sh\", \"-c\", \"exit 3\"] })\nreturn {}\n"
+  },
+  [
+   "lock"
+  ],
+  [
+   "status",
+   "--stage",
+   "dev"
+  ]
+ ]
+}

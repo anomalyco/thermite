@@ -1,0 +1,89 @@
+namespace thermite;
+
+// Resolving a source that is fetched (Rust: project.rs's `install` and the end of `resolve`).
+
+/// Puts what a fetch brought into the pack store, once it is known to be a plugin and, for a pin that stands, to be
+/// the content the pin names. Gives the hash and the plugin's name (Rust: `install`).
+priv fn project_install(store: thermite.Store, source: str, move files: Vec<thermite.PackFile>, pinned: Option<thermite.Pin>) -> (str, str) needs { std.sys.Host } fails { thermite.Diag } {
+    let paths: Vec<str> = []
+    let contents: Vec<Vec<u8>> = []
+    for f in move files {
+        let thermite.PackFile { path, content } = f
+        paths.push(path)
+        contents.push(content)
+    }
+    let hash: str = thermite.project_hash_files(paths, contents)
+    match pinned {
+        .Some(pin) => if pin.hash != hash {
+            fail thermite.diag("E_LOCK_MISMATCH", "$source is pinned to the content ${pin.hash}, and what the source gives now is $hash", "if the source was meant to change, run thermite lock --update to pin what it gives now. If not, don't trust it")
+        },
+        .None => (),
+    }
+    let fix: str = "name a folder with a manifest.json, a types.json and a driver.js: with //subdir when the plugin is not at the top"
+    try { thermite.store_pack(store, hash, paths, contents)? } catch {
+        thermite.StoreError { text } => fail thermite.diag("E_PLUGIN_LOAD", "what $source gives is not a plugin: $text", fix),
+    }
+    // Loading it is the check that it is a plugin: a manifest, full schemas, files that compile. What isn't one
+    // doesn't stay in the store.
+    let pack: str = thermite.Store.pack_dir(store, hash)
+    try {
+        let plugin = thermite.plugin_load_raw(pack, hash)?
+        (hash, plugin.name.clone())
+    } catch {
+        thermite.PluginError { kind, path, name, message } => {
+            let _ = try std.sys.Fs.remove_tree(pack)
+            fail thermite.diag("E_PLUGIN_LOAD", "what $source gives is not a plugin: ${thermite.PluginError.text(thermite.PluginError { kind, path, name, message })}", fix)
+        },
+    }
+}
+
+/// The pin of a source that is fetched: a registry name at a version, a repository folder at a ref, or an archive at a
+/// URL. A pin that stands is kept, and its pack is fetched again when the store doesn't hold it, at the commit the pin
+/// names and not wherever the ref is now; "update" resolves the source again, which is how a branch that moved is
+/// followed (Rust: the end of `resolve`).
+fn thermite.project_fetched(store: thermite.Store, source: str, form: thermite.ProjectSource, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let repository: Option<str> = .None
+    let subdir: str = form.subdir.clone()
+    let reference: Option<str> = .None
+    let version: Option<str> = .None
+    if form.kind == "registry" {
+        // Any other than a plugin the binary ships is in the registry, which is the repository of this binary:
+        // plugins/<name> at the version's tag.
+        let v: str = form.version.clone() ?? ""
+        repository = .Some(thermite.REGISTRY_REPOSITORY)
+        subdir = "plugins/${form.name}"
+        reference = .Some("v$v")
+        version = .Some(v.clone())
+    } else if form.kind == "git" {
+        repository = .Some(form.repository.clone())
+        reference = form.reference.clone()
+    } else {
+        reference = .Some(form.url.clone())
+    }
+    let fixed: str = reference.clone() ?? "HEAD"
+    match previous {
+        .Some(pin) => if !update {
+            // The pin stands. Its pack is fetched when the store doesn't hold it.
+            if !thermite_project_held(store, pin) {
+                let at: str = fixed.clone()
+                if repository.is_some() {
+                    match pin.commit { .Some(c) => at = c.clone(), .None => () }
+                }
+                let thermite.Fetched { files, .. } = project_get(source, repository, subdir, at)?
+                let _ = project_install(store, source, move files, .Some(pin.clone()))?
+            }
+            return pin.clone()
+        },
+        .None => (),
+    }
+    let thermite.Fetched { files, commit } = project_get(source, repository, subdir, fixed)?
+    let installed: (str, str) = project_install(store, source, move files, .None)?
+    thermite.Pin { name: installed.1.clone(), version, hash: installed.0.clone(), commit }
+}
+
+priv fn project_get(source: str, repository: Option<str>, subdir: str, at: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    match repository {
+        .Some(r) => thermite.fetch_git(source, r, subdir, at)?,
+        .None => thermite.fetch_url(source, at, subdir)?,
+    }
+}

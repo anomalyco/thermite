@@ -1,0 +1,106 @@
+{
+  "id": "01-4",
+  "title": "Private VPC database, credentials, runner placement",
+  "source": "01-migrations.md, scenario 4",
+  "verdict": "passes",
+  "notes": "The run-to-completion task is an effect resource of the plugin with typed outputs (exitCode, logsUrl); the image flows from the build as a pending value, so the task is ordered after the build with no dependsOn. The connection string is a handle from a secret read: the runner greps every plan, log and state file for the planted value. A handle in a prop that doesn't accept secrets is E_SECRET_LEAK at plan.",
+  "issues": [],
+  "stage": "prod",
+  "seed": {
+    "secrets": [
+      {
+        "id": "app/db-url",
+        "version": "v1",
+        "fields": {
+          "url": "postgres://app:hunter2-PLANTED@db.internal:5432/app"
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "name": "plan",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "summary": {
+          "create": 8
+        },
+        "mutations": 0,
+        "effects": 0
+      }
+    },
+    {
+      "name": "deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "effects": 2,
+        "live": 8
+      }
+    },
+    {
+      "name": "a new migration",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "changes": {
+          "fake.build.Build:migrator-img": "update",
+          "fake.ecs.RunTask:migrate": "update"
+        }
+      }
+    },
+    {
+      "name": "the task exits non-zero",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "effect",
+                "key": "fake.ecs.RunTask:migrate"
+              },
+              "fail": {
+                "tag": "fake.ecs.TaskFailed",
+                "message": "exit code 1; tail: relation \"t\" does not exist",
+                "after": true
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.ecs.RunTask:migrate": "fake.ecs.TaskFailed"
+        }
+      }
+    },
+    {
+      "name": "fixed",
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "the handle in a prop that doesn't accept secrets",
+      "use": "leak",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SECRET_LEAK"
+        ]
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

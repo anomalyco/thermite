@@ -1,0 +1,56 @@
+{
+ "about": "scenarios/09-saas/5-neon-planetscale-flags as its runner leaves it before step 3 (a PR opens and another closes).",
+ "scenario": "09-saas/5-neon-planetscale-flags",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "data": {
+     "collection": "pulls",
+     "items": [
+      {
+       "repo": "anomalyco/shop",
+       "number": 490,
+       "branch": "fix/seed"
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

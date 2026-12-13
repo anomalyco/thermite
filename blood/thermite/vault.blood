@@ -1,0 +1,259 @@
+namespace thermite;
+
+// The vault: the secrets of one run and the keys that fingerprint and seal them (Rust: `secrets.rs`).
+//
+// A secret is only ever a handle outside the host. The bytes live here, keyed by handle ID. Ciphertext is
+// ChaCha20-Poly1305 under a key derived from the project key (32 random bytes in `.thermite/key`, a file beside state
+// that only its owner reads). The formats are the Rust host's byte for byte, so a state file and a local secret store
+// written by one host open in the other.
+
+/// What a sealed value starts with. The number is the format's: a value sealed any other way isn't read.
+const thermite.SEALED: str = "sealed:v1:"
+
+/// What a sealed value is bound to, so that ciphertext made for something else never opens as one.
+const thermite.SEALED_FOR: str = "thermite sealed value v1"
+
+/// What can go wrong with a vault, as the Rust `VaultError` has it.
+enum thermite.VaultError {
+    /// "an encrypted value can't be decrypted: the project key is missing or wrong"
+    Key
+    /// "the system's random number generator failed"
+    Random
+}
+
+/// The message of a vault error, as Rust's `thiserror` prints it.
+fn thermite.VaultError.text(e: thermite.VaultError) -> str {
+    match e {
+        .Key => "an encrypted value can't be decrypted: the project key is missing or wrong",
+        .Random => "the system's random number generator failed",
+    }
+}
+
+/// What the host knows about one handle (Rust: `secrets::Entry`).
+struct thermite.VaultEntry {
+    /// "fp:" and a keyed digest of the bytes; None while the secret doesn't exist yet.
+    fingerprint: Option<str>
+    /// How a plan pins it: { "by": "version", "version": "..." } or { "by": "fingerprint" }.
+    pin: jv.Json
+    value: Option<Vec<u8>>
+}
+
+/// The handles of one run, and the keys that fingerprint and seal them. Each use has a key of its own, derived from
+/// the project key (Rust: `secrets::Vault`).
+struct thermite.Vault {
+    fingerprints: Vec<u8>
+    nonces: Vec<u8>
+    sealing: Vec<u8>
+    entries: Map<str, thermite.VaultEntry>
+    sealed: u64
+}
+
+/// Random bytes from the operating system: a project key, the tag of a run's handles (Rust: `secrets::random`).
+fn thermite.random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { thermite.VaultError } {
+    try { std.sys.Random.bytes(n)? } catch { _ => fail thermite.VaultError.Random }
+}
+
+/// Planning can declare handles without any bytes (pending outputs, prior
+/// fingerprints). No project key exists yet and no crypto is possible.
+fn thermite.Vault.empty() -> thermite.Vault {
+    thermite.Vault { fingerprints: [], nonces: [], sealing: [], entries: Map.new(), sealed: 0 }
+}
+
+/// The vault of a project key, which is 32 bytes.
+fn thermite.Vault.new(key: [u8]) -> thermite.Vault requires key.len == 32 {
+    thermite.Vault {
+        fingerprints: thermite.hmac(key, "thermite fingerprint v1"),
+        nonces: thermite.hmac(key, "thermite nonce v1"),
+        sealing: thermite.hmac(key, "thermite seal v1"),
+        entries: Map.new(),
+        sealed: 0,
+    }
+}
+
+/// A fresh ID for a value the host just took out of a response. The caller renames it once it knows what the value
+/// is: a read's field or a resource's output.
+fn thermite.Vault.next_sealed(mut v: thermite.Vault) -> str {
+    let number: u64 = v.sealed
+    v.sealed += 1
+    "sealed:$number"
+}
+
+/// A keyed fingerprint, so a plan pasted into a pull request isn't an oracle for guessing a weak secret.
+fn thermite.Vault.fingerprint(v: thermite.Vault, bytes: [u8]) -> str requires v.fingerprints.len() == 32 {
+    let digest: Vec<u8> = thermite.hmac(v.fingerprints, bytes)
+    "fp:${thermite.hex(digest)[0..12]}"
+}
+
+/// Registers a handle with its bytes; returns the fingerprint.
+fn thermite.Vault.put(mut v: thermite.Vault, id: str, bytes: [u8], pin: jv.Json) -> str {
+    let fingerprint: str = thermite.Vault.fingerprint(v, bytes)
+    let value: Vec<u8> = []
+    for i in 0..bytes.len { value.push(bytes[i]) }
+    v.entries.insert(id.clone(), thermite.VaultEntry { fingerprint: .Some(fingerprint.clone()), pin: pin.clone(), value: .Some(value) })
+    fingerprint
+}
+
+/// Registers a handle the host knows about without holding its bytes: a secret that doesn't exist yet, or one only
+/// its fingerprint was kept of.
+fn thermite.Vault.declare(mut v: thermite.Vault, id: str, fingerprint: Option<str>, pin: jv.Json) {
+    // The bytes the host already holds stay, as long as they are the ones being declared.
+    match v.entries.lookup(id) {
+        .Some(entry) => {
+            if entry.value.is_some() && fingerprint.is_some() && thermite_vault_same(entry.fingerprint, fingerprint) { return }
+        },
+        .None => (),
+    }
+    v.entries.insert(id.clone(), thermite.VaultEntry { fingerprint: fingerprint.clone(), pin: pin.clone(), value: .None })
+}
+
+priv fn thermite_vault_same(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false },
+        .None => b.is_none(),
+    }
+}
+
+/// Gives a handle another ID, as when a value a driver saw as "sealed:n" becomes a read's or an output's.
+fn thermite.Vault.rename(mut v: thermite.Vault, from: str, to: str) {
+    match v.entries.lookup(from) {
+        .Some(entry) => {
+            let moved: thermite.VaultEntry = entry.clone()
+            let _gone = v.entries.remove(from)
+            v.entries.insert(to.clone(), moved)
+        },
+        .None => (),
+    }
+}
+
+/// Says how a plan pins a handle, once that is known.
+fn thermite.Vault.set_pin(mut v: thermite.Vault, id: str, pin: jv.Json) {
+    match v.entries.lookup(id) {
+        .Some(entry) => {
+            let changed: thermite.VaultEntry = thermite.VaultEntry { fingerprint: entry.fingerprint.clone(), pin: pin.clone(), value: entry.value.clone() }
+            v.entries.insert(id.clone(), changed)
+        },
+        .None => (),
+    }
+}
+
+fn thermite.Vault.fingerprint_of(v: thermite.Vault, id: str) -> Option<str> {
+    match v.entries.lookup(id) {
+        .Some(entry) => entry.fingerprint.clone(),
+        .None => .None,
+    }
+}
+
+fn thermite.Vault.pin_of(v: thermite.Vault, id: str) -> Option<jv.Json> {
+    match v.entries.lookup(id) {
+        .Some(entry) => .Some(entry.pin.clone()),
+        .None => .None,
+    }
+}
+
+fn thermite.Vault.knows(v: thermite.Vault, id: str) -> bool { v.entries.contains(id) }
+
+fn thermite.Vault.has_value(v: thermite.Vault, id: str) -> bool {
+    match v.entries.lookup(id) {
+        .Some(entry) => entry.value.is_some(),
+        .None => false,
+    }
+}
+
+/// A handle's bytes, inside the host (Rust: `with_value`, whose closure Blood can't hold; the caller works on the
+/// copy and the copy is wiped by the caller).
+fn thermite.Vault.value(v: thermite.Vault, id: str) -> Option<Vec<u8>> {
+    match v.entries.lookup(id) {
+        .Some(entry) => entry.value.clone(),
+        .None => .None,
+    }
+}
+
+/// Encrypts bytes for the journal. Deterministic: the nonce is a keyed digest of the bytes, so the same value seals
+/// the same way and a state file doesn't change when nothing did. Two values share a nonce only when they are the
+/// same value, which their fingerprints say anyway.
+fn thermite.Vault.seal(v: thermite.Vault, bytes: [u8]) -> str requires v.sealing.len() == 32 {
+    let nonce: Vec<u8> = thermite.hmac(v.nonces, bytes)
+    let nonce12: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce12[i] = nonce[i] }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = v.sealing[i] }
+    let out = std.bytes.Bytes.new()
+    tls.chacha20_poly1305_seal(key, nonce12, thermite.SEALED_FOR, bytes, mut out)
+    std.mem.volatile_zero(mut key)
+    "${thermite.SEALED}${thermite.hex(nonce12)}:${thermite.hex(out.view_of())}"
+}
+
+/// Decrypts what `seal` made; anything else (another key, a changed byte, a cut value, another format) is `Key`.
+fn thermite.Vault.open(v: thermite.Vault, sealed: str) -> Vec<u8> fails { thermite.VaultError } {
+    if v.sealing.len() != 32 || !sealed.starts_with(thermite.SEALED) { fail thermite.VaultError.Key }
+    let rest: str = sealed[thermite.SEALED.len..sealed.len].clone()
+    // The nonce and the ciphertext are split at the first colon, and both are hex (a nonce is 12 bytes).
+    let at: u64 = try { rest.find(":")? } catch { _ => fail thermite.VaultError.Key }
+    let nonce: Vec<u8> = match thermite.unhex(rest[0..at].clone()) { .Some(bytes) => bytes, .None => { fail thermite.VaultError.Key } }
+    let cipher: Vec<u8> = match thermite.unhex(rest[at + 1..rest.len].clone()) { .Some(bytes) => bytes, .None => { fail thermite.VaultError.Key } }
+    if nonce.len() != 12 { fail thermite.VaultError.Key }
+    let nonce12: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce12[i] = nonce[i] }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = v.sealing[i] }
+    let out = std.bytes.Bytes.new()
+    let opened: bool = try {
+        tls.chacha20_poly1305_open(key, nonce12, thermite.SEALED_FOR, cipher, mut out)?
+        true
+    } catch { tls.BadTag { .. } => false }
+    std.mem.volatile_zero(mut key)
+    if !opened { fail thermite.VaultError.Key }
+    out.into_vec()
+}
+
+// What `thermite secret set` and the project's key file need, so the project's session (store.rs, engine.rs) has no
+// format of its own to write: the key's text, the local secret store's text, and the one step of `secret set`.
+
+/// The project key a `.thermite/key` file holds: 64 hex digits, around which whitespace is ignored (Rust:
+/// `Store::key`'s parse); None when the text isn't one.
+fn thermite.parse_project_key(content: str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = thermite.unhex(content.trim()) ?? { return .None }
+    if bytes.len() != 32 { return .None }
+    .Some(bytes)
+}
+
+/// The text of a new key file (Rust writes `util::hex(&key)`, no newline).
+fn thermite.format_project_key(key: [u8]) -> str { thermite.hex(key) }
+
+/// A new project key: 32 random bytes.
+fn thermite.new_project_key() -> Vec<u8> needs { std.sys.Random } fails { thermite.VaultError } { thermite.random(32)? }
+
+/// The local secret store, `.thermite/secrets.json`: names to sealed values. A file that isn't an object of strings
+/// is an empty store, as Rust's `serde_json::from_str(..).ok()` makes it (Rust: `Store::local_secrets`).
+fn thermite.local_secrets_parse(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let parsed: jv.Json = jv.parse(text) ?? { return out }
+    if !jv.Json.is_obj(parsed) { return out }
+    for i in 0..parsed.keys.len() {
+        if !jv.Json.is_str(parsed.items[i]) { return Map.new() }
+        out.insert(parsed.keys[i].clone(), parsed.items[i].s.clone())
+    }
+    out
+}
+
+/// The text of the local secret store as Rust writes it: `to_string_pretty` of a sorted map, no newline at the end
+/// (Rust: `Store::save_local_secrets`).
+fn thermite.local_secrets_text(secrets: Map<str, str>) -> str {
+    let names: Vec<str> = []
+    for name in secrets.keys_view() { names.push(name.clone()) }
+    names.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+    let out = jv.obj()
+    for name in names { jv.Json.set(mut out, name, jv.s(secrets.lookup(name) ?? "")) }
+    jv.Json.pretty(out)
+}
+
+/// `thermite secret set <name>` after the store is read: seals `value` into `secrets` and returns what the command
+/// prints, `{ "secret": name, "fingerprint": "fp:.." }` (Rust: `Engine::secret_set`). The caller writes
+/// `local_secrets_text(secrets)` back.
+fn thermite.secret_set(v: thermite.Vault, mut secrets: Map<str, str>, name: str, value: [u8]) -> jv.Json {
+    secrets.insert(name.clone(), thermite.Vault.seal(v, value))
+    let out = jv.obj()
+    jv.Json.set(mut out, "secret", jv.s(name))
+    jv.Json.set(mut out, "fingerprint", jv.s(thermite.Vault.fingerprint(v, value)))
+    out
+}

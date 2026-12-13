@@ -1,0 +1,52 @@
+{
+ "about": "scenarios/08-event-driven/6-cross-account-backbone as its runner leaves it before step 2.",
+ "scenario": "08-event-driven/6-cross-account-backbone",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": "hub",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "hub",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": "hub",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": "members",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

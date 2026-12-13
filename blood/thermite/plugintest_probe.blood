@@ -1,0 +1,682 @@
+namespace thermite;
+
+// The checks of plugin test that look without making anything (Rust: plugintest/probe.rs): what plan.js reaches for
+// that only a driver has, what the driver returns against the schema, plan() against its purity, and a change of each
+// prop against what types.json says it does.
+
+/// What only a driver's VM has: the standard library, and the clock. plan() runs with none of it.
+const thermite.PT_DRIVER_ONLY: [str; 22] = [
+    "fetch", "Request", "Response", "Headers", "FormData", "Blob", "File", "ReadableStream", "WritableStream",
+    "TransformStream", "AbortController", "AbortSignal", "crypto", "env", "fs", "process", "time", "compress", "zip",
+    "setTimeout", "setInterval", "performance",
+]
+
+priv fn pt_driver_only(name: str) -> bool {
+    for d in thermite.PT_DRIVER_ONLY { if d == name { return true } }
+    false
+}
+
+/// What one file reaches for: the names it binds, and (offset, what) of each use.
+struct thermite.PtReach {
+    bound: Vec<str>
+    used: Vec<(u64, str)>
+}
+
+/// The visitor of Rust's `Reach`, over js_parse.blood's tree: identifier references, `Date.now`, `Math.random`,
+/// `new Date()` and `Date()`, in the order oxc visits them.
+fn thermite.pt_reach_visit(p: thermite.Js, n: u64, mut r: thermite.PtReach) {
+    let node: thermite.JsNode = p.nodes[n]
+    let k: u8 = node.kind
+    if k == thermite.JN_BIND {
+        let seen: bool = false
+        for b in r.bound { if b == node.text { seen = true } }
+        if !seen { r.bound.push(node.text.clone()) }
+    }
+    if k == thermite.JN_IDENT && pt_driver_only(node.text) { r.used.push((node.start, node.text.clone())) }
+    if k == thermite.JN_MEMBER && node.kids.len() > 0 {
+        let object: thermite.JsNode = p.nodes[node.kids[0]]
+        if object.kind == thermite.JN_IDENT {
+            let what: str = "${object.text}.${node.text}"
+            if what == "Date.now" || what == "Math.random" { r.used.push((node.start, what)) }
+        }
+    }
+    if k == thermite.JN_NEW && node.kids.len() == 1 {
+        let callee: thermite.JsNode = p.nodes[node.kids[0]]
+        if callee.kind == thermite.JN_IDENT && callee.text == "Date" { r.used.push((node.start, "new Date()")) }
+    }
+    if k == thermite.JN_CALL && node.kids.len() > 0 {
+        let callee: thermite.JsNode = p.nodes[node.kids[0]]
+        if callee.kind == thermite.JN_IDENT && callee.text == "Date" { r.used.push((node.start, "Date()")) }
+    }
+    for kid in node.kids { thermite.pt_reach_visit(p, kid, mut r) }
+}
+
+/// A path without its "." and ".." steps, as Rust's `tidy` makes it: a ".." takes the step before it, if any.
+fn thermite.pt_tidy(path: str) -> str {
+    let out: Vec<str> = []
+    for step in path.split("/") {
+        if step.len == 0 || step == "." { continue }
+        if step == ".." {
+            if out.len() > 0 { let _ = out.pop() ?? "" }
+            continue
+        }
+        out.push(step.clone())
+    }
+    std.text.join(out, "/")
+}
+
+/// What plan.js and the files it imports reach for that a plan doesn't have: "plan.js:12 fetch".
+fn thermite.pt_reaches(folder: str) -> Vec<str> needs { std.sys.Host } {
+    let found: Vec<str> = []
+    let seen: Vec<str> = []
+    let queue: Vec<str> = ["plan.js"]
+    while queue.len() > 0 {
+        let file: str = queue.pop() ?? ""
+        let was: bool = false
+        for s in seen { if s == file { was = true } }
+        if was { continue }
+        seen.push(file.clone())
+        let source: str = match (thermite.store_read_text(thermite.join(folder, file)) ?? .None) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let p = thermite.js_new(source, false)
+        let root: u64 = try { thermite.js_program(mut p)? } catch { _ => thermite.JS_NONE }
+        if root == thermite.JS_NONE { continue }
+        let reach = thermite.PtReach { bound: [], used: [] }
+        thermite.pt_reach_visit(p, root, mut reach)
+        for u in reach.used {
+            // A name the file binds itself is its own, whatever the library calls it.
+            let own: bool = false
+            for b in reach.bound { if b == u.1 { own = true } }
+            if own { continue }
+            found.push("$file:${thermite.js_line_of(source, u.0)} ${u.1}")
+        }
+        for kid in p.nodes[root].kids {
+            let s: thermite.JsNode = p.nodes[kid]
+            if s.kind == thermite.JN_IMPORT && s.text.starts_with(".") {
+                let base: str = thermite.parent(file)
+                queue.push(thermite.pt_tidy(thermite.join(base, s.text)))
+            }
+        }
+    }
+    found.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+    found
+}
+
+// ---- what the checks share ----------------------------------------------------------------------------------------
+
+/// How many problems a step names. The rest are counted.
+const thermite.PT_SHOWN: u64 = 8
+
+/// A step from what was found: passed when nothing was, with "note" as its detail; at most `shown` problems named.
+fn thermite.pt_outcome(name: str, problems: Vec<str>, note: str, fix: str, shown: u64) -> thermite.Step {
+    if problems.len() == 0 { return thermite.step_passed(name, note) }
+    let named: Vec<str> = []
+    for i in 0..problems.len() { if i < shown { named.push(problems[i].clone()) } }
+    let detail: str = std.text.join(named, "; ")
+    if problems.len() > shown { detail.push("; and ${problems.len() - shown} more") }
+    thermite.step_failed(name, detail, fix)
+}
+
+/// The rows of the plugin under test: what its cases made, and what a check looks at.
+fn thermite.pt_rows_of(ctx: thermite.PtCtx, rows: Vec<thermite.Row>) -> Vec<thermite.Row> {
+    let out: Vec<thermite.Row> = []
+    for r in rows { if !thermite.Row.is_stub(r) && r.plugin.name == ctx.plugin.name { out.push(r.clone()) } }
+    out
+}
+
+/// The first row of each type.
+fn thermite.pt_one_of_each(rows: Vec<thermite.Row>) -> Vec<thermite.Row> {
+    let seen: Vec<str> = []
+    let out: Vec<thermite.Row> = []
+    for r in rows {
+        if !thermite.has_str(seen, r.type_name) {
+            seen.push(r.type_name.clone())
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// A value without the fields that are null: JSON's way to say a field isn't there, which a schema allows.
+fn thermite.pt_present(v: jv.Json) -> jv.Json {
+    if jv.Json.is_obj(v) {
+        let out = jv.obj()
+        for i in 0..v.keys.len() { if !jv.Json.is_null(v.items[i]) { jv.Json.set(mut out, v.keys[i], thermite.pt_present(v.items[i])) } }
+        return out
+    }
+    if jv.Json.is_arr(v) {
+        let out = jv.arr()
+        for item in v.items { out.items.push(thermite.pt_present(item)) }
+        return out
+    }
+    v.clone()
+}
+
+/// What a value holds against its spec, as sentences.
+fn thermite.pt_fits(what: str, of: str, spec: thermite.Spec, value: jv.Json, path: str) -> Vec<str> {
+    let problems: Vec<thermite.Problem> = []
+    thermite.Checked.value(thermite.Checked { what: what.clone(), of: of.clone() }, spec, thermite.pt_present(value), path, thermite.SecretRule.Allowed, jv.null(), mut problems)
+    let out: Vec<str> = []
+    for p in problems { out.push(p.message.replace(" takes ", " should be ").replace(" has no ", " gave a field the schema doesn't have: ")) }
+    out
+}
+
+/// A spec a type declares, by name.
+struct thermite.PtDeclared {
+    name: str
+    spec: thermite.Spec
+}
+
+/// What a record holds against the fields a type declares: an unknown name is a problem, and so is a value of the
+/// wrong type. A sealed secret is ciphertext, and isn't looked at.
+fn thermite.pt_record(what: str, of: str, declared: Vec<thermite.PtDeclared>, given: jv.Json, mut out: Vec<str>) {
+    if !jv.Json.is_obj(given) { return }
+    for i in 0..given.keys.len() {
+        let name: str = given.keys[i]
+        let value: jv.Json = given.items[i]
+        if jv.Json.is_null(value) || thermite.as_sealed(value).is_some() { continue }
+        let found: bool = false
+        for d in declared {
+            if d.name == name {
+                found = true
+                for p in thermite.pt_fits(what, of, d.spec, value, name) { out.push(p.clone()) }
+            }
+        }
+        if !found { out.push("$of gave $what $name, which types.json doesn't declare") }
+    }
+}
+
+/// The world the last `pt_engine` opened: its ctx, taken out and put back around `f`'s work by the caller.
+fn thermite.pt_read_live(state: thermite.State, row: thermite.Row, mut verified: Vec<thermite.Verified>) -> Result<jv.Json, (str, str)> needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let got: Result<jv.Json, (str, str)> = try { .Ok(thermite_read_live(mut w.ctx, state, row, mut verified)?) } catch {
+        thermite.RowRead { code, message, .. } => .Err((code.clone(), message.clone())),
+    }
+    thermite.EvalBox.put(w)
+    got
+}
+
+/// Schema: everything the driver returned fits types.json (D30). The outputs of every row; with the plan of the
+/// case's first apply, what each read of it returned; and what the driver's read of each resource says is live.
+fn thermite.pt_schema(ctx: thermite.PtCtx, project: thermite.PtProject, plan: Option<jv.Json>, name: str) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let fix: str = "make the driver return what types.json declares for the type, or declare what the API really returns: a program reads outputs by the schema, and a field it doesn't declare is E_NO_SUCH_ATTR"
+    match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
+        .Ok(_) => (),
+        .Err(d) => return thermite.step_failed(name, thermite.Diag.text(d), fix),
+    }
+    let state: thermite.State = thermite.pt_state(project)
+    let problems: Vec<str> = []
+    let looked: u64 = 0
+    let verified: Vec<thermite.Verified> = []
+    for row in thermite.pt_rows_of(ctx, state.rows) {
+        let def: thermite.ResourceDef = match thermite.Plugin.resource(ctx.plugin, row.type_name) { .Some(d) => d, .None => continue }
+        let outputs: Vec<thermite.PtDeclared> = []
+        for o in def.outputs { outputs.push(thermite.PtDeclared { name: o.name.clone(), spec: o.def.spec.clone() }) }
+        let props: Vec<thermite.PtDeclared> = []
+        for p in def.props { props.push(thermite.PtDeclared { name: p.name.clone(), spec: p.def.spec.clone() }) }
+        let of: str = "${row.type_name} (${row.key})"
+        thermite.pt_record("the output", of, outputs, row.outputs, mut problems)
+        match thermite.pt_read_live(state, row, mut verified) {
+            .Ok(live) => {
+                if jv.Json.is_null(live) {
+                    problems.push("the read of ${row.key} finds nothing, right after it was made")
+                } else {
+                    let read_of: str = "the read of ${row.key}"
+                    thermite.pt_record("the prop", read_of, props, jv.Json.get(live, "props"), mut problems)
+                    thermite.pt_record("the output", read_of, outputs, jv.Json.get(live, "outputs"), mut problems)
+                }
+            },
+            .Err(failed) => problems.push("the read of ${row.key} failed: ${failed.0} ${failed.1}"),
+        }
+        looked += 1
+    }
+    let reads: u64 = 0
+    match plan {
+        .Some(pl) => {
+            let kept: jv.Json = jv.Json.get(pl, "$$reads")
+            for k in kept.items {
+                let read: str = jv.Json.get(k, "type").text()
+                let def: thermite.ReadDef = match thermite.Plugin.read(ctx.plugin, read) { .Some(d) => d, .None => continue }
+                let value: jv.Json = jv.Json.get(k, "value")
+                if !jv.Json.is_null(value) { for p in thermite.pt_fits("the field", read, def.result, value, "") { problems.push(p.clone()) } }
+                reads += 1
+            }
+        },
+        .None => (),
+    }
+    thermite.pt_outcome(name, problems, "$looked resources and $reads reads fit types.json", fix, thermite.PT_SHOWN)
+}
+
+/// What plan() answered, as text for a message.
+fn thermite.pt_answered(answer: Result<jv.Json, thermite.DriverError>) -> str {
+    match answer {
+        .Ok(j) => thermite.pt_brief(j),
+        .Err(e) => match e {
+            thermite.DriverError.Bug { message } => "it failed: $message",
+            thermite.DriverError.Coded { message, .. } => "it failed: $message",
+            thermite.DriverError.Typed { message, .. } => "it failed: $message",
+        },
+    }
+}
+
+/// plan() of a plugin, as Rust's `call_plan_with` answers it.
+fn thermite.pt_ask_plan(plugin: thermite.Plugin, type_name: str, prior: jv.Json, props: jv.Json) -> Result<jv.Json, thermite.DriverError> needs { thermite.PtPlugins, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let input = jv.obj()
+    jv.Json.set(mut input, "type", jv.s(type_name))
+    jv.Json.set(mut input, "prior", prior.clone())
+    jv.Json.set(mut input, "props", props.clone())
+    try { .Ok(thermite.call_plan(plugin, input)?) } catch { e => .Err(e.clone()) }
+}
+
+/// The plugin a row was written with, among the engine's.
+fn thermite.pt_plugin_of(row: thermite.Row) -> Option<thermite.Plugin> needs { thermite.EvalBox } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let found: Option<thermite.Plugin> = match thermite.ctx_plugin_by_hash(w.ctx, row.plugin.hash) {
+        .Some(i) => .Some(thermite.ctx_plugin(w.ctx, i)),
+        .None => .None,
+    }
+    thermite.EvalBox.put(w)
+    found
+}
+
+/// Plan purity: plan() is a function of its input (Rust: `purity`).
+fn thermite.pt_purity(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let name: str = "plan purity"
+    match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
+        .Ok(_) => (),
+        .Err(d) => return thermite.step_failed(name, thermite.Diag.text(d), "report it"),
+    }
+    let state: thermite.State = thermite.pt_state(project)
+    let problems: Vec<str> = []
+    let asked: u64 = 0
+    for row in thermite.pt_one_of_each(thermite.pt_rows_of(ctx, state.rows)) {
+        let plugin: thermite.Plugin = match thermite.pt_plugin_of(row) { .Some(p) => p, .None => continue }
+        let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, row.type_name) { .Some(d) => d, .None => continue }
+        if !def.plan || !thermite.Plugin.has_module(plugin, "plan.js") { continue }
+        let prior = jv.obj()
+        jv.Json.set(mut prior, "inputs", row.inputs.clone())
+        jv.Json.set(mut prior, "outputs", row.outputs.clone())
+        for before in [prior.clone(), jv.null()] {
+            let one: Result<jv.Json, thermite.DriverError> = thermite.pt_ask_plan(plugin, row.type_name, before, row.inputs)
+            let two: Result<jv.Json, thermite.DriverError> = thermite.pt_ask_plan(plugin, row.type_name, before, row.inputs)
+            asked += 2
+            let same: Option<bool> = match (one, two) {
+                (.Ok(a), .Ok(b)) => .Some(jv.Json.eq(a, b)),
+                _ => .None,
+            }
+            match same {
+                .Some(true) => (),
+                .Some(false) => problems.push("plan() of ${row.key} answered ${thermite.pt_answered(one)} and then ${thermite.pt_answered(two)} to the same input"),
+                .None => problems.push("plan() of ${row.key} for its own props: ${thermite.pt_answered(one)}"),
+            }
+        }
+        if !jv.Json.is_obj(row.inputs) { continue }
+        for i in 0..row.inputs.keys.len() {
+            let prop: str = row.inputs.keys[i]
+            let value: jv.Json = row.inputs.items[i]
+            if thermite.refs_of(value).secrets.len() > 0 || thermite.as_pending(value).is_some() { continue }
+            let unknown = jv.obj()
+            jv.Json.set(mut unknown, "$$pending", jv.s("${row.key}.$prop"))
+            let stand_ins: Vec<(str, jv.Json)> = [("isn't known yet", unknown)]
+            match thermite.props_find(def.props, prop) {
+                .Some(d) => if !(d.secret is thermite.SecretRule.No) {
+                    let secret = jv.obj()
+                    jv.Json.set(mut secret, "$$secret", jv.s("local:thermite-test"))
+                    jv.Json.set(mut secret, "fingerprint", jv.s("fp:0"))
+                    stand_ins.push(("is a secret", secret))
+                },
+                .None => (),
+            }
+            for s in stand_ins {
+                let props: jv.Json = row.inputs.clone()
+                jv.Json.set(mut props, prop, s.1.clone())
+                for before in [prior.clone(), jv.null()] {
+                    let answer: Result<jv.Json, thermite.DriverError> = thermite.pt_ask_plan(plugin, row.type_name, before, props)
+                    asked += 1
+                    let bad: bool = match answer { .Ok(j) => jv.Json.has(j, "refuse"), .Err(_) => true }
+                    if bad {
+                        let when: str = if jv.Json.is_null(before) { "a create" } else { "a change" }
+                        problems.push("plan() of ${row.key} with a $prop that ${s.0} ($when): ${thermite.pt_answered(answer)}")
+                    }
+                }
+            }
+        }
+    }
+    let note: str = if asked == 0 { "not run: plan() has nothing to say of the case's types" } else { "$asked answers of plan() held" }
+    thermite.pt_outcome(name, problems, note,
+        "keep plan() to its input: no library, clock or random number, and check a prop only when it is known (a value not known yet is an object with $$pending, a secret one with $$secret). The driver does what needs the world",
+        thermite.PT_SHOWN)
+}
+
+// ---- replace -----------------------------------------------------------------------------------------------------
+
+/// A string one step away from "text": its last letter or digit, the next one of its kind.
+fn thermite.pt_bump(text: str) -> str {
+    let i: u64 = text.len
+    while i > 0 {
+        i -= 1
+        let c: u8 = text.byte(i)
+        let alnum: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if alnum {
+            let next: u8 = if c == 'z' { 'y' } else if c == 'Z' { 'Y' } else if c == '9' { '8' } else { c + 1u8 }
+            let out = std.bytes.Bytes.new()
+            out.push_str(text[0..i].clone())
+            out.push_byte(next)
+            out.push_str(text[(i + 1)..text.len].clone())
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+    "${text}x"
+}
+
+/// Another value of a spec than "current": the value a check changes a prop to. None when there is none to make.
+fn thermite.pt_vary(spec: thermite.Spec, given: Option<jv.Json>) -> Option<jv.Json> {
+    let current: Option<jv.Json> = match given { .Some(v) => if jv.Json.is_null(v) { .None } else { .Some(v.clone()) }, .None => .None }
+    match current {
+        .Some(v) => if jv.Json.is_obj(v) { for k in v.keys { if k.starts_with("$$") { return .None } } },
+        .None => (),
+    }
+    let k: thermite.SpecKind = spec.kind
+    if k is thermite.SpecKind.Bool {
+        return match current { .Some(v) => if v.kind is jv.Kind.Bool { .Some(jv.b(!v.b)) } else { .None }, .None => .Some(jv.b(true)) }
+    }
+    if k is thermite.SpecKind.Num {
+        return match current {
+            .Some(v) => if jv.Json.is_num(v) {
+                match jv.Json.as_i64(v) {
+                    .Some(whole) => .Some(jv.i(whole + 1)),
+                    .None => .Some(jv.f((jv.Json.as_f64(v) ?? 0.0) + 1.0)),
+                }
+            } else { .None },
+            .None => .Some(jv.i(1)),
+        }
+    }
+    if k is thermite.SpecKind.Enum {
+        let now: Option<str> = match current { .Some(v) => v.as_str(), .None => .None }
+        for value in spec.values { if now != .Some(value.clone()) { return .Some(jv.s(value)) } }
+        return .None
+    }
+    if k is thermite.SpecKind.Str {
+        return match current { .Some(v) => if v.kind is jv.Kind.Str { .Some(jv.s(thermite.pt_bump(v.s))) } else { .None }, .None => .Some(jv.s("thermite-test")) }
+    }
+    if k is thermite.SpecKind.List {
+        let item: thermite.Spec = spec.item[0].clone()
+        match current {
+            .Some(v) => if jv.Json.is_arr(v) && v.items.len() > 0 {
+                let items: jv.Json = v.clone()
+                let last: u64 = items.items.len() - 1
+                let changed: jv.Json = thermite.pt_vary(item, .Some(items.items[last].clone())) ?? return .None
+                items.items[last] = changed
+                return .Some(items)
+            },
+            .None => (),
+        }
+        let one: jv.Json = thermite.pt_vary(item, .None) ?? return .None
+        return .Some(jv.list([one]))
+    }
+    if k is thermite.SpecKind.Map {
+        let item: thermite.Spec = spec.item[0].clone()
+        match current {
+            .Some(v) => if jv.Json.is_obj(v) && v.keys.len() > 0 {
+                let map: jv.Json = v.clone()
+                let last: str = map.keys[map.keys.len() - 1].clone()
+                let changed: jv.Json = thermite.pt_vary(item, jv.Json.field(map, last)) ?? return .None
+                jv.Json.set(mut map, last, changed)
+                return .Some(map)
+            },
+            .None => (),
+        }
+        let one: jv.Json = thermite.pt_vary(item, .None) ?? return .None
+        let out = jv.obj()
+        jv.Json.set(mut out, "thermite", one)
+        return .Some(out)
+    }
+    if k is thermite.SpecKind.Object {
+        let map: jv.Json = match current { .Some(v) => if jv.Json.is_obj(v) { v.clone() } else { return .None }, .None => return .None }
+        for i in 0..spec.names.len() {
+            let field: str = spec.names[i]
+            let now: jv.Json = match jv.Json.field(map, field) { .Some(x) => x, .None => continue }
+            match thermite.pt_vary(spec.fields[i].spec, .Some(now)) {
+                .Some(changed) => {
+                    let out: jv.Json = map.clone()
+                    jv.Json.set(mut out, field, changed)
+                    return .Some(out)
+                },
+                .None => (),
+            }
+        }
+        return .None
+    }
+    if k is thermite.SpecKind.Any || k is thermite.SpecKind.Union {
+        let v: jv.Json = match current {
+            .Some(v) => v,
+            .None => return if k is thermite.SpecKind.Any { .Some(jv.s("thermite-test")) } else { .None },
+        }
+        if v.kind is jv.Kind.Bool { return thermite.pt_vary(thermite.spec_of(thermite.SpecKind.Bool), .Some(v)) }
+        if jv.Json.is_num(v) { return thermite.pt_vary(thermite.spec_of(thermite.SpecKind.Num), .Some(v)) }
+        if v.kind is jv.Kind.Str { return thermite.pt_vary(thermite.spec_string(), .Some(v)) }
+        if jv.Json.is_arr(v) { return thermite.pt_vary(thermite.spec_list(thermite.spec_any()), .Some(v)) }
+        if jv.Json.is_obj(v) { return thermite.pt_vary(thermite.spec_map(thermite.spec_any()), .Some(v)) }
+        return .None
+    }
+    .None
+}
+
+/// Every string a value holds, at any depth.
+fn thermite.pt_strings(v: jv.Json, mut out: Vec<str>) {
+    if v.kind is jv.Kind.Str {
+        if !thermite.has_str(out, v.s) { out.push(v.s.clone()) }
+        return
+    }
+    if jv.Json.is_arr(v) || jv.Json.is_obj(v) { for item in v.items { thermite.pt_strings(item, mut out) } }
+}
+
+/// Whether two sets of names share one.
+fn thermite.pt_meets(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a { if thermite.has_str(b, x) { return true } }
+    false
+}
+
+/// Whether plan() lets a resource whose props are "changed" go back to what its row says.
+fn thermite.pt_reversible(row: thermite.Row, changed: jv.Json) -> bool needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let plugin: thermite.Plugin = match thermite.pt_plugin_of(row) { .Some(p) => p, .None => return false }
+    if !thermite.Plugin.has_module(plugin, "plan.js") { return true }
+    let prior = jv.obj()
+    jv.Json.set(mut prior, "inputs", changed.clone())
+    jv.Json.set(mut prior, "outputs", row.outputs.clone())
+    match thermite.pt_ask_plan(plugin, row.type_name, prior, row.inputs) {
+        .Ok(answer) => !jv.Json.has(answer, "refuse"),
+        .Err(_) => false,
+    }
+}
+
+/// What a plan made of the change of one prop of one resource.
+enum thermite.PtPlanned {
+    Actions { actions: Vec<thermite.Action> },
+    /// The plugin refused the change, or the value isn't one the prop takes.
+    Refused,
+    Failed { why: str },
+}
+
+/// One evaluation with "props" in the program's place for "key", in the world `pt_engine` opened (Rust: `plan_with`).
+fn thermite.pt_plan_with(o: thermite.Opened, mut reads: Vec<thermite.ReadEntry>, key: str, props: jv.Json) -> thermite.PtPlanned needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+    let w: thermite.World = thermite.EvalBox.take()
+    let over = jv.obj()
+    jv.Json.set(mut over, key, props.clone())
+    w.ctx.override_props = over
+    thermite.EvalBox.put(w)
+    let evaluated: Result<(thermite.PassOutput, Vec<thermite.Row>), str> = thermite.pt_evaluate(o, mut reads)
+    let back: thermite.World = thermite.EvalBox.take()
+    back.ctx.override_props = jv.obj()
+    thermite.EvalBox.put(back)
+    let (pass, rows) = match evaluated { .Ok(e) => e, .Err(why) => return thermite.PtPlanned.Failed { why } }
+    if pass.diagnostics.len() > 0 {
+        let d: thermite.Diag = pass.diagnostics[0].clone()
+        if jv.Json.get(d.extra, "key").as_str() == .Some(key.clone()) { return thermite.PtPlanned.Refused }
+        return thermite.PtPlanned.Failed { why: thermite.Diag.text(d) }
+    }
+    for c in thermite.changes_of(pass, rows) { if c.key == key { return thermite.PtPlanned.Actions { actions: c.actions.clone() } } }
+    thermite.PtPlanned.Actions { actions: [] }
+}
+
+/// Whether a change to a prop can be applied in a check, where nothing outside the stack is touched.
+fn thermite.pt_appliable(ctx: thermite.PtCtx, current: Option<jv.Json>, names: Vec<str>) -> bool {
+    let v: jv.Json = match current { .Some(v) => if jv.Json.is_null(v) { return false } else { v }, .None => return false }
+    let held: Vec<str> = []
+    thermite.pt_strings(v, mut held)
+    ctx.mode != "live" && !thermite.pt_meets(held, names)
+}
+
+/// Replace: a change of each prop of the first resource of each type plans what types.json says (Rust: `replace`).
+fn thermite.pt_replace(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+    let name: str = "replace"
+    let o: thermite.Opened = match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
+        .Ok(o) => o,
+        .Err(d) => return thermite.step_failed(name, thermite.Diag.text(d), "report it"),
+    }
+    let state: thermite.State = thermite.pt_state(project)
+    let names: Vec<str> = []
+    for row in state.rows {
+        if !thermite.has_str(names, row.physical) { names.push(row.physical.clone()) }
+        thermite.pt_strings(row.outputs, mut names)
+    }
+    let long: Vec<str> = []
+    for n in names { if n.len > 3 { long.push(n.clone()) } }
+    let reads: Vec<thermite.ReadEntry> = []
+    let problems: Vec<str> = []
+    let replaced: u64 = 0
+    let updated: u64 = 0
+    let refused: u64 = 0
+    let landed: u64 = 0
+    let fixes: Vec<str> = []
+    let applied: Vec<(str, str, jv.Json)> = []
+    for row in thermite.pt_one_of_each(thermite.pt_rows_of(ctx, state.rows)) {
+        let def: thermite.ResourceDef = match thermite.Plugin.resource(ctx.plugin, row.type_name) { .Some(d) => d, .None => continue }
+        for entry in def.props {
+            let prop: str = entry.name.clone()
+            let current: Option<jv.Json> = jv.Json.field(row.inputs, prop)
+            let changed: jv.Json = match thermite.pt_vary(entry.def.spec, current) { .Some(c) => c, .None => continue }
+            if !jv.Json.is_obj(row.inputs) { continue }
+            let props: jv.Json = row.inputs.clone()
+            jv.Json.set(mut props, prop, changed.clone())
+            let actions: Vec<thermite.Action> = match thermite.pt_plan_with(o, mut reads, row.key, props) {
+                thermite.PtPlanned.Actions { actions } => actions.clone(),
+                thermite.PtPlanned.Refused => {
+                    refused += 1
+                    continue
+                },
+                thermite.PtPlanned.Failed { why } => {
+                    problems.push("planning a change of $prop of ${row.key} failed: $why")
+                    continue
+                },
+            }
+            let wanted: thermite.Action = if entry.def.replace { thermite.Action.Replace } else { thermite.Action.Update }
+            let right: bool = actions.len() == 1 && thermite.Action.name(actions[0]) == thermite.Action.name(wanted)
+            if !right {
+                let shown: Vec<str> = []
+                for a in actions { shown.push(thermite.Action.name(a)) }
+                let was: str = match current { .Some(c) => thermite.pt_brief(c), .None => "nothing" }
+                let plans: str = if shown.len() == 0 { "nothing" } else { std.text.join(shown, " and ") }
+                let says: str = if entry.def.replace { "replaces it" } else { "changes in place" }
+                problems.push("a change of $prop of ${row.key} ($was to ${thermite.pt_brief(changed)}) plans $plans, and types.json says $prop $says")
+                let fix: str = if entry.def.replace {
+                    "a prop marked replace in types.json has to plan a replace: take it off, or don't answer action: \"update\" from plan()"
+                } else {
+                    "a prop that isn't marked replace has to plan an update: mark it replace: true in types.json when the API can't change it in place, or don't answer action: \"replace\" or replace: [...] from plan() for it"
+                }
+                if !thermite.has_str(fixes, fix) { fixes.push(fix) }
+                continue
+            }
+            if entry.def.replace {
+                replaced += 1
+            } else {
+                updated += 1
+                // A change the plugin wouldn't take back isn't made: the stack couldn't be put back.
+                if thermite.pt_appliable(ctx, current, long) && thermite.pt_reversible(row, props) {
+                    applied.push((row.key.clone(), prop.clone(), props.clone()))
+                }
+            }
+        }
+    }
+    // An update that was planned is made, and has to land.
+    for a in applied {
+        let key: str = a.0.clone()
+        let prop: str = a.1.clone()
+        let over = jv.obj()
+        jv.Json.set(mut over, key, a.2.clone())
+        let result: Result<jv.Json, str> = thermite.pt_converged(thermite.pt_apply(project, over, jv.obj()))
+        let landing: Result<bool, str> = match result {
+            .Err(why) => if thermite.has_text(why, "E_PROVIDER") || thermite.has_text(why, "E_PLUGIN_ERROR") { .Err(why.clone()) } else { .Ok(false) },
+            .Ok(_) => match thermite.pt_plan(project, over, jv.obj()) {
+                .Ok(plan) => {
+                    let left: Vec<(str, Vec<str>)> = thermite.pt_changes(plan)
+                    if left.len() == 0 {
+                        match thermite.pt_clean(project) { .Ok(_) => .Ok(true), .Err(why) => .Err(why.clone()) }
+                    } else {
+                        .Err("the next plan still shows ${thermite.pt_shown(left)}")
+                    }
+                },
+                .Err(why) => .Err(why.clone()),
+            },
+        }
+        match landing {
+            .Ok(true) => landed += 1,
+            .Ok(false) => (),
+            .Err(why) => {
+                problems.push("an update of $prop of $key was applied and didn't land: $why")
+                let fix: str = "an update the plan shows in place has to change the resource: send the prop in the driver's update, and give it back from read()"
+                if !thermite.has_str(fixes, fix) { fixes.push(fix) }
+            },
+        }
+        // The stack as the program declares it again.
+        match thermite.pt_converged(thermite.pt_apply_plain(project)) {
+            .Err(why) => {
+                problems.push("putting $key back after a change of $prop failed: $why")
+                break
+            },
+            .Ok(_) => (),
+        }
+    }
+    fixes.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+    thermite.pt_outcome(name, problems,
+        "$replaced props replace and $updated change in place, as types.json says; $landed updates applied and landed; $refused changes the plugin refused or the prop doesn't take",
+        std.text.join(fixes, ". "), thermite.PT_SHOWN)
+}
+
+test "a value is changed by one step of its kind" {
+    assert thermite.pt_bump("d73a4a") == "d73a4b"
+    assert thermite.pt_bump("#ff5500") == "#ff5501"
+    assert thermite.pt_bump("10.0.0.0/8") == "10.0.0.0/9"
+    assert thermite.pt_bump("thermite-test-tag") == "thermite-test-tah"
+    assert thermite.pt_bump("zz") == "zy"
+    assert thermite.pt_bump("--") == "--x"
+    assert jv.Json.write(thermite.pt_vary(thermite.spec_of(thermite.SpecKind.Bool), .Some(jv.b(true))) ?? jv.null()) == "false"
+    let list: jv.Json = jv.parse("[\"x\",\"y\"]")?
+    assert jv.Json.write(thermite.pt_vary(thermite.spec_list(thermite.spec_string()), .Some(list)) ?? jv.null()) == "[\"x\",\"z\"]"
+    let secret: jv.Json = jv.parse("{\"$$secret\":\"a\"}")?
+    assert thermite.pt_vary(thermite.spec_string(), .Some(secret)).is_none()
+    assert jv.Json.write(thermite.pt_vary(thermite.spec_of(thermite.SpecKind.Num), .Some(jv.i(4))) ?? jv.null()) == "5"
+}
+
+test "a value without its nulls is what a schema sees" {
+    let v: jv.Json = jv.parse("{\"a\":null,\"b\":{\"c\":null,\"d\":1}}")?
+    assert jv.Json.write(thermite.pt_present(v)) == "{\"b\":{\"d\":1}}"
+    let found: Vec<str> = thermite.pt_fits("the output", "t", thermite.spec_string(), jv.i(1), "id")
+    assert found.len() == 1
+    assert found[0] == "the output id of t should be a string"
+}
+
+test "plan.js's reach is what oxc's visitor finds" {
+    let source: str = "import { x } from './lib/a.js'\nconst fetch2 = 1\nexport function plan(input) {\n  const t = Date.now()\n  return fetch(new Date(), Math.random(), { crypto })\n}\nfunction time() {}\n"
+    let p = thermite.js_new(source, false)
+    let root: u64 = thermite.js_program(mut p) ?? thermite.JS_NONE
+    let reach = thermite.PtReach { bound: [], used: [] }
+    thermite.pt_reach_visit(p, root, mut reach)
+    let shown: Vec<str> = []
+    for u in reach.used { shown.push("${thermite.js_line_of(source, u.0)} ${u.1}") }
+    assert std.text.join(shown, ",") == "4 Date.now,5 fetch,5 new Date(),5 Math.random,5 crypto"
+    assert thermite.pt_tidy("lib/../x/./y.js") == "x/y.js"
+    assert thermite.pt_tidy("../y.js") == "y.js"
+}

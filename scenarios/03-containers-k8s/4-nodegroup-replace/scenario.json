@@ -1,0 +1,130 @@
+{
+  "id": "03-4",
+  "title": "Managed nodegroup replacement with a drain",
+  "source": "03-containers-k8s.md, S4",
+  "verdict": "passes",
+  "notes": "Create-first replace (D18) is what v2 lacked: the new group gets a new physical name, exists beside the old one, and the old one is deleted last. A kill -9 between the two is recovered. The drain belongs to the plugin's delete behaviour for the type. The step with protect shows O22: under the rule of D27, protect refuses the routine AMI replace as well, so a resource is either unprotected or can't follow its AMI.",
+  "issues": [
+    "I9"
+  ],
+  "stage": "prod",
+  "seed": {
+    "data": {
+      "parameters": [
+        {
+          "name": "/eks/optimized-ami/1.32/arm64/release_version",
+          "value": "1.32.1-20261201"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "name": "first deploy",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 1
+      }
+    },
+    {
+      "name": "a new AMI is published",
+      "cloud": [
+        {
+          "data": {
+            "collection": "parameters",
+            "items": [
+              {
+                "name": "/eks/optimized-ami/1.32/arm64/release_version",
+                "value": "1.32.2-20261215"
+              }
+            ]
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "changes": {
+          "fake.eks.Nodegroup:main": "replace"
+        },
+        "includes": [
+          "create-first"
+        ]
+      }
+    },
+    {
+      "name": "killed after the new group exists, before the old one is deleted",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "create",
+                "key": "fake.eks.Nodegroup:main"
+              },
+              "crash": "after"
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": "crash",
+        "live": 2
+      }
+    },
+    {
+      "name": "apply again: one group left, the new one",
+      "sleepMs": 1700,
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 1
+      }
+    },
+    {
+      "name": "protect the group",
+      "use": "v2",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "mutations": 0
+      }
+    },
+    {
+      "name": "the next AMI can't roll out: protect refuses a replace too",
+      "cloud": [
+        {
+          "data": {
+            "collection": "parameters",
+            "items": [
+              {
+                "name": "/eks/optimized-ami/1.32/arm64/release_version",
+                "value": "1.32.3-20270105"
+              }
+            ]
+          }
+        }
+      ],
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    },
+    {
+      "name": "destroy is refused as well",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ],
+        "live": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,238 @@
+{
+  "id": "00-1",
+  "title": "Authoring mistakes are located errors with a fix",
+  "source": "executable model",
+  "verdict": "passes",
+  "notes": "One correct program and the same program with one mistake at a time. Each mistake stops the plan with one diagnostic that has a code, the file and line of the program, and a fix an agent can apply: a misspelt type or prop (with the nearest names), a missing or mistyped prop, an output the type doesn't have (E_NO_SUCH_ATTR at the line that reads it, whether anything uses it or not, where plain JavaScript would hand back undefined; D30), an ID built from an output, the same key twice, an unknown option, .with() (D22), a clock read, a clock read the source doesn't show, a missing import, a plain JavaScript error, outputs that aren't an object. A syntax error is found by thermite lock, which scans every file.",
+  "issues": [],
+  "stage": "dev",
+  "steps": [
+    {
+      "name": "the program as it should be",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "summary": {
+          "create": 2
+        }
+      }
+    },
+    {
+      "name": "a syntax error is found by lock, which scans every file",
+      "use": "syntax",
+      "run": "lock",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_SYNTAX"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "a misspelt type",
+      "use": "unknown-type",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_UNKNOWN_TYPE"
+        ],
+        "at": "thermite.js:4"
+      }
+    },
+    {
+      "name": "a prop the type doesn't have",
+      "use": "unknown-prop",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_UNKNOWN_PROP"
+        ],
+        "at": "thermite.js:4"
+      }
+    },
+    {
+      "name": "a required prop is missing",
+      "use": "missing-prop",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_MISSING_PROP"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a prop of the wrong type",
+      "use": "prop-type",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROP_TYPE"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "an output the type doesn't have",
+      "use": "no-such-attr",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_NO_SUCH_ATTR"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "an output the type doesn't have, read and never used",
+      "use": "no-such-attr-unused",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_NO_SUCH_ATTR"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "an output the type doesn't have, read on one line and used on another",
+      "use": "no-such-attr-later",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_NO_SUCH_ATTR"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "an ID built from a resource output",
+      "use": "id-derived",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_ID_DERIVED"
+        ],
+        "at": "thermite.js:5"
+      }
+    },
+    {
+      "name": "the same key twice",
+      "use": "duplicate",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_DUPLICATE_KEY"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "an option that doesn't exist",
+      "use": "option",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_OPTION"
+        ],
+        "at": "thermite.js:4"
+      }
+    },
+    {
+      "name": ".with() is gone (D22)",
+      "use": "with",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_NO_WITH"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a clock read",
+      "use": "clock",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_NONDETERMINISTIC"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "a clock read the source doesn't show",
+      "use": "clock-hidden",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_NONDETERMINISTIC"
+        ],
+        "at": "thermite.js:7"
+      }
+    },
+    {
+      "name": "an import of a file that isn't there",
+      "use": "import",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_IMPORT"
+        ],
+        "at": "thermite.js:4"
+      }
+    },
+    {
+      "name": "a plain JavaScript error",
+      "use": "program",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROGRAM"
+        ],
+        "at": "thermite.js:6"
+      }
+    },
+    {
+      "name": "outputs that aren't an object",
+      "use": "outputs",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_OUTPUTS"
+        ],
+        "at": "thermite.js"
+      }
+    },
+    {
+      "name": "the program again",
+      "use": "fixed",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "summary": {
+          "create": 2
+        }
+      }
+    }
+  ]
+}

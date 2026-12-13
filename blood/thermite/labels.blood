@@ -1,0 +1,260 @@
+namespace thermite;
+
+// Labels: what is known after apply, where a known value came from and what is secret, as psychoscript's value
+// labels (Rust: labels/mod.rs). `pending:<ref>`, `from:<key>` and `secret:<id>`; a pending value and a handle stand in
+// the VM as a placeholder of the type the schema declares (labels_text.blood).
+
+const thermite.PENDING: str = "pending:"
+const thermite.FROM: str = "from:"
+const thermite.SECRET: str = "secret:"
+
+/// A name read from a record that doesn't have it.
+struct thermite.Missing {
+    /// "record", "field" or "outputs".
+    kind: str
+    subject: str
+    name: str
+    names: Vec<str>
+}
+
+/// What a placeholder stands for: a pending value (its ref, shape and whether it may be null) or a handle.
+struct thermite.Stand {
+    secret: bool
+    /// The ref of a pending value, the ID of a handle.
+    reference: str
+    shape: jv.Json
+    nullable: bool
+}
+
+/// The placeholders of one pass: what each stands for, by its number.
+struct thermite.Placeholders {
+    stands: Vec<thermite.Stand>
+    pending: Map<str, u64>
+    secrets: Map<str, u64>
+    /// The number each pending number stands as, by its bits.
+    numbers: Map<u64, u64>
+}
+
+fn thermite.placeholders() -> thermite.Placeholders {
+    thermite.Placeholders { stands: [], pending: Map.new(), secrets: Map.new(), numbers: Map.new() }
+}
+
+/// A shape and whether the value may be null.
+struct thermite.Declared {
+    shape: jv.Json
+    nullable: bool
+}
+
+/// Whether a shape is a record's, a list's or a map's: the prelude makes the placeholder of one.
+fn thermite.is_container(shape: jv.Json) -> bool { jv.Json.is_obj(shape) }
+
+/// Whether `child` is a ref under `parent`: a field of it, or an item.
+fn thermite.is_under(child: str, parent: str) -> bool {
+    if child.len <= parent.len || !child.starts_with(parent) { return false }
+    let c: u8 = child.byte(parent.len)
+    c == '.' || c == '['
+}
+
+priv fn thermite_is_any(shape: jv.Json) -> bool { shape.kind is jv.Kind.Str && shape.s == "any" }
+priv fn thermite_is_word(shape: jv.Json, word: str) -> bool { shape.kind is jv.Kind.Str && shape.s == word }
+
+fn thermite.pending_label(reference: str) -> rt.Labels { rt.Labels { items: ["${thermite.PENDING}$reference"] } }
+
+/// A pending value in plan form, with the shape its schema declares and whether it may be null.
+fn thermite.marker(reference: str, shape: jv.Json, nullable: bool) -> jv.Json {
+    // The marker has a fixed set of distinct fields. Build both vectors once.
+    let m = jv.obj()
+    m.keys = ["$$pending", "$$t", "$$n"]
+    m.items = [jv.s(reference), shape.clone(), jv.b(nullable)]
+    m
+}
+
+priv fn thermite_places_number(mut p: thermite.Placeholders, index: u64, shape: jv.Json) {
+    if !thermite_is_word(shape, "number") { return }
+    match thermite.placeholder_number(index) {
+        .Some(n) => { let _ = p.numbers.put(n.value.to_bits(), index) },
+        .None => (),
+    }
+}
+
+/// The number of a pending value. A ref first seen inside text, with no shape, gets one when it is seen with it.
+fn thermite.Placeholders.pending(mut p: thermite.Placeholders, reference: str, shape: jv.Json, nullable: bool) -> u64 {
+    match p.pending.lookup_str(reference) {
+        .Some(index) => {
+            let known: bool = !p.stands[index].secret && thermite_is_any(p.stands[index].shape)
+            if known && !thermite_is_any(shape) {
+                p.stands[index].shape = shape.clone()
+                p.stands[index].nullable = nullable
+                thermite_places_number(mut p, index, shape)
+            }
+            return index
+        },
+        .None => (),
+    }
+    let index: u64 = p.stands.len()
+    p.stands.push(thermite.Stand { secret: false, reference: reference.clone(), shape: shape.clone(), nullable })
+    let _ = p.pending.put(reference.clone(), index)
+    thermite_places_number(mut p, index, shape)
+    index
+}
+
+/// The number of a handle.
+fn thermite.Placeholders.secret(mut p: thermite.Placeholders, id: str) -> u64 {
+    match p.secrets.lookup_str(id) {
+        .Some(index) => return index,
+        .None => (),
+    }
+    let index: u64 = p.stands.len()
+    p.stands.push(thermite.Stand { secret: true, reference: id.clone(), shape: jv.null(), nullable: false })
+    let _ = p.secrets.put(id.clone(), index)
+    index
+}
+
+/// A pending value as a program gets it: a placeholder of its declared type, labeled with its ref. A record, a list
+/// or a map stays a marker, which the prelude makes into one.
+fn thermite.Placeholders.value(mut p: thermite.Placeholders, reference: str, shape: jv.Json, nullable: bool) -> rt.Value {
+    let index: u64 = thermite.Placeholders.pending(mut p, reference, shape, nullable)
+    if thermite.is_container(shape) { return thermite.vm_of_json(thermite.marker(reference, shape, nullable)) }
+    let placeholder: rt.Value = if thermite_is_word(shape, "number") {
+        match thermite.placeholder_number(index) {
+            .Some(n) => rt.num(n.value),
+            .None => rt.Value.Str { value: thermite.placeholder_pending(index), utf16: [] },
+        }
+    } else if thermite_is_word(shape, "boolean") {
+        rt.Value.Bool { value: true }
+    } else {
+        rt.Value.Str { value: thermite.placeholder_pending(index), utf16: [] }
+    }
+    // A fresh scalar has no labels to merge, and its singleton is already sorted.
+    rt.Value.Labeled { value: placeholder, labels: thermite.pending_label(reference), parts: [] }
+}
+
+/// The text a pending value stands as, labeled with its ref.
+fn thermite.Placeholders.text(mut p: thermite.Placeholders, reference: str, shape: jv.Json, nullable: bool) -> rt.Value {
+    let index: u64 = thermite.Placeholders.pending(mut p, reference, shape, nullable)
+    rt.labeled(rt.Value.Str { value: thermite.placeholder_pending(index), utf16: [] }, thermite.pending_label(reference))
+}
+
+/// A handle as a program gets it: its placeholder, inside `layers` JSON strings, labeled with its ID.
+fn thermite.Placeholders.handle(mut p: thermite.Placeholders, id: str, layers: u64) -> rt.Value {
+    let index: u64 = thermite.Placeholders.secret(mut p, id)
+    rt.labeled(rt.str(thermite.placeholder_secret(index, layers)), rt.labels(["${thermite.SECRET}$id"]))
+}
+
+/// The shape a pending ref's schema declares, and whether its value may be null.
+fn thermite.Placeholders.declared(p: thermite.Placeholders, reference: str) -> Option<thermite.Declared> {
+    match p.pending.lookup_str(reference) {
+        .Some(index) => {
+            if index >= p.stands.len() || p.stands[index].secret { return .None }
+            .Some(thermite.Declared { shape: p.stands[index].shape.clone(), nullable: p.stands[index].nullable })
+        },
+        .None => .None,
+    }
+}
+
+/// Whether a question about the type of a pending value, or about null, has the same answer for its placeholder as
+/// for the value: its type is declared, and it is never null.
+fn thermite.Placeholders.answers(p: thermite.Placeholders, reference: str) -> bool {
+    match thermite.Placeholders.declared(p, reference) {
+        .Some(d) => !d.nullable && !thermite_is_any(d.shape),
+        .None => false,
+    }
+}
+
+/// Whether a pending value may turn out to be null.
+fn thermite.Placeholders.nullable(p: thermite.Placeholders, reference: str) -> bool {
+    match thermite.Placeholders.declared(p, reference) {
+        .Some(d) => d.nullable,
+        .None => true,
+    }
+}
+
+/// Whether the declared shape of a ref is the word `word` ("number", "boolean").
+fn thermite.Placeholders.shape_word(p: thermite.Placeholders, reference: str, word: str) -> bool {
+    match thermite.Placeholders.declared(p, reference) {
+        .Some(d) => thermite_is_word(d.shape, word),
+        .None => false,
+    }
+}
+
+/// Whether the declared shape of a ref is a record's, a list's or a map's.
+fn thermite.Placeholders.shape_container(p: thermite.Placeholders, reference: str) -> bool {
+    match thermite.Placeholders.declared(p, reference) {
+        .Some(d) => thermite.is_container(d.shape),
+        .None => false,
+    }
+}
+
+fn thermite.Placeholders.reference(p: thermite.Placeholders, index: u64) -> Option<str> {
+    if index >= p.stands.len() || p.stands[index].secret { return .None }
+    .Some(p.stands[index].reference.clone())
+}
+
+fn thermite.Placeholders.secret_id(p: thermite.Placeholders, index: u64) -> Option<str> {
+    if index >= p.stands.len() || !p.stands[index].secret { return .None }
+    .Some(p.stands[index].reference.clone())
+}
+
+/// The pending number a number stands for.
+fn thermite.Placeholders.number_ref(p: thermite.Placeholders, value: f64) -> Option<str> {
+    match p.numbers.lookup(value.to_bits()) {
+        .Some(index) => thermite.Placeholders.reference(p, index),
+        .None => .None,
+    }
+}
+
+/// The text a pending number stands as inside a string.
+fn thermite.Placeholders.number_text(p: thermite.Placeholders, reference: str) -> Option<str> {
+    let index: u64 = match p.pending.lookup_str(reference) { .Some(i) => i, .None => return .None }
+    if !thermite.Placeholders.shape_word(p, reference, "number") { return .None }
+    match thermite.placeholder_number(index) {
+        .Some(n) => .Some(n.text.clone()),
+        .None => .None,
+    }
+}
+
+/// Text from a program with every placeholder in it named, for a message: "[pending <ref>]", "[secret <id>]".
+fn thermite.Placeholders.readable(p: thermite.Placeholders, message: str) -> str {
+    let out: str = ""
+    let rest: u64 = 0
+    loop {
+        let at: u64 = match thermite.find_from(message, thermite.OPEN, rest) { .Some(a) => a, .None => break }
+        out.push(message[rest..at].clone())
+        let end: Option<u64> = match thermite.find_from(message, thermite.CLOSE, at) {
+            .Some(c) => .Some(c + thermite.CLOSE.len),
+            .None => .None,
+        }
+        let named: Option<str> = .None
+        match end {
+            .Some(e) => match thermite.text_parts(message[at..e].clone()) {
+                .Some(parts) => if parts.len() > 0 {
+                    match parts[0] {
+                        thermite.TextPart.Pending { index } => match thermite.Placeholders.reference(p, index) {
+                            .Some(r) => { named = .Some("[pending $r]") },
+                            .None => (),
+                        },
+                        thermite.TextPart.Secret { index, .. } => match thermite.Placeholders.secret_id(p, index) {
+                            .Some(id) => { named = .Some("[secret $id]") },
+                            .None => (),
+                        },
+                        _ => (),
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        match named {
+            .Some(n) => {
+                out.push(n)
+                rest = end ?? message.len
+            },
+            .None => {
+                out.push(thermite.OPEN)
+                rest = at + thermite.OPEN.len
+            },
+        }
+    }
+    out.push(message[rest..message.len].clone())
+    out
+}

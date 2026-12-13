@@ -1,0 +1,463 @@
+namespace thermite;
+
+// The hooks the VM asks (Rust: eval/decide.rs and eval/derive.rs): before a labeled value decides the program's
+// control flow, and when an operation derives a value from a pending value or a handle.
+//
+// A known value decides as it is. A pending value is a cut there, or, in a preview, the answer the preview assumes
+// (D3). A question about a pending value's type or about null is answered when its schema answers it. A handle is an
+// error: branching on one is E_SECRET_BRANCH, comparing one E_SECRET_OP.
+
+/// What one decision asks of the pending value it is on, so that one question is assumed once in a pass (D34).
+enum thermite.Ask {
+    Truthy { negated: bool },
+    Present { negated: bool },
+    Fixed { answer: bool },
+    Other { key: str, negated: bool },
+}
+
+fn thermite.known_none() -> thermite.Known { thermite.Known { truthy: .None, present: .None, other_keys: [], other_values: [] } }
+
+priv fn thermite_known_truthy(k: thermite.Known, container: bool) -> Option<bool> {
+    if k.truthy.is_some() { return k.truthy }
+    match k.present {
+        .Some(false) => .Some(false),
+        .Some(true) => if container { .Some(true) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn thermite_known_present(k: thermite.Known, container: bool) -> Option<bool> {
+    if k.present.is_some() { return k.present }
+    match k.truthy {
+        .Some(true) => .Some(true),
+        .Some(false) => if container { .Some(false) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The answer a decision takes when what the pass knows of the value settles it.
+fn thermite.Known.settles(k: thermite.Known, ask: thermite.Ask, container: bool) -> Option<bool> {
+    match ask {
+        thermite.Ask.Truthy { negated } => match thermite_known_truthy(k, container) { .Some(f) => .Some(f != negated), .None => .None },
+        thermite.Ask.Present { negated } => match thermite_known_present(k, container) { .Some(f) => .Some(f != negated), .None => .None },
+        thermite.Ask.Fixed { answer } => .Some(answer),
+        thermite.Ask.Other { key, negated } => {
+            for i in 0..k.other_keys.len() { if k.other_keys[i] == key { return .Some(k.other_values[i] != negated) } }
+            .None
+        },
+    }
+}
+
+/// Records what a decision took under an assumption.
+fn thermite.Known.assume(mut k: thermite.Known, ask: thermite.Ask, taken: bool) {
+    match ask {
+        thermite.Ask.Truthy { negated } => { k.truthy = .Some(taken != negated) },
+        thermite.Ask.Present { negated } => { k.present = .Some(taken != negated) },
+        thermite.Ask.Fixed { .. } => (),
+        thermite.Ask.Other { key, negated } => {
+            for i in 0..k.other_keys.len() {
+                if k.other_keys[i] == key {
+                    k.other_values[i] = taken != negated
+                    return
+                }
+            }
+            k.other_keys.push(key.clone())
+            k.other_values.push(taken != negated)
+        },
+    }
+}
+
+priv fn thermite_known_of(s: thermite.PassState, reference: str) -> thermite.Known {
+    for e in s.known { if e.reference == reference { return e.known.clone() } }
+    thermite.known_none()
+}
+
+priv fn thermite_known_set(mut s: thermite.PassState, reference: str, move k: thermite.Known) {
+    for i in 0..s.known.len() {
+        if s.known[i].reference == reference {
+            s.known[i].known = k
+            return
+        }
+    }
+    s.known.push(thermite.KnownEntry { reference: reference.clone(), known: k })
+}
+
+/// Whether a pending value is a record, a list or a map.
+priv fn thermite_container(s: thermite.PassState, reference: str) -> bool {
+    thermite.Placeholders.shape_container(s.places, reference)
+}
+
+/// A value an operation took, as text a question's key holds: a labeled one by its value, marked.
+priv fn thermite_describe_input(v: rt.Value) -> str {
+    match v {
+        rt.Value.Labeled { value, .. } => match thermite.vm_to_json(value) { .Some(j) => "@${jv.Json.write(j)}", .None => "@?" },
+        other => match thermite.vm_to_json(other) { .Some(j) => jv.Json.write(j), .None => "?" },
+    }
+}
+
+priv fn thermite_inner(v: rt.Value) -> rt.Value { rt.Value.unlabeled(v) }
+
+priv fn thermite_is_nothing(v: rt.Value) -> bool {
+    match thermite_inner(v) {
+        rt.Value.Null => true,
+        rt.Value.Undefined => true,
+        _ => false,
+    }
+}
+
+priv fn thermite_is_equality(op: str) -> bool { op == "===" || op == "!==" || op == "==" || op == "!=" }
+
+/// What a question about one value asks when the answer follows from whether the value is there or is truthy.
+fn thermite.plain_ask(op: str, inputs: Vec<rt.Value>) -> Option<thermite.Ask> {
+    if op == "!" && inputs.len() == 1 {
+        let boolean: bool = match thermite_inner(inputs[0]) { rt.Value.Bool { .. } => true, _ => false }
+        if !boolean { return .Some(thermite.Ask.Truthy { negated: true }) }
+        return .None
+    }
+    if thermite_is_equality(op) && inputs.len() == 2 {
+        let a: bool = thermite_is_nothing(inputs[0])
+        let b: bool = thermite_is_nothing(inputs[1])
+        let other: rt.Value = rt.Value.Undefined
+        if !a && b { other = thermite_inner(inputs[1]) } else if a && !b { other = thermite_inner(inputs[0]) } else { return .None }
+        let equal: bool = !op.starts_with("!")
+        let loose: bool = op.len == 2
+        let is_null: bool = match other { rt.Value.Null => true, _ => false }
+        if is_null || loose { return .Some(thermite.Ask.Present { negated: equal }) }
+        // A value that is known after apply is null when it isn't there, never undefined.
+        return .Some(thermite.Ask.Fixed { answer: !equal })
+    }
+    .None
+}
+
+/// The answer a pass has to a question about one pending value.
+fn thermite.settled(s: thermite.PassState, reference: str, ask: thermite.Ask) -> Option<bool> {
+    thermite.Known.settles(thermite_known_of(s, reference), ask, thermite_container(s, reference))
+}
+
+/// What a decision on one pending value asks of it.
+priv fn thermite_ask_of(d: rt.Decision) -> Option<thermite.Ask> {
+    match d.kind {
+        rt.DecisionKind.Nullish => return .Some(thermite.Ask.Present { negated: true }),
+        rt.DecisionKind.Branch => (),
+        rt.DecisionKind.Logical => (),
+        _ => return .None,
+    }
+    let origin: rt.Origin = match d.origin { .Some(o) => o, .None => return .Some(thermite.Ask.Truthy { negated: false }) }
+    match thermite.plain_ask(origin.op, origin.inputs) {
+        .Some(a) => return .Some(a),
+        .None => (),
+    }
+    let op: str = origin.op.clone()
+    let negated: bool = false
+    if op == "!==" { op = "==="; negated = true } else if op == "!=" { op = "=="; negated = true }
+    let parts: Vec<str> = []
+    for i in origin.inputs { parts.push(thermite_describe_input(i)) }
+    .Some(thermite.Ask.Other { key: "$op|${std.text.join(parts, "|")}", negated })
+}
+
+/// What a decision on a handle is: nothing, when the answer is the same for every handle, or the code of the error.
+priv fn thermite_secret_code(kind: rt.DecisionKind, question: thermite.Question, only_secrets: bool) -> Option<str> {
+    let branchy: bool = match kind { rt.DecisionKind.Branch => true, rt.DecisionKind.Logical => true, _ => false }
+    if branchy && only_secrets && (question == thermite.Question.Type || question == thermite.Question.Null || question == thermite.Question.Text) { return .None }
+    let nullish: bool = match kind { rt.DecisionKind.Nullish => true, _ => false }
+    if nullish && only_secrets { return .None }
+    if branchy && question == thermite.Question.Compare { return .Some("E_SECRET_OP") }
+    let iterate: bool = match kind { rt.DecisionKind.Iterate => true, _ => false }
+    if branchy || nullish || iterate { return .Some("E_SECRET_BRANCH") }
+    .Some("E_SECRET_OP")
+}
+
+/// Where a decision or a derivation is: the file and the line.
+fn thermite.place_of(p: rt.Place) -> str {
+    let module: str = p.module.clone() ?? "<program>"
+    if p.known { "$module:${p.line}" } else { module }
+}
+
+/// The syntax that decides, for a branch or a logical decision.
+priv fn thermite_site_of(mut ctx: thermite.EvalCtx, d: rt.Decision) -> Option<thermite.Site> {
+    let logical: bool = match d.kind {
+        rt.DecisionKind.Branch => false,
+        rt.DecisionKind.Logical => true,
+        _ => return .None,
+    }
+    if !d.at.known { return .None }
+    let module: str = match d.at.module { .Some(m) => m, .None => return .None }
+    match thermite.ctx_sites(mut ctx, module) {
+        .Some(sites) => thermite.Sites.find(sites, d.at.line.to_u64(), d.at.column.to_u64(), logical),
+        .None => .None,
+    }
+}
+
+/// What a decision is, for the cut's why and the error's message.
+priv fn thermite_describe(d: rt.Decision, site: Option<thermite.Site>) -> str {
+    let construct: Option<thermite.Construct> = match site { .Some(s) => .Some(s.construct), .None => .None }
+    let question: Option<thermite.Question> = match site { .Some(s) => .Some(s.question), .None => .None }
+    let detail: str = d.detail.clone() ?? ""
+    match d.kind {
+        rt.DecisionKind.Branch => {
+            if d.detail.is_some() { return "the callback of $detail" }
+            if construct == .Some(thermite.Construct.Loop) { return "a loop test" }
+            if construct == .Some(thermite.Construct.Switch) { return "a switch" }
+            if question == .Some(thermite.Question.Compare) || question == .Some(thermite.Question.Type) || question == .Some(thermite.Question.Null) { return "a comparison" }
+            "a branch (if or ?:)"
+        },
+        rt.DecisionKind.Logical => {
+            if question == .Some(thermite.Question.Compare) || question == .Some(thermite.Question.Type) || question == .Some(thermite.Question.Null) { return "a comparison" }
+            "&& or ||"
+        },
+        rt.DecisionKind.Nullish => "?? or ?.",
+        rt.DecisionKind.Iterate => "a loop over it, a spread or a callback over it",
+        rt.DecisionKind.Key => "a computed key",
+        rt.DecisionKind.MapKey => "a Map or Set key",
+        rt.DecisionKind.Callee => "a call of it",
+        rt.DecisionKind.Throw => "a throw of it",
+        rt.DecisionKind.Sort => "a sort by it",
+        rt.DecisionKind.Builtin => "${d.detail.clone() ?? "a built-in"}()",
+        rt.DecisionKind.Result => "result",
+    }
+}
+
+/// The question a decision asks, from what made its value and where its text's labeled parts are.
+priv fn thermite_question_of(d: rt.Decision) -> Option<thermite.Question> {
+    match d.origin {
+        .Some(origin) => {
+            let null: bool = false
+            for v in origin.inputs {
+                match v { rt.Value.Null => { null = true }, rt.Value.Undefined => { null = true }, _ => () }
+            }
+            let op: str = origin.op
+            if thermite_is_equality(op) && null { return .Some(thermite.Question.Null) }
+            if thermite_is_equality(op) || op == "<" || op == "<=" || op == ">" || op == ">=" { return .Some(thermite.Question.Compare) }
+            if op == "typeof" { return .Some(thermite.Question.Type) }
+            return .Some(thermite.Question.Plain)
+        },
+        .None => (),
+    }
+    match d.value {
+        .Some(v) => match v {
+            rt.Value.Labeled { value, parts, .. } => match value {
+                rt.Value.Str { value: text, utf16 } => if parts.len() > 0 {
+                    let parted: u64 = 0
+                    for p in parts { parted += p.end - p.start }
+                    let units: u64 = if utf16.len() > 0 { utf16.len() } else { std.utf16.utf8_to_utf16(text).len() }
+                    return .Some(if parted < units { thermite.Question.Text } else { thermite.Question.Plain })
+                },
+                _ => (),
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    .None
+}
+
+/// The decision hook (Rust: `decide::decide`).
+fn thermite.pass_decide(d: rt.Decision) -> rt.Verdict needs { thermite.EvalBox } {
+    if d.at.module == .Some(thermite.PRELUDE_MODULE) { return rt.Verdict.Allow }
+    thermite.EvalBox.decide(d)
+}
+
+/// A decision, answered on the pass's world (`thermite.EvalBox.decide`).
+fn thermite.decide_in(mut w: thermite.World, d: rt.Decision) -> rt.Verdict {
+    let refs: Vec<str> = []
+    let secrets: Vec<str> = []
+    for label in d.labels.items {
+        if label.starts_with(thermite.PENDING) { refs.push(label[thermite.PENDING.len..label.len].clone()) }
+        else if label.starts_with(thermite.SECRET) { secrets.push(label[thermite.SECRET.len..label.len].clone()) }
+    }
+    if refs.len() == 0 && secrets.len() == 0 { return rt.Verdict.Allow }
+    match d.kind {
+        // What a program prints shows a placeholder. An error the program didn't catch is reported as it is.
+        rt.DecisionKind.Result => return rt.Verdict.Allow,
+        rt.DecisionKind.Builtin => {
+            let detail: str = d.detail.clone() ?? ""
+            if detail.starts_with("console.") { return rt.Verdict.Allow }
+        },
+        _ => (),
+    }
+    match w.state.raised {
+        .Some(r) => return rt.Verdict.Abort { failure: thermite.raise_failure(r) },
+        .None => (),
+    }
+    let at: str = thermite.place_of(d.at)
+    let site: Option<thermite.Site> = thermite_site_of(mut w.ctx, d)
+    let question: thermite.Question = match thermite_question_of(d) {
+        .Some(q) => q,
+        .None => match site { .Some(s) => s.question, .None => thermite.Question.Plain },
+    }
+    let what: str = thermite_describe(d, site)
+    let raise: thermite.Raise = thermite.Raise.Wait
+    if secrets.len() > 0 {
+        let id: str = secrets[0].clone()
+        match thermite_secret_code(d.kind, question, refs.len() == 0) {
+            .None => return rt.Verdict.Allow,
+            .Some(code) => {
+                if code == "E_SECRET_BRANCH" {
+                    raise = thermite.Raise.Diag { diag: thermite.Diag.at(thermite.diag("E_SECRET_BRANCH", "$what on a secret handle ($id)", "branch on something else. No call returns a secret's value"), at) }
+                } else {
+                    raise = thermite.Raise.Diag { diag: thermite.Diag.at(thermite.diag(code, "$what with a secret handle ($id)", "pass the handle through unchanged: a prop that accepts secrets, a template, a stack output"), at) }
+                }
+            },
+        }
+    } else {
+        let reads: bool = false
+        for r in refs { if r.starts_with("read!:") { reads = true } }
+        if reads {
+            raise = thermite.Raise.Wait
+        } else {
+            let boolean: bool = false
+            let branchy: bool = match d.kind { rt.DecisionKind.Branch => true, rt.DecisionKind.Logical => true, _ => false }
+            let nullish: bool = match d.kind { rt.DecisionKind.Nullish => true, _ => false }
+            if branchy {
+                match thermite_decide_boolean(w.state, d, site, question, refs) {
+                    .None => return rt.Verdict.Allow,
+                    .Some(b) => { boolean = b },
+                }
+            } else if nullish {
+                let all: bool = true
+                for r in refs { if thermite.Placeholders.nullable(w.state.places, r) { all = false } }
+                if all { return rt.Verdict.Allow }
+                boolean = true
+            }
+            if boolean {
+                // One assumption per question of one value (D34).
+                let ask: Option<thermite.Ask> = if refs.len() == 1 { thermite_ask_of(d) } else { .None }
+                match ask {
+                    .Some(a) => {
+                        let reference: str = refs[0].clone()
+                        let container: bool = thermite_container(w.state, reference)
+                        let known: thermite.Known = thermite_known_of(w.state, reference)
+                        match thermite.Known.settles(known, a, container) {
+                            .Some(answer) => return rt.Verdict.Take { answer },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                let number: u64 = w.state.forces
+                w.state.forces += 1
+                if number < w.input.assumptions.len() {
+                    let value: bool = w.input.assumptions[number]
+                    w.state.assumed.push(thermite.Assumed { at: at.clone(), value })
+                    // ?? asks whether the value is missing: an assumption says whether it is there.
+                    let taken: bool = match d.kind { rt.DecisionKind.Nullish => !value, _ => value }
+                    match ask {
+                        .Some(a) => {
+                            let reference: str = refs[0].clone()
+                            let known: thermite.Known = thermite_known_of(w.state, reference)
+                            thermite.Known.assume(mut known, a, taken)
+                            thermite_known_set(mut w.state, reference, known)
+                        },
+                        .None => (),
+                    }
+                    return rt.Verdict.Take { answer: taken }
+                }
+            }
+            let producers: Vec<str> = []
+            for r in refs { thermite.set_extend(mut producers, thermite.PassState.producers(w.state, r)) }
+            raise = thermite.Raise.Cut { cut: thermite.Cut {
+                at: at.clone(),
+                kind: if boolean { "boolean" } else { "plain" },
+                why: "$what on a value that is known after apply",
+                needs: refs.clone(),
+                producers,
+            } }
+        }
+    }
+    let thrown: rt.Failure = thermite.raise_failure(raise)
+    w.state.raised = .Some(raise)
+    // A cut ends the run where it is: no handler of the program takes it.
+    rt.Verdict.Abort { failure: thrown }
+}
+
+/// For a branch or a logical decision: None when the question is answered (the value decides as the placeholder does),
+/// else whether it is a boolean cut (a plain one for a loop, a switch or a callback).
+priv fn thermite_decide_boolean(s: thermite.PassState, d: rt.Decision, site: Option<thermite.Site>, question: thermite.Question, refs: Vec<str>) -> Option<bool> {
+    let plain: bool = d.detail.is_some()
+    match site {
+        .Some(st) => if st.construct == thermite.Construct.Loop || st.construct == thermite.Construct.Switch { plain = true },
+        .None => (),
+    }
+    // Text with something around its parts is never empty, whatever the parts turn out to be.
+    let all: bool = true
+    for r in refs { if !thermite.Placeholders.answers(s.places, r) { all = false } }
+    let answered: bool = question == thermite.Question.Text || ((question == thermite.Question.Type || question == thermite.Question.Null) && all)
+    if !plain && answered { return .None }
+    .Some(!plain)
+}
+
+/// Whether one input of a comparison is null or undefined: a question about null.
+priv fn thermite_about_null(op: str, inputs: Vec<rt.Value>) -> bool {
+    if !thermite_is_equality(op) { return false }
+    for v in inputs {
+        match v { rt.Value.Null => return true, rt.Value.Undefined => return true, _ => () }
+    }
+    false
+}
+
+/// The derivation hook (Rust: `derive::derive`).
+fn thermite.pass_derive(d: rt.Derivation) -> rt.Derived needs { thermite.EvalBox } {
+    if d.at.module == .Some(thermite.PRELUDE_MODULE) { return rt.Derived.Allow }
+    thermite.EvalBox.derive(d)
+}
+
+/// A derivation, answered on the pass's world (`thermite.EvalBox.derive`).
+fn thermite.derive_in(mut w: thermite.World, d: rt.Derivation) -> rt.Derived {
+    let refs: Vec<str> = []
+    let secrets: Vec<str> = []
+    for label in d.labels.items {
+        if label.starts_with(thermite.PENDING) { refs.push(label[thermite.PENDING.len..label.len].clone()) }
+        else if label.starts_with(thermite.SECRET) { secrets.push(label[thermite.SECRET.len..label.len].clone()) }
+    }
+    let text: bool = match d.result { rt.Value.Str { .. } => true, _ => false }
+    // A question: what it answers is a branch's to take, with a preview of each answer.
+    let question: bool = match d.result { rt.Value.Bool { .. } => true, _ => false } || d.op == "typeof"
+    let flows: bool = d.op == "template" || d.op == "JSON.stringify" || d.op == "String" || (d.op == "+" && text)
+    match w.state.raised {
+        .Some(r) => return rt.Derived.Abort { failure: thermite.raise_failure(r) },
+        .None => (),
+    }
+    let at: str = thermite.place_of(d.at)
+    let raise: thermite.Raise = thermite.Raise.Wait
+    if secrets.len() > 0 {
+        let id: str = secrets[0].clone()
+        // A handle is text, and never null: those questions have one answer.
+        if refs.len() == 0 && (d.op == "typeof" || thermite_about_null(d.op, d.inputs)) { return rt.Derived.Give { value: d.result.clone() } }
+        if flows { return rt.Derived.Allow }
+        raise = thermite.Raise.Diag { diag: thermite.Diag.at(thermite.diag("E_SECRET_OP", "${d.op} of a secret handle ($id)", "pass the handle through unchanged: a prop that accepts secrets, a template, a stack output"), at) }
+    } else {
+        let reads: bool = false
+        for r in refs { if r.starts_with("read!:") { reads = true } }
+        if reads {
+            raise = thermite.Raise.Wait
+        } else {
+            // The placeholder is of the declared type and never null: so is the value, when its schema says so.
+            let answered: bool = true
+            for r in refs { if !thermite.Placeholders.answers(w.state.places, r) { answered = false } }
+            if answered && (d.op == "typeof" || thermite_about_null(d.op, d.inputs)) { return rt.Derived.Give { value: d.result.clone() } }
+            // Whether the value is there, or truthy, is answered once a pass has assumed it (D34).
+            if refs.len() == 1 {
+                match thermite.plain_ask(d.op, d.inputs) {
+                    .Some(ask) => match thermite.settled(w.state, refs[0], ask) {
+                        .Some(answer) => return rt.Derived.Give { value: rt.Value.Bool { value: answer } },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+            if flows || question { return rt.Derived.Allow }
+            let producers: Vec<str> = []
+            for r in refs { thermite.set_extend(mut producers, thermite.PassState.producers(w.state, r)) }
+            raise = thermite.Raise.Cut { cut: thermite.Cut {
+                at: at.clone(),
+                kind: "plain",
+                why: "${d.op} of a value that is known after apply",
+                needs: refs.clone(),
+                producers,
+            } }
+        }
+    }
+    let thrown: rt.Failure = thermite.raise_failure(raise)
+    w.state.raised = .Some(raise)
+    rt.Derived.Abort { failure: thrown }
+}

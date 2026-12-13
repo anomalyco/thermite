@@ -1,0 +1,107 @@
+{
+ "about": "scenarios/10-operations/1-drift as its runner leaves it before step 5 (the route table is deleted by hand; refresh --write records what it found, in state only).",
+ "scenario": "10-operations/1-drift",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "deploy",
+   "dir": ".",
+   "stage": "prod",
+   "env": {}
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "props": {
+     "key": "fake.ec2.SecurityGroup:web",
+     "set": {
+      "ingress": [
+       {
+        "cidr": "10.0.0.0/8",
+        "port": 443,
+        "protocol": "tcp"
+       },
+       {
+        "cidr": "0.0.0.0/0",
+        "port": 443,
+        "protocol": "tcp"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "props": {
+     "key": "fake.rds.Instance:main",
+     "set": {
+      "instanceClass": "db.t4g.xlarge"
+     }
+    }
+   }
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "refresh",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "refresh",
+    "--stage",
+    "prod",
+    "--json",
+    "--check"
+   ],
+   "env": {},
+   "ok": false
+  },
+  {
+   "do": "cloud",
+   "change": {
+    "remove": {
+     "key": "fake.ec2.RouteTable:public"
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,61 @@
+{
+  "id": "08-2",
+  "title": "SNS to SQS fan-out and the grant-ordering race",
+  "source": "08-event-driven-cycles.md, scenario 2",
+  "verdict": "passes",
+  "notes": "dependsOn expresses the ordering no value carries, and the plan shows it as a dependency. Without it the subscription and the grant are ready at the same moment and nothing says that is wrong: the design has no lint or check command (O34), so delivery-critical ordering stays something the author has to know. The cyclic variant of v2, two inline policies that name each other, can't be written: a record doesn't exist above the line that declares it.",
+  "issues": [
+    "I20"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "with dependsOn the plan shows the edge",
+      "run": "plan",
+      "expect": {
+        "complete": true,
+        "summary": {
+          "create": 4
+        },
+        "deps": {
+          "fake.sns.Subscription:orders-queue": [
+            "fake.sns.Topic:orders",
+            "fake.sqs.Queue:orders-queue",
+            "fake.sqs.QueuePolicy:orders-allow-sns"
+          ]
+        }
+      }
+    },
+    {
+      "name": "without it the plan is just as green",
+      "use": "racy",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "diagnostics": [],
+        "deps": {
+          "fake.sns.Subscription:orders-queue": [
+            "fake.sns.Topic:orders",
+            "fake.sqs.Queue:orders-queue"
+          ]
+        }
+      }
+    },
+    {
+      "name": "the ordered program, deployed",
+      "use": "ordered",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 4
+      }
+    },
+    {
+      "run": "teardown",
+      "expect": {
+        "live": 0
+      }
+    }
+  ]
+}

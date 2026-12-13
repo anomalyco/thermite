@@ -1,0 +1,69 @@
+{
+  "file.File": {
+    "props": {
+      "path": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "content": {
+        "type": "string",
+        "required": true,
+        "secret": "allowed"
+      },
+      "mode": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "path": {
+        "type": "string",
+        "echo": "path"
+      }
+    },
+    "replace": "create-first",
+    "errors": [
+      "file.NotAFile",
+      "file.AccessDenied",
+      "file.Failed"
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "read-by-identity",
+    "plan": true,
+    "stateful": true
+  },
+  "file.getFile": {
+    "kind": "read",
+    "args": {
+      "path": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "path": "string",
+        "content": "string",
+        "size": "number"
+      }
+    }
+  },
+  "file.findFile": {
+    "kind": "read",
+    "args": {
+      "path": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "path": "string",
+        "content": "string",
+        "size": "number"
+      }
+    }
+  }
+}

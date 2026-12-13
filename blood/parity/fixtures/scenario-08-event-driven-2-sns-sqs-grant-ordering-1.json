@@ -1,0 +1,35 @@
+{
+ "about": "scenarios/08-event-driven/2-sns-sqs-grant-ordering as its runner leaves it before step 1 (with dependsOn the plan shows the edge).",
+ "scenario": "08-event-driven/2-sns-sqs-grant-ordering",
+ "steps": [
+  {
+   "do": "run",
+   "words": [
+    "lock",
+    "--json"
+   ]
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "stage",
+    "new",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  },
+  {
+   "do": "run",
+   "dir": ".",
+   "words": [
+    "status",
+    "--stage",
+    "prod",
+    "--json"
+   ],
+   "env": {}
+  }
+ ]
+}

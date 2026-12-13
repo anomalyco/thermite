@@ -1,0 +1,98 @@
+{
+  "id": "07-2",
+  "title": "RDS major version upgrade: one-way writes",
+  "source": "07-stateful-data.md, scenario 2",
+  "verdict": "passes",
+  "notes": "Whether a major version change is an update or a replace depends on allowMajorVersionUpgrade, which flat per-prop data can't say; the plugin's plan() decides, and protect turns the accidental replace into E_PROTECTED at plan. The upgrade's plan shows the parameter group replaced create-first, a snapshot and an update. A failed upgrade is a typed error and leaves the row as it was. One finding: the snapshot must take the cluster's ID and the cluster must wait for the snapshot, which records can't express in a top-to-bottom program, so the ID comes from a read. What is missing by decision (D7): nothing marks this update as irreversible.",
+  "issues": [
+    "I6",
+    "I11"
+  ],
+  "stage": "prod",
+  "steps": [
+    {
+      "name": "15.7",
+      "run": "deploy",
+      "expect": {
+        "applies": 1,
+        "live": 2
+      }
+    },
+    {
+      "name": "the version is bumped without the allow flag: it would be a replace, and protect refuses it",
+      "use": "forgot",
+      "run": "plan",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    },
+    {
+      "name": "with the flag: a snapshot, a new parameter group, an update in place",
+      "use": "v2",
+      "run": "plan",
+      "expect": {
+        "exit": 0,
+        "complete": true,
+        "changes": {
+          "fake.rds.ParameterGroup:db/pg": "replace",
+          "fake.rds.Snapshot:db/pre-16": "create",
+          "fake.rds.Cluster:db/main": "update"
+        }
+      }
+    },
+    {
+      "name": "the upgrade fails",
+      "cloud": [
+        {
+          "chaos": [
+            {
+              "match": {
+                "kind": "update",
+                "key": "fake.rds.Cluster:db/main"
+              },
+              "fail": {
+                "tag": "fake.rds.UpgradeFailed",
+                "message": "pg_upgrade pre-check failed: extension postgis 3.3 is not supported on 16"
+              }
+            }
+          ]
+        }
+      ],
+      "run": "apply",
+      "expect": {
+        "exit": 1,
+        "failed": {
+          "fake.rds.Cluster:db/main": "fake.rds.UpgradeFailed"
+        }
+      }
+    },
+    {
+      "name": "the same update is still planned",
+      "run": "plan",
+      "expect": {
+        "changesInclude": {
+          "fake.rds.Cluster:db/main": "update"
+        }
+      }
+    },
+    {
+      "run": "deploy",
+      "expect": {
+        "applies": 1
+      }
+    },
+    {
+      "name": "destroy is refused: protected",
+      "run": "destroy",
+      "expect": {
+        "exit": 1,
+        "diagnostics": [
+          "E_PROTECTED"
+        ]
+      }
+    }
+  ]
+}
