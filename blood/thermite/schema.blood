@@ -97,9 +97,7 @@ priv fn schema_origin(source: str, plugin: thermite.Plugin) -> jv.Json {
 }
 
 priv fn schema_names(plugin: thermite.Plugin, reads: bool) -> jv.Json {
-    let out = jv.arr()
-    for t in thermite.Plugin.entries(plugin) { if thermite.TypeDef.is_read(t.def) == reads { jv.Json.push(mut out, jv.s(t.name)) } }
-    out
+    jv.strs(thermite.Plugin.names(plugin, .Some(reads)))
 }
 
 /// thermite schema. With no name: every pinned plugin with the names of what it has. With a plugin's name: the schema
@@ -154,7 +152,7 @@ fn thermite.schema_json(plugins: Vec<thermite.Plugin>, name: Option<str>) -> jv.
     let known: Vec<str> = []
     for plugin in plugins {
         known.push(plugin.name.clone())
-        for t in thermite.Plugin.entries(plugin) { known.push(t.name.clone()) }
+        for t in thermite.Plugin.names(plugin, .None) { known.push(t.clone()) }
     }
     let near: Vec<str> = thermite.nearest(wanted, known)
     let fix: str = if near.len() == 0 { "pin a plugin first: write its thermite.plugin call and run thermite lock" } else { "use one of: ${std.text.join(near, ", ")}" }

@@ -192,7 +192,7 @@ struct thermite.Plugin {
     source: str
     /// The folder it was loaded from: where its driver's and plan()'s files are read when a run asks for them.
     folder: str
-    /// Shared immutable type data; copying a Plugin copies only this handle.
+    /// Shared type directory and decoded definitions; copies share one command-local cache.
     data: u64
 }
 
@@ -200,11 +200,13 @@ struct thermite.Plugin {
 struct thermite.TypeData {
     types: Vec<thermite.TypeEntry>
     raw_types: jv.Json
+    // The complete directory, independent of the subset decoded so far.
+    catalog: Vec<thermite.TypeRange>
 }
 
 // Each read of the box takes it for a moment; another thread holding it is waited for.
 
-/// The plugin's types and reads, in name order (a copy: for what goes through all of them).
+/// All decoded entries; only used by callers requesting an eager full catalog.
 fn thermite.Plugin.entries(p: thermite.Plugin) -> Vec<thermite.TypeEntry> {
     loop {
         match std.hot.try_with_box<thermite.TypeData, Vec<thermite.TypeEntry>>(p.data, |d: thermite.TypeData| -> Vec<thermite.TypeEntry> { d.types.clone() }) {
@@ -237,7 +239,7 @@ fn thermite.Plugin.raw_types_all(p: thermite.Plugin) -> jv.Json {
 /// How many types and reads the plugin has.
 fn thermite.Plugin.type_count(p: thermite.Plugin) -> u64 {
     loop {
-        match std.hot.try_with_box<thermite.TypeData, u64>(p.data, |d: thermite.TypeData| -> u64 { d.types.len() }) {
+        match std.hot.try_with_box<thermite.TypeData, u64>(p.data, |d: thermite.TypeData| -> u64 { if d.catalog.len() > 0 { d.catalog.len() } else { d.types.len() } }) {
             .Some(v) => return v,
             .None => (),
         }

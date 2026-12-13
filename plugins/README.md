@@ -25,6 +25,13 @@ Every plugin here carries its tests in `tests/`, and `thermite plugin test plugi
 
 ## Writing a plugin
 
+Keep all services in one plugin. For large catalogs, `thermite lock` validates
+the whole package and indexes `types.json`. Ordinary runs read and verify only
+the definitions they use. Run `thermite lock` once on an existing project to
+enable this. Commit the updated lockfile, not the local index. Use
+`thermite schema aws.s3.Bucket` for a single definition or `thermite schema aws`
+for the complete catalog.
+
 `thermite plugin new <name> --from <openapi.json or its URL>` writes `plugins/<name>` from an API's OpenAPI 3 description: the schemas of every resource the description has, a driver that handles every type from the operations its data names, a fake of the API and a test per type. `--only /widgets` keeps the paths that hold a text. The folder loads and passes its tests as it is, and its `README.md` says what the description couldn't: what really replaces a resource, what is secret, which failures deserve a tag.
 
 A type says in `types.json` how long each of its operations may take, as a Terraform provider gives a resource its default timeouts: `"timeouts": { "create": "30m", "delete": "10m" }`, each a duration in `h`, `m`, `s` and `ms`. A program's option `timeouts` goes over it for one resource, and an operation that neither names has the engine's limit of 2h on one call. A call past its timeout fails with `E_TIMEOUT` and keeps its intent, as a crash does (D40): give a type that waits for something slow a timeout that fits it.

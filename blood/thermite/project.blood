@@ -32,6 +32,8 @@ struct thermite.Pin {
     hash: str
     /// The commit the content is at, for a source that is a repository.
     commit: Option<str>
+    /// Digest of the validated byte-range directory for a large catalog.
+    catalog: Option<str>
 }
 
 /// A pin by its source (thermite.lock's plugins are a BTreeMap of them).
@@ -55,7 +57,7 @@ struct thermite.Lock {
 }
 
 fn thermite.Pin.eq(a: thermite.Pin, b: thermite.Pin) -> bool {
-    a.name == b.name && a.version == b.version && a.hash == b.hash && a.commit == b.commit
+    a.name == b.name && a.version == b.version && a.hash == b.hash && a.commit == b.commit && a.catalog == b.catalog
 }
 
 fn thermite.Pin.json(p: thermite.Pin) -> jv.Json {
@@ -63,6 +65,7 @@ fn thermite.Pin.json(p: thermite.Pin) -> jv.Json {
     jv.Json.set(mut out, "name", jv.s(p.name))
     match p.version { .Some(v) => jv.Json.set(mut out, "version", jv.s(v)), .None => () }
     jv.Json.set(mut out, "hash", jv.s(p.hash))
+    if p.catalog is .Some(digest) { jv.Json.set(mut out, "catalog", jv.s(digest)) }
     match p.commit { .Some(c) => jv.Json.set(mut out, "commit", jv.s(c)), .None => () }
     out
 }
@@ -93,9 +96,9 @@ fn thermite.Lock.pin(l: thermite.Lock, source: str) -> Option<thermite.Pin> {
 }
 
 fn thermite.Pin.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> thermite.Pin fails { thermite.SerdeBad } {
-    let known: Vec<str> = ["name", "version", "hash", "commit"]
+    let known: Vec<str> = ["name", "version", "hash", "commit", "catalog"]
     if !jv.Json.is_obj(v) { fail thermite.serde_bad_type(d, path, v, "struct Pin") }
-    let out = thermite.Pin { name: "", version: .None, hash: "", commit: .None }
+    let out = thermite.Pin { name: "", version: .None, hash: "", commit: .None, catalog: .None }
     let seen: Vec<str> = []
     for m in thermite.SerdeDoc.members(d, path) {
         if !thermite.serde_take(m, known, true, mut seen)? { continue }
@@ -104,6 +107,7 @@ fn thermite.Pin.from_doc(d: thermite.SerdeDoc, path: Vec<str>, v: jv.Json) -> th
         if m.key == "name" { out.name = thermite.serde_str(d, p, x)? }
         else if m.key == "version" { out.version = thermite.serde_opt_str(d, p, x)? }
         else if m.key == "hash" { out.hash = thermite.serde_str(d, p, x)? }
+        else if m.key == "catalog" { out.catalog = thermite.serde_opt_str(d, p, x)? }
         else { out.commit = thermite.serde_opt_str(d, p, x)? }
     }
     thermite.serde_require(d, path, seen, ["name", "hash"])?
@@ -381,6 +385,12 @@ struct thermite.LoadedPlugin {
 /// The plugins a lockfile pins, loaded by hash from the pack store (D14). Nothing is fetched here. A plugin the
 /// binary ships has its pack written again when the store doesn't hold it, as on a fresh checkout.
 fn thermite.pinned_plugins(store: thermite.Store, lock: thermite.Lock) -> Vec<thermite.LoadedPlugin> needs { std.sys.Host } fails { thermite.Diag } {
+    plugin_open_pins(store, lock, .None)?
+}
+
+// An explicit request for one plugin's entire schema is cheaper to serve
+// with one sequential read than with a thousand individual seeks.
+priv fn plugin_open_pins(store: thermite.Store, lock: thermite.Lock, complete: Option<str>) -> Vec<thermite.LoadedPlugin> needs { std.sys.Host } fails { thermite.Diag } {
     let out: Vec<thermite.LoadedPlugin> = []
     let shipped: Vec<thermite.EmbeddedPlugin> = thermite.embedded_plugins()
     let hashes: Vec<str> = []
@@ -401,7 +411,13 @@ fn thermite.pinned_plugins(store: thermite.Store, lock: thermite.Lock) -> Vec<th
         }
         // A plugin is loaded by its hash, so what is loaded has to have it.
         let pack: str = thermite.Store.pack_dir(store, hash)
-        if thermite.store_is_dir(pack) {
+        let index: Option<thermite.TypeIndex> = .None
+        if complete != .Some(e.pin.name.clone()) {
+            index = try { plugin_read_index(store, e.pin)? } catch {
+                err => fail thermite_project_unlocked(source, thermite.PluginError.text(err)),
+            }
+        }
+        if index.is_none() && thermite.store_is_dir(pack) {
             let found: str = try { thermite.hash_folder(pack)? } catch {
                 thermite.Diag { message, .. } => fail thermite_project_unlocked(source, message),
             }
@@ -409,8 +425,8 @@ fn thermite.pinned_plugins(store: thermite.Store, lock: thermite.Lock) -> Vec<th
                 fail thermite.diag("E_PROVIDER_UNLOCKED", "the pack of plugin source $source in the store is not the content $hash that thermite.lock pins", "run thermite lock")
             }
         }
-        let plugin = try { thermite.plugin_load(pack, hash)? } catch {
-            thermite.Diag { message, .. } => fail thermite_project_unlocked(source, message),
+        let plugin = try { plugin_load_indexed(pack, hash, move index)? } catch {
+            err => fail thermite_project_unlocked(source, thermite.PluginError.text(err)),
         }
         out.push(thermite.LoadedPlugin { source: .Some(source.clone()), plugin })
     }
@@ -650,7 +666,7 @@ priv fn thermite_project_resolve(root: str, store: thermite.Store, source: str, 
         let contents: Vec<Vec<u8>> = []
         thermite_project_collect(folder, "", mut paths, mut contents)?
         try { thermite.store_pack(store, hash, paths, contents)? } catch { thermite.StoreError { text } => fail thermite_project_load_failed(text) }
-        return thermite.Pin { name: plugin.name.clone(), version: .None, hash, commit: .None }
+        return thermite.Pin { name: plugin.name.clone(), version: .None, hash, commit: .None, catalog: .None }
     }
     if form.kind == "registry" {
         for p in shipped_plugins {
@@ -667,7 +683,7 @@ priv fn thermite_project_resolve(root: str, store: thermite.Store, source: str, 
             let contents: Vec<Vec<u8>> = []
             thermite_project_embedded_files(p, mut paths, mut contents)
             try { thermite.store_pack(store, hash, paths, contents)? } catch { thermite.StoreError { text } => fail thermite_project_load_failed(text) }
-            return thermite.Pin { name: p.name.clone(), version: .Some(thermite.VERSION), hash, commit: .None }
+            return thermite.Pin { name: p.name.clone(), version: .Some(thermite.VERSION), hash, commit: .None, catalog: .None }
         }
         if form.version.is_none() {
             fail thermite.diag("E_PLUGIN_SOURCE", "$source names no version, and ${form.name} doesn't ship with the binary (${std.text.join(shipped, ", ")} do): it is fetched from the registry at a version", "write thermite:${form.name}@<version>, or keep the plugin in the project and name its folder")
@@ -718,6 +734,7 @@ fn thermite.cmd_lock(dir: str, m: thermite.Machine, update: bool) -> jv.Json nee
     for s in sources {
         let pinned: Option<thermite.Pin> = match previous { .Some(l) => thermite.Lock.pin(l, s.key), .None => .None }
         let pin = thermite_project_resolve(root, store, s.key, s.written, s.file, pinned, update)?
+        pin.catalog = plugin_build_index(store, pin.hash)?
         pins.push(thermite.PinEntry { source: s.key.clone(), pin })
     }
     let lock = thermite.Lock { id: "", name: "", thermite: thermite.VERSION, backend: thermite.LOCAL_BACKEND, plugins: pins.clone() }

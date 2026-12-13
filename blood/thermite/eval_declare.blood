@@ -67,11 +67,12 @@ struct thermite.DeclSchema {
     shapes: jv.Json
 }
 
-priv fn thermite_declare_schema(mut schemas: Map<str, thermite.DeclSchema>, plugin: thermite.Plugin, name: str, at: Option<str>) -> u64 fails { thermite.Raise } {
+priv fn thermite_declare_schema(mut schemas: Map<str, thermite.DeclSchema>, plugin: thermite.Plugin, name: str, at: Option<str>) -> u64 needs { std.sys.Fs } fails { thermite.Raise } {
     // The data handle identifies the immutable type table, even across versions
     // of a plugin with the same name. This cache lives only for the pass.
     let key: str = "${plugin.data}:$name"
     match schemas.index_of_str_opt(key) { .Some(i) => return i, .None => () }
+    try { thermite.Plugin.ensure(plugin, name)? } catch { d => fail thermite.Raise.Diag { diag: d.clone() } }
     let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, name) {
         .Some(d) => d,
         .None => fail thermite.raise_diag("E_UNKNOWN_TYPE", "there is no resource type $name", "use a type the plugin has", at),

@@ -354,19 +354,23 @@ priv fn plugin_load_types(path: str, text: str, mut plugin: thermite.Plugin) -> 
     for n in 0..raw.keys.len() {
         let name: str = raw.keys[n]
         let value: jv.Json = raw.items[n]
-        // Removing kind swaps in the last field (serde_json preserve_order). Keep that
-        // diagnostic order without copying the whole schema for ordinary untagged types.
-        let def: thermite.TypeDef = if jv.Json.has(value, "kind") {
-            let body = value.clone()
-            let tag = thermite.swap_remove(mut body, "kind") ?? jv.null()
-            plugin_type_def(path, name, body, tag.text(), value.keys, defaults)?
-        } else {
-            plugin_type_def(path, name, value, "resource", value.keys, defaults)?
-        }
+        let def = plugin_decode_type(path, name, value, defaults)?
         entries.push(thermite.TypeEntry { name: name.clone(), def })
     }
     entries.sort_by(|a: thermite.TypeEntry, b: thermite.TypeEntry| -> Ordering { thermite.cmp_str(a.name, b.name) })
-    thermite.TypeData { types: move entries, raw_types: move raw }
+    thermite.TypeData { types: move entries, raw_types: move raw, catalog: [] }
+}
+
+priv fn plugin_decode_type(path: str, name: str, value: jv.Json, defaults: thermite.ResourceRaw) -> thermite.TypeDef fails { thermite.PluginError } {
+    // Removing kind swaps in the last field (serde_json preserve_order). Keep that
+    // diagnostic order without copying the whole schema for ordinary untagged types.
+    if jv.Json.has(value, "kind") {
+        let body = value.clone()
+        let tag = thermite.swap_remove(mut body, "kind") ?? jv.null()
+        plugin_type_def(path, name, body, tag.text(), value.keys, defaults)?
+    } else {
+        plugin_type_def(path, name, value, "resource", value.keys, defaults)?
+    }
 }
 
 priv fn plugin_declares(declared: Vec<str>, field: str) -> bool {
@@ -454,6 +458,10 @@ fn thermite.plugin_exports(source: str) -> Vec<str> {
 /// Loads a plugin from a folder: a pack stored by hash, or a working folder while `thermite lock` pins it (Rust:
 /// `Plugin::load`). A failure is a `PluginError`; `plugin_load` is the one with a diagnostic.
 fn thermite.plugin_load_raw(folder: str, hash: str) -> thermite.Plugin needs { std.sys.Host } fails { thermite.PluginError } {
+    plugin_load_indexed(folder, hash, .None)?
+}
+
+priv fn plugin_load_indexed(folder: str, hash: str, move index: Option<thermite.TypeIndex>) -> thermite.Plugin needs { std.sys.Host } fails { thermite.PluginError } {
     let manifest_path: str = thermite.join(folder, "manifest.json")
     let manifest_text: str = match plugin_read(manifest_path)? {
         .Some(t) => t.clone(),
@@ -467,9 +475,15 @@ fn thermite.plugin_load_raw(folder: str, hash: str) -> thermite.Plugin needs { s
         raw_defaults: jv.null(), modules: [], components: .None, component_names: [], source: "", folder: folder.clone(), data: 0,
     }
     let types_path: str = thermite.join(folder, "types.json")
-    let data: thermite.TypeData = match plugin_read(types_path)? {
-        .Some(text) => plugin_load_types(types_path, text, mut plugin)?,
-        .None => thermite.TypeData { types: [], raw_types: jv.obj() },
+    let data = match move index {
+        .Some(dir) => {
+            plugin.raw_defaults = dir.defaults
+            thermite.TypeData { types: [], raw_types: jv.obj(), catalog: dir.entries }
+        },
+        .None => match plugin_read(types_path)? {
+            .Some(text) => plugin_load_types(types_path, text, mut plugin)?,
+            .None => thermite.TypeData { types: [], raw_types: jv.obj(), catalog: [] },
+        },
     }
     thermite.plugin_load_modules(folder, plugin.name)?
     for file in ["driver.js", "plan.js"] {

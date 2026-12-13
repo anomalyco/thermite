@@ -103,6 +103,9 @@ Run `thermite lock` after adding or changing a source, and after editing a local
 plugins by the hash the lock pinned, and never fetch. Commit `thermite.lock`. A branch stays at its pinned commit
 until `thermite lock --update`. One plugin has one version in a program, and many instances.
 
+For large plugins, `thermite lock` validates the full package and pins a catalog index. Later commands load
+individual types on demand. Run `thermite lock` once to index a project that already has an older lockfile.
+
 ## Resources
 
 ```js

@@ -7,8 +7,13 @@ fn thermite.cmd_schema(dir: str, name: Option<str>) -> jv.Json needs { std.sys.H
         .None => fail thermite.schema_no_lock(dir),
     }
     let lock = thermite.read_lock(root)?
-    let loaded: Vec<thermite.LoadedPlugin> = thermite.pinned_plugins(thermite.Store.new(root), lock)?
+    let loaded: Vec<thermite.LoadedPlugin> = plugin_open_pins(thermite.Store.new(root), lock, name)?
     let plugins = thermite.plugins_empty()
     for l in loaded { thermite.Plugins.add(mut plugins, l.source.clone(), l.plugin.clone()) }
+    if name is .Some(wanted) {
+        for plugin in plugins.by_source {
+            if plugin.name != wanted { thermite.Plugin.ensure(plugin, wanted)? }
+        }
+    }
     thermite.schema_json(plugins.by_source, name)?
 }

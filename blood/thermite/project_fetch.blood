@@ -28,6 +28,7 @@ priv fn project_install(store: thermite.Store, source: str, move files: Vec<ther
     let pack: str = thermite.Store.pack_dir(store, hash)
     try {
         let plugin = thermite.plugin_load_raw(pack, hash)?
+        defer std.hot.box_drop<thermite.TypeData>(plugin.data)
         (hash, plugin.name.clone())
     } catch {
         thermite.PluginError { kind, path, name, message } => {
@@ -78,7 +79,7 @@ fn thermite.project_fetched(store: thermite.Store, source: str, form: thermite.P
     }
     let thermite.Fetched { files, commit } = project_get(source, repository, subdir, fixed)?
     let installed: (str, str) = project_install(store, source, move files, .None)?
-    thermite.Pin { name: installed.1.clone(), version, hash: installed.0.clone(), commit }
+    thermite.Pin { name: installed.1.clone(), version, hash: installed.0.clone(), commit, catalog: .None }
 }
 
 priv fn project_get(source: str, repository: Option<str>, subdir: str, at: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {

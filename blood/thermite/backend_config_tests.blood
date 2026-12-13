@@ -63,7 +63,7 @@ test "native backend: switch only an unused project, preserving identity and pin
         let store = thermite.Store.new(root)
         let stage = thermite.State.new("prj_1", ".", "dev")
         thermite.Store.save(store, mut stage)?
-        let pin = thermite.Pin { name: "file", version: .None, hash: "sha256:test", commit: .None }
+        let pin = thermite.Pin { name: "file", version: .None, hash: "sha256:test", commit: .None, catalog: .None }
         let lock = thermite.Lock { id: "prj_1", name: "one", thermite: thermite.VERSION, backend: "local", plugins: [thermite.PinEntry { source: "thermite:file", pin }] }
         thermite_project_write_lock(root, lock)?
         let url = "s3://bucket?region=us-east-1&kms=alias/test"

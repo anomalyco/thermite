@@ -485,6 +485,7 @@ async function side(bin, c, label, tape) {
   const randoms = real && !standalone ? randomValues(dir) : []
   const mask = (text) => (real && !standalone ? untimed(unrandom(masked(text, dir, base), randoms)) : masked(text, dir, base))
   const result = { code: got.code, stdout: mask(got.stdout), stderr: mask(got.stderr), files: {} }
+  if (standalone && c.fixture === "plugin-load-repo") result.catalogDir = join(dir, ".thermite/catalogs")
   if (got.tape !== undefined) result.tape = got.tape
   if (trace) result.trace = trace
   for (const [path, text] of Object.entries({ ...journal, ...files(dir, c.files) })) result.files[path] = text === null ? null : mask(text)

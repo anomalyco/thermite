@@ -840,12 +840,12 @@ priv fn thermite_resolve_name(w: thermite.World, path: Vec<str>) -> thermite.Bou
         fail thermite.diag("E_NO_WITH", "a plugin instance has no .with() (D22)", "call thermite.plugin(source, config) again with the same source, and share settings with an object and spread")
     }
     let full: str = "${plugin.name}.$name"
-    match thermite.Plugin.type_def(plugin, full) {
-        .Some(def) => {
+    match thermite.Plugin.is_read(plugin, full) {
+        .Some(read) => {
             if !configured {
                 fail thermite.diag("E_PLUGIN_NEEDS_CONFIG", "$full needs a configured instance, and plugin ${plugin.name} was loaded without config", "pass a config to thermite.plugin(source, config)")
             }
-            let helper: str = if thermite.TypeDef.is_read(def) { "read" } else { "declare" }
+            let helper: str = if read { "read" } else { "declare" }
             return thermite.Bound3 { helper, first: id, second: full }
         },
         .None => (),
@@ -853,8 +853,8 @@ priv fn thermite_resolve_name(w: thermite.World, path: Vec<str>) -> thermite.Bou
     if thermite.has_str(plugin.component_names, name) { return thermite.Bound3 { helper: "pluginComponent", first: id, second: name } }
     let prefix: str = "${plugin.name}."
     let known: Vec<str> = []
-    for t in thermite.Plugin.entries(plugin) {
-        if t.name.starts_with(prefix) { known.push(t.name[prefix.len..t.name.len].clone()) } else { known.push(t.name.clone()) }
+    for t in thermite.Plugin.names(plugin, .None) {
+        if t.starts_with(prefix) { known.push(t[prefix.len..t.len].clone()) } else { known.push(t.clone()) }
     }
     for c in plugin.component_names { known.push(c.clone()) }
     // The same last name under a service: the program left the service out or wrote another one.

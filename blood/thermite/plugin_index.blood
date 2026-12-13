@@ -1,0 +1,208 @@
+namespace thermite;
+
+// A lock validates the entire plugin. For large catalogs it also pins a
+// directory of byte ranges. Opening a project verifies the directory and
+// the other files; each definition is authenticated before it is decoded.
+priv const PLUGIN_INDEX_MIN: u64 = 1048576
+
+struct thermite.TypeRange {
+    name: str
+    read: bool
+    start: u64
+    size: u64
+    digest: str
+}
+
+struct thermite.TypeIndex {
+    defaults: jv.Json
+    entries: Vec<thermite.TypeRange>
+}
+
+priv fn plugin_index_path(store: thermite.Store, hash: str) -> str {
+    thermite.join(store.root, "catalogs/${hash.replace(":", "-")}.json")
+}
+
+priv fn plugin_code_files(folder: str) -> Vec<thermite.PackFile> needs { std.sys.Fs } fails { thermite.PluginError } {
+    let files: Vec<thermite.PackFile> = []
+    plugin_collect(folder, folder, true, mut files)?
+    files
+}
+
+priv fn plugin_index_document(folder: str, hash: str, text: str) -> Option<jv.Json> needs { std.sys.Fs } fails { thermite.PluginError } {
+    // The manifest scanner needs valid JSON. An unusual document (including
+    // duplicate top-level keys) simply uses the original eager reader.
+    let at: u64 = 0
+    let valid = try { std.json.skip_value(text, mut at)?; true } catch { _ => false }
+    let start = man_ws(text, 0)
+    if !valid || man_ws(text, at) != text.len || start >= text.len || text.byte(start) != '{' { return .None }
+    let directory = jv.obj()
+    jv.Json.set(mut directory, "pack", jv.s(hash))
+    let files = plugin_code_files(folder)?
+    jv.Json.set(mut directory, "code", jv.s(thermite.hash_files(files)))
+    // Bind the index to the exact bytes that passed validation, including
+    // when another process is repairing the pack during lock.
+    files.push(thermite.PackFile { path: "types.json", content: std.bytes.of_str(text) })
+    if thermite.hash_files(files) != hash {
+        fail thermite.plugin_read_error(folder, "plugin changed while indexing; run thermite lock again")
+    }
+    jv.Json.set(mut directory, "size", jv.u(text.len))
+    let seen: Map<str, bool> = Map.new()
+    let entries = jv.arr()
+    for m in thermite.members(text, start) {
+        if seen.lookup_str(m.key).is_some() { return .None }
+        let _ = seen.put(m.key.clone(), true)
+        if m.key == "$$defaults" {
+            let defaults = jv.parse(text[m.vstart..m.vend]) ?? { return .None }
+            jv.Json.set(mut directory, "defaults", defaults)
+            continue
+        }
+        if text.byte(m.vstart) != '{' { return .None }
+        let read = false
+        for field in thermite.members(text, m.vstart) {
+            if field.key == "kind" { read = man_value(text, field).text() == "read" }
+        }
+        let digest = thermite.sha256_hex(text[m.vstart..m.vend])
+        entries.items.push(jv.list([jv.s(m.key), jv.b(read), jv.u(m.vstart), jv.u(m.vend - m.vstart), jv.s(digest)]))
+    }
+    jv.Json.set(mut directory, "entries", entries)
+    .Some(directory)
+}
+
+priv fn plugin_build_index(store: thermite.Store, hash: str) -> Option<str> needs { std.sys.Host } fails { thermite.Diag } {
+    let folder = thermite.Store.pack_dir(store, hash)
+    let path = thermite.join(folder, "types.json")
+    let stat = std.sys.Fs.stat(path) ?? { return .None }
+    if stat.len < PLUGIN_INDEX_MIN { return .None }
+    let doc = try {
+        let text = plugin_read(path)? ?? { return .None }
+        plugin_index_document(folder, hash, text)?
+    } catch { e => fail thermite.PluginError.diag(e) }
+    let content = jv.Json.write(doc ?? { return .None })
+    let destination = plugin_index_path(store, hash)
+    if (std.sys.Fs.read_text(destination) ?? "") != content {
+        try { thermite.store_write_whole(destination, content)? } catch { e => fail thermite.store_failed(e) }
+    }
+    .Some("sha256:${thermite.sha256_hex(content)}")
+}
+
+priv fn plugin_read_index(store: thermite.Store, pin: thermite.Pin) -> Option<thermite.TypeIndex> needs { std.sys.Host } fails { thermite.PluginError } {
+    let expected = pin.catalog ?? { return .None }
+    let folder = thermite.Store.pack_dir(store, pin.hash)
+    let path = plugin_index_path(store, pin.hash)
+    // A cache miss can use the fully hashed, eager path until the next lock.
+    let content = plugin_read(path)? ?? { return .None }
+    let bad = thermite.plugin_parse_error(path, "catalog does not match the locked plugin")
+    if "sha256:${thermite.sha256_hex(content)}" != expected { fail bad.clone() }
+    let doc = jv.parse(content) ?? { fail bad.clone() }
+    if jv.Json.get(doc, "pack").text() != pin.hash || jv.Json.get(doc, "code").text() != thermite.hash_files(plugin_code_files(folder)?) {
+        fail bad.clone()
+    }
+    let length = jv.Json.get(doc, "size").as_u64() ?? { fail bad.clone() }
+    let stat = std.sys.Fs.stat(thermite.join(folder, "types.json")) ?? { fail bad.clone() }
+    if stat.len != length { fail bad.clone() }
+    let entries: Vec<thermite.TypeRange> = []
+    let list = jv.Json.get(doc, "entries")
+    if !jv.Json.is_arr(list) { fail bad.clone() }
+    for row in list.items {
+        if !jv.Json.is_arr(row) || row.items.len() != 5 { fail bad.clone() }
+        let start = row.items[2].as_u64() ?? { fail bad.clone() }
+        let size = row.items[3].as_u64() ?? { fail bad.clone() }
+        if start > length || size == 0 || size > length - start { fail bad.clone() }
+        entries.push(thermite.TypeRange {
+            name: row.items[0].as_str() ?? { fail bad.clone() },
+            read: row.items[1].as_bool() ?? { fail bad.clone() },
+            start, size, digest: row.items[4].as_str() ?? { fail bad.clone() },
+        })
+    }
+    entries.sort_by(|a: thermite.TypeRange, b: thermite.TypeRange| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    .Some(thermite.TypeIndex { defaults: jv.Json.get(doc, "defaults"), entries })
+}
+
+priv fn plugin_range(d: thermite.TypeData, name: str) -> Option<thermite.TypeRange> {
+    let slot = thermite_graph_slot(d.catalog.len(), |i: u64| -> Ordering { thermite.cmp_str(d.catalog[i].name, name) })
+    if slot == d.catalog.len() || d.catalog[slot].name != name { return .None }
+    .Some(d.catalog[slot].clone())
+}
+
+// Namespace lookup, schema listing and misspelling suggestions need only
+// names and kinds. None of them should materialize the catalog.
+fn thermite.Plugin.is_read(p: thermite.Plugin, name: str) -> Option<bool> {
+    loop {
+        if std.hot.try_with_box<thermite.TypeData, Option<bool>>(p.data, |d: thermite.TypeData| -> Option<bool> {
+            if d.catalog.len() > 0 {
+                return match plugin_range(d, name) { .Some(r) => .Some(r.read), .None => .None }
+            }
+            match plugin_type_find(d.types, name) { .Some(def) => .Some(thermite.TypeDef.is_read(def)), .None => .None }
+        }) is .Some(answer) { return answer }
+    }
+}
+
+fn thermite.Plugin.names(p: thermite.Plugin, reads: Option<bool>) -> Vec<str> {
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, Vec<str>>(p.data, |d: thermite.TypeData| -> Vec<str> {
+            let names: Vec<str> = []
+            if d.catalog.len() > 0 {
+                for r in d.catalog { if reads.is_none() || reads == .Some(r.read) { names.push(r.name.clone()) } }
+            } else {
+                for t in d.types { if reads.is_none() || reads == .Some(thermite.TypeDef.is_read(t.def)) { names.push(t.name.clone()) } }
+            }
+            names
+        }) {
+            .Some(names) => return names,
+            .None => (),
+        }
+    }
+}
+
+priv fn plugin_read_range(p: thermite.Plugin, r: thermite.TypeRange) -> jv.Json needs { std.sys.Fs } fails { thermite.PluginError } {
+    let path = thermite.join(p.folder, "types.json")
+    let bytes = std.bytes.Bytes.new()
+    let got = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.read_at(fd, r.start, r.size, mut bytes)?
+    } catch { e => fail thermite.plugin_read_error(path, thermite.io_text(e)) }
+    if got != r.size || thermite.sha256_hex(bytes.view_of()) != r.digest {
+        fail thermite.plugin_schema_error(path, r.name, "does not match the pinned catalog")
+    }
+    let text = std.bytes.to_str_view(bytes.view_of()) ?? { fail thermite.plugin_read_error(path, "invalid UTF-8") }
+    jv.parse(text) ?? { fail thermite.plugin_schema_error(path, r.name, "is not valid JSON") }
+}
+
+priv fn plugin_type_slot(types: Vec<thermite.TypeEntry>, name: str) -> u64 {
+    thermite_graph_slot(types.len(), |i: u64| -> Ordering { thermite.cmp_str(types[i].name, name) })
+}
+
+// Read outside the shared box. Concurrent readers can race harmlessly; only
+// the first publishes the schema and its driver data, as a single entry.
+fn thermite.Plugin.ensure(p: thermite.Plugin, name: str) needs { std.sys.Fs } fails { thermite.Diag } {
+    let pending: Option<thermite.TypeRange> = .None
+    loop {
+        match std.hot.try_with_box<thermite.TypeData, Option<thermite.TypeRange>>(p.data, |d: thermite.TypeData| -> Option<thermite.TypeRange> {
+            if d.catalog.len() == 0 || jv.Json.has(d.raw_types, name) { return .None }
+            plugin_range(d, name)
+        }) {
+            .Some(r) => { pending = r; break },
+            .None => (),
+        }
+    }
+    let r = pending ?? { return }
+    let value = try { plugin_read_range(p, r)? } catch { e => fail thermite_project_unlocked(p.source, thermite.PluginError.text(e)) }
+    let defaults = if jv.Json.is_null(p.raw_defaults) { thermite.resource_raw_empty() } else {
+        try { thermite.resource_raw(p.raw_defaults)? } catch { e => fail thermite_project_unlocked(p.source, e.message) }
+    }
+    let def = try { plugin_decode_type(thermite.join(p.folder, "types.json"), name, value, defaults)? } catch {
+        e => fail thermite_project_unlocked(p.source, thermite.PluginError.text(e)),
+    }
+    if thermite.TypeDef.is_read(def) != r.read { fail thermite_project_unlocked(p.source, "wrong catalog kind for $name") }
+    loop {
+        let stored = std.hot.try_with_box_mut<thermite.TypeData, ()>(p.data, |mut d: thermite.TypeData| {
+            if !jv.Json.has(d.raw_types, name) {
+                let slot = plugin_type_slot(d.types, name)
+                let _ = try d.types.insert(slot, thermite.TypeEntry { name: name.clone(), def: def.clone() })
+                jv.Json.set(mut d.raw_types, name, value.clone())
+            }
+        })
+        if stored.is_some() { return }
+    }
+}

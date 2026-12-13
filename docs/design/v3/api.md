@@ -180,9 +180,14 @@ A plain cut costs one extra stage on the first deploy: the first apply creates w
 |---|---|
 | The project ID, generated. It's the project's real identity | The first `thermite lock` |
 | The project name, used for display and as the prefix of physical names | The first `thermite lock`, from the directory. Then `thermite rename` |
-| The plugin pins: for each literal source, the version, the content hash and the commit | `thermite lock` |
+| The plugin pins: for each literal source, the content hash and, when applicable, the version, commit and catalog digest | `thermite lock` |
 | The thermite version the project requires | `thermite lock`: the version of the binary that ran it (D38, O18) |
 | The backend URL, local by default | `thermite backend set` |
+
+A pin may include `catalog`, the digest of a local index built by `thermite lock`.
+For large plugins the CLI uses this index to read and verify individual type definitions on demand.
+The package still downloads as a whole. A prior lock without this field still works; run `thermite lock`
+again to enable indexed loading. Only the lockfile goes in version control.
 
 The format is the engine's (D38, O18):
 

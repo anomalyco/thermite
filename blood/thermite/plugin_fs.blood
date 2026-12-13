@@ -94,14 +94,15 @@ priv fn plugin_is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys
     false
 }
 
-priv fn plugin_collect(root: str, folder: str, mut out: Vec<thermite.PackFile>) needs { std.sys.Fs } fails { thermite.PluginError } {
+priv fn plugin_collect(root: str, folder: str, skip_types: bool, mut out: Vec<thermite.PackFile>) needs { std.sys.Fs } fails { thermite.PluginError } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(folder)? } catch {
         std.sys.IoError { kind, path } => fail thermite.plugin_read_error(folder, thermite.io_text(std.sys.IoError { kind, path })),
     }
     for entry in entries {
+        if skip_types && folder == root && entry.name == "types.json" { continue }
         let path: str = thermite.join(folder, entry.name)
         if plugin_is_dir(path, entry.kind) {
-            plugin_collect(root, path, mut out)?
+            plugin_collect(root, path, skip_types, mut out)?
         } else {
             let relative: str = path.clone()
             match thermite.strip_prefix(path, root) { .Some(r) => relative = r.clone(), .None => () }
@@ -116,7 +117,7 @@ priv fn plugin_collect(root: str, folder: str, mut out: Vec<thermite.PackFile>) 
 /// Every file under a folder, by its path in it (Rust: `collect_files`).
 fn thermite.plugin_files(folder: str) -> Vec<thermite.PackFile> needs { std.sys.Fs } fails { thermite.PluginError } {
     let out: Vec<thermite.PackFile> = []
-    plugin_collect(folder, folder, mut out)?
+    plugin_collect(folder, folder, false, mut out)?
     out
 }
 

@@ -13,12 +13,12 @@ struct thermite.Opened {
     /// The stack's directory.
     stack_dir: str
     store: thermite.Store
-    /// The pinned plugins, then the packs no pin names that load (rows record the hash they were written with).
+    /// Pinned plugins followed by any older versions needed for saved rows and read recipes.
     plugins: Vec<thermite.LoadedPlugin>
 }
 
 /// Opens the stack in "dir" for one of its stages (Rust: `Engine::open`).
-fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
     let project = thermite.usable_project(dir)?
     let name: str = thermite.checked_stage(stage)?
     let stack: str = thermite.stack_of(dir, project.root)
@@ -26,24 +26,31 @@ fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { 
     // A stage is made before anything runs for it (D41).
     thermite.pin_vault(mut store, stack, name)?
     let plugins: Vec<thermite.LoadedPlugin> = thermite.pinned_plugins(store, project.lock)?
-    // Packs of plugins the lock no longer names are still needed: rows record the hash they were written with.
-    let packs: str = thermite.join(store.root, "packs")
+    // After upgrades the cache may contain many obsolete catalogs. Only
+    // load old packs still named by a stored row, replacement or recipe.
+    let packs = thermite.join(store.root, "packs")
+    let extra: Vec<str> = []
     for entry in thermite.store_list_names(packs) {
-        // The folder's name is the hash with its first "-" for the ":".
-        let hash: str = entry.clone()
-        for i in 0..entry.len {
-            if entry.byte(i) == '-' {
-                hash = "${entry[0..i]}:${entry[(i + 1)..entry.len]}"
-                break
+        let pinned = false
+        for p in plugins { if p.plugin.hash.replace(":", "-") == entry { pinned = true; break } }
+        if !pinned { extra.push(entry.clone()) }
+    }
+    if extra.len() > 0 {
+        let loaded = try { thermite.Store.load(store, stack, name)? } catch { e => fail thermite.store_failed(e) }
+        if loaded is .Some(state) {
+            let needed: Vec<str> = []
+            for row in state.rows {
+                thermite.set_insert(mut needed, row.plugin.hash)
+                for old in row.replaced { thermite.set_insert(mut needed, old.plugin.hash) }
             }
-        }
-        let known: bool = false
-        for p in plugins { if p.plugin.hash == hash { known = true } }
-        if known { continue }
-        let loaded: Option<thermite.Plugin> = try { .Some(thermite.plugin_load(thermite.join(packs, entry), hash)?) } catch { thermite.Diag { .. } => .None }
-        match loaded {
-            .Some(plugin) => plugins.push(thermite.LoadedPlugin { source: .None, plugin: plugin.clone() }),
-            .None => (),
+            for recipe in state.recipes { thermite.set_insert(mut needed, recipe.recipe.plugin.hash) }
+            for hash in needed {
+                if !thermite.has_str(extra, hash.replace(":", "-")) { continue }
+                let folder = thermite.Store.pack_dir(store, hash)
+                if (thermite.hash_folder(folder) ?? "") != hash { continue }
+                let plugin = thermite.plugin_load(folder, hash) ?? { continue }
+                plugins.push(thermite.LoadedPlugin { source: .None, plugin })
+            }
         }
     }
     let stack_dir: str = if stack == "." { project.root.clone() } else { thermite.join(project.root, stack) }
@@ -59,6 +66,16 @@ fn thermite.Opened.state(o: thermite.Opened) -> thermite.State needs { std.sys.H
         .Some(s) => {
             if s.generation != o.store.vault_generation {
                 fail thermite.diag("E_STATE", "stage was recreated while opening it", "retry against the current stage")
+            }
+            // Refresh, deletes and replacement cleanup can run without a
+            // declaration. Load the schemas their saved rows actually use.
+            for row in s.rows {
+                for entry in o.plugins {
+                    if entry.plugin.hash == row.plugin.hash { thermite.Plugin.ensure(entry.plugin, row.type_name)? }
+                    for old in row.replaced {
+                        if entry.plugin.hash == old.plugin.hash { thermite.Plugin.ensure(entry.plugin, row.type_name)? }
+                    }
+                }
             }
             s.clone()
         },
