@@ -7,7 +7,7 @@ const found = cloudflare.zones.getZone({ name: "legacy.example" })
 
 const zone = cloudflare.zones.Zone("legacy", { name: "legacy.example" })
 
-const spf = "legacy.example/TXT/c8e9a4b7629c3e727b1e0993e8022f97"
+const spf = "legacy.example/TXT/1e9ac100000000000000000000000005"
 
 for (const record of cloudflare.dns.findRecords({ zoneId: found.id })) {
   const id = `${record.name}/${record.type}/${record.id}`
