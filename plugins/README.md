@@ -3,7 +3,7 @@
 The Blood host runs JavaScript plugins on psychoscript. A plugin is a folder with a manifest, type data, a pure `plan()` and a driver written against the standard library (`docs/design/v3/api.md`, section 9). The engine has no special case for any of them.
 
 - **`command`, `http` and `build` ship with the binary, and so do `random` and `file`.** It carries their files, `thermite lock` resolves `thermite:<name>` to them and pins their content hash like any other plugin's, and their version is the binary's.
-- **`aws`, `cloudflare`, `github` and `latitude` don't.** The binary knows no cloud. A project names the folder as its source, and `thermite lock` pins the hash of its files. `cloudflare` is the first plugin for a real API, with schemas generated from Cloudflare's description of it. `github` is written by hand. `latitude`, for Latitude.sh's bare metal, is generated whole by the plugin factory from Latitude.sh's API description. Each carries its own tests. `cloudflare` and `github` are tested against the API itself, and `latitude` against its fake only: nobody has given it an API key yet.
+- **`aws`, `cloudflare`, `github` and `latitude`** live in this repository. Use a GitHub path, a relative folder like `./plugins/aws`, or a direct HTTPS link to a plugin tarball like `https://example.org/aws.tgz`. Commit `thermite.lock` so every checkout uses the same code.
 
 ```js
 const random = thermite.plugin("thermite:random", {})
@@ -11,10 +11,10 @@ const file = thermite.plugin("thermite:file", {})
 const command = thermite.plugin("thermite:command", {})
 const http = thermite.plugin("thermite:http", {})
 const build = thermite.plugin("thermite:build", {})
-const cloudflare = thermite.plugin("../../plugins/cloudflare", { accountId: "00000000000000000000000000000001" })
-const github = thermite.plugin("../../plugins/github", {})
-const latitude = thermite.plugin("../../plugins/latitude", {})
-const aws = thermite.plugin("../../plugins/aws", { region: "us-east-1", account: "123456789012" })
+const cloudflare = thermite.plugin("github.com/anomalyco/thermite/plugins/cloudflare@dev", { accountId: "00000000000000000000000000000001" })
+const github = thermite.plugin("github.com/anomalyco/thermite/plugins/github@dev", {})
+const latitude = thermite.plugin("github.com/anomalyco/thermite/plugins/latitude@dev", {})
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1", account: "123456789012" })
 ```
 
 Of the shipped plugins only `http` has config, a token, and it is optional: each is loaded with `{}`. `examples/` has programs that use every plugin here, and `thermite schema <type>` prints a type's props and outputs.
@@ -315,7 +315,7 @@ The driver sends a request again when Cloudflare says to wait or doesn't answer:
 GitHub's API as resource types: repositories, and the labels, files and Actions variables of one, written by hand, and 51 more the plugin factory generated from GitHub's REST description and Pulumi's GitHub inventory (`docs/factory.md`): webhooks, deploy keys, environments and their variables and deployment policies, milestones, issues, releases, autolinks, topics, Dependabot alerts and security updates, a repository's Actions permissions, branch protection and rulesets, teams and their members, an organization's webhooks, variables, rulesets and settings, and more. `COVERAGE.md` lists every one with how far it is verified, and `plugins/github/README.md` says how they are made and how the driver seals Actions secrets. Its tests are its own: `thermite plugin test plugins/github` runs them.
 
 ```js
-const github = thermite.plugin("../../plugins/github", {})
+const github = thermite.plugin("github.com/anomalyco/thermite/plugins/github@dev", {})
 
 const repo = github.Repository("site", { private: true, description: "the site", topics: ["thermite"] })
 
@@ -401,7 +401,7 @@ fake, which is generated from the same description. `scripts/latitude/live.sh` i
 waits for a key.
 
 ```js
-const latitude = thermite.plugin("../../plugins/latitude", {})
+const latitude = thermite.plugin("github.com/anomalyco/thermite/plugins/latitude@dev", {})
 
 const project = latitude.projects.Project("project", { provisioningType: "on_demand", environment: "Production" })
 const key = latitude.team.SshKey("deploy", { publicKey: "ssh-ed25519 AAAA... deploy" })

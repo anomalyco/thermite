@@ -1,12 +1,11 @@
 # The aws plugin
 
-AWS as thermite resource types, each driven through its own service's API: IAM, S3, Lambda, CloudWatch Logs,
-DynamoDB, SQS, SNS, EventBridge, EC2 networking, ECR, SSM, KMS, Secrets Manager, Cognito and some 900 more types the
-plugin factory matched onto their services' operations. `COVERAGE.md` lists every resource of the inventory with how far it is verified. It doesn't
-ship with the binary: a project names the folder as its source.
+Use the AWS plugin directly from GitHub. Run `thermite lock` and commit
+`thermite.lock`. The plugin stays at the pinned commit until you run
+`thermite lock --update`. No separate installation is needed.
 
 ```js
-const aws = thermite.plugin("./plugins/aws", { region: "us-east-1", account: "123456789012" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1", account: "123456789012" })
 const role = aws.iam.Role("fn", { assumeRolePolicy: JSON.stringify({ /* ... */ }) })
 const fn = aws.lambda.Function("api", { role: role.arn, runtime: "nodejs22.x", handler: "index.handler", code: thermite.asset("./fn") })
 ```

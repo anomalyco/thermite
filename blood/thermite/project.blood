@@ -483,8 +483,12 @@ fn thermite.project_parse_source(source: str) -> thermite.ProjectSource {
         let fine: bool = thermite_project_name_like(form.name) && match form.version { .Some(v) => thermite_project_name_like(v), .None => true }
         return if fine { form } else { thermite_project_form("") }
     }
-    if source.starts_with("github:") {
-        let rest: str = source[7..source.len].clone()
+    // Keep the original source string as the lock key. Old github: pins
+    // remain valid; new programs use github.com/owner/repo/path@ref.
+    let legacy = source.starts_with("github:")
+    if legacy || source.starts_with("github.com/") {
+        let start: u64 = if legacy { 7 } else { 11 }
+        let rest = source[start..source.len].clone()
         let reference: Option<str> = .None
         match thermite_project_rfind(rest, "@") {
             .Some(i) => {
@@ -493,18 +497,23 @@ fn thermite.project_parse_source(source: str) -> thermite.ProjectSource {
             },
             .None => (),
         }
-        let repository: str = rest.clone()
-        let subdir: str = ""
-        match thermite_project_find(rest, "//") {
-            .Some(i) => {
-                repository = rest[0..i].clone()
-                subdir = rest[(i + 2)..rest.len].clone()
-            },
-            .None => (),
+        // Split the ref first: branch names can contain slashes too.
+        let parts = rest.split("/")
+        if parts.len() < 2 { return thermite_project_form("") }
+        let owner = parts[0]
+        let name = parts[1]
+        let repository = "$owner/$name"
+        let subdir = ""
+        if parts.len() > 2 {
+            let first: u64 = if legacy && parts[2] == "" { 3 } else { 2 }
+            for i in first..parts.len() {
+                if parts[i] == "" || parts[i] == "." || parts[i] == ".." || parts[i].contains("@") {
+                    return thermite_project_form("")
+                }
+                if i != first { subdir.push("/") }
+                subdir.push(parts[i])
+            }
         }
-        let slash: u64 = match thermite_project_find(repository, "/") { .Some(i) => i, .None => return thermite_project_form("") }
-        let owner: str = repository[0..slash].clone()
-        let name: str = repository[(slash + 1)..repository.len].clone()
         let fine_ref: bool = match reference {
             .Some(r) => {
                 let ok: bool = r.len > 0
@@ -516,7 +525,7 @@ fn thermite.project_parse_source(source: str) -> thermite.ProjectSource {
             },
             .None => true,
         }
-        if !(thermite_project_name_like(owner) && thermite_project_name_like(name) && fine_ref) { return thermite_project_form("") }
+        if owner == "." || owner == ".." || name == "." || name == ".." || !(thermite_project_name_like(owner) && thermite_project_name_like(name) && fine_ref) { return thermite_project_form("") }
         let form = thermite_project_form("git")
         form.repository = repository
         form.subdir = subdir
@@ -620,7 +629,7 @@ priv fn thermite_project_resolve(root: str, store: thermite.Store, source: str, 
         let folder: str = source.clone()
         while folder.starts_with("/") { folder = folder[1..folder.len].clone() }
         let candidates: Vec<str> = [thermite.join(dir, folder), thermite.join(thermite.join(dir, "plugins"), folder), folder.clone(), thermite.join("plugins", folder)]
-        let fix: str = "use a folder of the project (./plugins/name), a plugin that ships with the binary (${std.text.join(shipped, ", ")}), a registry name with a version (thermite:name@version), a repository (github:org/repo//folder@ref) or the URL of a .tar.gz"
+        let fix: str = "use a folder of the project (./plugins/name), a plugin that ships with the binary (${std.text.join(shipped, ", ")}), a GitHub path (github.com/org/repo/folder@ref) or an HTTPS archive (https://host/plugin.tgz)"
         for path in candidates {
             if source.len > 0 && !source.contains(":") && thermite.store_is_file(thermite.join(thermite.join(root, path), "manifest.json")) {
                 fix = "write \"${thermite.project_relative_path(dir, path)}\": a local source is a path from the directory of the file that names it, and starts with ./ or ../"

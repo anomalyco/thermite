@@ -19,7 +19,7 @@ priv fn project_install(store: thermite.Store, source: str, move files: Vec<ther
         },
         .None => (),
     }
-    let fix: str = "name a folder with a manifest.json, a types.json and a driver.js: with //subdir when the plugin is not at the top"
+    let fix: str = "select the plugin folder containing manifest.json, types.json and driver.js"
     try { thermite.store_pack(store, hash, paths, contents)? } catch {
         thermite.StoreError { text } => fail thermite.diag("E_PLUGIN_LOAD", "what $source gives is not a plugin: $text", fix),
     }

@@ -12,6 +12,12 @@ test "a source is a folder, a registry name, a repository or a URL" {
     assert fetch_t_form("thermite:command", "registry", "command", .None, "", "", .None, "")
     assert fetch_t_form("thermite:aws@2026.12", "registry", "aws", .Some("2026.12"), "", "", .None, "")
     assert fetch_t_form("github:anomalyco/thermite-web//plugins/site@v3", "git", "", .None, "anomalyco/thermite-web", "plugins/site", .Some("v3"), "")
+    assert fetch_t_form("github.com/acme/plugins/providers/aws@release/1", "git", "", .None, "acme/plugins", "providers/aws", .Some("release/1"), "")
+    assert fetch_t_form("github.com/acme/plugin@v1", "git", "", .None, "acme/plugin", "", .Some("v1"), "")
+    assert fetch_t_form("github.com/acme/plugin", "git", "", .None, "acme/plugin", "", .None, "")
+    for bad in ["github.com/acme", "github.com/acme//a", "github.com/acme/a//b", "github.com/acme/a/../b", "github.com/acme/a@", "github.com/acme/a/b@v1@dev"] {
+        assert thermite.project_parse_source(bad).kind == ""
+    }
     assert fetch_t_form("github:acme/plugin", "git", "", .None, "acme/plugin", "", .None, "")
     assert fetch_t_form("https://example.com/releases/plugin.tgz", "url", "", .None, "", "", .None, "https://example.com/releases/plugin.tgz")
     let sub = thermite.project_parse_source("https://example.com/all.tar.gz//plugins/x")

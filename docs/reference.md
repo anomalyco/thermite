@@ -89,19 +89,19 @@ packages and no Node built-ins: code from outside the project comes as a plugin.
 | `thermite.asset(path)` | An asset, for a prop that takes files | Hashed at plan. `.hash` is plain data: `triggers: [thermite.asset("./migrations").hash]` |
 
 **A plugin source** is one of these, written as a string literal in the call, as a conditional between literals
-(`thermite.stage === "prod" ? "thermite:aws@2026.12" : "../plugins/aws"`), or as a `const` at the top of the
+(`thermite.stage === "prod" ? "github.com/anomalyco/thermite/plugins/aws@dev" : "../plugins/aws"`), or as a `const` at the top of the
 same file bound to one of those, so that `thermite lock` finds it without running the program:
 
 | Source | Is |
 |---|---|
 | `"./plugins/x"`, `"../plugins/x"` | A plugin folder, from the directory of the file that names it. Always starts with `./` or `../` |
 | `"thermite:command"`, `"thermite:http"`, `"thermite:build"`, `"thermite:random"`, `"thermite:file"` | A plugin the binary ships. No version |
-| `"thermite:aws@2026.12"` | A plugin of thermite's registry, at a version |
-| `"github:org/repo//folder@ref"` | A folder of a GitHub repository at a branch, tag or commit |
+| `"github.com/anomalyco/thermite/plugins/aws@dev"` | GitHub: `github.com/owner/repo/path@ref`. Omit the path for the repository root, the ref for its default branch. |
 | `"https://host/plugin.tgz"` | An archive of a plugin's folder |
 
 Run `thermite lock` after adding or changing a source, and after editing a local plugin's files: plan and apply load
-plugins by the hash the lock pinned, and never fetch. One plugin has one version in a program, and many instances.
+plugins by the hash the lock pinned, and never fetch. Commit `thermite.lock`. A branch stays at its pinned commit
+until `thermite lock --update`. One plugin has one version in a program, and many instances.
 
 ## Resources
 
@@ -224,7 +224,7 @@ export function staticSite(id, { aws, domain }) {          // the ID first, one 
 ```
 
 A component takes the instances it uses as arguments: there are no globals to reach for. A plugin's components are
-called on the plugin: `thermite.plugin("github:org/site//plugin@v1").StaticSite("blog", { aws, domain })`, and they
+called on the plugin: `thermite.plugin("github.com/org/site/plugin@v1").StaticSite("blog", { aws, domain })`, and they
 load no plugin of their own.
 
 ## Other stacks

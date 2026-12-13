@@ -4,7 +4,7 @@ namespace thermite;
 // does it (D14): plan and apply load a plugin from the pack store by the hash the lock pinned, and never reach for a
 // source. A source that is fetched is a gzipped tar file over HTTPS:
 //
-// - "github:org/repo//subdir@ref" is the archive GitHub serves of a repository at a ref. The archive says which
+// - "github.com/org/repo/subdir@ref" is the archive GitHub serves of a repository at a ref. The archive says which
 //   commit it is, and the pin keeps it.
 // - "https://host/path.tgz" is an archive anywhere, and "https://host/path.tgz//subdir" a folder of it.
 // - "thermite:<name>@<version>" is the registry: the folder plugins/<name> of thermite's repository at the tag v<version>.
@@ -21,7 +21,7 @@ const thermite.REGISTRY_REPOSITORY: str = "anomalyco/thermite"
 /// The largest archive that is downloaded.
 const thermite.MAX_ARCHIVE: u64 = 67108864
 
-/// The variable that points github: sources at another server that serves archives the same way: a mirror, or a test's.
+/// The variable that points GitHub sources at another server that serves archives the same way: a mirror, or a test's.
 const thermite.GITHUB_URL: str = "THERMITE_GITHUB_URL"
 
 /// What a fetch brought: the files of the plugin's folder by their paths in it, and the commit they are at when the

@@ -48,7 +48,7 @@ A stage is a named deployment of a stack, such as `prod`, `dev` or `pr-482`. Sta
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1" })
 const bucket = aws.s3.Bucket("assets", {})
 return { bucket: bucket.name }
 ```
@@ -425,8 +425,8 @@ Older docs call a plugin with resource types a provider. All plugins are built f
 ### 5.2 Loading a plugin
 
 ```js
-const aws = thermite.plugin("thermite:aws@2026.12", { region: "us-east-1" })   // a configured instance
-const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")          // components only
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1" })   // a configured instance
+const web = thermite.plugin("github.com/anomalyco/thermite-web/site@v3")          // components only
 ```
 
 - **`thermite.plugin(source, config?)` is a synchronous host function.** It can be called anywhere, at any time, any number of times, and it returns an immutable value (D14, D21).
@@ -438,7 +438,7 @@ const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")          /
 
 ### 5.3 Sources and the lock
 
-- **Source forms:** `thermite:<name>@<version>` for the registry, a local path, `github:org/repo//subdir@ref`, or a URL.
+- **Source forms:** `thermite:<name>@<version>` for the registry, a local path, `github.com/org/repo/subdir@ref`, or a URL.
 - **The source must be found without running anything** (D14): a string literal in the call, a conditional on `thermite.stage` between literals, or a `const` at the top of the same file bound to one of those (D33). The lock reads the constant as it reads the literal. A name the file binds twice, a `let` or an imported constant is `E_PLUGIN_SOURCE`, because the lock can't tell what it holds.
 - **A local source is a path from the directory of the file that names it** (D32, O5), as a module's source is in Terraform and as an `import` is: `"../plugins/aws"` in `core/thermite.js` for the folder `plugins/aws` at the project's root, and `"./plugins/aws"` in a file at the root. It starts with `./` or `../`. `thermite.lock` keys a local source by the folder's path from the project's root, so every file that names one folder shares one pin, whatever string each writes.
 - **Only `thermite lock` fetches.** It scans every program file of the project for `thermite.plugin("…")` sources, resolves all of them, for every stage, with nothing executed, and writes the pins to `thermite.lock`: content hashes and commits (D14, D15). A plugin folder's own files are no program files and aren't scanned: its tests are programs of projects of their own.
@@ -451,14 +451,14 @@ const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")          /
 **Proposed** (the engine in this repo does this):
 
 - **What is fetched is a gzipped tar file over HTTPS, and nothing else.** No git on the machine and no package manager.
-  - `github:org/repo//subdir@ref` is the archive GitHub serves of a repository at a branch, a tag or a commit. The archive says which commit it is, and the pin keeps it. `//subdir` and `@ref` may be left out: the repository's top, at its default branch. A private repository is read with the token in `GITHUB_TOKEN`.
+  - `github.com/org/repo/subdir@ref` is the archive GitHub serves of a repository at a branch, a tag or a commit. The archive says which commit it is, and the pin keeps it. `/subdir` and `@ref` may be left out: the repository's top, at its default branch. A private repository is read with the token in `GITHUB_TOKEN`.
   - A URL is an archive of a plugin's folder: `https://host/plugin-1.0.tgz`, or `https://host/all.tgz//plugins/name` for a folder of it. One folder that wraps everything, as a release tarball has, is passed over.
-  - **The registry is thermite's own repository.** `thermite:<name>@<version>` is the folder `plugins/<name>` of `anomalyco/thermite` at the tag `v<version>`, fetched like any `github:` source. A plugin the binary ships (`thermite:command`) is in the binary and needs no fetch. There is no registry service.
+  - **The registry is thermite's own repository.** `thermite:<name>@<version>` is the folder `plugins/<name>` of `anomalyco/thermite` at the tag `v<version>`, fetched like any `github.com/` source. A plugin the binary ships (`thermite:command`) is in the binary and needs no fetch. There is no registry service.
 - **The pin is the content.** The hash is over the plugin folder's files, the same hash a folder of the project with those files has, so promoting a plugin doesn't change what is pinned. A repository source pins the commit beside it.
 - **A source that is fetched keeps its pin.** `thermite lock` pins a new source and leaves a pinned one alone, so every machine and every later lock gets the same code. When the pack store doesn't hold a pinned pack, as on a fresh checkout, `lock` fetches it again, at the pinned commit, and it has to be the pinned content: `E_LOCK_MISMATCH` otherwise. `thermite lock --update` resolves the source again, which is how a branch that moved is followed. A folder of the project is hashed again by every lock.
 - **A pack is checked against its hash when it is loaded.** A pack that is missing or isn't its hash is `E_PROVIDER_UNLOCKED`.
 
-**Decided** (D38): the shipped plugins are `thermite:<name>` with no version, pinned with the binary's (O6). The type prefix in a key is the plugin's own name, from its manifest, and a registry version is exact: `thermite:aws@2026.12` is the tag `v2026.12` (O9). The commands are `thermite plugin new` and `thermite plugin test`, and the `E_PROVIDER_*` codes keep the names D14 gave them (O10). **Open (O9):** which version handles existing rows after a version bump.
+**Decided** (D38): the shipped plugins are `thermite:<name>` with no version, pinned with the binary's (O6). The type prefix in a key is the plugin's own name, from its manifest, and a GitHub ref is pinned by commit: `github.com/anomalyco/thermite/plugins/aws@dev` selects the `dev` branch (O9). The commands are `thermite plugin new` and `thermite plugin test`, and the `E_PROVIDER_*` codes keep the names D14 gave them (O10). **Open (O9):** which version handles existing rows after a version bump.
 
 ### 5.4 Instances are values
 
@@ -470,8 +470,8 @@ const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")          /
 
 ```js
 const base = { account: "111111111111" }
-const aws = thermite.plugin("thermite:aws@2026.12", { ...base, region: "us-east-2" })
-const use1 = thermite.plugin("thermite:aws@2026.12", { ...base, region: "us-east-1" })    // CloudFront certificates
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { ...base, region: "us-east-2" })
+const use1 = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { ...base, region: "us-east-1" })    // CloudFront certificates
 ```
 
 ### 5.5 Chaining
@@ -480,7 +480,7 @@ One instance's config can come from another instance's read. JS evaluation order
 
 ```js
 // plugins.js
-export const aws = thermite.plugin("thermite:aws@2026.12", {
+export const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", {
   account: thermite.stage === "prod" ? "111111111111" : undefined,   // omitted: pinned from credentials on the first deploy
   region: "us-east-1",
 })
@@ -496,7 +496,7 @@ D14 called the shared file `providers.js`. After D21 this doc writes `plugins.js
 
 ```js
 const cluster = aws.eks.Cluster("platform", { version: "1.33", roleArn: role.arn, subnetIds })
-const k8s = thermite.plugin("thermite:kubernetes@2026.12", {
+const k8s = thermite.plugin("github.com/org/kubernetes@v1", {
   host: cluster.endpoint,
   certificateAuthority: cluster.certificateAuthority,
   token: aws.eks.getToken({ cluster: cluster.name }).token,

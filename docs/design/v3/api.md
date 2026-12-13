@@ -29,8 +29,8 @@ Dec 6, 2026. This is the reference an agent writes thermite programs against. Th
 // Plugins are values, never globals. The source is a literal, or a constant at the top of the file bound to one,
 // and thermite lock pins it.
 const account = "111111111111"
-const aws = thermite.plugin("thermite:aws@2026.12", { account, region: "us-west-2" })
-const use1 = thermite.plugin("thermite:aws@2026.12", { account, region: "us-east-1" })   // another instance is another call
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account, region: "us-west-2" })
+const use1 = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account, region: "us-east-1" })   // another instance is another call
 
 // Reads are get*/find*. Synchronous. They run during plan and the plan pins them.
 const zones = aws.ec2.findAvailabilityZones({ state: "available" })
@@ -192,9 +192,9 @@ The format is the engine's (D38, O18):
   "thermite": "0.1.0",
   "backend": "local",
   "plugins": {
-    "thermite:aws@2026.12": { "name": "aws", "version": "2026.12.3", "hash": "sha256:51ab…" },
+    "github.com/anomalyco/thermite/plugins/aws@dev": { "name": "aws", "commit": "23dcfa6…", "hash": "sha256:51ab…" },
     "./plugins/stripe":     { "name": "stripe", "hash": "sha256:0c9e…" },
-    "github:anomalyco/thermite-web//site@v3": { "name": "web", "hash": "sha256:be41…", "commit": "9f2c1e7" }
+    "github.com/anomalyco/thermite-web/site@v3": { "name": "web", "hash": "sha256:be41…", "commit": "9f2c1e7" }
   } }
 ```
 
@@ -209,7 +209,7 @@ Loads a plugin and returns an immutable value.
 | | |
 |---|---|
 | Status | Decided (D14, D21). It was `thermite.provider` before D21 |
-| `source` | Found without running the program, because `thermite lock` reads it (D14, D33): a string literal in the call, a conditional on `thermite.stage` between literals, or a `const` at the top of the same file bound to one of those. One of `thermite:<name>@<version>` (the registry), a local path, `github:org/repo//subdir@ref`, or a URL. A local path is read from the directory of the file that names it and starts with `./` or `../` (D32, section 1.1): the folder `plugins/stripe` at the root is `"./plugins/stripe"` in a file at the root and `"../plugins/stripe"` in `app/thermite.js`. A bare name such as `"stripe"` is no source |
+| `source` | Found without running the program, because `thermite lock` reads it (D14, D33): a string literal in the call, a conditional on `thermite.stage` between literals, or a `const` at the top of the same file bound to one of those. One of `thermite:<name>@<version>` (the registry), a local path, `github.com/org/repo/subdir@ref`, or a URL. A local path is read from the directory of the file that names it and starts with `./` or `../` (D32, section 1.1): the folder `plugins/stripe` at the root is `"./plugins/stripe"` in a file at the root and `"../plugins/stripe"` in `app/thermite.js`. A bare name such as `"stripe"` is no source |
 | `config` | An object that follows the plugin's config schema (section 9.2). Needed to use the plugin's resource types and reads. Not allowed for a plugin that only has components |
 | Returns | With `config`: a configured instance (section 3.1). Without: the plugin, with only its components usable |
 
@@ -224,12 +224,12 @@ Semantics:
 7. **Proposed:** creating an instance contacts nothing. Its credentials are resolved the first time it's used.
 
 ```js
-const aws = thermite.plugin("thermite:aws@2026.12", { region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1" })
 const stripe = thermite.plugin(
-  thermite.stage === "prod" ? "thermite:stripe@2026.12" : "./plugins/stripe",   // a stage conditional between literals
+  thermite.stage === "prod" ? "github.com/org/stripe@v1" : "./plugins/stripe",   // a stage conditional between literals
   { mode: thermite.stage === "prod" ? "live" : "test", apiKey: stripeKey },
 )
-const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")            // components only: no config
+const web = thermite.plugin("github.com/anomalyco/thermite-web/site@v3")            // components only: no config
 ```
 
 | Error | Status | When |
@@ -245,7 +245,7 @@ const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")           
 
 To use one plugin's source in several places, bind it once at the top of the file, `const source = "./plugins/aws"`, and pass `source` (D33). A `let`, a name the file binds twice, an imported constant and a value computed at run time are `E_PLUGIN_SOURCE`: the lock can't read them. Making the instances in one file and importing them works too (section 10.3), and so does a helper function with the literal in its call.
 
-A type or a read of a plugin loaded without config is `E_PLUGIN_NEEDS_CONFIG` (D38). The shipped plugins are `thermite:command`, `thermite:http`, `thermite:build`, `thermite:random` and `thermite:file`, with no version: the pin records the binary's (D38, O6, `plugins/README.md`). A registry version is exact: `thermite:aws@2026.12` is the tag `v2026.12` (D38, O9). The `E_PROVIDER_*` codes keep the names D14 gave them (D38, O10).
+A type or a read of a plugin loaded without config is `E_PLUGIN_NEEDS_CONFIG` (D38). The shipped plugins are `thermite:command`, `thermite:http`, `thermite:build`, `thermite:random` and `thermite:file`, with no version: the pin records the binary's (D38, O6, `plugins/README.md`). A GitHub ref can be a tag, branch or commit: `github.com/anomalyco/thermite/plugins/aws@dev` pins the current commit of the `dev` branch (D38, O9). The `E_PROVIDER_*` codes keep the names D14 gave them (D38, O10).
 
 ### 2.2 `thermite.stage`
 
@@ -387,9 +387,9 @@ Another region, account or role is another instance, and another instance is ano
 
 ```js
 const base = { account: "111111111111", role: "arn:aws:iam::111111111111:role/deploy" }
-const aws = thermite.plugin("thermite:aws@2026.12", { ...base, region: "us-east-2" })
-const use1 = thermite.plugin("thermite:aws@2026.12", { ...base, region: "us-east-1" })
-const shared = thermite.plugin("thermite:aws@2026.12", {
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { ...base, region: "us-east-2" })
+const use1 = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { ...base, region: "us-east-1" })
+const shared = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", {
   account: "999999999999",
   role: "arn:aws:iam::999999999999:role/thermite-deploy",
   region: "us-east-2",
@@ -398,7 +398,7 @@ const shared = thermite.plugin("thermite:aws@2026.12", {
 
 - Nothing is inherited. Each instance has exactly the fields its call gave it.
 - The source is found without running the program (section 2.1), and every call for one plugin names the same version. To write it once, bind it at the top of the file, `const source = "./plugins/aws"`, and call `thermite.plugin(source, …)` (D33), or put the call in a function, as below.
-- Because the call is an ordinary function call, a helper around it is plain JS too: `const awsIn = (region) => thermite.plugin("thermite:aws@2026.12", { ...base, region })`.
+- Because the call is an ordinary function call, a helper around it is plain JS too: `const awsIn = (region) => thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { ...base, region })`.
 
 **Rules for instances**
 
@@ -670,7 +670,7 @@ const emails = workerQueue("emails", { aws, handler: mailer })     // aws.sqs.Qu
 **Components from a plugin** (D21). A plugin can export components. A plugin that only has components is loaded without config, and passing config to it is an error.
 
 ```js
-const web = thermite.plugin("github:anomalyco/thermite-web//site@v3")
+const web = thermite.plugin("github.com/anomalyco/thermite-web/site@v3")
 const blog = web.StaticSite("blog", { aws, domain: "blog.anoma.ly" })
 ```
 
@@ -725,7 +725,7 @@ Run it again when a source string changes. A local plugin is loaded by its pinne
 
 **Proposed**, as the engine in this repo does it (`design.md`, section 5.3):
 
-- A source that is fetched is a gzipped tar file over HTTPS: a `github:` repository at a ref, an archive at a URL, or a registry name, which is `plugins/<name>` of thermite's own repository at the tag `v<version>`.
+- A source that is fetched is a gzipped tar file over HTTPS: a `github.com/` repository at a ref, an archive at a URL, or a registry name, which is `plugins/<name>` of thermite's own repository at the tag `v<version>`.
 - **A source that is fetched keeps its pin.** A lock pins what is new, hashes a folder of the project again, and leaves a pinned remote source as it is. When the pack store doesn't hold a pinned pack, the lock fetches it at the pinned commit and checks it against the pinned hash.
 - **`thermite lock --update`** resolves every fetched source again: a branch or a tag that moved gets its new commit and hash, listed under `added`.
 
@@ -928,7 +928,7 @@ A plan is one JSON document. It's the primary interface for agents. It's determi
 
 ```jsonc
 "plugins": {
-  "aws":    { "source": "thermite:aws@2026.12", "version": "2026.12.3", "hash": "sha256:51ab…" },
+  "aws":    { "source": "github.com/anomalyco/thermite/plugins/aws@dev", "commit": "23dcfa6…", "hash": "sha256:51ab…" },
   "stripe": { "source": "./plugins/stripe", "hash": "sha256:0c9e…" }
 },
 
@@ -1626,7 +1626,7 @@ Each example is a whole program. Type names, props and plugin versions are illus
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1" })
 
 const bucket = aws.s3.Bucket("assets", {})
 
@@ -1634,7 +1634,7 @@ return { bucket: bucket.name }
 ```
 
 ```text
-thermite lock                          # pins thermite:aws@2026.12; on the first run, generates the project ID and name
+thermite lock                          # pins github.com/anomalyco/thermite/plugins/aws@dev; on the first run, generates the project ID and name
 thermite stage new dev                 # the stage; thermite init makes dev by itself
 thermite plan --stage dev --json
 thermite apply --stage dev --json
@@ -1659,7 +1659,7 @@ After that deploy, credentials for another account can't move stage `dev`: the p
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 
 const zones = aws.ec2.findAvailabilityZones({ state: "available" })   // a read: runs during plan, pinned in the plan
 
@@ -1697,7 +1697,7 @@ return { vpcId: vpc.id, subnetIds: subnets.map((subnet) => subnet.id) }
 // plugins.js
 const accounts = { prod: "111111111111", staging: "333333333333" }
 
-export const aws = thermite.plugin("thermite:aws@2026.12", {
+export const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", {
   account: accounts[thermite.stage],     // undefined on personal and PR stages: pinned from credentials on the first deploy
   region: "us-east-1",
 })
@@ -1709,7 +1709,7 @@ export function secret(name) {                                         // no sec
 }
 
 export const stripe = thermite.plugin(
-  thermite.stage === "prod" ? "thermite:stripe@2026.12" : "./plugins/stripe",   // literals only; the stage may pick
+  thermite.stage === "prod" ? "github.com/org/stripe@v1" : "./plugins/stripe",   // literals only; the stage may pick
   {
     mode: thermite.stage === "prod" ? "live" : "test",
     apiKey: secret("stripe").fields.apiKey,                            // a handle: this instance's credential
@@ -1790,7 +1790,7 @@ export function staticSite(id, { aws, domain }) {
 // thermite.js
 import { staticSite } from "./site.js"
 
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 
 const marketing = staticSite("marketing", { aws, domain: "anoma.ly" })
 const docs = staticSite("docs", { aws, domain: "docs.anoma.ly" })
@@ -1806,7 +1806,7 @@ return { marketing: marketing.host, docs: docs.host }
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 
 const api = thermite.component("api", () => {
   const table = aws.dynamodb.Table("hits", {
@@ -1876,9 +1876,9 @@ The first plan for stage `prod`:
 ```js
 // thermite.js
 const account = "111111111111"
-const aws = thermite.plugin("thermite:aws@2026.12", { account, region: "us-east-2" })
-const use1 = thermite.plugin("thermite:aws@2026.12", { account, region: "us-east-1" })   // CloudFront reads certificates here
-const cloudflare = thermite.plugin("thermite:cloudflare@2026.12", {
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account, region: "us-east-2" })
+const use1 = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account, region: "us-east-1" })   // CloudFront reads certificates here
+const cloudflare = thermite.plugin("github.com/anomalyco/thermite/plugins/cloudflare@dev", {
   accountId: "0a1b2c3d",
   apiToken: aws.secretsmanager.getSecret({ id: "shared/cloudflare" }).fields.apiToken,
 })
@@ -1937,7 +1937,7 @@ The first plan:
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 
 const role = aws.iam.Role("cluster", {
   assumeRolePolicy: { Version: "2012-10-17", Statement: [
@@ -1951,7 +1951,7 @@ const cluster = aws.eks.Cluster("platform", {
   subnetIds: ["subnet-0a1b2c3d", "subnet-4e5f6a7b"],
 })
 
-const k8s = thermite.plugin("thermite:kubernetes@2026.12", {
+const k8s = thermite.plugin("github.com/org/kubernetes@v1", {
   host: cluster.endpoint,                                        // a target field: known after apply
   certificateAuthority: cluster.certificateAuthority,            // an access field: known after apply
   token: aws.eks.getToken({ cluster: cluster.name }).token,      // an access field: a short-lived handle
@@ -1983,7 +1983,7 @@ shop/
 
 ```js
 // network/thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 
 const vpc = aws.ec2.Vpc("main", { cidrBlock: "10.0.0.0/16" })
 const subnets = ["us-east-1a", "us-east-1b"].map((zone, i) =>
@@ -2006,7 +2006,7 @@ return {
 
 ```js
 // app/thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 const network = thermite.outputs("../network", { stage: thermite.stage })
 
 const role = aws.iam.Role("api", {
@@ -2038,7 +2038,7 @@ return { function: api.name }
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 const command = thermite.plugin("thermite:command", {})          // a plugin the binary ships: no version
 const build = thermite.plugin("thermite:build", {})
 const http = thermite.plugin("thermite:http", {})
@@ -2091,7 +2091,7 @@ return { api: url.url, bucket: bucket.name }
 
 ```js
 // thermite.js
-const aws = thermite.plugin("thermite:aws@2026.12", { account: "111111111111", region: "us-east-1" })
+const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { account: "111111111111", region: "us-east-1" })
 
 // 1. A rename. This bucket used to be aws.s3.Bucket("uploads", …) at the top level.
 const media = thermite.component("media", () => {
