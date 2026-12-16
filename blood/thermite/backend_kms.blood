@@ -73,7 +73,7 @@ priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, path: str
     let bytes = std.buf.new<u8>()
     defer thermite_kms_wipe(mut bytes)
     if !thermite_kms_blob(blob) || !thermite_kms_plain(reply, mut bytes) { fail thermite_kms_invalid(path) }
-    if !thermite_vault_put(cfg, state, path, thermite_kms_record(ctx, blob), "*")? { return .None }
+    if !thermite_vault_put(.Amazon(cfg.clone()), state, path, thermite_kms_record(ctx, blob), "*")? { return .None }
     .Some(std.slice.to_vec(bytes.view_of()))
 }
 
@@ -82,7 +82,7 @@ priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, path: str
 fn thermite.s3_stage_key(cfg: thermite.S3, state: thermite.State, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let path = thermite_kms_path(state.stack, state.stage, state.generation)
     let ctx = thermite_kms_context(cfg.project, state.stack, state.stage, state.generation)
-    let object: thermite.S3Object = match thermite.s3_get(cfg, path)? {
+    let object: thermite.RemoteObject = match thermite.s3_get(cfg, path)? {
         .Some(found) => found,
         .None => {
             if !create { return .None }

@@ -968,7 +968,7 @@ pub fn thermite.Stack.set_backend(target: thermite.Stack, backend: str) -> jv.Js
         } else if thermite_backend_parse(was, lock.id)? is .Some(current) {
             let same = match target { .Some(next) => thermite_backend_same(current, next), .None => false }
             if !same {
-                fail thermite.diag("E_BACKEND", "changing the pinned S3 backend requires state and secret migration", "keep the existing backend or initialize a separate project")
+                fail thermite.diag("E_BACKEND", "changing the pinned remote backend requires state and secret migration", "keep the existing backend or initialize a separate project")
             }
         }
         thermite_project_write_lock(root, lock)?

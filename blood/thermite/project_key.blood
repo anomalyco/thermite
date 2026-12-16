@@ -24,7 +24,7 @@ fn thermite.pin_vault(mut store: thermite.Store, stack: str, stage: str) needs {
     fail thermite.stage_unknown(store, stack, stage)?
 }
 
-priv fn thermite_vault_stage(cfg: thermite.S3, stack: str, stage: str, generation: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_vault_stage(cfg: thermite.Remote, stack: str, stage: str, generation: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let r = thermite_remote_meta(cfg, stack, stage)?
     if r.state.generation != generation {
         fail thermite.StoreError { text: "$stack@$stage: stage was recreated; retry against the current stage" }
@@ -34,12 +34,12 @@ priv fn thermite_vault_stage(cfg: thermite.S3, stack: str, stage: str, generatio
 
 // A delayed PUT can land after stage rm swept this generation. Remove only
 // our own version, and only on a confirmed removal or replacement.
-priv fn thermite_vault_put(cfg: thermite.S3, state: thermite.State, path: str, content: str, condition: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
-    let etag = thermite.s3_put(cfg, path, content, condition)? ?? { return false }
+priv fn thermite_vault_put(cfg: thermite.Remote, state: thermite.State, path: str, content: str, condition: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let etag = remote_put(cfg, path, content, condition)? ?? { return false }
     if thermite_remote_head(cfg, thermite_remote_path(state.stack, state.stage))? is .Some(current) {
         if current.state.generation == state.generation { return true }
     }
-    let _ = thermite.s3_delete(cfg, path, etag)?
+    let _ = remote_delete(cfg, path, etag)?
     fail thermite.StoreError { text: "$path: stage removed during vault write; inspect the current stage" }
 }
 
@@ -104,26 +104,30 @@ priv fn thermite_key_obtain(scope: thermite.KeyScope, create: bool) -> Option<Ve
         // Lookup is scoped by the pinned incarnation, including when reading
         // a producer. Revalidate the live head before creating anything.
         if !thermite_remote_hex(generation, 32) { fail thermite.StoreError { text: "missing stage generation for key lookup" } }
-        let identity = thermite.State.new(cfg.project, scope.stack, scope.stage)
+        let aws = match cfg {
+            .Cloudflare(r) => return .Some(r2_stage_key(r, scope.stack, scope.stage, generation)),
+            .Amazon(s) => s.clone(),
+        }
+        let identity = thermite.State.new(aws.project, scope.stack, scope.stage)
         identity.generation = generation.clone()
-        let key = thermite.s3_stage_key(cfg, identity, false)?
+        let key = thermite.s3_stage_key(aws, identity, false)?
         if key.is_some() { return key }
-        if thermite.s3_get(cfg, thermite_secret_path(scope.stack, scope.stage, generation))?.is_some() {
+        if remote_get(cfg, thermite_secret_path(scope.stack, scope.stage, generation))?.is_some() {
             fail thermite.StoreError { text: "the wrapped data key for ${scope.stack}@${scope.stage} is missing but its secrets still exist" }
         }
         if !create { return .None }
         let remote = thermite_vault_stage(cfg, scope.stack, scope.stage, generation)?
         let prefix = thermite_remote_plans(remote)
-        for path in thermite.s3_list(cfg, prefix)? {
+        for path in remote_list(cfg, prefix)? {
             if !path.starts_with(prefix) || !path.ends_with(".json") { continue }
-            if thermite.s3_get(cfg, path)? is .Some(plan) { thermite_key_check_text(path, plan.content)? }
+            if remote_get(cfg, path)? is .Some(plan) { thermite_key_check_text(path, plan.content)? }
         }
         let loaded = thermite_remote_stage(cfg, scope.stack, scope.stage)?
         if loaded.state.generation != generation { fail thermite.StoreError { text: "stage was recreated during key lookup; retry" } }
         if thermite_key_bound(thermite.State.json(loaded.state)) {
             fail thermite.StoreError { text: "the wrapped data key for ${scope.stack}@${scope.stage} is missing but its state still references it" }
         }
-        return thermite.s3_stage_key(cfg, remote.state, true)?
+        return thermite.s3_stage_key(aws, remote.state, true)?
     }
     let local = thermite.local_vault_store(scope.store, scope.stack, scope.stage)
     let path = thermite.join(local.root, "key")

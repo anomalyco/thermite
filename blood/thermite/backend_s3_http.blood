@@ -1,7 +1,5 @@
 namespace thermite;
 
-struct thermite.S3Object { content: str, etag: str }
-
 priv fn backend_root(cfg: thermite.S3) -> str {
     if cfg.prefix == "" { return "${cfg.project}/" }
     "${cfg.prefix}/${cfg.project}/"
@@ -30,18 +28,18 @@ priv fn backend_s3_etag(headers: str) -> str fails { thermite.StoreError } {
     etag
 }
 
-fn thermite.s3_get(cfg: thermite.S3, path: str) -> Option<thermite.S3Object> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.s3_get(cfg: thermite.S3, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let reply = backend_s3(cfg, http.Method.Get, path, "", "", "")?
     backend_get_response(reply)?
 }
 
-priv fn backend_get_response(reply: http.FetchReply) -> Option<thermite.S3Object> fails { thermite.StoreError } {
+priv fn backend_get_response(reply: http.FetchReply) -> Option<thermite.RemoteObject> fails { thermite.StoreError } {
     if reply.status == 404 {
         let error = backend_xml(backend_body(reply)?, "Error")?
         if error.code == "NoSuchKey" { return .None }
     }
     if reply.status != 200 { fail backend_status("S3 GetObject", reply.status) }
-    .Some(thermite.S3Object { content: backend_body(reply)?, etag: backend_s3_etag(reply.headers)? })
+    .Some(thermite.RemoteObject { content: backend_body(reply)?, etag: backend_s3_etag(reply.headers)? })
 }
 
 fn thermite.s3_put(cfg: thermite.S3, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
@@ -57,8 +55,6 @@ fn thermite.s3_delete(cfg: thermite.S3, path: str, etag: str) -> bool needs { st
     if reply.status != 204 && reply.status != 200 { fail backend_status("S3 DeleteObject", reply.status) }
     true
 }
-
-priv struct BackendEntry { path: str, etag: str }
 
 priv struct BackendXml {
     code: str
@@ -218,12 +214,6 @@ priv fn backend_list_entries(text: str, root: str, prefix: str, mut entries: Vec
     page.next_token.clone()
 }
 
-fn thermite.s3_list(cfg: thermite.S3, prefix: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
-    let paths: Vec<str> = []
-    for entry in backend_s3_entries(cfg, prefix)? { paths.push(entry.path.clone()) }
-    paths
-}
-
 priv fn backend_s3_entries(cfg: thermite.S3, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let root = backend_root(cfg)
     let full: str = "$root$prefix"
@@ -257,4 +247,11 @@ test "S3 listing keeps strong validators with their own keys across pages" {
         let rejected: bool = try { let _ = backend_list_entries(invalid, "p/", "p/", mut entries)?; false } catch { _ => true }
         assert rejected
     }
+}
+
+priv fn backend_s3_head(cfg: thermite.S3, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let reply = backend_s3(cfg, http.Method.Head, path, "", "", "")?
+    if reply.status == 404 { return .None }
+    if reply.status != 200 { fail backend_status("S3 HeadObject", reply.status) }
+    .Some(backend_s3_etag(reply.headers)?)
 }

@@ -12,12 +12,6 @@ priv struct BackendRequest {
     body: str
 }
 
-priv fn backend_component(value: str) -> str {
-    let out: str = ""
-    std.url.encode_component(mut out, value)
-    out
-}
-
 priv fn backend_stamp(now: std.time.Timestamp) -> str {
     let iso: str = std.time.format_rfc3339(now)
     let seconds: str = iso[0..19].clone()
@@ -40,19 +34,6 @@ priv fn backend_signature(secret: str, day: str, aws_region: str, service: str, 
     std.mem.volatile_zero(mut a)
     std.mem.volatile_zero(mut b)
     signature
-}
-
-priv fn backend_header_value(value: str) -> bool {
-    for i in 0..value.len {
-        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
-    }
-    true
-}
-
-priv fn backend_etag(value: str) -> bool {
-    if value.len < 3 || !value.starts_with("\"") || !value.ends_with("\"") { return false }
-    for i in 1..(value.len - 1) { if value.byte(i) == '"' { return false } }
-    backend_header_value(value)
 }
 
 priv fn backend_sign(req: BackendRequest, host: str, aws_region: str, creds: thermite.AwsCredentials, now: std.time.Timestamp) -> str fails { thermite.StoreError } {
@@ -123,9 +104,6 @@ priv fn backend_origin(cfg: thermite.S3, service: str) -> str fails { thermite.S
     if u.port == 80 { return base }
     endpoint.clone()
 }
-
-priv const BACKEND_TIMEOUT_MS: u64 = 30000
-priv const BACKEND_MAX_BYTES: u64 = 134217728
 
 priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let origin: str = backend_origin(cfg, req.service)?

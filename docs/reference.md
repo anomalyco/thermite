@@ -9,7 +9,7 @@ right and this page gets fixed.
 
 ## A program
 
-State uses the native backend in `thermite.lock`: local or S3 with KMS. See [backend setup](backends.md).
+State uses the native backend in `thermite.lock`: local, S3 with KMS, or Cloudflare R2 with a private key file. See [backend setup](backends.md).
 
 A stack is a directory with a `thermite.js`, or a `thermite.ts` whose types are erased before it runs and never
 checked. The entry file’s named exports are the stack’s outputs. Older programs can return an object instead, but cannot combine both forms. The project is the nearest directory at or above it that holds `thermite.lock`, which only commands write.

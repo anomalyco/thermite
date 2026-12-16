@@ -45,8 +45,8 @@ priv fn thermite_remote_fields(d: thermite.SerdeDoc, path: Vec<str>, known: Vec<
     }
 }
 
-priv fn thermite_remote_decode(project: str, path: str, obj: thermite.S3Object) -> RemoteHead fails { thermite.StoreError } {
-    let bad = thermite.StoreError { text: "$path: invalid S3 stage or lease; restore a valid object version" }
+priv fn thermite_remote_decode(project: str, path: str, obj: thermite.RemoteObject) -> RemoteHead fails { thermite.StoreError } {
+    let bad = thermite.StoreError { text: "$path: invalid remote stage or lease; restore a valid object version" }
     let v = try { jv.parse(obj.content)? } catch { jv.Bad { .. } => fail bad.clone() }
     let d = thermite.SerdeDoc.scan(obj.content)
     let modern = jv.Json.has(v, "journal")
@@ -120,22 +120,22 @@ priv fn thermite_remote_decode(project: str, path: str, obj: thermite.S3Object) 
     RemoteHead { stage, snapshot, deltas, active }
 }
 
-priv fn thermite_remote_fetch(cfg: thermite.S3, path: str) -> Option<RemoteHead> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
-    let obj = thermite.s3_get(cfg, path)? ?? { return .None }
-    .Some(thermite_remote_decode(cfg.project, path, obj)?)
+priv fn thermite_remote_fetch(cfg: thermite.Remote, path: str) -> Option<RemoteHead> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let obj = remote_get(cfg, path)? ?? { return .None }
+    .Some(thermite_remote_decode(remote_project(cfg), path, obj)?)
 }
 
-priv fn thermite_remote_require(cfg: thermite.S3, stack: str, stage: str) -> RemoteHead needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_require(cfg: thermite.Remote, stack: str, stage: str) -> RemoteHead needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     thermite_remote_fetch(cfg, thermite_remote_path(stack, stage))? ?? {
         fail thermite.StoreError { text: "$stack@$stage: stage no longer exists" }
     }
 }
 
-priv fn thermite_remote_head(cfg: thermite.S3, path: str) -> Option<thermite.RemoteStage> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_head(cfg: thermite.Remote, path: str) -> Option<thermite.RemoteStage> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let head = thermite_remote_fetch(cfg, path)? ?? { return .None }
     .Some(head.stage)
 }
 
-priv fn thermite_remote_meta(cfg: thermite.S3, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_meta(cfg: thermite.Remote, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     thermite_remote_require(cfg, stack, stage)?.stage
 }

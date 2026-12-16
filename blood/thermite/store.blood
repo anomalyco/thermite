@@ -25,7 +25,7 @@ struct thermite.Store {
     root: str
     project: str
     vault_generation: str
-    remote: Option<thermite.S3>
+    remote: Option<thermite.Remote>
 }
 
 /// Who holds a stack's lock (Rust: `LockRecord`).
@@ -117,15 +117,11 @@ fn thermite.Store.new(project_root: str) -> thermite.Store {
     thermite.Store { root: thermite.join(project_root, ".thermite"), project: "", vault_generation: "", remote: .None }
 }
 
-/// Packs are cached locally even when the project's durable records live in S3.
+/// Packs are cached locally even when the project's durable records live remotely.
 fn thermite.project_store(p: thermite.Project) -> thermite.Store needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
     let remote = thermite.backend_of(p.lock)?
     if remote is .Some(config) {
-        let cfg = config.clone()
-        let keys = try { thermite.backend_credentials(cfg)? } catch { e => fail thermite.store_failed(e) }
-        cfg.credentials = .Some(keys)
-        cfg.cache = thermite.join(p.root, ".thermite/objects")
-        remote = .Some(cfg)
+        remote = .Some(try { remote_connect(config, p.root)? } catch { e => fail thermite.store_failed(e) })
     }
     thermite.Store { root: thermite.join(p.root, ".thermite"), project: p.lock.id.clone(), vault_generation: "", remote }
 }
@@ -282,7 +278,7 @@ fn thermite.Store.stages(s: thermite.Store, stack: str) -> Vec<str> needs { std.
 fn thermite.Store.list(s: thermite.Store) -> Vec<thermite.State> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         let states: Vec<thermite.State> = []
-        for path in thermite.s3_list(cfg, "state/")? {
+        for path in remote_list(cfg, "state/")? {
             if path.ends_with(".json") {
                 if thermite_remote_read(cfg, path)? is .Some(r) { states.push(r.state.clone()) }
             }

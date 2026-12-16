@@ -1,0 +1,305 @@
+namespace thermite;
+
+// All state lives behind Cloudflare's account API. Only the account,
+// bucket, project and encryption key fingerprint come from the lockfile.
+struct thermite.R2 {
+    account: str
+    bucket: str
+    project: str
+    key_id: str
+    key: Vec<u8>
+    token: str
+}
+
+priv const R2_PREFIX: str = "thermite-v1/"
+priv const R2_MAX: u64 = 9999999999999999
+
+priv fn r2_token() -> str needs { std.sys.Host } {
+    if thermite.env("CLOUDFLARE_API_TOKEN") is .Some(value) { return value.clone() }
+    let home = thermite.env("HOME") ?? { return "" }
+    let text = std.sys.Fs.read_text("$home/.config/cloudflare/config/default.json") ?? { return "" }
+    let config = jv.parse(text) ?? { return "" }
+    jv.Json.get(config, "oauth_token").text()
+}
+
+priv fn r2_connect(config: thermite.R2) -> thermite.R2 needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let bad = thermite.StoreError { text: "THERMITE_R2_KEY_FILE must be a private 0600 file containing the 32-byte hex key matching the pinned R2 keyId" }
+    let path = thermite.env("THERMITE_R2_KEY_FILE") ?? fail bad.clone()
+    let stat = std.sys.Fs.stat(path) ?? fail bad.clone()
+    if !thermite_store_private(stat) || stat.len > 66 { fail bad.clone() }
+    let key = thermite.parse_project_key(std.sys.Fs.read_text(path) ?? fail bad.clone()) ?? fail bad.clone()
+    if thermite.sha256_hex(key)[0..32] != config.key_id { fail bad.clone() }
+    let r = config.clone()
+    r.key = key
+    r.token = r2_token()
+    if r.token == "" || !backend_header_value(r.token) {
+        fail thermite.StoreError { text: "set CLOUDFLARE_API_TOKEN or log in with cf" }
+    }
+    r2_require_lock(r)?
+    r
+}
+
+priv fn r2_bad() -> thermite.StoreError {
+    thermite.StoreError { text: "invalid Cloudflare R2 response or revision; check the bucket and lock policy" }
+}
+
+priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let put = content != ""
+    let request = http.FetchRequest {
+        url: "https://api.cloudflare.com/client/v4/accounts/${cfg.account}/r2/buckets/${cfg.bucket}$suffix",
+        method: if put { http.Method.Put } else { http.Method.Get },
+        headers: "Authorization: Bearer ${cfg.token}\r\nUser-Agent: Thermite/1.0\r\nContent-Type: application/octet-stream\r\n",
+        body: if put { http.FetchBody.Text { value: content.clone() } } else { http.FetchBody.Empty },
+        max_bytes: BACKEND_MAX_BYTES * 2 + 256, timeout_ms: BACKEND_TIMEOUT_MS,
+        max_redirects: 0, allow_http: false, allow_private_ips: false,
+    }
+    let roots = tls.TrustStore.system() ?? fail thermite.StoreError { text: "cannot load TLS roots for R2" }
+    let reply = provide { http.DnsLookup } {
+        http.fetch(request, roots) ?? fail thermite.StoreError { text: "Cloudflare R2 request failed; check TLS and connectivity" }
+    }
+    reply
+}
+
+priv fn r2_http(cfg: thermite.R2, suffix: str) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    for attempt in 0..3 {
+        let reply = r2_send(cfg, suffix, "")?
+        if reply.status == 200 { return reply }
+        if reply.status < 500 || attempt == 2 { fail r2_status(reply.status) }
+    }
+    fail r2_bad()
+}
+
+priv fn r2_status(status: u16) -> thermite.StoreError {
+    if status == 401 {
+        return thermite.StoreError { text: "Cloudflare R2 returned HTTP 401; refresh your cf OAuth login (cf auth login / whoami) or set CLOUDFLARE_API_TOKEN" }
+    }
+    thermite.StoreError { text: "Cloudflare R2 returned HTTP $status; check cf auth whoami, bucket permissions and lock rules" }
+}
+
+priv fn r2_json(reply: http.FetchReply) -> jv.Json fails { thermite.StoreError } {
+    let text = std.text.from_utf8_slice(reply.body) ?? fail r2_bad()
+    let doc = jv.parse(text) ?? fail r2_bad()
+    if jv.Json.get(doc, "success").as_bool() != .Some(true) { fail r2_bad() }
+    doc
+}
+
+priv fn r2_locked(doc: jv.Json) -> bool {
+    let rules = jv.Json.dig(doc, ["result", "rules"])
+    if !jv.Json.is_arr(rules) { return false }
+    for rule in rules.items {
+        if jv.Json.get(rule, "enabled").as_bool() == .Some(true) &&
+            jv.Json.get(rule, "prefix").text() == R2_PREFIX &&
+            jv.Json.dig(rule, ["condition", "type"]).text() == "Indefinite" { return true }
+    }
+    false
+}
+
+// Verify once when opening the store, outside the checkpoint hot path. Lock management
+// is a trusted administrative boundary: never disable it while clients run.
+priv fn r2_require_lock(cfg: thermite.R2) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if !r2_locked(r2_json(r2_http(cfg, "/lock")?)?) {
+        fail thermite.StoreError { text: "R2 requires an enabled indefinite bucket lock on exactly thermite-v1/; stop writers and verify the revision history before resuming" }
+    }
+}
+
+priv fn r2_root(cfg: thermite.R2) -> str { "$R2_PREFIX${cfg.project}/" }
+
+// Revision n lives at complement(n), padded to 16 digits. The first
+// lexicographic match is the latest revision; no scan or mutable index.
+priv fn r2_slot(rev: u64) -> str fails { thermite.StoreError } {
+    if rev == 0 || rev > R2_MAX { fail r2_bad() }
+    let digits = "${R2_MAX - rev}"
+    let zeros = "0000000000000000"
+    "${zeros[0..(16 - digits.len)]}$digits"
+}
+
+priv fn r2_next(tag: str) -> str fails { thermite.StoreError } {
+    if tag == "*" { return r2_slot(1)? }
+    if tag.len != 18 || !backend_etag(tag) { fail r2_bad() }
+    let slot = tag[1..17].clone()
+    if !thermite_backend_chars(slot, thermite.BACKEND_DIGITS) { fail r2_bad() }
+    let n = std.num.parse_u64(slot) ?? fail r2_bad()
+    if n == 0 || n >= R2_MAX { fail r2_bad() }
+    r2_slot(R2_MAX - n + 1)?
+}
+
+priv fn r2_prefix(cfg: thermite.R2, path: str) -> str fails { thermite.StoreError } {
+    if path == "" || path.contains("!") { fail r2_bad() }
+    let prefix = "${r2_root(cfg)}$path!"
+    if prefix.len > 1008 { fail r2_bad() }
+    prefix
+}
+
+priv fn r2_latest(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let prefix = r2_prefix(cfg, path)?
+    let doc = r2_json(r2_http(cfg, "/objects?prefix=${backend_component(prefix)}&per_page=1")?)?
+    let objects = jv.Json.get(doc, "result")
+    if !jv.Json.is_arr(objects) || objects.items.len() > 1 { fail r2_bad() }
+    if objects.items.len() == 0 {
+        if jv.Json.has(doc, "result_info") { fail r2_bad() }
+        return .None
+    }
+    let key = jv.Json.get(objects.items[0], "key").text()
+    if !key.starts_with(prefix) || key.len != prefix.len + 16 { fail r2_bad() }
+    let slot = key[prefix.len..key.len].clone()
+    if !thermite_backend_chars(slot, thermite.BACKEND_DIGITS) || slot == "$R2_MAX" { fail r2_bad() }
+    .Some(slot)
+}
+
+priv fn r2_read(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let slot = r2_latest(cfg, path)? ?? { return .None }
+    let key = "${r2_prefix(cfg, path)?}$slot"
+    let reply = r2_http(cfg, "/objects/${backend_component(key)}")?
+    let data = std.text.from_utf8_slice(reply.body) ?? fail r2_invalid()
+    .Some(thermite.RemoteObject { content: r2_open(cfg, "$path!$slot", data)?, etag: "\"$slot\"" })
+}
+
+priv fn r2_conflict(doc: jv.Json) -> bool {
+    let errors = jv.Json.get(doc, "errors")
+    jv.Json.get(doc, "success").as_bool() == .Some(false) && jv.Json.is_arr(errors) &&
+        errors.items.len() == 1 && jv.Json.get(errors.items[0], "code").as_u64() == .Some(10069)
+}
+
+// A stale writer addresses the *same* successor as the winner. Never
+// advance to another slot on conflict. Retry 5xx only with identical bytes.
+priv fn r2_write(cfg: thermite.R2, path: str, value: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let slot = r2_next(condition)?
+    let key = "${r2_prefix(cfg, path)?}$slot"
+    let body = r2_seal(cfg, "$path!$slot", value)?
+    let url = "/objects/${backend_component(key)}"
+    for attempt in 0..3 {
+        let reply = r2_send(cfg, url, body)?
+        if reply.status == 200 {
+            if jv.Json.dig(r2_json(reply)?, ["result", "key"]).text() != key { fail r2_bad() }
+            return .Some("\"$slot\"")
+        }
+        if reply.status == 409 {
+            let text = std.text.from_utf8_slice(reply.body) ?? fail r2_bad()
+            if !r2_conflict(jv.parse(text) ?? fail r2_bad()) { fail r2_bad() }
+            // A 5xx can mean our first PUT committed. The exact random
+            // envelope at this immutable slot proves it was our own write.
+            if attempt > 0 {
+                let prior = r2_http(cfg, url)?
+                let stored = std.text.from_utf8_slice(prior.body) ?? fail r2_bad()
+                if stored == body { return .Some("\"$slot\"") }
+            }
+            return .None
+        }
+        if reply.status < 500 || attempt == 2 { fail r2_status(reply.status) }
+    }
+    fail r2_bad()
+}
+
+priv fn r2_head(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let object = r2_get(cfg, path)? ?? { return .None }
+    .Some(object.etag)
+}
+
+// Cloudflare omits `result_info` when a delimited listing matches zero prefixes, and may omit
+// `delimited` or set `is_truncated: false` on an empty terminal page.
+priv fn r2_delimited_page(doc: jv.Json) -> (Vec<str>, Option<str>) fails { thermite.StoreError } {
+    let objects = jv.Json.get(doc, "result")
+    if !jv.Json.is_arr(objects) || objects.items.len() != 0 { fail r2_bad() }
+    if !jv.Json.has(doc, "result_info") { return ([], .None) }
+    let info = jv.Json.get(doc, "result_info")
+    if !jv.Json.is_obj(info) { fail r2_bad() }
+    let truncated = jv.Json.get(info, "is_truncated").as_bool()
+    let has_truncated = jv.Json.has(info, "is_truncated")
+    let has_cursor = jv.Json.has(info, "cursor")
+    let cursor = jv.Json.get(info, "cursor").text()
+    if !jv.Json.has(info, "delimited") {
+        if !has_cursor && (!has_truncated || truncated == .Some(false)) { return ([], .None) }
+        fail r2_bad()
+    }
+    let groups = jv.Json.get(info, "delimited")
+    if !jv.Json.is_arr(groups) { fail r2_bad() }
+    let keys: Vec<str> = []
+    for group in groups.items {
+        if !jv.Json.is_str(group) { fail r2_bad() }
+        keys.push(group.s.clone())
+    }
+    if cursor == "" && !has_cursor && (!has_truncated || truncated == .Some(false)) { return (keys, .None) }
+    if cursor == "" || truncated != .Some(true) { fail r2_bad() }
+    (keys, .Some(cursor))
+}
+
+// Group by logical path so historical revisions do not multiply list work.
+priv fn r2_entries(cfg: thermite.R2, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let root = r2_root(cfg)
+    let full = "$root$prefix"
+    let params = "/objects?prefix=${backend_component(full)}&delimiter=%21&per_page=500"
+    let url = params.clone()
+    let entries: Vec<BackendEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    loop {
+        let doc = r2_json(r2_http(cfg, url)?)?
+        let (keys, next) = r2_delimited_page(doc)?
+        for key in keys {
+            if !key.starts_with(full) || !key.ends_with("!") { fail r2_bad() }
+            let path = key[root.len..(key.len - 1)].clone()
+            if r2_head(cfg, path)? is .Some(tag) { entries.push(BackendEntry { path, etag: tag.clone() }) }
+        }
+        let .Some(cursor) = next else { break }
+        if seen.lookup_str(cursor).is_some() { fail r2_bad() }
+        let _ = seen.put(cursor.clone(), true)
+        url = "$params&cursor=${backend_component(cursor)}"
+    }
+    entries
+}
+
+priv fn r2_stage_key(r: thermite.R2, stack: str, stage: str, generation: str) -> Vec<u8> {
+    let context = jv.strs([r.account.clone(), r.bucket.clone(), r.project.clone(), stack.clone(), stage.clone(), generation.clone()])
+    thermite.hmac(r.key, "thermite r2 stage v1:${jv.Json.write(context)}")
+}
+
+priv fn r2_invalid() -> thermite.StoreError {
+    thermite.StoreError { text: "cannot authenticate R2 state; check the key and restore a consistent backup" }
+}
+
+// A random revision prevents ABA (including a second removal) and serves
+// as a salt. A ciphertext from another path or revision cannot be replayed
+// under this key. Vault.seal uses ChaCha20-Poly1305.
+priv fn r2_vault(cfg: thermite.R2, path: str, revision: str) -> thermite.Vault fails { thermite.StoreError } {
+    if cfg.key.len() != 32 || !thermite_remote_hex(revision, 32) { fail r2_invalid() }
+    let key = thermite.hmac(cfg.key, "thermite r2 object v1:${cfg.account}/${cfg.bucket}/${cfg.project}/$path:$revision")
+    thermite.Vault.new(key)
+}
+
+priv fn r2_seal(cfg: thermite.R2, path: str, content: str) -> str needs { std.sys.Host } fails { thermite.StoreError } {
+    let revision = thermite_remote_id()?
+    let vault = r2_vault(cfg, path, revision)?
+    "$revision:${thermite.Vault.seal(vault, content)}"
+}
+
+priv fn r2_open(cfg: thermite.R2, path: str, body: str) -> str fails { thermite.StoreError } {
+    if body.len < 34 || body.byte(32) != ':' { fail r2_invalid() }
+    let vault = r2_vault(cfg, path, body[0..32])?
+    let bytes = thermite.Vault.open(vault, body[33..body.len]) ?? fail r2_invalid()
+    std.text.from_utf8_slice(bytes) ?? fail r2_invalid()
+}
+
+priv fn r2_get(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let object = r2_read(cfg, path)? ?? { return .None }
+    if object.content == "deleted" { return .None }
+    if !object.content.starts_with("value:") { fail r2_invalid() }
+    .Some(thermite.RemoteObject { content: object.content[6..object.content.len].clone(), etag: object.etag })
+}
+
+priv fn r2_put(cfg: thermite.R2, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if condition != "*" && !backend_etag(condition) { fail r2_invalid() }
+    let body = "value:$content"
+    let result = r2_write(cfg, path, body, condition)?
+    if result.is_some() || condition != "*" { return result }
+    // A create may replace an authenticated tombstone, but only that
+    // revision. Never retry a failed If-Match with a newer validator.
+    let old = r2_read(cfg, path)? ?? { return .None }
+    if old.content != "deleted" { return .None }
+    r2_write(cfg, path, body, old.etag)?
+}
+
+// A deletion appends an authenticated tombstone; all revisions are immutable.
+priv fn r2_delete(cfg: thermite.R2, path: str, etag: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    if !backend_etag(etag) { fail r2_invalid() }
+    let body = "deleted"
+    r2_write(cfg, path, body, etag)?.is_some()
+}
