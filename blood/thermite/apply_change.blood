@@ -81,7 +81,9 @@ fn thermite.run_assemble(run: thermite.Run, value: jv.Json) -> Option<Vec<u8>> n
                 let _ = thermite.run_ensure_secret(run, id)
                 let written: Vec<u8> = match thermite.HandleStore.value(id) { .Some(b) => b, .None => return .None }
                 // A handle a program wrote into a JSON string is that string's content here too.
-                for _l in 0..thermite.json_layers(part) {
+                let layers: u64 = thermite.json_layers(part)
+                if layers > thermite.MAX_LAYERS { return .None }
+                for _l in 0..layers {
                     written = match thermite_json_content(written) { .Some(w) => w, .None => return .None }
                 }
                 out.push_bytes(written)

@@ -53,7 +53,7 @@ priv fn thermite_store_sync(path: str) needs { std.sys.Fs } fails { std.sys.IoEr
 
 // Fs.write is a synced sibling-temp replacement, unlike Fs.write_atomic, which
 // skips both syncs. It preserves prior modes, so stage legacy files separately.
-// A private directory keeps even the initial CreateNew (0644) inaccessible.
+// Stage inside a private directory and request 0600 at creation.
 priv fn thermite_store_stage(dir: str, bytes: [u8], sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)?
     errdefer { let _ = try std.sys.Fs.remove(dir) }
@@ -64,13 +64,10 @@ priv fn thermite_store_stage(dir: str, bytes: [u8], sync: bool) needs { std.sys.
 // regenerable plans and the source of FailIfExists, which is copied to
 // a separate inode that we sync before returning.
 priv fn thermite_store_fill(temp: str, bytes: [u8], sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(temp, .CreateNew)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?
     errdefer { let _ = try std.sys.Fs.remove(temp) }
     {
         errdefer std.sys.close_quiet(move fd)
-        try { std.os.fchmod(fd.borrow().raw_fd(), 384)? } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, temp),
-        }
         std.sys.Fs.write_all(fd, bytes)?
         if sync { std.sys.Fs.sync(fd, .Stable)? }
     }

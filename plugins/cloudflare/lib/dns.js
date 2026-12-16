@@ -135,9 +135,12 @@ async function destroy(api, { physical }) {
   const [zoneId, id] = zoneParts(physical, "a DNS record")
   if ((await zoneIfThere(api, zoneId)) === null) return
   try {
-    await api.request("DELETE", "/zones/" + zoneId + "/dns_records/" + id, { missing: true, codes: { 9109: "cloudflare.NotFound" } })
+    await api.request("DELETE", "/zones/" + zoneId + "/dns_records/" + id, { missing: true })
   } catch (error) {
-    if (error.tag !== "cloudflare.NotFound") throw error
+    if (error.tag === "cloudflare.NotFound") return
+    // Cloudflare returns 403/9109 when a zone disappears concurrently; only treat it as gone if the zone itself is gone.
+    if (error.tag === "cloudflare.Unauthorized" && (await zoneIfThere(api, zoneId)) === null) return
+    throw error
   }
 }
 

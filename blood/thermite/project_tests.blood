@@ -61,7 +61,7 @@ test "sources parse and key as fetch.rs and project.rs say" {
     assert git.subdir == "site"
     assert git.reference == .Some("v3")
     assert thermite.project_parse_source("https://x.dev/a.tar.gz//sub").url == "https://x.dev/a.tar.gz"
-    assert thermite.project_parse_source("shop").kind == ""
+    assert thermite.project_parse_source("shop").subdir == "plugins/shop"
     assert thermite.source_key("app", "../plugins/shop") == "./plugins/shop"
     assert thermite.source_key("", "./plugins/shop") == "./plugins/shop"
     assert thermite.source_key("", "../outside") == "../outside"
@@ -74,8 +74,8 @@ test "sources parse and key as fetch.rs and project.rs say" {
 test "paths sort by their components and names print as Debug" {
     assert thermite.project_cmp_path("a/b.js", "a-b.js") is Ordering.Less
     assert thermite.cmp_str("a/b.js", "a-b.js") is Ordering.Greater
-    assert thermite.project_debug_str("a b") == "\"a b\""
-    assert thermite.project_debug_str("q\"\n") == "\"q\\\"\\n\""
+    assert thermite.debug_str("a b") == "\"a b\""
+    assert thermite.debug_str("q\"\n") == "\"q\\\"\\n\""
 }
 
 test "the source stub finds what lock needs" {

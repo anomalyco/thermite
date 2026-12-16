@@ -207,7 +207,7 @@ priv fn thermite_compared(row: thermite.Row, def: thermite.ResourceDef, live: jv
 }
 
 /// Records what one read showed in state. Returns whether state changed.
-priv fn thermite_record(mut state: thermite.State, read: thermite.RowRead) -> bool {
+priv fn refresh_record(mut state: thermite.State, read: thermite.RowRead) -> bool {
     if read.seen == "gone" { return thermite.State.remove_row(mut state, read.key).is_some() }
     if read.seen == "failed" { return false }
     let i: u64 = match thermite.State.row_index(state, read.key) { .Some(i) => i, .None => return false }
@@ -247,7 +247,7 @@ fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move st
     let interrupted: Vec<str> = []
     for row in state.rows {
         match row.pending {
-            .Some(intent) => if stopped || intent.op == "delete" { interrupted.push(row.key.clone()) },
+            .Some(_) => interrupted.push(row.key.clone()),
             .None => (),
         }
     }
@@ -260,7 +260,7 @@ fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move st
         jv.Json.set(mut out, "interrupted", jv.strs(interrupted))
         jv.Json.set(mut out, "wrote", jv.b(false))
         jv.Json.set(mut out, "fix", jv.s("a deploy was interrupted: run the same command again, then refresh"))
-        return thermite.Refreshed { json: out, verdict: "interrupted" }
+        return thermite.Refreshed { json: out, verdict: .Interrupted }
     }
     // A row that only holds the intent of a create that failed is no resource yet: there is nothing to read.
     let reads: Vec<thermite.RowRead> = []
@@ -350,12 +350,12 @@ fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move st
             failed.items.push(f)
         }
     }
-    let verdict: str = if failed.items.len() > 0 { "failed" } else if drift.items.len() > 0 { "drift" } else { "clean" }
+    let verdict: thermite.RefreshVerdict = if failed.items.len() > 0 { .Failed } else if drift.items.len() > 0 { .Drift } else { .Clean }
     // Writing records what was read, in state only. A row whose read failed stays as it was.
     let wrote: bool = false
     if write {
         let changed: bool = false
-        for read in reads { if thermite_record(mut state, read) { changed = true } }
+        for read in reads { if refresh_record(mut state, read) { changed = true } }
         if changed {
             try { thermite.Store.save_owned(o.store, mut state, holder)? } catch {
                 e => fail thermite.store_failed(e),
@@ -374,10 +374,9 @@ fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move st
 }
 
 /// thermite refresh --stage <stage> [--write].
-fn thermite.cmd_refresh(dir: str, stage: Option<str>, m: thermite.Machine, write: bool, dir_flag: str) -> thermite.Refreshed needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
-    let opened = try { thermite.open_stack(dir, stage)? } catch {
-        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
-    }
+pub fn thermite.Stage.refresh(target: thermite.Stage, write: bool) -> thermite.Refreshed needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
+    let opened = resolve_stage(target)?
+    let m = target.stack.machine
     let seed: Vec<u8> = thermite.handle_seed()?
     provide { thermite.HandleStoreMem, thermite.PluginBoxMem } {
         thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
@@ -421,4 +420,11 @@ fn thermite.cmd_refresh(dir: str, stage: Option<str>, m: thermite.Machine, write
             },
         }
     }
+}
+
+pub enum thermite.RefreshVerdict { Clean, Drift, Interrupted, Failed }
+
+pub struct thermite.Refreshed {
+    json: jv.Json
+    verdict: thermite.RefreshVerdict
 }

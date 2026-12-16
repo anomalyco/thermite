@@ -3420,11 +3420,20 @@
   ],
   "name": "a bare name",
   "write": {
-   "thermite.js": "const dotenv = thermite.plugin(\"aws\", {})\nconst app = dotenv.File(\"app\", { path: \"out/app.env\", values: { PORT: \"8080\" } })\nreturn { keys: app.keys }\n"
+   "thermite.js": "const dotenv = thermite.plugin(\"dotenv\", {})\nconst app = dotenv.File(\"app\", { path: \"out/app.env\", values: { PORT: \"8080\" } })\nreturn { keys: app.keys }\n"
   },
   "server": {
    "phases": [
-    {}
+    {
+     "/anomalyco/thermite/tar.gz/HEAD": {
+      "pack": {
+       "from": "examples/plugin/plugins/dotenv",
+       "under": "thermite-1111111111111111111111111111111111111111/plugins/dotenv/",
+       "extra": {},
+       "comment": "1111111111111111111111111111111111111111"
+      }
+     }
+    }
    ]
   },
   "args": [

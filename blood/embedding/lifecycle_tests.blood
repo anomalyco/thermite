@@ -1,0 +1,33 @@
+namespace embedding;
+
+layer Progress: thermite.Events {
+    fn event(e: jv.Json) { assert jv.Json.get(e, "event").text().len > 0 }
+}
+
+test "a host deploys an approved plan and observes the same stage without a CLI" {
+    provide { std.sys.Host, thermite.Native, thermite.JournalMemory } {
+        provide { std.sys.ProcSys, rt.Https, rt.CommandBackend, ps.CodeStoreMem, Progress } {
+            let root = "${std.sys.temp_dir()}/embed-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+            std.sys.Fs.create_dir_mode(root, 448)?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            std.sys.Fs.write("$root/.thermiteignore", [])?
+            let stack = thermite.open(root)
+            let _ = stack.init(false)?
+            let dev = stack.stage("dev")
+            let plan = dev.plan()?
+            assert plan.diagnostics.len() == 0 && !plan.idle()
+            assert jv.Json.index(plan.json, "$$reads").is_none()
+            let result = dev.apply(plan)?
+            assert result.verdict is .Converged
+            assert std.sys.Fs.exists("$root/out/dev/hello.txt")?
+            assert jv.Json.get(dev.status()?, "resources").as_u64() == .Some(2)
+            assert dev.plan()?.idle()
+            assert dev.refresh(false)?.verdict is .Clean
+            assert dev.destroy()?.verdict is .Converged
+            assert !std.sys.Fs.exists("$root/out/dev/hello.txt")?
+            assert jv.Json.get(dev.status()?, "resources").as_u64() == .Some(0)
+            let _ = stack.remove_stage("dev", false)?
+            assert try { let _ = dev.plan()?; false } catch { d => d.code == "E_STAGE_UNKNOWN" }
+        }
+    }
+}

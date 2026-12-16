@@ -22,7 +22,7 @@ const thermite.FAKE_TIMEOUT_MS: u64 = 5000
 const thermite.FAKE_OWN: str = "/__thermite/"
 
 /// A fake ready to serve: the program each request runs.
-struct thermite.FakeCode {
+pub struct thermite.FakeCode {
     program: str
 }
 
@@ -40,7 +40,7 @@ struct thermite.FakeHeld {
     hit: Option<(jv.Json, str)>
 }
 
-fn thermite.fake_held() -> thermite.FakeHeld {
+pub fn thermite.fake_held() -> thermite.FakeHeld {
     thermite.FakeHeld { state: jv.obj(), log: [], writes: 0, lose: .None, point: .None, hit: .None }
 }
 
@@ -221,28 +221,13 @@ fn thermite.fake_response(status: u64, headers: Option<jv.Json>, body: jv.Json) 
     "HTTP/1.1 $status Fake\r\n$kind${own}content-length: ${text.len}\r\nconnection: close\r\n\r\n$text"
 }
 
-/// The bytes of text.
-fn thermite.pt_bytes(s: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    for i in 0..s.len { out.push(s.byte(i)) }
-    out
-}
+fn thermite.pt_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
-/// Text in ASCII lowercase.
-fn thermite.lower_ascii(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len {
-        let c: u8 = s.byte(i)
-        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
+fn thermite.lower_ascii(s: str) -> str { std.text.ascii_lower_str(s) }
 
 priv fn pt_hex(c: u8) -> Option<u8> {
-    if c >= '0' && c <= '9' { return .Some(c - '0') }
-    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
-    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
-    .None
+    let digit = std.enc.HEX_VALUES[c.to_u64()]
+    if digit < 16 { .Some(digit) } else { .None }
 }
 
 /// Percent-decoding as the Rust harness does it, `+` a space (`u8::from_str_radix` takes a leading `+` too).
@@ -401,6 +386,10 @@ priv fn pt_fill(fd: std.os.Fd, mut r: thermite.FakeReader) -> bool needs { std.s
     n > 0
 }
 
+priv const FAKE_MAX_LINE_BYTES: u64 = 1048576
+priv const FAKE_MAX_HEADERS: u64 = 256
+priv const FAKE_MAX_BODY_BYTES: u64 = 134217728
+
 /// One line, with its "\n", or what is left when the connection ends first ("" at its end): `read_line`.
 fn thermite.fake_read_line(fd: std.os.Fd, mut r: thermite.FakeReader) -> str needs { std.sys.Net } {
     loop {
@@ -413,6 +402,11 @@ fn thermite.fake_read_line(fd: std.os.Fd, mut r: thermite.FakeReader) -> str nee
                 return line
             }
             i += 1
+        }
+        if n - r.at >= FAKE_MAX_LINE_BYTES {
+            r.ended = true
+            r.at = n
+            return ""
         }
         if !pt_fill(fd, mut r) {
             let line: str = std.text.from_utf8_lossy(r.buf.view_range(r.at, r.buf.len()))
@@ -428,13 +422,16 @@ fn thermite.fake_read(fd: std.os.Fd, mut r: thermite.FakeReader) -> Option<jv.Js
     if thermite.words(line).len() < 2 { return .None }
     let headers: Vec<str> = []
     loop {
+        if headers.len() >= FAKE_MAX_HEADERS { return .None }
         let h: str = thermite.fake_read_line(fd, mut r)
+        if r.ended && h.len == 0 { return .None }
         let has_colon: bool = thermite.find_from(thermite.trim_end_ws(h), ":", 0).is_some()
         headers.push(h)
         if !has_colon { break }
     }
     let partial: jv.Json = thermite.fake_request(line, headers, []) ?? return .None
     let length: u64 = thermite.fake_length(jv.Json.get(partial, "headers"))
+    if length > FAKE_MAX_BODY_BYTES { return .None }
     while r.buf.len() - r.at < length {
         if !pt_fill(fd, mut r) { return .None }
     }
@@ -445,7 +442,7 @@ fn thermite.fake_read(fd: std.os.Fd, mut r: thermite.FakeReader) -> Option<jv.Js
 }
 
 /// Serves one connection: a request, through a tunnel when it asks for one, and its answer.
-fn thermite.fake_serve_one(fd: std.os.Fd, code: thermite.FakeCode, mut held: thermite.FakeHeld) needs { std.sys.Host, rt.Backend } {
+pub fn thermite.fake_serve_one(fd: std.os.Fd, code: thermite.FakeCode, mut held: thermite.FakeHeld) needs { std.sys.Host, rt.Backend } {
     let r = thermite.FakeReader { buf: std.bytes.Bytes.new(), at: 0, ended: false }
     let request: jv.Json = thermite.fake_read(fd, mut r) ?? return ()
     if jv.Json.get(request, "method").text() == "CONNECT" {
@@ -484,7 +481,7 @@ fn thermite.fake_listen() -> (std.os.Fd, str) needs { std.sys.Net } fails { std.
 }
 
 /// Serves the fake on `listener` until the process is stopped.
-fn thermite.fake_serve_forever(listener: std.os.Fd, code: thermite.FakeCode) needs { std.sys.Host, rt.Backend } {
+pub fn thermite.fake_serve_forever(listener: std.os.Fd, code: thermite.FakeCode) needs { std.sys.Host, rt.Backend } {
     let held: thermite.FakeHeld = thermite.fake_held()
     let serving: bool = true
     while serving {
@@ -493,7 +490,7 @@ fn thermite.fake_serve_forever(listener: std.os.Fd, code: thermite.FakeCode) nee
                 thermite.fake_serve_one(conn, code, mut held)
                 std.sys.Net.close(move conn) ?? ()
             },
-            .Err(_) => (),
+            .Err(_) => break,
         }
     }
 }

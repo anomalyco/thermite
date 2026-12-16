@@ -59,6 +59,41 @@ function project(t) {
   return { path, read, write, run, output, outcome, json, refused, converge }
 }
 
+test("a project boundary isolates nested fixtures from the enclosing lock in both directions", t => {
+  const { write, json, read } = project(t)
+  json("init")
+  const lock = read("thermite.lock")
+  write("fixtures/.thermiteignore", "")
+  write("fixtures/broken/thermite.js", "thermite.plugin(")
+  for (const directory of ["fixtures/demo", "target/demo"]) {
+    write(directory + "/thermite.js", 'const p = thermite.plugin("thermite:random")')
+    const nested = json("lock", "--dir", directory)
+    assert.notEqual(nested.project.id, JSON.parse(lock).id)
+    assert.equal(read("thermite.lock"), lock)
+  }
+  json("lock")
+  assert.equal(read("thermite.lock"), lock)
+})
+
+test("entry exports become stack outputs after apply; helper exports stay private", t => {
+  const { write, json, converge, refused } = project(t)
+  json("init")
+  write("lib.js", 'export function getName() { return "photos" }')
+  write("thermite.js", `import { getName } from "./lib.js"
+const random = thermite.plugin("thermite:random")
+const name = getName()
+export { name as album }
+export const key = random.Id("id", { byteLength: 4 }).hex`)
+  json("lock")
+  converge("apply")
+  const { outputs } = json("status", ...dev)
+  assert.deepEqual(Object.keys(outputs).sort(), ["album", "key"])
+  assert.equal(outputs.album, "photos")
+  assert.match(outputs.key, /^[0-9a-f]{8}$/)
+  write("thermite.js", "export const a = 1\nif (thermite.stage) return { b: 2 }")
+  assert.equal(refused("E_OUTPUTS", "plan", ...dev).at, "thermite.js:2")
+})
+
 test("init in an existing app and a nested TS stack share identity but not state or output", t => {
   const { path, read, write, json, run, refused, converge } = project(t)
   write(".gitignore", "node_modules/")

@@ -18,100 +18,27 @@ struct rt.TapeBad {
 
 priv fn rt_tape_bad(message: str) -> rt.TapeBad { rt.TapeBad { message: message.clone() } }
 
-priv fn rt_tape_hexd(n: u8) -> u8 { if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) } }
-
-priv fn rt_tape_unhexd(c: u8) -> u8 {
-    if c >= '0' && c <= '9' { return c - '0' }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
-    255u8
-}
-
-/// Lowercase hex.
-fn rt.tape_hex(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..bytes.len {
-        let b: u8 = bytes[i]
-        out.push_byte(rt_tape_hexd(b >> 4))
-        out.push_byte(rt_tape_hexd(b & 15u8))
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
+fn rt.tape_hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
 
 priv fn rt_tape_unhex(text: str) -> Vec<u8> fails { rt.TapeBad } {
     if text.len % 2 != 0 { fail rt_tape_bad("odd hex: $text") }
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < text.len {
-        let hi: u8 = rt_tape_unhexd(text.byte(i))
-        let lo: u8 = rt_tape_unhexd(text.byte(i + 1))
-        if hi > 15u8 || lo > 15u8 { fail rt_tape_bad("not hex: $text") }
-        out.push(hi * 16u8 + lo)
-        i += 2
-    }
-    out
+    std.text.from_hex(text) ?? fail rt_tape_bad("not hex: $text")
 }
 
 priv fn rt_tape_hex64(x: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    let shift: u64 = 64
-    while shift > 0 {
-        shift -= 4
-        out.push_byte(rt_tape_hexd(((x >> shift) & 15u64).to_u8()))
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    let out = ""
+    std.text.push_hex_u64(mut out, x, 16)
+    out
 }
 
 priv fn rt_tape_unhex64(text: str) -> u64 fails { rt.TapeBad } {
     if text.len != 16 { fail rt_tape_bad("an f64's bits are 16 hex digits: $text") }
-    let x: u64 = 0
-    for i in 0..text.len {
-        let d: u8 = rt_tape_unhexd(text.byte(i))
-        if d > 15u8 { fail rt_tape_bad("not hex: $text") }
-        x = (x << 4) | d.to_u64()
-    }
-    x
+    let raw: [u8; 8] = [0; 8]
+    let _ = std.enc.hex_decode(text, mut raw) ?? fail rt_tape_bad("not hex: $text")
+    std.bytes.load_u64_be(raw, 0)
 }
 
-/// UTF-16 units as text, U+FFFD for each unpaired surrogate (Rust's `String::from_utf16_lossy`).
-fn rt.utf16_lossy(units: Vec<u16>) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < units.len() {
-        let u: u64 = units[i].to_u64()
-        let cp: u64 = 65533
-        if u < 55296 || u > 57343 {
-            cp = u
-        } else if u < 56320 && i + 1 < units.len() {
-            let lo: u64 = units[i + 1].to_u64()
-            if lo >= 56320 && lo <= 57343 {
-                cp = 65536 + ((u - 55296) << 10) + (lo - 56320)
-                i += 1
-            }
-        }
-        rt_tape_push_utf8(mut out, cp)
-        i += 1
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn rt_tape_push_utf8(mut out: std.bytes.Bytes, cp: u64) {
-    if cp < 128 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 2048 {
-        out.push_byte((192u64 | (cp >> 6)).to_u8())
-        out.push_byte((128u64 | (cp & 63u64)).to_u8())
-    } else if cp < 65536 {
-        out.push_byte((224u64 | (cp >> 12)).to_u8())
-        out.push_byte((128u64 | ((cp >> 6) & 63u64)).to_u8())
-        out.push_byte((128u64 | (cp & 63u64)).to_u8())
-    } else {
-        out.push_byte((240u64 | (cp >> 18)).to_u8())
-        out.push_byte((128u64 | ((cp >> 12) & 63u64)).to_u8())
-        out.push_byte((128u64 | ((cp >> 6) & 63u64)).to_u8())
-        out.push_byte((128u64 | (cp & 63u64)).to_u8())
-    }
-}
+fn rt.utf16_lossy(units: Vec<u16>) -> str { std.utf16.utf16_to_utf8_lossy(units.view_of()) }
 
 /// A number as the tape writes it: an integer when that is exact, else its bits.
 fn rt.tape_number(x: f64) -> jv.Json {

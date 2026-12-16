@@ -64,10 +64,21 @@ fn thermite.spec_refs(v: jv.Json) -> thermite.SpecRefs {
     refs
 }
 
-/// An object with a key starting with "$": a marker of the engine's (a pending value, a handle, a join, an asset).
+priv fn thermite_only_keys(v: jv.Json, allowed: Vec<str>) -> bool {
+    for k in v.keys {
+        if !thermite.has_str(allowed, k) { return false }
+    }
+    true
+}
+
+/// True only for exact engine marker shapes (never arbitrary objects containing a "$"-prefixed user key).
 fn thermite.is_marker(v: jv.Json) -> bool {
     if !(v.kind is jv.Kind.Obj) { return false }
-    for k in v.keys { if k.starts_with("$$") { return true } }
+    if jv.Json.has(v, "$$pending") { return thermite_only_keys(v, ["$$pending", "$$t", "$$n"]) }
+    if jv.Json.has(v, "$$secret") { return thermite_only_keys(v, ["$$secret", "json", "fingerprint"]) }
+    if jv.Json.has(v, "$$join") { return thermite_only_keys(v, ["$$join"]) }
+    if jv.Json.has(v, "$$asset") { return thermite_only_keys(v, ["$$asset", "hash", "path"]) }
+    if jv.Json.has(v, "$$sealed") { return thermite_only_keys(v, ["$$sealed"]) }
     false
 }
 

@@ -40,18 +40,19 @@ fn thermite.PluginError.diag(e: thermite.PluginError) -> thermite.Diag {
 
 /// A file system error as Rust's `io::Error` prints it, for the kinds Blood tells apart.
 fn thermite.io_text(e: std.sys.IoError) -> str {
-    match e.kind {
-        std.sys.IoKind.NotFound => "No such file or directory (os error 2)",
-        std.sys.IoKind.Denied => "Permission denied (os error 13)",
-        std.sys.IoKind.Exists => "File exists (os error 17)",
-        std.sys.IoKind.NotDir => "Not a directory (os error 20)",
-        std.sys.IoKind.IsDir => "Is a directory (os error 21)",
-        std.sys.IoKind.NotEmpty => "Directory not empty (os error 39)",
-        std.sys.IoKind.Invalid => "Invalid argument (os error 22)",
-        std.sys.IoKind.TimedOut => "Connection timed out (os error 110)",
-        std.sys.IoKind.BrokenPipe => "Broken pipe (os error 32)",
-        std.sys.IoKind.Other { code } => "os error ${code}",
+    if e.kind is std.sys.IoKind.Other { code } { return "os error $code" }
+    thermite.io_message(e.kind)
+}
+
+fn thermite.io_message(kind: std.sys.IoKind) -> str {
+    let number: i32 = match kind {
+        .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21,
+        .NotEmpty => 39, .Invalid => 22, .BrokenPipe => 32,
+        .TimedOut => { return "Connection timed out (os error 110)" },
+        .UnexpectedEof => { return kind.message() },
+        .Other { code } => code,
     }
+    "${kind.message()} (os error $number)"
 }
 
 fn thermite.io_not_found(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.NotFound }
@@ -123,12 +124,12 @@ fn thermite.plugin_files(folder: str) -> Vec<thermite.PackFile> needs { std.sys.
 
 /// The hash of a plugin folder: every file's path and bytes, in path order (Rust: `hash_folder`, with its
 /// `PluginError`).
-fn thermite.hash_folder_raw(folder: str) -> str needs { std.sys.Host } fails { thermite.PluginError } {
+fn thermite.hash_folder_raw(folder: str) -> str needs { std.sys.Fs } fails { thermite.PluginError } {
     thermite.hash_files(thermite.plugin_files(folder)?)
 }
 
 /// The hash of a plugin folder, as a diagnostic when it can't be read (`E_PLUGIN_LOAD`, as `project.rs` words it).
-fn thermite.hash_folder(folder: str) -> str needs { std.sys.Host } fails { thermite.Diag } {
+fn thermite.hash_folder(folder: str) -> str needs { std.sys.Fs } fails { thermite.Diag } {
     try { thermite.hash_folder_raw(folder)? } catch {
         thermite.PluginError { kind, path, name, message } => fail thermite.PluginError.diag(thermite.PluginError { kind, path, name, message }),
     }
@@ -149,6 +150,6 @@ fn thermite.plugin_write_files(to: str, files: Vec<thermite.PackFile>) needs { s
 }
 
 /// Copies a plugin folder into the pack store (Rust: `copy_folder`).
-fn thermite.copy_folder(from: str, to: str) needs { std.sys.Host } fails { thermite.PluginError } {
+fn thermite.copy_folder(from: str, to: str) needs { std.sys.Fs } fails { thermite.PluginError } {
     thermite.plugin_write_files(to, thermite.plugin_files(from)?)?
 }

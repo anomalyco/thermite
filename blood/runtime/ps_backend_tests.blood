@@ -13,3 +13,31 @@ test "HTTPS signed requests leave authority and framing to the transport" {
     assert head.contains("Authorization: signed\r\n")
     assert head.contains("Content-Length: 3\r\n")
 }
+
+// The replay fixture rejects arbitrary input bytes. These entries are plain
+// text or binary and contain no handles.
+layer rt.ZipTestSecrets: rt.Secrets {
+    fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>> { .Some([rt.Piece.Text { bytes: data.clone() }]) }
+    fn seal(bytes: Vec<u8>) -> str { "" }
+}
+
+test "driver zip preserves binary bytes, order and executable mode through the standard codec" {
+    provide { std.sys.ProcSys, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.ZipTestSecrets } {
+        let script = rt.Script { name: "archive.js", code: """
+            const files = [
+              { name: "run", mode: 0o755, data: "print()".repeat(120) },
+              { name: "file", data: new Uint8Array([0, 255, 11]) },
+              { name: "empty/", data: "" },
+            ];
+            const wire = await zip.create(files);
+            const next = await zip.create(files);
+            if (wire.length >= 840 || wire.length !== next.length) return false;
+            for (let i = 0; i < wire.length; i++) if (wire[i] !== next[i]) return false;
+            const back = await zip.read(wire);
+            return back[0].name === "run" && back[0].mode === 0o100755 &&
+              new TextDecoder().decode(back[0].data) === files[0].data &&
+              back[1].data[1] === 255 && back[2].mode === 0o040755;
+            """ }
+        assert rt_tt_done(rt.run(rt_tt_driver_spec("zip"), script)) == "true"
+    }
+}

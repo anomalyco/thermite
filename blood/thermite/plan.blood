@@ -83,7 +83,7 @@ fn thermite.PlanChange.json(c: thermite.PlanChange) -> jv.Json {
 }
 
 /// A plan: the JSON an agent reads, and what apply needs of it.
-struct thermite.Plan {
+pub struct thermite.Plan {
     id: str
     json: jv.Json
     diagnostics: Vec<thermite.Diag>
@@ -768,4 +768,12 @@ priv fn thermite_assemble_plan(ctx: thermite.EvalCtx, state: thermite.State, pas
 fn thermite.printable(move plan: jv.Json) -> jv.Json {
     let _ = jv.Json.remove(mut plan, "$$reads")
     plan
+}
+
+pub fn thermite.Plan.idle(plan: thermite.Plan) -> bool {
+    if plan.diagnostics.len() > 0 || !plan.complete { return false }
+    for key in ["changes", "cuts", "pinning"] {
+        if jv.Json.get(plan.json, key).len() > 0 { return false }
+    }
+    true
 }

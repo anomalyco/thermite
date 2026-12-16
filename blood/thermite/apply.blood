@@ -238,7 +238,7 @@ fn thermite.apply_locked(o: thermite.Opened, m: thermite.Machine, plan_id: Optio
     let idle: bool = changes.items.len() == 0 && jv.Json.get(plan, "cuts").items.len() == 0 && jv.Json.get(plan, "pinning").items.len() == 0
     for row in state.rows { if row.pending.is_some() || row.replaced.len() > 0 { idle = false } }
     let before: thermite.State = state.clone()
-    let run = thermite.Run { o: o.clone(), id: run_id.clone(), plan: plan_name.clone(), state, recovering, saves: 0 }
+    let run = thermite.Run { o: o.clone(), id: run_id.clone(), lease_ms: m.lock_lease_ms, plan: plan_name.clone(), state, recovering, saves: 0 }
     // With an unchanged evaluation and real changes the first intent checkpoint
     // also publishes the running marker. Nothing can reach a driver between them.
     let approved = jv.obj()
@@ -331,55 +331,6 @@ fn thermite.apply_locked(o: thermite.Opened, m: thermite.Machine, plan_id: Optio
         jv.Json.set(mut extra, "next", next)
     }
     thermite.result_json(run, outcome, progress.applied, progress.failed, progress.remaining, progress.rounds, extra)
-}
-
-/// thermite apply and thermite destroy: print their events and their result, and give the exit code (main.rs's
-/// "apply" | "destroy").
-fn thermite.cmd_apply(command: str, dir: str, args: thermite.Args, m: thermite.Machine, dir_flag: str) -> u8 needs { http.HostLookup, tls.Aes, std.sys.Host, thermite.JournalCache, rt.Backend } fails { thermite.Diag } {
-    if command == "destroy" { return thermite.cmd_destroy(dir, args, m, dir_flag)? }
-    let opened = try { thermite.open_stack(dir, args.stage)? } catch {
-        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
-    }
-    let seed: Vec<u8> = thermite.handle_seed()?
-    let ran: Option<jv.Json> = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {
-        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
-        thermite.EvalBox.put(thermite.eval_world(opened))
-        if args.json {
-            provide { thermite.JsonEvents } { thermite.apply_command(opened, m, args)? }
-        } else {
-            provide { thermite.TextEvents } { thermite.apply_command(opened, m, args)? }
-        }
-    }
-    let result: jv.Json = match ran { .Some(r) => r, .None => return thermite.EXIT_FAILED }
-    if args.json { thermite.line(result) } else { thermite.render_result(result) }
-    thermite.exit_of(result)
-}
-
-/// An apply as the command runs it: the question at a terminal, then the run under the stack's lock. None when the
-/// command stops before the run (a plan with diagnostics, or no to the question): it printed why.
-fn thermite.apply_command(o: thermite.Opened, m: thermite.Machine, args: thermite.Args) -> Option<jv.Json> needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
-    let plan: Option<str> = args.plan.clone()
-    if thermite.asks(args.yes, args.json) {
-        let asked: bool = true
-        if plan.is_none() {
-            // A plan --plan names was shown when it was made, and is applied as Terraform applies a saved plan:
-            // without asking.
-            let made: thermite.Plan = thermite.plan_stack(o)?
-            let refused = made.diagnostics.len() > 0
-            let shown: jv.Json = thermite.printable(made.json)
-            thermite.render_plan(shown)
-            if refused { return .None }
-            plan = jv.Json.get(shown, "plan").as_str()
-            // The question is about this plan, and it is the one applied: a change in between makes it stale.
-            let idle: bool = jv.Json.get(shown, "changes").items.len() == 0 && jv.Json.get(shown, "cuts").items.len() == 0 && jv.Json.get(shown, "pinning").items.len() == 0
-            asked = idle || thermite.confirm("Apply these changes?")
-        }
-        if !asked {
-            thermite.say("apply cancelled: nothing was changed")
-            return .None
-        }
-    }
-    .Some(thermite.engine_apply(o, m, plan)?)
 }
 
 /// thermite apply of an opened stack (Rust: `Engine::apply`): the plan `plan_id` names, or one made now, applied
@@ -493,9 +444,43 @@ priv fn thermite_run_id(store: thermite.Store) -> str needs { std.sys.Host } fai
 layer thermite.LeaseEnv: std.sys.Env {
     fn var(name: str) -> Option<str> { .None }
     fn arg(i: u64) -> Option<str> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
 
 priv fn thermite_aborted(o: thermite.Opened) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
     try { thermite.Store.abort_requested(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
+}
+
+/// Apply exactly this persisted preview. Only its ID crosses the trust boundary:
+/// the engine reloads the saved plan, validates its bindings and checks for drift.
+pub fn thermite.Stage.apply(target: thermite.Stage, plan: thermite.Plan) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+    target.apply_id(.Some(plan.id.clone()))?
+}
+
+/// Use a saved ID from another session, or .None to plan under the lease.
+pub fn thermite.Stage.apply_id(target: thermite.Stage, plan: Option<str>) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+    deploy(target, .Apply { plan: plan.clone() })?
+}
+
+pub fn thermite.Stage.destroy(target: thermite.Stage) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+    deploy(target, .Destroy)?
+}
+
+pub fn thermite.Stage.inspect(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let opened = resolve_stage(target)?
+    thermite.State.json(thermite.Opened.state(opened)?)
+}
+
+priv fn deploy(target: thermite.Stage, command: thermite.LockedCommand) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+    let opened = resolve_stage(target)?
+    let seed = thermite.handle_seed()?
+    let json = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {
+        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        thermite.EvalBox.put(thermite.eval_world(opened))
+        thermite_locked_command(opened, target.stack.machine, command)?
+    }
+    let outcome = jv.Json.get(json, "outcome").text()
+    let verdict: thermite.Verdict = if outcome == "converged" { .Converged } else if outcome == "incomplete" { .Incomplete } else { .Failed }
+    thermite.Deployment { verdict, json }
 }

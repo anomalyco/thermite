@@ -245,6 +245,19 @@ function signed(request, profile, service) {
   assert.equal(headers.authorization, `AWS4-HMAC-SHA256 Credential=TEST${profile.toUpperCase()}/${scope}, SignedHeaders=${signed}, Signature=${signature}`)
 }
 
+test("AWS: omitted config uses the same target and identity as the explicit default", async t => {
+  const p = project(t, ["aws"])
+  await amazon(t, p)
+  const source = 'const aws = thermite.plugin("../../plugins/aws")'
+  const bucket = 'aws.s3.Bucket("photos", {})'
+  await p.start(source + "\n" + bucket)
+  const plan = await p.stage("plan")
+  assert.equal(plan.summary.create, 1)
+  assert.equal(only(plan.instances).target.region, "us-east-1")
+  p.write("thermite.js", awsSource + "\n" + bucket)
+  assert.deepEqual((await p.stage("plan")).instances, plan.instances)
+})
+
 test("AWS: sealed profile, process and IAM Identity Center credentials sign STS requests", async t => {
   const p = project(t, ["aws"])
   const api = await amazon(t, p)

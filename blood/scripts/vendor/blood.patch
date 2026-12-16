@@ -1,78 +1,80 @@
 --- a/http/package.blood
 +++ b/http/package.blood
-@@ -1,16 +1,11 @@
--/// `http`: HTTP/1.1 server (parser, connection state machine, reactor, router, `SafeHtml`, forms,
--/// cookies, SSE writer) and HTTP/1.1 + HTTPS (over `pkg/tls`) + SSE client. `rest` holds its tests.
-+/// Vendored from anomalyco/blood v0.0.2 (pkg/http, MIT): HTTP/1.1 server (parser, connection state machine, reactor,
-+/// router, `SafeHtml`, forms, cookies, SSE writer) and HTTP/1.1 + HTTPS (over `pkg/tls`) + SSE client. Its tests are
-+/// not vendored, and neither is its test-only dependency on `verify`. Production `pkg/http` has no C sources or FFI
-+/// calls of its own. One change to the vendored source: client.blood's request head leaves out its own User-Agent when
-+/// the caller's headers have one.
+@@ -2,17 +2,8 @@
+ /// routing, forms, cookies, HTML and SSE. `rest` holds the tests.
  Package {
      name: "http"
-     caps: [.Net]
--    test_caps: [.Fs, .Net, .Clock, .Time, .Random, .Sleep, .Env, .Stdio, .Scheduler, .Process]
 -    // Grants `Cap.Ffi` for test-only `provide { std.os.Libc }` and `provide { tls.NativeAes }`;
 -    // `test_caps` cannot list `.Ffi`. Production `pkg/http` has no C sources or FFI calls.
 -    ffi: .Some { value: Ffi {} }
--    deps: [Dep { name: "tls", allow_ffi: true }, Dep { name: "verify" }]
+     deps: [
+-        Dep { name: "tls", allow_ffi: true }
++        Dep { name: "tls" }
+         Dep { name: "tlsio", allow_ffi: true }
+-        Dep { name: "verify" }
+     ]
 -    batches: [
 -        Batch { name: "http", include: ["pkg/http/*.blood"], exclude: ["pkg/http/*_tests.blood", "pkg/http/tests.blood", "pkg/http/refusals"] }
 -        Batch { name: "rest", marks: [.Leaf], include: ["pkg/http/*.blood"] }
 -    ]
 -    unloaded: ["pkg/http/refusals/read_reply_body.blood"]
-+    test_caps: []
-+    deps: [Dep { name: "tls", allow_ffi: true }]
  }
---- a/http/README.md
-+++ b/http/README.md
-@@ -1,3 +1,5 @@
-+<!-- Vendored from anomalyco/blood v0.0.2 (pkg/http, MIT, Copyright (c) 2026 Anomaly), with its tests and its test-only dependency on verify left out. -->
-+
- # pkg/http: HTTP/1.1 server, HTTPS client, and SSE
-
- HTTP/1.1 parsing, response writing, connection state machine, single-threaded poll reactor, typed
---- a/tls/package.blood
-+++ b/tls/package.blood
-@@ -1,16 +1,12 @@
--/// `tls`: TLS 1.3 (RFC 8446) and X.509 path validation (RFC 5280), sans-I/O, over `std` alone.
--/// `rest` holds its tests. `ffi` names the hardware AES-GCM kernel that `aead.blood` binds, and
--/// `c_sources` compiles it in.
-+/// Vendored from anomalyco/blood v0.0.2 (pkg/tls, MIT): TLS 1.3 (RFC 8446) and X.509 path validation (RFC 5280),
-+/// sans-I/O, over `std` alone. Its tests are not vendored. `ffi` names the hardware AES-GCM kernel that `aead.blood`
-+/// binds, and `c_sources` compiles it in.
- Package {
-     name: "tls"
-     caps: []
--    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Sleep, .Random, .Scheduler]
-+    test_caps: []
-     ffi: .Some { value: Ffi {
-         symbols: ["blood_tls_aes_gcm_*"]
-         common: Link { c_sources: ["c/aes_gcm.c"], c_flags: ["-O3"] }
-     } }
--    batches: [
--        Batch { name: "tls", include: ["pkg/tls/*.blood"], exclude: ["pkg/tls/*_tests.blood"] }
--        Batch { name: "rest", marks: [.Leaf], include: ["pkg/tls/*_tests.blood"] }
--    ]
- }
---- a/tls/README.md
-+++ b/tls/README.md
-@@ -1,3 +1,5 @@
-+<!-- Vendored from anomalyco/blood v0.0.2 (pkg/tls, MIT, Copyright (c) 2026 Anomaly), with its tests and its C test file left out. -->
-+
- # pkg/tls: TLS 1.3 and X.509 path validation, sans-I/O
-
- TLS 1.3 client and server halves (RFC 8446) and the certificate path validation under them
 --- a/http/client.blood
 +++ b/http/client.blood
-@@ -224,7 +224,9 @@
+@@ -228,7 +228,8 @@
          out.push(":")
          out.push_u64(port.to_u64())
      }
 -    out.push("\r\nUser-Agent: blood\r\n")
 +    out.push("\r\n")
-+    // thermite: a caller's User-Agent replaces the library's instead of following it (a second one on the wire).
 +    if !headers_have(headers, "user-agent") { out.push("User-Agent: blood\r\n") }
      if !headers_have(headers, "accept") {
          out.push("Accept: ")
          out.push(accept)
+--- a/tar/header.blood
++++ b/tar/header.blood
+@@ -226,5 +226,5 @@
+ /// Bounds of one `<len> <key>=<value>\n` record inside a PAX body.
+ @derive(Copy)
+-priv struct PaxRecord {
++pub struct PaxRecord {
+     next: u64
+     key_start: u64
+@@ -559,5 +559,5 @@
+ /// `pos + len - 1` with a newline, carry exactly one space after the digits, a non-empty key, a
+ /// `=`, and a valid keyword. Unknown extension values may be binary (e.g. xattrs).
+-priv fn pax_record_at(body: [u8], at: u64, pos: u64) -> PaxRecord fails { Error } {
++pub fn pax_record_at(body: [u8], at: u64, pos: u64) -> PaxRecord fails { Error } {
+     let p: u64 = pos
+     let digits: u64 = 0
+--- a/zip/zip.blood
++++ b/zip/zip.blood
+@@ -99,4 +99,6 @@
+     uncompressed_size: u64,
+     raw_compressed: Vec<u8>,
++    /// Unix mode, including file type. Zero leaves the ZIP platform and attributes unspecified.
++    unix_mode: u16 = 0,
+ }
+
+@@ -467,4 +469,5 @@
+             uncompressed_size: plain,
+             raw_compressed: raw,
++            unix_mode: if (zip16(data, p + 4) >> 8) == 3 { zip16(data, p + 40).to_u16() } else { 0 },
+         })
+         p = next
+@@ -614,5 +617,5 @@
+     if central {
+         out.push_u32_le(SIG_CENTRAL)
+-        out.push_u16_le(version)
++        out.push_u16_le(if entry.unix_mode == 0 { version } else { version | 0x0300 })
+     } else {
+         out.push_u32_le(SIG_LOCAL)
+@@ -630,5 +633,7 @@
+     if central {
+         out.push_u16_le(0)
+-        out.push_u64_le(0)
++        out.push_u32_le(0)
++        out.push_u16_le(0)
++        out.push_u16_le(entry.unix_mode)
+         out.push_u32_le(zip_narrow(offset))
+     }

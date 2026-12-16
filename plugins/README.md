@@ -3,7 +3,7 @@
 The Blood host runs JavaScript plugins on psychoscript. A plugin is a folder with a manifest, type data, a pure `plan()` and a driver written against the standard library (`docs/design/v3/api.md`, section 9). The engine has no special case for any of them.
 
 - **`command`, `http` and `build` ship with the binary, and so do `random` and `file`.** It carries their files, `thermite lock` resolves `thermite:<name>` to them and pins their content hash like any other plugin's, and their version is the binary's.
-- **`aws`, `cloudflare`, `github` and `latitude`** live in this repository. Use a GitHub path, a relative folder like `./plugins/aws`, or a direct HTTPS link to a plugin tarball like `https://example.org/aws.tgz`. Commit `thermite.lock` so every checkout uses the same code.
+- **`aws`, `cloudflare`, `github` and `latitude`** live in this repository. Use a bare name (`aws` means `github.com/anomalyco/thermite/plugins/aws`, `aws@dev` selects a ref), a GitHub path, a relative folder like `./plugins/aws`, or a direct HTTPS link to a plugin tarball like `https://example.org/aws.tgz`. Commit `thermite.lock` so every checkout uses the same code.
 
 ```js
 const random = thermite.plugin("thermite:random", {})
@@ -14,10 +14,10 @@ const build = thermite.plugin("thermite:build", {})
 const cloudflare = thermite.plugin("github.com/anomalyco/thermite/plugins/cloudflare@dev", { accountId: "00000000000000000000000000000001" })
 const github = thermite.plugin("github.com/anomalyco/thermite/plugins/github@dev", {})
 const latitude = thermite.plugin("github.com/anomalyco/thermite/plugins/latitude@dev", {})
-const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1", account: "123456789012" })
+const aws = thermite.plugin("aws")
 ```
 
-Of the shipped plugins only `http` has config, a token, and it is optional: each is loaded with `{}`. `examples/` has programs that use every plugin here, and `thermite schema <type>` prints a type's props and outputs.
+Of the shipped plugins only `http` has config, a token, and it is optional: each can be loaded with the source alone. `examples/` has programs that use every plugin here, and `thermite schema <type>` prints a type's props and outputs.
 
 After changing a shipped plugin, run `node blood/scripts/embed.mjs` to regenerate `blood/thermite/embedded.blood`. Build with `./scripts/build.sh` and use `blood/out/thermite` for the commands below.
 
@@ -502,7 +502,7 @@ bucket.
 
 | Field | Class | |
 |---|---|---|
-| `region` | target | Required |
+| `region` | target | Defaults to `us-east-1`; override with the second argument to `thermite.plugin` |
 | `account` | target | Left out, it is pinned from the credentials on a stage's first deploy. Given, the plugin finds the profile of that account |
 | `role`, `externalId` | access | A role to assume with the credentials the chain finds |
 | `accessKeyId`, `secretAccessKey`, `sessionToken` | access | Keys, the secret ones as handles |

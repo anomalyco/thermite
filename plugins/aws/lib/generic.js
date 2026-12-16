@@ -784,9 +784,11 @@ async function changing(api, driver, entry, input) {
 async function retried(api, driver, section, input) {
   const retry = section.retry ?? []
   const until = Date.now() + Math.max(0, ...retry.map((each) => each.timeoutMs ?? 30_000))
+  // Populate idempotency tokens once so every retry transmits the identical request token.
+  const body = tokened(driver, section.op, input)
   for (let pause = 1000; ; pause = Math.min(pause * 2, 5000)) {
     try {
-      return await call(api, driver, section, input)
+      return await call(api, driver, section, body)
     } catch (error) {
       const again = retry.some((each) => error.awsCode === each.code && (each.message === undefined || String(error.message).includes(each.message)))
       if (!again || Date.now() + pause > until) throw error

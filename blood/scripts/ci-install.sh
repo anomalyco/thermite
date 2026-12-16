@@ -1,40 +1,34 @@
 #!/usr/bin/env bash
-# Install Blood from the upstream release, or use an existing verified bundle:
-#   blood/scripts/ci-install.sh target/blood-0.0.2-linux-x86_64-ci.tar
+# Offline: BLOOD_REPO=/path/to/blood blood/scripts/ci-install.sh /path/to/blood-0.0.4-<host>.tar.gz
 set -euo pipefail
-asset=blood-0.0.2-linux-x86_64-ci.tar
-root=$(cd "$(dirname "$0")/../.." && pwd)
-if [[ $# == 0 ]]; then
-  cd "$root"
-  mkdir -p target/tmp
-  src=$(mktemp -d "$PWD/target/tmp/toolchain.XXXXXXXX")
-  trap 'rm -rf "$src"' EXIT
-  archive=blood-0.0.2-linux-x86_64.tar.gz
-  curl --fail --location --retry 3 --max-time 180 \
-    "https://github.com/anomalyco/blood/releases/download/v0.0.2/$archive" -o "$src/$archive"
-  git clone -q --depth=1 --branch v0.0.2 https://github.com/anomalyco/blood.git "$src/source"
-  bash blood/scripts/ci-bundle.sh "$src/source" "$src/$archive"
-  if [[ ! -d blood/pkg/http || ! -d blood/pkg/tls ]]; then
-    BLOOD_REPO="$src/source" node blood/scripts/vendor.mjs --restore blood
-  fi
-  set -- "target/$asset"
+cd "$(dirname "$0")/../.."
+rev=$(node -p 'require("./blood/vendor.lock.json").blood.commit')
+bin="$PWD/target/toolchains/$rev"
+mkdir -p target
+tmp=$(mktemp -d "$PWD/target/blood-install.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+if [[ -z ${BLOOD_REPO:-} ]]; then
+  export BLOOD_REPO="$tmp/source"
+  git init -q "$BLOOD_REPO"
+  git -C "$BLOOD_REPO" fetch -q --depth=1 https://github.com/anomalyco/blood.git "$rev"
 fi
-bundle=$(realpath "$1")
-cd "$root"
-export TMPDIR="$PWD/target/tmp"
-mkdir -p "$TMPDIR"
-echo "de9109ccf684e75223a49251c78e37771d189225cf5d4ca3186be6a7b8ec5939  $bundle" | sha256sum -c -
-dir=$(mktemp -d "$PWD/target/blood-0.0.2.XXXXXXXX")
-cd "$dir"
-tar -xf "$bundle"
-version=$(./blood --version)
-echo "$version"
-[[ "$version" == 'blood 0.0.2 (#cafc379c)' ]] || exit 1
-# The upstream Linux archive lacks std-store. Build it beside the compiler
-# from the pinned standard library, outside the Thermite workspace.
-./blood build --std-store "$dir/std-store"
+if [[ ! -x "$bin/blood" || ! -s "$bin/std-store/sysroot.k2" ]]; then
+  archive=${1:-}
+  if [[ -z "$archive" ]]; then
+    case "$(uname -sm)" in
+      "Linux x86_64") host=linux-x86_64 ;;
+      "Darwin arm64") host=macos-arm64 ;;
+      *) echo "No Blood bootstrap for $(uname -sm)" >&2; exit 1 ;;
+    esac
+    archive="$tmp/blood-0.0.4-$host.tar.gz"
+    curl --fail --location --retry 3 --max-time 180 \
+      "https://github.com/anomalyco/blood/releases/download/v0.0.4/${archive##*/}" -o "$archive"
+  fi
+  bash blood/scripts/ci-bundle.sh "$BLOOD_REPO" "$archive"
+fi
+node blood/scripts/vendor.mjs --restore blood
 if [[ -n ${GITHUB_PATH:-} ]]; then
-  echo "$dir" >> "$GITHUB_PATH"
+  printf '%s\n' "$bin" >> "$GITHUB_PATH"
 else
-  printf 'export PATH=%q:$PATH\n' "$dir"
+  printf 'export PATH=%q:$PATH\n' "$bin"
 fi

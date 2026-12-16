@@ -51,16 +51,23 @@ test "what is not an archive or leaves it is refused" {
     assert cut == "the archive ends in the middle of an entry"
 }
 
-priv fn archive_t_entry(mut tar: Vec<u8>, name: str, data: str, kind: u8) {
-    let block: [u8; 512] = [0u8; 512]
-    let nb: Vec<u8> = std.bytes.of_str(name)
-    for i in 0..nb.len() { block[i] = nb[i] }
-    let size: Vec<u8> = std.bytes.of_str("${archive_octal_text(data.len, 11)}\0")
-    for i in 0..size.len() { block[124 + i] = size[i] }
-    block[156] = kind
-    tar.push_bytes(block)
-    tar.push_bytes(std.bytes.of_str(data))
-    while tar.len() % 512 != 0 { tar.push(0u8) }
+// Write real header checksums, including for intentionally invalid paths.
+priv fn archive_t_entry(mut output: Vec<u8>, name: str, data: [u8], kind: u8) {
+    tar.write_header_into(tar.Header.file(name, data.len), .Ustar, kind, mut output)
+    output.push_bytes(data)
+    tar.push_zero_bytes(mut output, tar.pad_size(data.len))
+}
+
+fn thermite.archive_pack(files: Vec<thermite.PackFile>, comment: Option<str>) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    if comment is .Some(c) {
+        let body: Vec<u8> = []
+        tar.push_pax_record(mut body, "comment", c)
+        archive_t_entry(mut bytes, "pax_global_header", body, 'g')
+    }
+    for f in files { archive_t_entry(mut bytes, f.path, f.content, '0') }
+    tar.push_zero_bytes(mut bytes, tar.BLOCK_SIZE * 2)
+    std.compress.gzip.compress(bytes)
 }
 
 test "pax and gnu long names are read" {
@@ -75,13 +82,14 @@ test "pax and gnu long names are read" {
     assert archive_t_same(thermite.archive_folder(archive, 0, ""), archive_t_files(["pax/long.js", "one", "gnu/long.js", "two", "plain.js", "three"]))
 }
 
-test "an octal field reads as usize::from_str_radix does" {
-    assert archive_octal(std.bytes.of_str("00000000017\0")) == .Some(15)
-    assert archive_octal(std.bytes.of_str("   17   ")) == .Some(15)
-    assert archive_octal(std.bytes.of_str("+17")) == .Some(15)
-    assert archive_octal(std.bytes.of_str("-17")) == .None
-    assert archive_octal(std.bytes.of_str("19")) == .None
-    assert archive_octal(std.bytes.of_str("")) == .Some(0)
+test "archive requires intact headers and skips non-file members with payloads" {
+    let bytes: Vec<u8> = []
+    archive_t_entry(mut bytes, "not-a-plugin", "ignored", '3')
+    archive_t_entry(mut bytes, "actual", "kept", '0')
+    let archive = thermite.read_tar(bytes.clone())?
+    assert archive_t_same(thermite.archive_folder(archive, 0, ""), archive_t_files(["actual", "kept"]))
+    bytes[0] = 'x'
+    assert try { let _ = thermite.read_tar(move bytes)?; false } catch { _ => true }
 }
 
 test "an archive with a partial gzip trailer is distinct from cut deflate data" {

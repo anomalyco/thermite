@@ -142,6 +142,7 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
         std.sys.IoKind.NotEmpty => 39i64,
         std.sys.IoKind.TimedOut => 110i64,
         std.sys.IoKind.BrokenPipe => 32i64,
+        std.sys.IoKind.UnexpectedEof => 5i64,
         std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
     }
 }
@@ -170,7 +171,7 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
 ///   `OpenOptions::new().write(true).create_new(true)`), writes all bytes, and renames atomically.
 /// - On virtual/simulated `std.sys.Fs` layers (`temp_seed == (0, 0)`) or WASM, delegates to
 ///   `std.sys.Fs.write`.
-priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs } {
+priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs, std.os.Libc } {
     if p.len == 0u64 { return 2i64 }
     if std.text.find_byte_in(p, 0u64, p.len, 0u8) < p.len { return 22i64 }
     os_mkdir_parents(p)
@@ -1065,7 +1066,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
     out
 }
 
-layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
+layer ps.StdSysOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
@@ -1192,7 +1193,7 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
 //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
 // ---------------------------------------------------------------------------
 
-layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }

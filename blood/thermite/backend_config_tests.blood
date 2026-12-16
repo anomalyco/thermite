@@ -1,10 +1,7 @@
 namespace thermite;
 
-test "native backend: CLI flags and URL grammar" {
+test "native backend: URL grammar" {
     let url = "s3://state-bucket/team%20one%2Finfra/?kms=alias%2Fthermite&region=us-east-1"
-    let args = thermite.parse_args(["--dir", "stack", "backend", "set", url.clone(), "--json"])?
-    assert args.json && (args.dir ?? "") == "stack" && args.command.len() == 3
-    assert args.command[2] == url
     assert thermite_backend_parse("local", "prj_1")?.is_none()
     let remote = thermite_backend_parse(url, "prj_1")?
     assert remote.is_some()
@@ -54,7 +51,7 @@ test "native backend: loopback overrides are paired and strict" {
 }
 
 priv fn thermite_backend_refused(root: str, url: str) -> bool needs { std.sys.Host } {
-    try { let _ = thermite.cmd_backend_set(root, url)?; false } catch { thermite.Diag { code, .. } => code == "E_BACKEND" }
+    try { let _ = thermite.open(root).set_backend(url)?; false } catch { thermite.Diag { code, .. } => code == "E_BACKEND" }
 }
 
 test "native backend: switch only an unused project, preserving identity and pins" {
@@ -75,10 +72,10 @@ test "native backend: switch only an unused project, preserving identity and pin
             std.sys.Fs.remove(path)?
         }
         assert thermite.read_lock(root)?.backend == "local"
-        let _ = thermite.cmd_backend_set(root, url)?
+        let _ = thermite.open(root).set_backend(url)?
         let after = thermite.read_lock(root)?
         assert after.id == "prj_1" && after.backend == url && after.plugins[0].pin.hash == "sha256:test"
-        let _ = thermite.cmd_backend_set(root, "s3://bucket/?kms=alias%2Ftest&region=us-east-1")?
+        let _ = thermite.open(root).set_backend("s3://bucket/?kms=alias%2Ftest&region=us-east-1")?
         assert thermite_backend_refused(root, "local")
         assert thermite_backend_refused(root, "s3://bucket/other?region=us-east-1&kms=alias/test")
         thermite_project_write_lock(root, lock)?

@@ -4,28 +4,52 @@
 
 ## Toolchain
 
-The pinned Blood 0.0.2 compiler and standard library are not yet available in the public upstream repository. Builds currently require an existing copy of that toolchain.
+Use the compiler and standard library from `blood/vendor.lock.json`'s Blood revision,
+not the v0.0.4 release binary alone. That release is the bootstrap seed. The pinned
+source includes the subsequent fix for K2 signing service bundles (`91bde1297`).
 
-If the checkout omits `blood/pkg/http` and `blood/pkg/tls`, restore them from
-the pinned Blood checkout with `BLOOD_REPO=/path/to/blood node blood/scripts/vendor.mjs --restore blood`.
-This checks the package hashes before installing missing files.
+With a checkout containing the pinned commit and the official Linux x86-64 or macOS
+ARM64 v0.0.4 archive, install from the Thermite repository root:
 
-- Blood 0.0.2: `~/.local/blood/blood`, with a std-store beside it built from the `v0.0.2` tag . `export PATH=$HOME/.local/blood:$PATH`.
-- In `blood/`: `blood check` (types and ownership of everything), `blood test` (the tests that reach what changed;
-  `blood test -k <text>` by name), `blood build thermite.main -o out/thermite`.
+```sh
+export BLOOD_REPO=/path/to/blood
+bash blood/scripts/ci-install.sh /path/to/blood-0.0.4-linux-x86_64.tar.gz
+export PATH="$PWD/target/toolchains/$(node -p 'require("./blood/vendor.lock.json").blood.commit'):$PATH"
+blood --version
+```
+
+The installer checks the seed archive, builds the compiler, seals its matching
+`std-store` under `target/toolchains/`, and restores six pinned library packages.
+It leaves other Blood installations alone. Without local inputs the installer needs
+the source commit and seed release to be available from public upstream.
+
+- From `blood/`: `blood check`, `blood test` (or `blood test -k <text>` for focused tests).
 - `./scripts/build.sh` builds `blood/out/thermite`. `./scripts/check.sh` runs local checks.
-- `node blood/scripts/vendor.mjs --check` checks the pinned files without network access.
+- `node blood/scripts/vendor.mjs --check` verifies pins offline. `--verify` reproduces
+  them from the Blood and PsychoScript source checkouts.
+- `blood/scripts/vendor/blood.patch` drops HTTP test dependencies, avoids duplicate
+  User-Agent headers, exposes the shared PAX record reader, and preserves Unix modes in
+  ZIP files. `psychoscript.patch` adapts host services, regex test selection and ZIP.
+  Retire those changes when equivalent revisions are available upstream.
 
-## Blood 0.0.2, the rules that bite
+## Library first
 
-The syntax is 0.0.2's, which `blood guide` prints, not `main`'s newer one.
+Implement operations on the [library](LIBRARY.md) before exposing commands.
+Return values and structured diagnostics. Deliver progress through `thermite.Events`.
+Keep argument parsing, terminal I/O, confirmation, signal supervision and exit
+codes in `tmcli/`. Exercise new workflows from `embedding/` without depending on
+the executable or parsing its output.
 
-- **Visibility:** no `pub`; a bare item is public; `priv` hides it from other packages but not from other files of
-  this one, so a private helper carries its module's prefix (`store_`, `project_`) or two files collide.
+## Writing Blood
+
+See `blood guide` for syntax and `blood guide std` for library APIs.
+
+- **Visibility:** bare items (without `priv`) are public across packages in Blood. Mark every
+  non-API declaration `priv` (and prefix helpers by module to avoid package-wide collisions);
+  mark public library API items `pub`.
 - **Ownership:** a parameter is a read borrow; returning or storing one needs `.clone()` (or a `move` parameter).
-  `let` is mutable (never `let mut`); `mut` is written on the parameter and at the call: `f(mut x)`.
-  `copy struct`/`copy enum` copy for free; everything else (`str`, `Vec`, structs holding them) is cloned
-  explicitly.
+  `let` is mutable; `mut` is written on the parameter and at the call: `f(mut x)`.
+  `@derive(Copy)` types copy for free; everything else needs explicit ownership transfer.
 - **Patterns give views.** `match`/`is` bind views of the value: an enum's payload can't be changed in place,
   and keeping a binding past its value needs `.clone()`. Mutable trees are structs (`jv.Json` is one).
 - **Variants:** `.Some(x)`, `.None`, `.Ok(x)` as expressions; `.Some(v)` in patterns.
@@ -61,8 +85,8 @@ The syntax is 0.0.2's, which `blood guide` prints, not `main`'s newer one.
   `extra`), `thermite.diag(..)`, `.at(..)`, `.with(key, value)`, `.json()`, `.text()`, `thermite.nearest`.
   `util.blood`: `hex`, `unhex`, `sha256_hex`, `hmac`, `digest`, `short`, `diff`, `top_level`, `tidy`, `join`,
   `parent`, `file_name`, `strip_prefix`, `cmp_str`. `config.blood`: `thermite.Machine`, `thermite.env(name)`,
-  `thermite.now_ms()`. `cli.blood` parses and dispatches; `render.blood` has the human views; `embedded.blood` is
-  generated (`node blood/scripts/embed.mjs`): `REFERENCE`, `PRELUDE`, `USAGE`, `embedded_plugins()`.
+  `thermite.now_ms()`. `tmcli/cli.blood` parses and dispatches; `tmcli/render.blood` has the human views; `embedded.blood` is
+  generated (`node blood/scripts/embed.mjs`): `REFERENCE`, `PRELUDE`, `embedded_plugins()`. The same script generates `tmcli/usage.blood`.
 - **Compatibility.** Preserve key order in JSON, state, plans and lockfiles. Use `thermite.cmp_str` for byte ordering. Changing a digest can invalidate a saved plan.
 - **Files under 1,500 lines**, split by what they do.
 - **The seam** (`runtime/`, namespace `rt`) is the only way to run JavaScript: `rt.run(spec, script)`; the host also scans source for imports, plugin names and locations.

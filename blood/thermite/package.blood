@@ -1,11 +1,10 @@
-/// `thermite`: thermite's host in Blood (blood/PLAN.md). The binary is `thermite.main`. `http` and `tls` (vendored in
-/// blood/pkg) fetch plugin sources and descriptions over HTTPS; tls binds a C file for AES-GCM, so the package has Ffi.
+/// Embeddable infrastructure engine. The terminal application lives in ../tmcli.
 Package {
     name: "thermite"
-    entry: "thermite.main"
-    // Blood 0.0.2 requires the root to provide stateful layers (ps.CodeStoreMem) directly.
     deps: [
-        Dep { name: "jv", caps: [] },
+        Dep { name: "jv" },
+        Dep { name: "tar" },
+        Dep { name: "xml" },
         Dep { name: "runtime", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
         Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
         Dep { name: "http", caps: [.Net] },

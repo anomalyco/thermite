@@ -1,6 +1,6 @@
 # Thermite's Blood host
 
-Thermite builds one executable. The CLI, engine and embedded PsychoScript runtime
+[Thermite is a library](LIBRARY.md). The CLI, engine and embedded PsychoScript runtime
 are Blood packages in [workspace.blood](workspace.blood). Infrastructure programs
 and plugins are JavaScript. Running them needs neither a compiler nor Node.
 
@@ -10,7 +10,8 @@ All paths below are relative to [thermite/](thermite/).
 
 | Area | Start here |
 |---|---|
-| Commands and diagnostics | `main.blood`, `cli.blood`, `render.blood`, `config.blood`, `diag.blood` |
+| Library handles and diagnostics | `api.blood`, `config.blood`, `diag.blood` |
+| Terminal application | [../tmcli/](tmcli/) |
 | Project root, stages, imports and TypeScript | `project.blood`, `stage.blood`, `source.blood`, `js_*.blood`, `typescript.blood` |
 | Plugin packs, pinning and scaffolding | `plugin*.blood`, `fetch.blood`, `archive.blood`, `scaffold*.blood` |
 | Program passes, values and decisions | `eval*.blood`, `labels*.blood`, `crossing.blood` |

@@ -143,10 +143,17 @@ export function connect(config) {
       // What GitHub refused for now is sent again after a wait: it asked for one, or it is busy with the
       // repository. So is what a server that failed may not have taken, when sending it twice does no harm.
       const occupied = (response.status === 409 || response.status === 422) && busy(text)
-      const waits = occupied || response.status === 429 || (response.status === 403 && response.headers.get("retry-after") !== null)
+      const retryAfter = response.headers.get("retry-after")
+      const exhausted = response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0"
+      const waits = occupied || response.status === 429 || (response.status === 403 && retryAfter !== null) || exhausted
       const again = waits || (response.status >= 500 && IDEMPOTENT.includes(method))
       if (again && attempt < (occupied ? MAX_BUSY_ATTEMPTS : MAX_ATTEMPTS)) {
-        await pause(attempt++, response.headers.get("retry-after"))
+        let wait = retryAfter
+        if (wait === null && exhausted) {
+          const reset = Number(response.headers.get("x-ratelimit-reset"))
+          if (Number.isFinite(reset)) wait = String(Math.max(0, reset - Date.now() / 1000))
+        }
+        await pause(attempt++, wait)
         continue
       }
       let parsed = null

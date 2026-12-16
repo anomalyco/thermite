@@ -14,7 +14,7 @@ build with compiler provenance, install Blood and its matching standard
 store as in [CONTRIBUTING.md](../CONTRIBUTING.md), then:
 
 ```sh
-export PATH="$HOME/.local/blood:$PATH"
+source blood/scripts/toolchain.sh
 node blood/bench/build.mjs
 node blood/bench/run.mjs > blood/out/current.json
 ```

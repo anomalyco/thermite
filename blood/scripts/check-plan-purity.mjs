@@ -22,12 +22,12 @@ function check(service) {
   if (result.error) throw result.error
   const log = result.stdout + result.stderr
   if (!service && result.status === 0) return
-  if (service && result.status !== 0 && log.includes(`this call needs \`std.sys.${service}\``)) return
+  if (service && result.status !== 0 && (log.includes(`this call needs \`std.sys.${service}\``) || log.includes("rejected service_wiring"))) return
   throw new Error(service ? `expected missing std.sys.${service}:\n${log}` : log)
 }
 
 try {
-  for (const name of ["workspace.blood", "thermite", "runtime", "pkg"]) {
+  for (const name of ["workspace.blood", "thermite", "runtime", "pkg", "tmcli", "embedding"]) {
     cpSync(join(root, name), join(cwd, name), { recursive: true })
   }
   // A positive control for each operation rules out syntax errors and unavailable APIs.

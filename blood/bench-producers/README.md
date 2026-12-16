@@ -1,9 +1,9 @@
 # Producer lookup in Blood
 
-From the repository root, with Python 3.10+ and Blood 0.0.2 and its standard store:
+From the repository root, with Python 3.10+ and [the pinned Blood toolchain](../CONTRIBUTING.md):
 
 ```sh
-export PATH="$HOME/.local/blood:$PATH"
+source blood/scripts/toolchain.sh
 mkdir -p ~/.cache
 flock ~/.cache/thermite-retire.lock python3 blood/bench-producers/run.py
 flock ~/.cache/thermite-retire.lock python3 blood/bench-producers/run.py --prefix-only --baseline 48c1f6b2

@@ -5,7 +5,7 @@ This is the current design. Appendix A records its decisions and the changes fro
 ## How to read this
 
 - **Unmarked text is decided,** or follows directly from a decision. Decisions are cited like this: (D14). A decision without a number is cited by name: the entry-file decision, the account-pin decision, the standard-library decision. The numbers and the names are the ones in Appendix A. They are not the section numbers of `../reviews/00-review-synthesis.md`, which has its own D1–D16.
-- **What v2 said and no decision changed still stands,** and is written without a marker. The entry file's top-level `return` as the stack's outputs is one example.
+- **What v2 said and no decision changed still stands,** and is written without a marker.
 - **Proposed** marks something taken from the review synthesis or the provider-config design, or written here to make a decision concrete. It fits the decisions and nobody has confirmed it. Error codes, JSON field names and file names are proposed unless a decision names them.
 - **Open** marks something no decision covers. Section 16 lists every open item, numbered O1–O42. A number that a later decision closed stays in the list, marked closed, so that older references still resolve. D38 closed most of them with the answer the engine had already given, where that answer is what Terraform or Pulumi does or the only one the decisions leave.
 - Type names in examples (`aws.s3.Bucket`) are illustrative. Plugin catalogs own the real ones.
@@ -42,7 +42,7 @@ A stack is a directory with a `thermite.js`, and `thermite.ts` is accepted too (
 | `thermite.asset(path)` | a content-hashed file or directory |
 | `thermite.stage` | the stage name, a string |
 
-The entry file's top-level `return` is the stack's outputs.
+The entry file’s exports are the stack’s outputs. An older entry file may return an object instead. Mixing the two forms is `E_OUTPUTS`.
 
 A stage is a named deployment of a stack, such as `prod`, `dev` or `pr-482`. State is kept per stack and per stage (D8). Every command that works on a stage takes it as `--stage`, which has no default, as Pulumi stops when no stack is selected (D38, O3). **A stage exists once it is made** (D41), as a Terraform workspace once `terraform workspace new` makes it and a Pulumi stack once `pulumi stack init` does: `thermite stage new <name>` makes one for the stack, and `thermite init` makes `dev`. A command for a stage the stack doesn't have is `E_STAGE_UNKNOWN`, which lists the stack's stages, and its fix is the command that makes it. A new stage's first plan shows the target it pins at the top. A destroy empties a stage and leaves it. `thermite stage rm <name>` removes one, as `terraform workspace delete` and `pulumi stack rm` do (D44): a stage that still holds resources is `E_STAGE_NOT_EMPTY`, and `--force` removes it anyway, forgetting its resources and deleting nothing in the cloud.
 
@@ -425,22 +425,24 @@ Older docs call a plugin with resource types a provider. All plugins are built f
 ### 5.2 Loading a plugin
 
 ```js
-const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1" })   // a configured instance
+const aws = thermite.plugin("aws")   // configured with the plugin’s defaults
 const web = thermite.plugin("github.com/anomalyco/thermite-web/site@v3")          // components only
 ```
 
 - **`thermite.plugin(source, config?)` is a synchronous host function.** It can be called anywhere, at any time, any number of times, and it returns an immutable value (D14, D21).
-- **With config** it returns a configured instance. **Without config,** only the plugin's components can be used.
-- Passing config to a components-only plugin is an error. So is using a resource type without config (D21).
+- **Without config**, a plugin with types and no required fields gets the same instance as `{}`. A manifest can give an optional, non-secret string target a `default`; it is applied before hashing the config. Otherwise a plugin loaded without required settings exposes only components.
+- Passing config to a components-only plugin is an error. So is using a resource type without required config (D21).
 - **There is no `.with()`** (D22). A configured instance comes only from `thermite.plugin(source, config)`.
 - **There are no plugin globals and no default instances** (D14). With no ambient or mutable defaults there are no ordering rules: JS scoping guarantees a program holds an instance before it uses one.
 - Larger programs create their instances once in a shared file and import them (D14).
 
 ### 5.3 Sources and the lock
 
+- **Short names:** `aws` is `github.com/anomalyco/thermite/plugins/aws` on the default branch; `aws@ref` chooses a ref. The lock keeps the written source key and pins the selected commit and content hash.
 - **Source forms:** `thermite:<name>@<version>` for the registry, a local path, `github.com/org/repo/subdir@ref`, or a URL.
 - **The source must be found without running anything** (D14): a string literal in the call, a conditional on `thermite.stage` between literals, or a `const` at the top of the same file bound to one of those (D33). The lock reads the constant as it reads the literal. A name the file binds twice, a `let` or an imported constant is `E_PLUGIN_SOURCE`, because the lock can't tell what it holds.
 - **A local source is a path from the directory of the file that names it** (D32, O5), as a module's source is in Terraform and as an `import` is: `"../plugins/aws"` in `core/thermite.js` for the folder `plugins/aws` at the project's root, and `"./plugins/aws"` in a file at the root. It starts with `./` or `../`. `thermite.lock` keys a local source by the folder's path from the project's root, so every file that names one folder shares one pin, whatever string each writes.
+- **Project boundaries.** A directory containing `.thermiteignore`, `target`, or `node_modules` is a boundary. A command there cannot pick up a parent lock, and the enclosing project skips that subtree. Lock also skips directories with their own lockfile.
 - **Only `thermite lock` fetches.** It scans every program file of the project for `thermite.plugin("…")` sources, resolves all of them, for every stage, with nothing executed, and writes the pins to `thermite.lock`: content hashes and commits (D14, D15). A plugin folder's own files are no program files and aren't scanned: its tests are programs of projects of their own.
 - **Plan and apply load by hash.** A source with no pin is `E_PROVIDER_UNLOCKED`, and the fix is to run `thermite lock`.
 - **One version per plugin name per program.** Two versions are `E_PROVIDER_VERSION_CONFLICT`. Many instances of one plugin with different configs are fine.
@@ -725,7 +727,7 @@ aws.rds.Instance("main", { subnetIds: core.privateSubnetIds })
 ```
 
 - **The call is `thermite.outputs(path, { stage })`** (D15). It replaced `stackRef`. A stack is named by the path to its directory, and there is no app name in code.
-- **It returns the other stack's outputs:** what its entry file returned, as recorded in state at its last apply. The backend holds every stack and stage of the project in one store (D8), so this is a read from the configured backend.
+- **It returns the other stack's outputs:** what its entry file exported, as recorded in state at its last apply. The backend holds every stack and stage of the project in one store (D8), so this is a read from the configured backend.
 - **Pins are per output** (D18). The consumer's plan pins each output it used. A producer change to an output the consumer didn't use doesn't make the consumer's plan stale.
 - **`E_HAS_CONSUMERS`:** a producer can't remove an output a consumer uses, and can't be destroyed while it has consumers (D18).
 - **`E_STACK_CYCLE`:** two stacks can't reference each other (D18).
@@ -868,7 +870,7 @@ v1 is as simple as possible: a deploy tool with honest plans (D18), on a core th
 
 - A confined VM with no ambient I/O, host functions, lazy namespaces for large catalogs, located errors, and time and heap limits.
 - Named modules that are compiled once and evaluated on demand, for programs with several files.
-- Top-level `return`, for outputs.
+- Named exports for stack outputs, with top-level `return` supported for existing programs.
 - A driver-only standard library (section 5.11).
 - A clock and a random source that the host gives a runtime, and that can refuse a call, for plan mode (section 2.4).
 - Value labels, a control-flow hook and a hook on derivations, for pending values, provenance and secret handles (section 15.2).

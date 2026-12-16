@@ -17,7 +17,7 @@ if [[ -n ${THERMITE_BIN:-} && $THERMITE_BIN != /* ]]; then
   export THERMITE_BIN="$PWD/$THERMITE_BIN"
 fi
 cd "$(dirname "$0")/.."
-export PATH="$PATH:$HOME/.local/blood"
+source blood/scripts/toolchain.sh
 export TMPDIR="${TMPDIR:-$PWD/blood/out/tmp}"
 mkdir -p "$TMPDIR"
 unset THERMITE_RUNTIME_TAPE THERMITE_TAPE

@@ -1,14 +1,14 @@
-namespace thermite;
+namespace tmcli;
 
 /// The binary. The runtime backend is the tape THERMITE_RUNTIME_TAPE names, or psychoscript's Blood runtime (blood/PLAN.md).
 fn main() -> u8 {
     let code: u8 = 0u8
-    provide { std.sys.Host, http.DnsLookup, tls.NativeAes, thermite.JournalMemory } {
-        let raw: Vec<str> = thermite.raw_args()
-        let tape: str = thermite.env("THERMITE_RUNTIME_TAPE") ?? ""
+    provide { std.sys.Host, thermite.Native, thermite.JournalMemory } {
         provide { std.sys.ProcSys, rt.Https, rt.CommandBackend, ps.CodeStoreMem } {
+            let raw: Vec<str> = std.os.args()
+            let tape: str = thermite.env("THERMITE_RUNTIME_TAPE") ?? ""
             if tape.len > 0 { thermite_main_load(tape) }
-            code = thermite.cli(raw)
+            code = tmcli.cli(raw)
         }
     }
     code

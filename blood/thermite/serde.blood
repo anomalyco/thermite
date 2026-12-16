@@ -47,11 +47,9 @@ fn thermite.debug_str(s: str) -> str {
 }
 
 priv fn thermite_hex_short(c: u8) -> str {
-    let hi: u8 = c >> 4
-    let lo: u8 = c & 15u8
-    let digits: str = "0123456789abcdef"
-    if hi == 0u8 { return digits[lo.to_u64()..(lo.to_u64() + 1)].clone() }
-    "${digits[hi.to_u64()..(hi.to_u64() + 1)].clone()}${digits[lo.to_u64()..(lo.to_u64() + 1)].clone()}"
+    let out = ""
+    std.text.push_hex_u64(mut out, c.to_u64(), 0)
+    out
 }
 
 /// A float as serde writes it in a message (the text serde_json writes it as: `100.0`, `1e+20`).

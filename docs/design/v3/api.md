@@ -48,8 +48,8 @@ const data = thermite.component("data", () => {                      // keys dec
 })
 use1.acm.Certificate("cdn", { domainName: "anoma.ly" })
 
-// Outputs are the entry file's top-level return. A value may be pending or a handle.
-return { dbHost: data.db.endpoint }
+// Entry exports are stack outputs. A value may be pending or a handle.
+export const dbHost = data.db.endpoint
 ```
 
 The whole `thermite` object: `plugin`, `stage`, `component`, `outputs`, `secret`, `asset`. There is nothing else.
@@ -115,11 +115,13 @@ A plugin folder that two files name by two strings, `"../plugins/stripe"` in `ap
 `"./plugins/stripe"` in `plugins.js` at the root, is one pin: `thermite.lock` keys a local source by the folder's
 path from the root, `./plugins/stripe`.
 
+An empty `.thermiteignore` file in a directory stops project discovery above it. The parent lock scan skips that directory, `target`, `node_modules`, and subprojects with their own locks.
+
 ### 1.2 The entry file
 
 - **It runs top to bottom, and it runs many times:** several passes per plan and more during apply (D1, D2). It must give the same result every time. **Proposed:** it runs in plan mode, where there is no clock and there are no random numbers, and local time is UTC (section 1.4).
 - **Its only effects are calls on `thermite` and on plugin instances.** There is no network, file system, process, timer or package (psychoscript). The standard library is for plugin drivers only (section 9.8).
-- **Its top-level `return` is the stack's outputs:** an object of named values. A value may be plain data, a pending value or a secret handle. An entry file with no `return` has no outputs. This carries over from v2, and no decision changed it.
+- **Entry exports are stack outputs.** Each exported name is an output key, including aliases and re-exports. Values may be plain data, pending values or secret handles. An entry file with no exports can still return an object for compatibility. Mixing exports with a top-level `return` is `E_OUTPUTS`. With neither, outputs are empty.
 - **`thermite.ts` has its types erased, and nothing is compiled** (D38, O2). The entry file is `thermite.js` or `thermite.ts`, and a stack with both is `E_ENTRY_AMBIGUOUS`. A `.ts` file, the entry or one it imports, is parsed as TypeScript, and every annotation, interface, type alias, type argument, `as`, `satisfies`, `!`, `declare`, overload and type-only import becomes spaces: what runs has every line and column where the file has it, so a plan's `at` is the file's own line. Syntax that would need code to be made for it is `E_TYPESCRIPT`, at its line, with what to write instead: an enum, a namespace with values, a constructor parameter that is also a field, `import x = require()`, `export =`. The types are not checked: run `tsc --noEmit` for that, with `declare const thermite: any` for the one global. `thermite lock` reads `.ts` files for plugin sources, and `thermite init --ts` writes one. A plugin's files stay JavaScript.
 
 ### 1.3 Other files
@@ -214,9 +216,9 @@ Loads a plugin and returns an immutable value.
 | | |
 |---|---|
 | Status | Decided (D14, D21). It was `thermite.provider` before D21 |
-| `source` | Found without running the program, because `thermite lock` reads it (D14, D33): a string literal in the call, a conditional on `thermite.stage` between literals, or a `const` at the top of the same file bound to one of those. One of `thermite:<name>@<version>` (the registry), a local path, `github.com/org/repo/subdir@ref`, or a URL. A local path is read from the directory of the file that names it and starts with `./` or `../` (D32, section 1.1): the folder `plugins/stripe` at the root is `"./plugins/stripe"` in a file at the root and `"../plugins/stripe"` in `app/thermite.js`. A bare name such as `"stripe"` is no source |
-| `config` | An object that follows the plugin's config schema (section 9.2). Needed to use the plugin's resource types and reads. Not allowed for a plugin that only has components |
-| Returns | With `config`: a configured instance (section 3.1). Without: the plugin, with only its components usable |
+| `source` | Found without running the program, because `thermite lock` reads it (D14, D33): a string literal in the call, a conditional on `thermite.stage` between literals, or a `const` at the top of the same file bound to one of those. One of `thermite:<name>@<version>` (the registry), a local path, `github.com/org/repo/subdir@ref`, or a URL. A local path is read from the directory of the file that names it and starts with `./` or `../` (D32, section 1.1): the folder `plugins/stripe` at the root is `"./plugins/stripe"` in a file at the root and `"../plugins/stripe"` in `app/thermite.js`. A bare `name` or `name@ref` loads `plugins/name` from `anomalyco/thermite`, using the default branch if the ref is omitted |
+| `config` | An object that follows the plugin's config schema (section 9.2). Optional when no fields are required. Not allowed for a plugin that only has components |
+| Returns | With `config`: a configured instance (section 3.1). Without: equivalent to `{}` for plugins with types and no required fields; otherwise only components are usable |
 
 Semantics:
 
@@ -229,7 +231,7 @@ Semantics:
 7. **Proposed:** creating an instance contacts nothing. Its credentials are resolved the first time it's used.
 
 ```js
-const aws = thermite.plugin("github.com/anomalyco/thermite/plugins/aws@dev", { region: "us-east-1" })
+const aws = thermite.plugin("aws")
 const stripe = thermite.plugin(
   thermite.stage === "prod" ? "github.com/org/stripe@v1" : "./plugins/stripe",   // a stage conditional between literals
   { mode: thermite.stage === "prod" ? "live" : "test", apiKey: stripeKey },
@@ -241,7 +243,7 @@ const web = thermite.plugin("github.com/anomalyco/thermite-web/site@v3")        
 |---|---|---|
 | `E_PROVIDER_UNLOCKED` | Decided | The source has no pin in `thermite.lock`. Fix: run `thermite lock` |
 | `E_PROVIDER_VERSION_CONFLICT` | Decided | The program loads two versions of one plugin name |
-| `E_PLUGIN_SOURCE` | Decided (D14, D33, D38) | The source isn't a literal, a conditional between literals or a constant bound to one, or is none of the forms, such as a bare name |
+| `E_PLUGIN_SOURCE` | Decided (D14, D33, D38) | The source isn't a literal, a conditional between literals or a constant bound to one, or is none of the forms, such as a local path missing `./` |
 | `E_PLUGIN_LOAD` | Decided (D32, D38) | A local source names no plugin folder from its file's directory. The fix is the path that does |
 | `E_PLUGIN_NO_CONFIG` | Decided (D21, D38) | `config` was passed to a components-only plugin |
 | code open (O9) | Rule decided (D14) | The pinned plugin is older than the one state was written with. Downgrades are refused. The engine doesn't check it yet |
@@ -250,7 +252,7 @@ const web = thermite.plugin("github.com/anomalyco/thermite-web/site@v3")        
 
 To use one plugin's source in several places, bind it once at the top of the file, `const source = "./plugins/aws"`, and pass `source` (D33). A `let`, a name the file binds twice, an imported constant and a value computed at run time are `E_PLUGIN_SOURCE`: the lock can't read them. Making the instances in one file and importing them works too (section 10.3), and so does a helper function with the literal in its call.
 
-A type or a read of a plugin loaded without config is `E_PLUGIN_NEEDS_CONFIG` (D38). The shipped plugins are `thermite:command`, `thermite:http`, `thermite:build`, `thermite:random` and `thermite:file`, with no version: the pin records the binary's (D38, O6, `plugins/README.md`). A GitHub ref can be a tag, branch or commit: `github.com/anomalyco/thermite/plugins/aws@dev` pins the current commit of the `dev` branch (D38, O9). The `E_PROVIDER_*` codes keep the names D14 gave them (D38, O10).
+A type or a read of a plugin loaded without required config is `E_PLUGIN_NEEDS_CONFIG` (D38). The shipped plugins are `thermite:command`, `thermite:http`, `thermite:build`, `thermite:random` and `thermite:file`, with no version: the pin records the binary's (D38, O6, `plugins/README.md`). A GitHub ref can be a tag, branch or commit: `github.com/anomalyco/thermite/plugins/aws@dev` pins the current commit of the `dev` branch (D38, O9). The `E_PROVIDER_*` codes keep the names D14 gave them (D38, O10).
 
 ### 2.2 `thermite.stage`
 
@@ -306,7 +308,7 @@ Returns another stack's outputs.
 | Status | Decided (D15, D18). It replaced `stackRef` |
 | `path` | The path to the other stack's directory, such as `"../core"`, read from the stack's directory (D32, section 1.1). A string literal or a constant at the top of the file bound to one, as a plugin source is (D33): the check for cycles reads it without running anything. `"."` is this stack, for reading another stage of it |
 | `stage` | Always written (D36): `{ stage: thermite.stage }` for the stage being planned, or a stage's name such as `{ stage: "prod" }`, as Pulumi names a stack in full and Terraform's remote state names its workspace. Left out, it is `E_OPTION` |
-| Returns | A plain object: what that stack's entry file returned at its last apply. A secret output is a handle |
+| Returns | A plain object: what that stack's entry file exported at its last apply. A secret output is a handle |
 
 Semantics:
 
@@ -452,7 +454,7 @@ Rules:
 |---|---|---|
 | `E_ID_DERIVED` | Rule decided (D16), code proposed | The ID was built from a resource output |
 | `E_DUPLICATE_KEY` | Proposed | The same type and ID is declared twice under one component path |
-| `E_PLUGIN_NEEDS_CONFIG` | Decided (D21, D38) | A resource type or a read is used on a plugin that was loaded without config |
+| `E_PLUGIN_NEEDS_CONFIG` | Decided (D21, D38) | A resource type or a read is used on a plugin that was loaded without required config |
 | `E_UNKNOWN_TYPE`, `E_UNKNOWN_PROP`, `E_MISSING_PROP`, `E_PROP_TYPE` | Checks decided (D30), codes proposed | An unknown type or prop, a missing required prop, or a prop of the wrong type. The nearest names are listed |
 | `E_NO_SUCH_ATTR` | Decided (D30) | The program reads an output the type doesn't have |
 | `E_SECRET_LEAK` | Proposed (v2's name, with the provider-config design's scope) | A handle in a prop that doesn't accept secrets |
@@ -1199,7 +1201,7 @@ The review synthesis proposed `E_DRIFTED`: a check before every change that stop
 | `E_PROVIDER_UNLOCKED` | Decided | A `thermite.plugin` source has no pin in `thermite.lock` | Run `thermite lock` |
 | `E_PROVIDER_VERSION_CONFLICT` | Decided | The program loads two versions of one plugin name | Use one version |
 | `E_PROVIDER_CONFIG` | Proposed (PC) | An unknown config field, a wrong type, or a machine-class field set in code | Use one of the names listed |
-| `E_PLUGIN_SOURCE` | Decided (D33, D38) | A source the lock can't read (not a literal, a conditional between literals or a constant at the top of the file bound to one), or one that isn't one of the forms in section 2.1, such as a bare name | Write the literal, or bind it to a constant at the top of the file. A plugin folder is a path from the file's directory: the fix names it |
+| `E_PLUGIN_SOURCE` | Decided (D33, D38) | A source the lock can't read (not a literal, a conditional between literals or a constant at the top of the file bound to one), or one that isn't one of the forms in section 2.1, such as a local path missing `./` | Write the literal, or bind it to a constant at the top of the file. A plugin folder is a path from the file's directory: the fix names it |
 | `E_PLUGIN_LOAD` | Decided (D32, D38) | A local source that names no plugin folder from its file's directory, as when a stack in a subdirectory writes the path from the project's root | Write the path from the file's directory, which the error names (section 1.1) |
 | `E_PLUGIN_REFUSED` | Decided (D29) | A plugin's `plan()` refused a change. There is one diagnostic per refused resource, and all of them come in one pass | The plugin's own fix, when it gave one |
 
@@ -1248,7 +1250,7 @@ Each of these is an error by a decision, and D38 named them (O11).
 |---|---|---|
 | A `thermite.plugin` source the lock can't read without running the program | D14, D33 | `E_PLUGIN_SOURCE` |
 | Config is passed to a components-only plugin | D21 | `E_PLUGIN_NO_CONFIG` |
-| A resource type or a read is used on a plugin loaded without config | D21 | `E_PLUGIN_NEEDS_CONFIG` |
+| A resource type or a read is used on a plugin loaded without required config | D21 | `E_PLUGIN_NEEDS_CONFIG` |
 | The pinned plugin is older than the one state was written with | D14: downgrades are refused | open (O9); the engine doesn't check it yet |
 | A command would use a different backend than the one in `thermite.lock` | D15 | `E_BACKEND` |
 | The binary doesn't satisfy the thermite version in `thermite.lock` | D15 | `E_THERMITE_VERSION` |
@@ -1290,7 +1292,7 @@ A program refers to the folder by a source string (section 2.1). `thermite lock`
   "contract": 1,                                   // the version of this format
   "config": {                                      // what thermite.plugin(source, config) accepts
     "account":         { "type": "string", "class": "target", "verify": "account" },
-    "region":          { "type": "string", "class": "target", "required": true },
+    "region":          { "type": "string", "class": "target", "default": "us-east-1" },
     "role":            { "type": "string", "class": "access" },
     "accessKeyId":     { "type": "string", "class": "access", "secret": true },
     "secretAccessKey": { "type": "string", "class": "access", "secret": true },
@@ -1305,6 +1307,8 @@ A program refers to the folder by a source string (section 2.1). `thermite lock`
 
 - **No capabilities.** The manifest doesn't list the hosts, environment names, files or commands a plugin touches. Nothing would enforce the list (the no-sandbox decision), and a plan claims nothing about a plugin that the engine can't check. A plugin is a trusted dependency, like a Terraform provider: the lock pins its hash, the plan shows its source, and its code can be read.
 - **No wire description.** The manifest doesn't describe an API's operations, how a request is signed or where credentials are found. All of that is driver code (9.5), because the binary knows nothing about any cloud.
+
+An optional, non-secret string target can specify a `default`. Missing fields receive their defaults before instance hashing, target resolution and driver calls. Explicit values take precedence.
 
 **Config field classes.**
 

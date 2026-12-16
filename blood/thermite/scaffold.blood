@@ -31,18 +31,8 @@ priv fn sc_debug(text: str) -> str {
 
 /// What Rust's `std::io::Error` says for a failure, as the C library words it.
 priv fn sc_io_text(kind: std.sys.IoKind) -> str {
-    match kind {
-        std.sys.IoKind.NotFound => "No such file or directory (os error 2)",
-        std.sys.IoKind.Denied => "Permission denied (os error 13)",
-        std.sys.IoKind.Exists => "File exists (os error 17)",
-        std.sys.IoKind.NotDir => "Not a directory (os error 20)",
-        std.sys.IoKind.IsDir => "Is a directory (os error 21)",
-        std.sys.IoKind.Invalid => "Invalid argument (os error 22)",
-        std.sys.IoKind.NotEmpty => "Directory not empty (os error 39)",
-        std.sys.IoKind.TimedOut => "Connection timed out (os error 110)",
-        std.sys.IoKind.BrokenPipe => "Broken pipe (os error 32)",
-        std.sys.IoKind.Other { code } => "Unknown error ${code} (os error ${code})",
-    }
+    if kind is std.sys.IoKind.Other { code } { return "Unknown error $code (os error $code)" }
+    thermite.io_message(kind)
 }
 
 /// The largest description that is downloaded.
@@ -163,7 +153,8 @@ priv fn sc_type_args(resource: thermite.Resource) -> jv.Json {
 }
 
 /// thermite plugin new: writes the folder plugins/<name> under a directory, from a description.
-fn thermite.cmd_plugin_new(dir: str, name: str, from: str, only: Vec<str>, m: thermite.Machine) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.new_plugin(target: thermite.Stack, name: str, from: str, only: Vec<str>) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+    let dir = target.dir
     let fine: bool = name.len > 0 && name.byte(0) >= 'a' && name.byte(0) <= 'z'
     for i in 0..name.len {
         let c: u8 = name.byte(i)
@@ -269,7 +260,10 @@ fn thermite.cmd_plugin_new(dir: str, name: str, from: str, only: Vec<str>, m: th
     jv.Json.set(mut config, "token", token)
     jv.Json.set(mut manifest, "config", config)
     jv.Json.set(mut manifest, "ctx", jv.s(name))
-    let api: str = thermite.SCAFFOLD_API.replace("__BASE__", thermite.oa_server(root) ?? "https://api.example.com").replace("__ENV__", env).replace("__AUTH_HEADER__", auth.0).replace("__AUTH_PREFIX__", auth.1).replace("__NAME__", name)
+    let base_lit = jv.quote(thermite.oa_server(root) ?? "https://api.example.com")
+    let header_lit = jv.quote(auth.0)
+    let prefix_lit = jv.quote(auth.1)
+    let api: str = thermite.SCAFFOLD_API.replace("\"__ENV___BASE_URL\"", jv.quote("${env}_BASE_URL")).replace("\"__ENV___TOKEN\"", jv.quote("${env}_TOKEN")).replace("__NAME__", name).replace("\"__AUTH_HEADER__\"", header_lit).replace("\"__AUTH_PREFIX__\"", prefix_lit).replace("\"__BASE__\"", base_lit)
     let harness = jv.obj()
     jv.Json.set(mut harness, "base", jv.s("${env}_BASE_URL"))
     jv.Json.set(mut harness, "token", jv.s("${env}_TOKEN"))

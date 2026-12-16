@@ -73,26 +73,18 @@ priv fn backend_bad_xml() -> thermite.StoreError {
     thermite.StoreError { text: "invalid S3 XML response; verify bucket and endpoint" }
 }
 
+// xml.decode leaves unknown entities intact. S3 keys and continuation
+// tokens must never silently keep a malformed reference.
 priv fn backend_unescape(value: str) -> str fails { thermite.StoreError } {
-    let out: str = ""
     let at: u64 = 0
-    while at < value.len {
-        let amp: u64 = value.find_from("&", at) ?? value.len
-        out.push(value[at..amp])
-        if amp == value.len { break }
-        let end: u64 = value.find_from(";", amp) ?? fail backend_bad_xml()
-        let entity: str = value[(amp + 1)..end].clone()
-        if entity == "amp" { out.push("&") }
-        else if entity == "lt" { out.push("<") }
-        else if entity == "gt" { out.push(">") }
-        else if entity == "quot" || entity == "#34" { out.push("\"") }
-        else if entity == "apos" || entity == "#39" { out.push("'") }
-        else if entity == "#13" || entity == "#xD" { out.push("\r") }
-        else if entity == "#10" || entity == "#xA" { out.push("\n") }
-        else { fail backend_bad_xml() }
+    while thermite.find_from(value, "&", at) is .Some(amp) {
+        let end = value.find_from(";", amp) ?? fail backend_bad_xml()
+        if thermite.find_from(value[(amp + 1)..end], "&", 0).is_some() { fail backend_bad_xml() }
+        let ref = value[amp..(end + 1)]
+        if xml.decode(ref) == ref { fail backend_bad_xml() }
         at = end + 1
     }
-    out
+    xml.decode(value)
 }
 
 // S3 can return an incomplete XML document even on HTTP 200. Require a
@@ -105,21 +97,25 @@ priv fn backend_xml(text: str, root: str) -> BackendXml fails { thermite.StoreEr
     let key = ""
     let etag = ""
     let has_etag = false
-    let at: u64 = 0
-    while at < text.len {
-        let open: u64 = text.find_from("<", at) ?? text.len
-        let value: str = text[at..open].clone()
-        if open == text.len {
-            if value.trim() != "" { fail backend_bad_xml() }
+    let scanner = xml.Scanner.with_options(xml.Options { max_attributes: 64 })
+    scanner.push(text)
+    scanner.finish()
+    let value = ""
+    loop {
+        let step = scanner.next() ?? fail backend_bad_xml()
+        let .Token(token) = step else {
+            if !(step is .Eof) || value.trim() != "" { fail backend_bad_xml() }
             break
         }
-        let end: u64 = text.find_from(">", open) ?? fail backend_bad_xml()
-        let tag: str = text[(open + 1)..end].clone()
-        at = end + 1
+        if token.kind is .Text {
+            value = text[token.start..token.end].clone()
+            continue
+        }
         if closed { fail backend_bad_xml() }
-        if tag.starts_with("/") {
-            let name: str = stack.pop() ?? fail backend_bad_xml()
-            if tag != "/$name" { fail backend_bad_xml() }
+        let name = text[token.name_start..token.name_end].clone()
+        if token.kind is .EndTag {
+            let expected = stack.pop() ?? fail backend_bad_xml()
+            if name != expected { fail backend_bad_xml() }
             if stack.len() == 0 { closed = true }
             if stack.len() == 1 {
                 if name == "Code" {
@@ -161,11 +157,11 @@ priv fn backend_xml(text: str, root: str) -> BackendXml fails { thermite.StoreEr
             }
         } else {
             if value.trim() != "" { fail backend_bad_xml() }
-            if stack.len() == 0 && tag.starts_with("?xml ") && tag.ends_with("?") { continue }
-            let stop: u64 = tag.find(" ") ?? (tag.find("/") ?? tag.len)
-            let name: str = tag[0..stop].clone()
+            if stack.len() == 0 && token.kind is .Pi && name == "xml" { value = ""; continue }
+            if !(token.kind is .StartTag | .EmptyTag) { fail backend_bad_xml() }
             if stack.len() == 0 && name != root { fail backend_bad_xml() }
-            if name == "" || name.starts_with("!") || stack.len() >= 16 { fail backend_bad_xml() }
+            if stack.len() >= 16 { fail backend_bad_xml() }
+            let empty = token.kind is .EmptyTag
             // Never interpret a suffix of a nested key, validator or page flag.
             if stack.len() > 0 {
                 let parent = stack[stack.len() - 1].clone()
@@ -173,26 +169,26 @@ priv fn backend_xml(text: str, root: str) -> BackendXml fails { thermite.StoreEr
                     parent == "NextContinuationToken" || parent == "EncodingType" || parent == "Code" { fail backend_bad_xml() }
             }
             if name == "Contents" {
-                if stack.len() != 1 || tag != name { fail backend_bad_xml() }
+                if stack.len() != 1 || empty || token.attr_count != 0 { fail backend_bad_xml() }
                 key = ""
                 etag = ""
                 has_etag = false
             }
             if root == "ListBucketResult" && (name == "Key" || name == "ETag") {
                 if stack.len() != 2 || stack[1] != "Contents" { fail backend_bad_xml() }
-                if tag == "ETag/" || tag == "ETag /" {
+                if name == "ETag" && empty && token.attr_count == 0 {
                     if has_etag { fail backend_bad_xml() }
                     has_etag = true
                     continue
                 }
-                if tag != name { fail backend_bad_xml() }
+                if empty || token.attr_count != 0 { fail backend_bad_xml() }
             }
             if name == "IsTruncated" || name == "KeyCount" || name == "NextContinuationToken" || name == "EncodingType" {
-                if stack.len() != 1 || tag != name { fail backend_bad_xml() }
+                if stack.len() != 1 || empty || token.attr_count != 0 { fail backend_bad_xml() }
             }
-            if tag.ends_with("/") { continue }
-            stack.push(name)
+            if !empty { stack.push(name) }
         }
+        value = ""
     }
     if !closed { fail backend_bad_xml() }
     result

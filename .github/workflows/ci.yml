@@ -16,11 +16,10 @@ concurrency:
 jobs:
   build:
     name: Blood
-    # A cold 0.0.2 build peaks at 21 GiB even with one codegen job.
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
-      B2_JOBS: "1"
+      BLOOD_JOBS: "1"
       BLOOD_THREADS: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

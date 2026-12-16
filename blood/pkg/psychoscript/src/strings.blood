@@ -1698,7 +1698,6 @@ priv fn str_push_entry(
 /// The common case appends a slot: `grow_refs` is already in step with `entries`, so the
 /// entry goes in whole instead of a blank one being pushed, caught up and then overwritten.
 @inline
-@inline
 priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -> u32 {
     if tbl.free_ids.is_empty() && tbl.grow_refs.len() == tbl.entries.len() {
         tbl.entries.push(StrEntry {

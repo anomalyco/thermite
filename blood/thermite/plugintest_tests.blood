@@ -19,7 +19,7 @@ test "plugin test's variables are what its runs read, over the machine's" {
 
 test "plugin test's scratch is removed with everything in it" {
     provide { std.sys.Host } {
-        let root: str = "${thermite.pt_scratch()}-removal-test"
+        let root: str = "${thermite.pt_scratch(std.sys.Process.pid().to_u64())}-removal-test"
         std.sys.Fs.make_dir_all(thermite.join(root, "0/case/thermite-test/.thermite"))?
         std.sys.Fs.write(thermite.join(root, "0/case/thermite-test/.thermite/key"), thermite.pt_bytes("k"))?
         assert thermite.store_is_dir(root)

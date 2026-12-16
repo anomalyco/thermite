@@ -12,7 +12,7 @@ right and this page gets fixed.
 State uses the native backend in `thermite.lock`: local or S3 with KMS. See [backend setup](backends.md).
 
 A stack is a directory with a `thermite.js`, or a `thermite.ts` whose types are erased before it runs and never
-checked. The project is the nearest directory at or above it that holds `thermite.lock`, which only commands write.
+checked. The entry file’s named exports are the stack’s outputs. Older programs can return an object instead, but cannot combine both forms. The project is the nearest directory at or above it that holds `thermite.lock`, which only commands write.
 A program is plain JavaScript that declares what should exist. Running it changes nothing, and it runs many times per
 plan, so it gives the same result every time.
 
@@ -26,10 +26,11 @@ const bucket = aws.s3.Bucket("assets", { versioning: true })          // a resou
 const api = aws.lambda.Function("api", {
   code: thermite.asset("./api/dist"),                                  // a content-hashed file or folder
   subnetIds: network.privateSubnetIds,
-  environment: { BUCKET: bucket.name },                                // pending on the first deploy: it flows
+  environment: { BUCKET: bucket.bucket },                              // pending on the first deploy: it flows
 }, { retry: { attempts: 3 } })
 
-return { bucket: bucket.name, api: api.arn }                           // the stack's outputs
+export const bucketName = bucket.bucket
+export const apiArn = api.arn
 ```
 
 `thermite` is the only global: `plugin`, `stage`, `component`, `outputs`, `secret` and `asset`. There is
@@ -40,7 +41,7 @@ nothing else on it.
 1. **Nothing is awaited and nothing is caught.** Every call is synchronous. A resource call declares and returns a
    record at once. A failure happens at apply and is a typed error in apply's output, never an exception: no
    `await`, no promise, no `try` around a resource.
-2. **Every instance is a `thermite.plugin(source, config)` call.** No global but `thermite`, no default instance,
+2. **Every instance is a `thermite.plugin(source, config?)` call.** No global but `thermite`, no default instance,
    no `.with()`. Another region or account is another call, and settings are shared with an object and a spread.
 3. **A logical ID is an explicit string known at plan:** a literal, a constant, `thermite.stage`, an item of plain
    data or of a read. Never anything built from a resource output, pending or known (`E_ID_DERIVED`).
@@ -56,6 +57,10 @@ nothing else on it.
    `github`. The type names on this page are examples.
 
 ## Files and paths
+
+Put an empty `.thermiteignore` file inside a directory to keep it separate from its parent project.
+The parent lock skips that subtree, and commands inside it do not search above it for a lock.
+`target` and `node_modules` have the same boundary. A nested project’s lock also stops the parent scan.
 
 ```text
 shop/                    the project: the directory with thermite.lock
@@ -81,12 +86,19 @@ packages and no Node built-ins: code from outside the project comes as a plugin.
 | Call | Returns | Notes |
 |---|---|---|
 | `thermite.plugin(source, config)` | An instance: its types and reads are `instance.service.Name` | `config` follows the plugin's config schema (`thermite schema <plugin>`). A field left `undefined` is left out. `account` may be left out: the first deploy of a stage pins the one the credentials reach |
-| `thermite.plugin(source)` | The plugin's components only | For a plugin that only has components. Config on one is `E_PLUGIN_NO_CONFIG` |
+| `thermite.plugin(source)` | An instance when the plugin has types and no required fields; otherwise components only | Same as `{}` for an instance. Config on a components-only plugin is `E_PLUGIN_NO_CONFIG` |
 | `thermite.stage` | The stage's name, from `--stage`: a stage the stack has (`thermite stage new`) | The same in every pass. Map stages by name: `{ prod: "1111", staging: "3333" }[thermite.stage]` |
 | `thermite.component(id, fn, options?)` | What `fn` returns | Keys declared in `fn` start with `id/`. `options`: `{ renamedFrom: "old-path" }` moves every key under the old path |
 | `thermite.outputs(path, { stage })` | The other stack's outputs at its last apply: plain data, a handle for a secret output | `stage` is always written: `{ stage: thermite.stage }` for this stage, `{ stage: "prod" }` for another. `"."` is this stack, for another stage of it |
 | `thermite.secret(name)` | Handle scoped to this stack and stage | `thermite secret set <name> --stage <stage>` reads from stdin |
 | `thermite.asset(path)` | An asset, for a prop that takes files | Hashed at plan. `.hash` is plain data: `triggers: [thermite.asset("./migrations").hash]` |
+
+```js
+const aws = thermite.plugin("aws")
+aws.s3.Bucket("photos", {})
+```
+
+The AWS plugin defaults to `us-east-1`. Pass `{ region: "eu-west-1" }` as the second argument to override it.
 
 **A plugin source** is one of these, written as a string literal in the call, as a conditional between literals
 (`thermite.stage === "prod" ? "github.com/anomalyco/thermite/plugins/aws@dev" : "../plugins/aws"`), or as a `const` at the top of the
@@ -94,6 +106,7 @@ same file bound to one of those, so that `thermite lock` finds it without runnin
 
 | Source | Is |
 |---|---|
+| `"aws"`, `"aws@dev"` | The `plugins/aws` folder in `anomalyco/thermite`, on its default branch or at the named ref |
 | `"./plugins/x"`, `"../plugins/x"` | A plugin folder, from the directory of the file that names it. Always starts with `./` or `../` |
 | `"thermite:command"`, `"thermite:http"`, `"thermite:build"`, `"thermite:random"`, `"thermite:file"` | A plugin the binary ships. No version |
 | `"github.com/anomalyco/thermite/plugins/aws@dev"` | GitHub: `github.com/owner/repo/path@ref`. Omit the path for the repository root, the ref for its default branch. |
@@ -232,7 +245,7 @@ load no plugin of their own.
 
 ## Other stacks
 
-`thermite.outputs("../core", { stage: thermite.stage })` reads what that stack returned at its last apply, from
+`thermite.outputs("../core", { stage: thermite.stage })` reads what that stack exported at its last apply, from
 state, at plan.
 
 - The plan pins each output the program uses. One that changed before the apply makes the plan stale.
@@ -300,12 +313,12 @@ are the ones a program's author meets.
 | `E_SYNTAX`, `E_PROGRAM` | The file doesn't parse; JavaScript's own error | Fix the line |
 | `E_NONDETERMINISTIC` | A clock read or a random number | Take times and random values from a resource or a read |
 | `E_IMPORT` | An import that isn't a relative file of the project | Import by relative path; a package is a plugin |
-| `E_PLUGIN_SOURCE` | A source that isn't a literal or a constant bound to one, or a bare name | Write the path the fix names |
+| `E_PLUGIN_SOURCE` | A source that isn't a literal or a constant bound to one, or an invalid path | Write the path the fix names |
 | `E_PLUGIN_LOAD` | A local source that names no plugin folder from its file's directory | Write the path the fix names |
 | `E_PROVIDER_UNLOCKED` | A source with no pin | `thermite lock` |
 | `E_PROVIDER_VERSION_CONFLICT` | Two versions of one plugin | Name one version everywhere |
 | `E_PROVIDER_CONFIG` | An unknown, missing or mistyped config field | One of the names listed |
-| `E_PLUGIN_NO_CONFIG`, `E_PLUGIN_NEEDS_CONFIG` | Config on a components-only plugin; a type of a plugin loaded without config | Drop the config; add one |
+| `E_PLUGIN_NO_CONFIG`, `E_PLUGIN_NEEDS_CONFIG` | Config on a components-only plugin; a type of a plugin loaded without required config | Drop the config; add one |
 | `E_UNKNOWN_TYPE` | A name the plugin doesn't have, often one without its service | The call the fix names: `instance.<service>.<Type>(…)` |
 | `E_UNKNOWN_PROP`, `E_MISSING_PROP`, `E_PROP_TYPE` | Props that don't fit the schema | The names and types listed |
 | `E_NO_SUCH_ATTR` | An output or a field the type doesn't have | One of the names listed |

@@ -281,7 +281,7 @@ test "store reuses only byte-identical private plans, including the pinned reads
         // Identical contents in a legacy mode must be republished privately.
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.close_quiet(move fd)
-        std.os.fchmod(fd.borrow().raw_fd(), 420)?
+        provide { std.os.Libc } { std.os.fchmod(fd.borrow().raw_fd(), 420)? }
         thermite.Store.save_plan(store, ".", "dev", id, plan)?
         assert thermite_store_private(std.sys.Fs.stat(path)?)
         assert std.sys.Fs.read_text(path)? == jv.Json.pretty(plan)

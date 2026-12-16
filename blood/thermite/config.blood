@@ -4,7 +4,7 @@ namespace thermite;
 /// long a stack's lock lasts and how many plugin calls run at once. The environment is `std.sys.Env` and the clock
 /// `std.sys.Time`, which the root provides (a test provides its own). Blood can't list the environment, only read a
 /// variable by name (BLOOD-FINDINGS.md), which is all thermite does with it.
-struct thermite.Machine {
+pub struct thermite.Machine {
     /// How long a stack's lock lasts without being renewed: THERMITE_LOCK_LEASE_MS, else 60 s.
     lock_lease_ms: u64
     /// How many plugin calls an apply or a destroy makes at once (Rust: `apply::PARALLEL`).

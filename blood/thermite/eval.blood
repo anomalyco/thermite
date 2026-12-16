@@ -404,15 +404,16 @@ fn thermite.ctx_reads_of(ctx: thermite.EvalCtx, stack: str) -> Vec<str> needs { 
 /// The content hash of a file or a directory under the stack's directory.
 fn thermite.ctx_asset(mut ctx: thermite.EvalCtx, path: str) -> Option<str> needs { std.sys.Host } {
     for a in ctx.assets { if a.path == path { return a.hash.clone() } }
-    let full: str = thermite.join(ctx.stack_dir, path)
     let hash: Option<str> = .None
-    if thermite.store_is_dir(full) {
-        hash = try { .Some(thermite.hash_folder(full)?) } catch { thermite.Diag { .. } => .None }
-    } else {
-        let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
-        match bytes {
-            .Some(b) => { hash = .Some("sha256:${thermite.sha256_hex(b)}") },
-            .None => (),
+    if thermite.confined_path(ctx.stack_dir, path) is .Some(full) {
+        if thermite.store_is_dir(full) {
+            hash = try { .Some(thermite.hash_folder(full)?) } catch { thermite.Diag { .. } => .None }
+        } else {
+            let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+            match bytes {
+                .Some(b) => { hash = .Some("sha256:${thermite.sha256_hex(b)}") },
+                .None => (),
+            }
         }
     }
     ctx.assets.push(thermite.AssetEntry { path: path.clone(), hash: hash.clone() })
@@ -926,7 +927,7 @@ fn thermite.program_error(error: rt.RunError) -> thermite.Diag {
     thermite.Diag.at_opt(thermite.diag("E_PROGRAM", "the program failed: $first", "fix the program. The error is JavaScript's own, not thermite's"), at)
 }
 
-/// The stack's outputs: the entry file's top-level return.
+/// The stack's outputs: the entry file's exports or its legacy top-level return.
 priv fn thermite_outputs(mut w: thermite.World, returned: thermite.Crossed, name: str, mut out: thermite.PassOutput) needs { thermite.HandleStore } {
     let at: str = match thermite.ctx_sites(mut w.ctx, name) {
         .Some(sites) => match sites.returns { .Some(line) => "$name:$line", .None => name.clone() },
@@ -985,6 +986,23 @@ fn thermite.run_pass(input: thermite.PassInput) -> thermite.PassOutput needs { t
     w.state = thermite.pass_state_empty()
     w.entry_name = name.clone()
     w.entry_code = entry.code.clone()
+    if entry.entry_outputs.len > 0 {
+        match thermite.ctx_sites(mut w.ctx, name) {
+            .Some(sites) => match sites.returns {
+                .Some(line) => {
+                    out.diagnostics.push(thermite.Diag.at(
+                        thermite.diag("E_OUTPUTS", "the entry file mixes exports and a top-level return", "use named exports for all stack outputs and remove the top-level return"),
+                        "$name:$line",
+                    ))
+                    thermite.EvalBox.put(w)
+                    return out
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        w.entry_code.push(entry.entry_outputs)
+    }
     let spec: rt.RunSpec = thermite.pass_spec(w.ctx.stage)
     thermite.EvalBox.put(w)
     let script = rt.Script { name: "<program>", code: thermite.PASS_SCRIPT }

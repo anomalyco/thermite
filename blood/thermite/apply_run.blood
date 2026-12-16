@@ -45,6 +45,7 @@ fn thermite.crashed() -> thermite.Diag {
 struct thermite.Run {
     o: thermite.Opened
     id: str
+    lease_ms: u64
     plan: str
     state: thermite.State
     /// Rows that held an intent when the run started: a call may have been in flight when an earlier run died.
@@ -54,21 +55,13 @@ struct thermite.Run {
 }
 
 /// Where a run's events go (Rust: the `events` sink an apply and a destroy take): printed as lines of JSON
-/// (`thermite.JsonEvents`) or as text (`thermite.TextEvents`) by the CLI, or kept or dropped by plugin test.
-service thermite.Events {
+/// or as text by the CLI, or kept or dropped by plugin test.
+pub service thermite.Events {
     fn event(e: jv.Json);
 }
 
-layer thermite.JsonEvents: thermite.Events needs { std.sys.Stdio } {
-    fn event(e: jv.Json) { thermite.line(e) }
-}
-
-layer thermite.TextEvents: thermite.Events needs { std.sys.Stdio } {
-    fn event(e: jv.Json) { thermite.say(thermite.event_text(e)) }
-}
-
 /// What nobody listens to (Rust: plugintest's `quiet`).
-layer thermite.QuietEvents: thermite.Events {
+pub layer thermite.QuietEvents: thermite.Events {
     fn event(e: jv.Json) { () }
 }
 
@@ -80,21 +73,25 @@ fn thermite.run_event(name: str, fields: jv.Json) needs { thermite.Events } {
     thermite.Events.event(out)
 }
 
-/// An event as the CLI prints it without --json: "<name>: <what>" (main.rs's `events`).
-fn thermite.event_text(out: jv.Json) -> str {
-    let name: str = jv.Json.get(out, "event").text()
-    let what: str = ""
-    if name == "preview" { what = "as previewed, ${jv.Json.write(jv.Json.get(out, "approved"))}" }
-    else if name == "retry" { what = "${jv.Json.get(out, "key").text()} after ${jv.Json.get(out, "tag").text()} (attempt ${jv.Json.write(jv.Json.get(out, "attempt"))})" }
-    else { what = jv.Json.get(out, "key").as_str() ?? (jv.Json.get(out, "plan").as_str() ?? "") }
-    "$name: $what"
-}
-
 /// Writes the journal (Rust: `Run::save`). A run that was killed writes nothing more.
 fn thermite.run_save(mut run: thermite.Run) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
     if thermite.Crash.dead() { fail thermite.crashed() }
     // Remote save checks ownership against the very ETag it replaces.
-    if run.o.store.remote.is_none() && run.plan.len > 0 && !thermite_owns_lock(run.o, run.id) { fail thermite_lost_lock(run.id) }
+    if run.o.store.remote.is_none() && run.plan.len > 0 {
+        let lock = thermite.Store.lock_holder(run.o.store, run.o.stack, run.o.stage) ?? .None
+        if !thermite_held_by(lock, run.id) { fail thermite_lost_lock(run.id) }
+        // A stream of local checkpoints can starve the background renewer: both
+        // lock the same directory. Renew between writes if it missed its tick.
+        if lock is .Some(h) {
+            let now = thermite.now_ms()
+            if h.expires <= now { fail thermite_lost_lock(run.id) }
+            if h.expires - now <= run.lease_ms / 2 {
+                try { thermite.Store.renew(run.o.store, run.o.stack, run.o.stage, run.id, now, run.lease_ms)? } catch {
+                    e => fail thermite.store_failed(e),
+                }
+            }
+        }
+    }
     try { thermite.Store.save_owned(run.o.store, mut run.state, run.id)? } catch {
         e => fail thermite.store_failed(e),
     }
@@ -293,7 +290,7 @@ fn thermite.run_delete(mut run: thermite.Run, key: str, cleanup: bool) needs { t
 /// left to delete.
 fn thermite.run_delete_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool) -> Option<thermite.Row> needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
     let row: thermite.Row = match thermite.rows_get(run.state.rows, key) { .Some(r) => r, .None => return .None }
-    if !cleanup && row.retain && !thermite.Row.is_stub(row) {
+    if !cleanup && row.retain {
         // Retained: the row is dropped and the resource is left alone (D16).
         let _ = thermite.State.remove_row(mut run.state, key)
         try { thermite_checkpoint(mut run, mut batch)? } catch { d => fail thermite.failed_store(key, d) }
@@ -432,28 +429,4 @@ fn thermite.result_json(run: thermite.Run, outcome: str, applied: Vec<thermite.A
     jv.Json.set(mut out, "next", jv.null())
     for i in 0..extra.keys.len() { jv.Json.set(mut out, extra.keys[i], extra.items[i].clone()) }
     out
-}
-
-/// Whether the command asks before it changes anything (Rust: `ask::asks`): of a person at a terminal, and of nobody
-/// else.
-fn thermite.asks(yes: bool, json: bool) -> bool needs { std.sys.Host } {
-    let terminal: bool = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
-    let ci_value: str = thermite.env("CI") ?? ""
-    let ci: bool = ci_value.len > 0 && ci_value != "false" && ci_value != "0"
-    !yes && !json && terminal && !ci
-}
-
-/// Asks, and reads the answer. Only "yes" goes on, as with Terraform.
-fn thermite.confirm(question: str) -> bool needs { std.sys.Stdio } {
-    thermite.out("$question Only 'yes' will be accepted: ")
-    let b = std.bytes.Bytes.new()
-    loop {
-        let got: u64 = std.sys.Stdio.read_in(mut b) ?? 0
-        if got == 0 { break }
-        let text: str = std.text.from_utf8_lossy(b.view_of())
-        if thermite.has_text(text, "\n") { break }
-    }
-    let answer: str = std.text.from_utf8_lossy(b.view_of())
-    let line: str = match thermite.find_from(answer, "\n", 0) { .Some(i) => answer[0..i].clone(), .None => answer.clone() }
-    line.trim() == "yes"
 }

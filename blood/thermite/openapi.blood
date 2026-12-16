@@ -169,7 +169,10 @@ priv fn oa_resolve(d: jv.Json, n: thermite.OaNode) -> thermite.OaNode {
 }
 
 /// The JSON type of a schema: "string", "object" and so on, whatever way it is written.
-priv fn oa_kind(d: jv.Json, n: thermite.OaNode) -> str {
+priv fn oa_kind(d: jv.Json, n: thermite.OaNode) -> str { oa_kind_at(d, n, 0) }
+
+priv fn oa_kind_at(d: jv.Json, n: thermite.OaNode, depth: u64) -> str {
+    if depth > thermite.OA_MAX_DEPTH { return "" }
     let s: thermite.OaNode = oa_resolve(d, n)
     let ty: jv.Json = jv.Json.get(s.v, "type")
     if ty.kind is jv.Kind.Str { return ty.s.clone() }
@@ -185,7 +188,7 @@ priv fn oa_kind(d: jv.Json, n: thermite.OaNode) -> str {
             .Some(i) => {
                 if s.v.items[i].kind is jv.Kind.Arr {
                     for j in 0..s.v.items[i].items.len() {
-                        let k: str = oa_kind(d, oa_node(s.v.items[i].items[j].clone(), "${s.at}/$key/$j"))
+                        let k: str = oa_kind_at(d, oa_node(s.v.items[i].items[j].clone(), "${s.at}/$key/$j"), depth + 1)
                         if k.len > 0 && k != "null" { return k }
                     }
                 }

@@ -20,18 +20,17 @@ fn thermite.destroy_locked(o: thermite.Opened, m: thermite.Machine, run_id: str)
         let d = thermite.diag("E_HAS_CONSUMERS", "${consumers.keys[0]} uses the outputs ${std.text.join(names, ", ")} of this stack", "change or destroy the consumers first")
         diagnostics.push(thermite.Diag.with(d, "consumers", consumers.clone()))
     }
-    let run = thermite.Run { o: o.clone(), id: run_id.clone(), plan: "", state: state.clone(), recovering: [], saves: 0 }
+    let run = thermite.Run { o: o.clone(), id: run_id.clone(), lease_ms: m.lock_lease_ms, plan: "", state: state.clone(), recovering: [], saves: 0 }
     let changes = jv.arr()
     let verified: Vec<str> = []
     for row in state.rows {
         changes.items.push(thermite.PlanChange.json(thermite.delete_marker(row)))
-        if thermite.Row.is_stub(row) { continue }
-        // Protect is checked before retain: a protected resource isn't forgotten either.
+        // Protect is checked before retain: a protected resource isn't forgotten either, even as a create stub.
         if row.protect {
             let verb: str = if row.retain { "forget" } else { "delete" }
             diagnostics.push(thermite.Diag.with(thermite.diag("E_PROTECTED", "${row.key} is protected, and a destroy would $verb it", "set protect to false and apply, then destroy"), "key", jv.s(row.key)))
         }
-        if row.retain { continue }
+        if row.retain || thermite.Row.is_stub(row) { continue }
         let plugin: thermite.Plugin = match thermite.run_plugin(row.plugin.hash) {
             .Some(p) => p,
             .None => {
@@ -240,43 +239,8 @@ priv fn thermite_destroy_land(f: thermite.Flight, mut applied: Vec<thermite.Appl
     }
 }
 
-/// thermite destroy --stage <stage>: prints its events and its result, and gives the exit code.
-fn thermite.cmd_destroy(dir: str, args: thermite.Args, m: thermite.Machine, dir_flag: str) -> u8 needs { http.HostLookup, tls.Aes, std.sys.Host, thermite.JournalCache, rt.Backend } fails { thermite.Diag } {
-    let opened = try { thermite.open_stack(dir, args.stage)? } catch {
-        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
-    }
-    if thermite.asks(args.yes, args.json) {
-        let state: thermite.State = thermite.Opened.state(opened)?
-        thermite.render_destroy(thermite.State.json(state))
-        if state.rows.len() > 0 && !thermite.confirm("Destroy all of it? There is no undo.") {
-            thermite.say("destroy cancelled: nothing was changed")
-            return thermite.EXIT_FAILED
-        }
-    }
-    let seed: Vec<u8> = thermite.handle_seed()?
-    let result: jv.Json = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {
-        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
-        thermite.EvalBox.put(thermite.eval_world(opened))
-        if args.json {
-            provide { thermite.JsonEvents } { thermite.engine_destroy(opened, m)? }
-        } else {
-            provide { thermite.TextEvents } { thermite.engine_destroy(opened, m)? }
-        }
-    }
-    if args.json { thermite.line(result) } else { thermite.render_result(result) }
-    thermite.exit_of(result)
-}
-
 /// thermite destroy of an opened stack (Rust: `Engine::destroy`): under the stack's lock, which it lets go of, with
 /// any abort asked of it, whatever happened. Its events go to `thermite.Events`.
 fn thermite.engine_destroy(o: thermite.Opened, m: thermite.Machine) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     thermite_locked_command(o, m, .Destroy)?
-}
-
-/// The exit code of an apply's or a destroy's result.
-fn thermite.exit_of(result: jv.Json) -> u8 {
-    let outcome: str = jv.Json.get(result, "outcome").as_str() ?? ""
-    if outcome == "converged" { return thermite.EXIT_OK }
-    if outcome == "incomplete" { return thermite.EXIT_INCOMPLETE }
-    thermite.EXIT_FAILED
 }

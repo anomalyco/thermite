@@ -44,32 +44,7 @@ struct thermite.Sealed {
 
 /// Rust's `io::Error` as it displays an OS error: the C library's text and the code.
 fn thermite.store_io_text(e: std.sys.IoError) -> str {
-    match e.kind {
-        std.sys.IoKind.NotFound => "No such file or directory (os error 2)",
-        std.sys.IoKind.Denied => "Permission denied (os error 13)",
-        std.sys.IoKind.Exists => "File exists (os error 17)",
-        std.sys.IoKind.NotDir => "Not a directory (os error 20)",
-        std.sys.IoKind.IsDir => "Is a directory (os error 21)",
-        std.sys.IoKind.Invalid => "Invalid argument (os error 22)",
-        std.sys.IoKind.NotEmpty => "Directory not empty (os error 39)",
-        std.sys.IoKind.TimedOut => "Connection timed out (os error 110)",
-        std.sys.IoKind.BrokenPipe => "Broken pipe (os error 32)",
-        std.sys.IoKind.Other { code } => thermite_store_errno(code),
-    }
-}
-
-priv fn thermite_store_errno(code: i32) -> str {
-    let text: str = if code == 1i32 { "Operation not permitted" }
-        else if code == 5i32 { "Input/output error" }
-        else if code == 18i32 { "Invalid cross-device link" }
-        else if code == 24i32 { "Too many open files" }
-        else if code == 28i32 { "No space left on device" }
-        else if code == 30i32 { "Read-only file system" }
-        else if code == 36i32 { "File name too long" }
-        else if code == 40i32 { "Too many levels of symbolic links" }
-        else if code == 122i32 { "Disk quota exceeded" }
-        else { "Unknown error $code" }
-    "$text (os error $code)"
+    thermite.io_message(e.kind)
 }
 
 /// What Rust's `read_to_string` says of a file that isn't UTF-8.
@@ -177,10 +152,10 @@ fn thermite.store_pid() -> u64 needs { std.sys.Host } { std.sys.Process.pid().to
 
 /// A stage's state, or None when the stage has none.
 fn thermite.Store.load(s: thermite.Store, stack: str, stage: str) -> Option<thermite.State> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    let _ = try { thermite.checked_stage(.Some(stage.clone()))? } catch {
+        thermite.Diag { .. } => fail thermite.StoreError { text: "invalid referenced stage name" },
+    }
     if s.remote is .Some(cfg) {
-        let _ = try { thermite.checked_stage(.Some(stage.clone()))? } catch {
-            thermite.Diag { .. } => fail thermite.StoreError { text: "invalid referenced stage name" },
-        }
         match thermite_remote_read(cfg, thermite_remote_path(stack, stage))? {
             .Some(r) => return .Some(r.state.clone()),
             .None => return .None,
@@ -505,34 +480,39 @@ fn thermite.Store.save_plan(s: thermite.Store, stack: str, stage: str, id: str, 
 
 /// A saved plan, by its ID or a prefix of it.
 fn thermite.Store.load_plan(s: thermite.Store, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+    let wanted: str = id.replace(":", "-")
+    if wanted.len == 0 || wanted == "sha256-" { return .None }
     if s.remote is .Some(cfg) {
         return thermite_remote_load_plan(cfg, stack, stage, id)?
     }
     let folder: str = thermite_store_plans(s, stack, stage)
-    let wanted: str = id.replace(":", "-")
+    let found: str = ""
     for name in thermite.store_list_names(folder) {
         let bare: str = name.clone()
         while bare.starts_with("sha256-") { bare = bare[7..bare.len].clone() }
         if name.starts_with(wanted) || bare.starts_with(wanted) {
-            match thermite.store_read_text(thermite.join(folder, name))? {
-                .Some(content) => {
-                    let v: Option<jv.Json> = try { .Some(jv.parse(content)?) } catch { jv.Bad { .. } => .None }
-                    if v is .Some(doc) {
-                        if jv.Json.has(doc, "planFormat") {
-                            let generation = thermite.local_generation(s.project, stack, stage)
-                            if jv.Json.get(doc, "planFormat").as_u64() != .Some(1) || jv.Json.get(doc, "generation").text() != generation {
-                                fail thermite.StoreError { text: "$name: invalid saved plan envelope; plan again" }
-                            }
-                            return .Some(thermite.unpack_document(thermite.local_objects(s, s.project, stack, stage), generation, jv.Json.get(doc, "body"))?)
-                        }
-                    }
-                    return v
-                },
-                .None => (),
-            }
+            if found.len > 0 { fail thermite.StoreError { text: "plan prefix $id matches more than one saved plan; pass a longer ID" } }
+            found = name.clone()
         }
     }
-    .None
+    if found.len == 0 { return .None }
+    let name: str = found
+    match thermite.store_read_text(thermite.join(folder, name))? {
+        .Some(content) => {
+            let v: Option<jv.Json> = try { .Some(jv.parse(content)?) } catch { jv.Bad { .. } => .None }
+            if v is .Some(doc) {
+                if jv.Json.has(doc, "planFormat") {
+                    let generation = thermite.local_generation(s.project, stack, stage)
+                    if jv.Json.get(doc, "planFormat").as_u64() != .Some(1) || jv.Json.get(doc, "generation").text() != generation {
+                        fail thermite.StoreError { text: "$name: invalid saved plan envelope; plan again" }
+                    }
+                    return .Some(thermite.unpack_document(thermite.local_objects(s, s.project, stack, stage), generation, jv.Json.get(doc, "body"))?)
+                }
+            }
+            v
+        },
+        .None => .None,
+    }
 }
 
 /// A map of names to lists of names from a file, as serde reads a `BTreeMap<String, Vec<String>>`: None when it
@@ -574,6 +554,9 @@ fn thermite.Store.consumers(s: thermite.Store, stack: str, stage: str) -> jv.Jso
 
 /// Records, or with no names removes, what one consumer uses of a stack's outputs.
 fn thermite.Store.set_consumer(s: thermite.Store, stack: str, stage: str, consumer: str, names: Vec<str>) needs { std.sys.Host } fails { thermite.StoreError } {
+    let _ = try { thermite.checked_stage(.Some(stage.clone()))? } catch {
+        thermite.Diag { .. } => fail thermite.StoreError { text: "invalid referenced stage name" },
+    }
     if s.remote.is_some() {
         // Remote edges are committed with the consumer’s state.
         return

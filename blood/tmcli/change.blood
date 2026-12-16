@@ -1,0 +1,73 @@
+namespace tmcli;
+
+fn tmcli.change(stage: thermite.Stage, destroy: bool, args: tmcli.Args) -> u8 needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+    let plan = args.plan.clone()
+    if tmcli.asks(args.yes, args.json) {
+        if destroy {
+            let state = stage.inspect()?
+            tmcli.render_destroy(state)
+            if jv.Json.get(state, "rows").len() > 0 && !tmcli.confirm("Destroy all of it? There is no undo.") {
+                tmcli.say("destroy cancelled: nothing was changed")
+                return tmcli.EXIT_FAILED
+            }
+        } else if plan.is_none() {
+            let made = stage.plan()?
+            tmcli.render_plan(made.json)
+            if made.diagnostics.len() > 0 { return tmcli.EXIT_FAILED }
+            if !made.idle() && !tmcli.confirm("Apply these changes?") {
+                tmcli.say("apply cancelled: nothing was changed")
+                return tmcli.EXIT_FAILED
+            }
+            plan = .Some(made.id.clone())
+        }
+    }
+    let result = if destroy { stage.destroy()? } else { stage.apply_id(plan)? }
+    if args.json { tmcli.line(result.json) } else { tmcli.render_result(result.json) }
+    match result.verdict {
+        .Converged => tmcli.EXIT_OK,
+        .Incomplete => tmcli.EXIT_INCOMPLETE,
+        .Failed => tmcli.EXIT_FAILED,
+    }
+}
+
+/// Whether the command asks before it changes anything (Rust: `ask::asks`): of a person at a terminal, and of nobody
+/// else.
+fn tmcli.asks(yes: bool, json: bool) -> bool needs { std.sys.Host } {
+    let terminal: bool = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+    let ci_value: str = thermite.env("CI") ?? ""
+    let ci: bool = ci_value.len > 0 && ci_value != "false" && ci_value != "0"
+    !yes && !json && terminal && !ci
+}
+
+/// Asks, and reads the answer. Only "yes" goes on, as with Terraform.
+fn tmcli.confirm(question: str) -> bool needs { std.sys.Stdio } {
+    tmcli.out("$question Only 'yes' will be accepted: ")
+    let b = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Stdio.read_in(mut b) ?? 0
+        if got == 0 { break }
+        let text: str = std.text.from_utf8_lossy(b.view_of())
+        if thermite.has_text(text, "\n") { break }
+    }
+    let answer: str = std.text.from_utf8_lossy(b.view_of())
+    let line: str = match thermite.find_from(answer, "\n", 0) { .Some(i) => answer[0..i].clone(), .None => answer.clone() }
+    line.trim() == "yes"
+}
+
+layer tmcli.JsonEvents: thermite.Events needs { std.sys.Stdio } {
+    fn event(e: jv.Json) { tmcli.line(e) }
+}
+
+layer tmcli.TextEvents: thermite.Events needs { std.sys.Stdio } {
+    fn event(e: jv.Json) { tmcli.say(tmcli.event_text(e)) }
+}
+
+/// An event as the CLI prints it without --json: "<name>: <what>" (main.rs's `events`).
+fn tmcli.event_text(out: jv.Json) -> str {
+    let name: str = jv.Json.get(out, "event").text()
+    let what: str = ""
+    if name == "preview" { what = "as previewed, ${jv.Json.write(jv.Json.get(out, "approved"))}" }
+    else if name == "retry" { what = "${jv.Json.get(out, "key").text()} after ${jv.Json.get(out, "tag").text()} (attempt ${jv.Json.write(jv.Json.get(out, "attempt"))})" }
+    else { what = jv.Json.get(out, "key").as_str() ?? (jv.Json.get(out, "plan").as_str() ?? "") }
+    "$name: $what"
+}

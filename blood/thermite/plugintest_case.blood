@@ -112,8 +112,9 @@ fn thermite.pt_make(dir: str, ctx: thermite.PtCtx, program: str, like: Option<th
         .None => (),
     }
     let made: Option<str> = try {
-        let _ = thermite.cmd_lock(dir, ctx.machine, false)?
-        let _ = thermite.cmd_stage_new(dir, thermite.PT_STAGE, "")?
+        let stack = thermite.Stack { dir: dir.clone(), machine: ctx.machine.clone() }
+        let _ = stack.lock(false)?
+        let _ = stack.create_stage(thermite.PT_STAGE)?
         .None
     } catch {
         d => .Some(thermite.Diag.text(d)),
@@ -258,7 +259,7 @@ fn thermite.pt_destroy(p: thermite.PtProject) -> Result<jv.Json, str> needs { th
     } catch { d => .Err(thermite.Diag.text(d)) }
 }
 
-/// A refresh (Rust: `Engine::refresh`, as thermite.cmd_refresh makes it), its handles new and its plugins the loaded ones.
+/// A refresh (Rust: `Engine::refresh`, as Stage.refresh makes it), its handles new and its plugins the loaded ones.
 fn thermite.pt_refresh(p: thermite.PtProject, write: bool) -> Result<thermite.Refreshed, str> needs { thermite.PtPlugins, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
     try {
         let opened: thermite.Opened = thermite.pt_open(p)?
@@ -312,9 +313,9 @@ fn thermite.pt_planned(p: thermite.PtProject, wanted: bool) -> Result<jv.Json, s
 /// A refresh, which has to find what is live to be what was applied.
 fn thermite.pt_clean(p: thermite.PtProject) -> Result<(), str> needs { thermite.PtPlugins, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
     let refreshed: thermite.Refreshed = match thermite.pt_refresh(p, false) { .Ok(r) => r, .Err(why) => return .Err(why) }
-    if refreshed.verdict == "clean" { return .Ok(()) }
-    if refreshed.verdict == "drift" { return .Err("what is live differs from what was applied: ${jv.Json.write(jv.Json.get(refreshed.json, "drift"))}") }
-    if refreshed.verdict == "failed" { return .Err("a read failed: ${jv.Json.write(jv.Json.get(refreshed.json, "failed"))}") }
+    if refreshed.verdict is .Clean { return .Ok(()) }
+    if refreshed.verdict is .Drift { return .Err("what is live differs from what was applied: ${jv.Json.write(jv.Json.get(refreshed.json, "drift"))}") }
+    if refreshed.verdict is .Failed { return .Err("a read failed: ${jv.Json.write(jv.Json.get(refreshed.json, "failed"))}") }
     .Err("the apply before it did not finish")
 }
 

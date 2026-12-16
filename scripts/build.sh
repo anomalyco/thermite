@@ -2,13 +2,14 @@
 # From a clean checkout, with Node and Blood (including std-store) installed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$PATH:$HOME/.local/blood"
+source blood/scripts/toolchain.sh
+[[ $(blood --version) == "blood 0.0.4 (#193c10fb,"* ]] || { echo "Install pinned Blood per blood/CONTRIBUTING.md" >&2; exit 1; }
 # Limit concurrent code generation on a cold build, especially in CI.
-export B2_JOBS="${B2_JOBS:-1}" BLOOD_THREADS="${BLOOD_THREADS:-2}"
+export BLOOD_JOBS="${BLOOD_JOBS:-1}" BLOOD_THREADS="${BLOOD_THREADS:-2}"
 export TMPDIR="${TMPDIR:-$PWD/blood/out/tmp}"
 mkdir -p "$TMPDIR" blood/out
 
 node blood/scripts/embed.mjs
 node blood/scripts/embed_scaffold.mjs
 cd blood
-blood build thermite.main -o out/thermite
+blood build tmcli.main -o out/thermite

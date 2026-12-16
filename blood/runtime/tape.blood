@@ -123,7 +123,9 @@ priv fn rt_tape_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn rt_tape_token_end(s: str, start: u64) -> Option<u64> {
     let j: u64 = start + 16
     while j < s.len && rt_tape_is_digit(s.byte(j)) { j += 1 }
-    if j == start + 16 || j + 2 > s.len || s.byte(j) != '_' || s.byte(j + 1) != '_' { return .None }
+    let digits_end: u64 = j
+    while j < s.len && s.byte(j) == 'j' { j += 1 }
+    if digits_end == start + 16 || j + 2 > s.len || s.byte(j) != '_' || s.byte(j + 1) != '_' { return .None }
     .Some(j + 2)
 }
 

@@ -159,3 +159,11 @@ test "long strings scan past UTF-8 and escapes without losing byte positions" {
     let got = try { jv.parse(bad)?; "ok" } catch { b => jv.Bad.text(b) }
     assert got == "invalid escape at line 2 column 205"
 }
+
+test "JSON preserves intentional replacement characters but rejects unpaired surrogates" {
+    assert jv.parse("\"�\\ufffd\\ud83d\\ude00\"")?.text() == "��😀"
+    assert jv.parse("\"\\\\ud800\"")?.text() == "\\ud800"
+    for text in ["\"\\udfff\"", "{\"\\ud800\":0}", "\"\\ud800\\u1234\"", "\"\\u+123\""] {
+        assert try { let _ = jv.parse(text)?; false } catch { _ => true }
+    }
+}

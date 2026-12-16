@@ -885,7 +885,7 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
 
 /// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
 /// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
-fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
     provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
@@ -896,7 +896,7 @@ fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Hos
 }
 
 /// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
-fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
     provide { ps.StdSysOs } { api_run_inner(spec, script, .None, true) }
 }
 
@@ -906,7 +906,7 @@ fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
-fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
@@ -919,7 +919,7 @@ fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome n
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
 /// imports in `ps.CodeStore`.
-fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.StdSysOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }

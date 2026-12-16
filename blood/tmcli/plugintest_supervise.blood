@@ -1,4 +1,4 @@
-namespace thermite;
+namespace tmcli;
 
 // plugin test runs its cases in a worker (Rust: main.rs `supervise_plugin_test`): this binary with the same arguments,
 // in a process group of its own, given the supervisor's PID. When the worker is done its scratch is
@@ -13,17 +13,16 @@ namespace thermite;
 
 /// Both processes derive their own scratch path from TMPDIR and this number. Never take a directory
 /// to delete directly from an inherited variable.
-const thermite.PLUGIN_TEST_PARENT: str = "THERMITE_PLUGIN_TEST_PARENT"
+const tmcli.PLUGIN_TEST_PARENT: str = "THERMITE_PLUGIN_TEST_PARENT"
 
-fn thermite.pt_parent() -> Option<u64> needs { std.sys.Env } {
-    let pid = std.num.parse_u64(thermite.env(thermite.PLUGIN_TEST_PARENT) ?? "") ?? 0
+fn tmcli.pt_parent() -> Option<u64> needs { std.sys.Env } {
+    let pid = std.num.parse_u64(thermite.env(tmcli.PLUGIN_TEST_PARENT) ?? "") ?? 0
     if pid == 0 { .None } else { .Some(pid) }
 }
 
-fn thermite.pt_is_worker() -> bool needs { std.sys.Host } { thermite.pt_parent().is_some() }
-
-/// Whether the process `pid` (a child of this one) has ended: it is gone, or a zombie waiting to be reaped.
-fn thermite.pt_ended(pid: u32) -> bool needs { std.sys.Host } {
+/// Non-blocking check for whether child `pid` has ended, returning its exit status when reaped directly.
+/// On hosts without /proc (such as macOS), `kill(pid, 0)` stays Ok for unreaped zombies, so waitpid(WNOHANG) is used.
+fn tmcli.pt_poll(pid: u32) -> Option<Option<std.sys.Exit>> needs { std.sys.Host, std.sys.ProcSys } {
     let stat: Option<str> = thermite.store_read_text("/proc/$pid/stat") ?? .None
     match stat {
         .Some(text) => {
@@ -34,17 +33,24 @@ fn thermite.pt_ended(pid: u32) -> bool needs { std.sys.Host } {
                 i -= 1
                 if text.byte(i) == ')' { at = i; break }
             }
-            at + 2 < text.len && text.byte(at + 2) == 'Z'
+            if at + 2 < text.len && text.byte(at + 2) == 'Z' { .Some(.None) } else { .None }
         },
-        // Without /proc, a process that a signal of 0 can't reach is gone.
-        .None => match (try std.sys.Process.kill(pid.to_u64(), 0i32)) { .Ok(_) => false, .Err(_) => true },
+        .None => {
+            let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+            let got: i32 = try { std.sys.ProcSys.wait(pid.to_i32(), mut st, std.sys.WNOHANG)? } catch {
+                std.os.Errno { code } => if code == std.os.ECHILD { -1i32 } else { 0i32 },
+            }
+            if got == pid.to_i32() { return .Some(.Some(std.sys.wait_exit(st.value))) }
+            if got < 0i32 { return .Some(.Some(std.sys.Exit.Unknown)) }
+            .None
+        },
     }
 }
 
 /// thermite plugin test as a supervisor: the exit code the command ends with.
-fn thermite.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host } fails { thermite.Diag } {
+fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.sys.ProcSys } fails { thermite.Diag } {
     let fix: str = "check that the thermite binary can start itself, and run the command again"
-    let scratch: str = thermite.pt_scratch()
+    let scratch: str = thermite.pt_scratch(std.sys.Process.pid().to_u64())
     let exe: str = try { std.sys.Process.self_path()? } catch {
         e => fail thermite.diag("E_PLUGIN_TEST", "plugin test can't find its own binary: ${thermite.io_text(e)}", fix),
     }
@@ -53,7 +59,7 @@ fn thermite.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host } fails { the
     }
     let env_program: str = std.sys.which("env", std.sys.WhichMode.BinaryOnly) ?? "/usr/bin/env"
     let cmd: std.sys.Command = std.sys.command(env_program)
-    std.sys.arg(mut cmd, "${thermite.PLUGIN_TEST_PARENT}=${std.sys.Process.pid()}")
+    std.sys.arg(mut cmd, "${tmcli.PLUGIN_TEST_PARENT}=${std.sys.Process.pid()}")
     std.sys.arg(mut cmd, exe)
     for a in raw { std.sys.arg(mut cmd, a) }
     // What the worker writes goes to files beside its scratch, and is written out when it ends: a spawn can't hand the
@@ -75,6 +81,7 @@ fn thermite.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host } fails { the
     }
     let group: u32 = std.sys.PipeChild.pid(child)
     let stopped: i32 = 0i32
+    let reaped: Option<std.sys.Exit> = .None
     loop {
         let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
         match got {
@@ -89,10 +96,14 @@ fn thermite.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host } fails { the
             },
             .None => (),
         }
-        if thermite.pt_ended(group) { break }
+        if tmcli.pt_poll(group) is .Some(exit) {
+            reaped = exit
+            break
+        }
         std.sys.Sleep.sleep(20000000u64)
     }
-    let status: std.sys.Exit = match (try std.sys.PipeChild.close(move child)) { .Ok(out) => out.status, .Err(_) => std.sys.Exit.Unknown }
+    let closed: std.sys.Exit = match (try std.sys.PipeChild.close(move child)) { .Ok(out) => out.status, .Err(_) => std.sys.Exit.Unknown }
+    let status: std.sys.Exit = reaped ?? closed
     std.sys.Signals.close(move w) ?? ()
     thermite.pt_remove_scratch(scratch)
     pt_pass_on(out_file, false)
@@ -100,8 +111,8 @@ fn thermite.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host } fails { the
     if stopped != 0i32 { std.sys.Process.exit((128i32 + stopped).to_u8()) }
     match status {
         std.sys.Exit.Code { code } => code,
-        std.sys.Exit.Signal { number } => if number < 128u8 { 128u8 + number } else { thermite.EXIT_FAILED },
-        std.sys.Exit.Unknown => thermite.EXIT_FAILED,
+        std.sys.Exit.Signal { number } => if number < 128u8 { 128u8 + number } else { tmcli.EXIT_FAILED },
+        std.sys.Exit.Unknown => tmcli.EXIT_FAILED,
     }
 }
 
@@ -114,7 +125,7 @@ priv fn pt_pass_on(file: str, err: bool) needs { std.sys.Host } {
             // stderr has a line at a time: the worker's ends in a newline.
             let body: str = if text.ends_with("\n") { text[0..(text.len - 1)].clone() } else { text.clone() }
             std.sys.Stdio.eprintln(body)
-        } else { thermite.out(text) }
+        } else { tmcli.out(text) }
     }
     try { std.sys.Fs.remove(file)? } catch { _ => () }
 }

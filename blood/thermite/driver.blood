@@ -91,15 +91,37 @@ layer thermite.PluginBoxMem: thermite.PluginBox {
     }
 }
 
+priv fn thermite_has_nul(s: str) -> bool {
+    for i in 0..s.len { if s.byte(i) == 0u8 { return true } }
+    false
+}
+
+/// Resolves `path` strictly inside `base_dir`, rejecting absolute paths, traversal, NULs and escaping symlinks.
+fn thermite.confined_path(base_dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.len == 0 || thermite_has_nul(path) || path.starts_with("/") || path.contains("\\") { return .None }
+    let clean: str = thermite.tidy(path)
+    if clean.len == 0 || clean == ".." || clean.starts_with("../") || clean.starts_with("/") { return .None }
+    let full: str = thermite.join(base_dir, clean)
+    let root: str = std.sys.Fs.resolve(base_dir) ?? { return .None }
+    let real: str = std.sys.Fs.resolve(full) ?? { return .None }
+    if thermite.strip_prefix(real, root).is_none() { return .None }
+    .Some(real)
+}
+
 /// The code of a plugin's file as its run compiles it: prepared as a module, every relative import resolved inside the
 /// folder (Rust: `plugin::load_modules`, the code it keeps as `sources`). None when the folder has no such file.
 fn thermite.plugin_module_code(run: thermite.PluginRun, path: str) -> Option<str> needs { thermite.PluginBox, std.sys.Host } {
-    let key: str = "${run.hash}|$path"
+    if path.len == 0 || thermite_has_nul(path) || path.starts_with("/") || path.contains("\\") { return .None }
+    let clean: str = thermite.tidy(path)
+    if clean.len == 0 || clean == "." || clean == ".." || clean.starts_with("../") || clean.starts_with("/") { return .None }
+    let key: str = "${run.hash}|$clean"
     match thermite.PluginBox.cached(key) {
         .Some(code) => return .Some(code),
         .None => (),
     }
-    let full: str = thermite.join(run.folder, path)
+    let full: str = thermite.confined_path(run.folder, clean) ?? { return .None }
+    let st: std.sys.Stat = std.sys.Fs.stat(full) ?? { return .None }
+    if !(st.kind is std.sys.FileKind.File) || st.len > thermite.MAX_PLUGIN_SOURCE_BYTES { return .None }
     let source: str = match thermite.store_read_text(full) ?? .None { .Some(s) => s, .None => return .None }
     let name: str = "plugin:${run.name}/$path"
     let prepared: thermite.Prepared = thermite.prepare(source, name, thermite.FileKind.Module)
@@ -178,10 +200,10 @@ fn thermite.no_limits() -> rt.Limits {
 fn thermite.plan_mode() -> rt.Mode { rt.Mode.Plan { no_clock: thermite.NO_CLOCK, no_random: thermite.NO_RANDOM } }
 
 /// Calls one export of a plugin's file in a run of its own. None when the file exports no such function.
-fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) -> Option<jv.Json> needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) -> Option<jv.Json> needs { rt.Backend, rt.Secrets, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
     thermite.PluginBox.set(thermite.PluginRun { name: plugin.name.clone(), hash: plugin.hash.clone(), folder: plugin.folder.clone() })
     let script = rt.Script { name: "<program>", code: thermite.CALL }
-    let outcome: rt.Outcome = provide { thermite.PluginHost, thermite.DriverSecrets } { rt.run(spec, script) }
+    let outcome: rt.Outcome = provide { thermite.PluginHost } { rt.run(spec, script) }
     // A plan runs drivers serially. Resolve every newly sealed handle before
     // a read/adoption can pin it, including handles retained across retries.
     if spec.purpose is rt.Purpose.Driver {
@@ -245,6 +267,7 @@ fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str,
         max_source_bytes: .None,
         max_value_depth: .None,
     }
+    let initial: Vec<str> = thermite.refs_of(input).secrets
     let given: jv.Json = thermite.HandleStore.to_driver(input)
     let spec = rt.RunSpec {
         purpose: rt.Purpose.Driver,
@@ -256,9 +279,18 @@ fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str,
         limits,
         std: .Some(rt.Std { cwd: cwd.clone(), user_agent: "thermite/${thermite.VERSION}" }),
     }
-    match thermite.plugin_call(plugin, spec, "driver.js")? {
-        .Some(value) => thermite.HandleStore.from_driver(value),
-        .None => fail thermite.DriverError.Bug { message: "the driver of plugin ${plugin.name} exports no function $function" },
+    provide { thermite.CallScopeMem } {
+        for id in initial { thermite.CallScope.allow(id) }
+        let outcome = provide { thermite.ScopedDriverSecrets } { thermite.plugin_call(plugin, spec, "driver.js")? }
+        match outcome {
+            .Some(value) => {
+                if thermite.has_reserved_marker(value) {
+                    fail thermite.DriverError.Bug { message: "the driver of plugin ${plugin.name} returned a reserved marker key" }
+                }
+                thermite.HandleStore.from_driver_allowed(value, thermite.CallScope.list())
+            },
+            .None => fail thermite.DriverError.Bug { message: "the driver of plugin ${plugin.name} exports no function $function" },
+        }
     }
 }
 
@@ -290,7 +322,7 @@ fn thermite.call_plan(plugin: thermite.Plugin, input: jv.Json) -> jv.Json needs 
         limits,
         std: .None,
     }
-    match thermite.plugin_call(plugin, spec, "plan.js")? {
+    match (provide { thermite.CallScopeMem } { provide { thermite.ScopedDriverSecrets } { thermite.plugin_call(plugin, spec, "plan.js")? } }) {
         .Some(value) => {
             if key.len > 0 && key.len <= 4096 && jv.Json.write(value).len <= 4096 {
                 thermite.PluginBox.keep_plan(key, value)

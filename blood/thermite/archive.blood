@@ -3,13 +3,11 @@ namespace thermite;
 // Plugin archives: a gzipped tar file, as a git host and a release page serve one (Rust: `archive.rs`). Only what a
 // plugin folder is made of is read: regular files, by their paths. Directories come with their files, and links,
 // devices and everything else a tar file can hold are passed over. The names of ustar, pax and GNU tar are
-// understood, which is what "git archive" and the common tools write. This is not pkg/tar: that refuses the types
-// passed over here, and has no `comment` of a global pax header, where git archive writes its commit.
+// understood. Use pkg/tar's block and PAX codecs rather than extracting a tree:
+// git's global comment carries the commit, and non-files must be skipped.
 
 /// The largest archive, unpacked.
 const thermite.MAX_UNPACKED: u64 = 268435456
-
-priv const ARCHIVE_BLOCK: u64 = 512
 
 /// What a tar file holds: the comment of the archive's global header (git archive writes the commit there, so an
 /// archive of a branch says which commit it is), and every regular file by its path with "/" between its parts.
@@ -167,78 +165,54 @@ priv fn archive_text(field: [u8]) -> str {
     std.text.from_utf8_lossy(field[0..end])
 }
 
-/// A number in a header field: octal digits, as tar writes them.
-priv fn archive_octal(field: [u8]) -> Option<u64> {
-    let digits: str = archive_text(field).trim().clone()
-    if digits.len == 0 { return .Some(0) }
-    try { .Some(std.num.parse_u64_radix(digits, 8u8)?) } catch { _ => .None }
-}
-
-/// A pax record is "<length> <key>=<value>\n", length counting the whole record. Keep the
-/// first local path or last global comment, without allocating the unrelated metadata.
+// Git writes its commit in a global comment; local paths use the first
+// override. As with git archive, ignore an incomplete final PAX record.
 priv fn archive_pax(data: [u8], key: str) -> Option<str> {
     let out: Option<str> = .None
     let at: u64 = 0
     while at < data.len {
-        let space: u64 = std.bytes.find_byte(data, at, data.len, ' ')
-        if space >= data.len { break }
-        let digits: str = std.text.from_utf8_lossy(data[at..space])
-        let length: u64 = std.num.parse_u64(digits) ?? break
-        // The length counts the whole record, from where it starts.
-        if length <= space - at || length > data.len - at { break }
-        let end: u64 = at + length
-        while end > space + 1 && data[end - 1] == '\n' { end -= 1 }
-        let eq: u64 = std.bytes.find_byte(data, space + 1, end, '=')
-        if eq < end && eq - (space + 1) == key.len && std.text.from_utf8_lossy(data[(space + 1)..eq]) == key {
-            out = .Some(std.text.from_utf8_lossy(data[(eq + 1)..end]))
+        let record = tar.pax_record_at(data, 0, at) ?? break
+        if data[record.key_start..record.key_end].eq(key) {
+            out = .Some(std.text.from_utf8_lossy(data[record.val_start..record.val_end]))
             if key == "path" { break }
         }
-        at += length
+        at = record.next
     }
     out
 }
 
-/// A path of an archive, with its "." steps and doubled slashes gone. None for one that leaves the archive.
 priv fn archive_tidy(path: str) -> Option<str> {
-    if path.starts_with("/") { return .None }
-    let clean: str = ""
-    let at: u64 = 0
-    while at < path.len {
-        let end: u64 = std.text.find_byte_in(path, at, path.len, '/')
-        if path[at..end] == ".." { return .None }
-        if end > at && path[at..end] != "." {
-            if clean.len > 0 { clean.push("/") }
-            clean.push(path[at..end])
-        }
-        at = end + 1
-    }
-    if clean.len == 0 { .None } else { .Some(clean) }
-}
-
-priv fn archive_zero(block: [u8]) -> bool {
-    for i in 0..block.len { if block[i] != 0 { return false } }
-    true
+    (try tar.normalize_path(path, tar.Options.standard())).ok()
 }
 
 /// The files of a tar file, with the comment of its global header.
 fn thermite.read_tar(move bytes: Vec<u8>) -> thermite.Archive fails { thermite.ArchiveError } {
-    let tar: [u8] = bytes.view_of()
+    let raw: [u8] = bytes.view_of()
     let comment: Option<str> = .None
     let files: Vec<ArchiveEntry> = []
     let at: u64 = 0
-    // What a header before an entry said about it: a long name, in pax's way or in GNU tar's.
     let named: Option<str> = .None
-    while at + ARCHIVE_BLOCK <= tar.len {
-        let header: [u8] = tar[at..(at + ARCHIVE_BLOCK)]
-        if archive_zero(header) { break }
-        let size: u64 = match archive_octal(header[124..136]) { .Some(n) => n, .None => fail archive_error("an entry's size is not a number") }
-        let from: u64 = at + ARCHIVE_BLOCK
-        if size > tar.len - from { fail archive_error("the archive ends in the middle of an entry") }
-        let data: [u8] = tar[from..(from + size)]
-        let blocks: u64 = size / ARCHIVE_BLOCK
-        if size % ARCHIVE_BLOCK != 0 { blocks += 1 }
-        at = from + blocks * ARCHIVE_BLOCK
-        let kind: u8 = header[156]
+    while at + tar.BLOCK_SIZE <= raw.len {
+        let header = raw[at..at + tar.BLOCK_SIZE]
+        if tar.is_zero_block(header) { break }
+        let h = try { tar.decode_raw_header(header, at, tar.Options.raw())? } catch {
+            _ => {
+                // Preserve the size diagnostic even when corrupting that
+                // field also invalidated the checksum.
+                let digits = archive_text(header[124..136]).trim()
+                let size: Option<u64> = try std.num.parse_u64_radix(digits, 8)
+                if digits.len > 0 && size.is_none() {
+                    fail archive_error("an entry's size is not a number")
+                }
+                fail archive_error("invalid tar header at byte $at")
+            },
+        }
+        let size = h.size
+        let from = at + tar.BLOCK_SIZE
+        if size > raw.len - from { fail archive_error("the archive ends in the middle of an entry") }
+        let data: [u8] = raw[from..from + size]
+        at = from + size + tar.pad_size(size)
+        let kind = h.kind_flag
         if kind == 'g' {
             let found = archive_pax(data, "comment")
             if found.is_some() { comment = found }
@@ -253,7 +227,7 @@ fn thermite.read_tar(move bytes: Vec<u8>) -> thermite.Archive fails { thermite.A
                     let short: str = archive_text(header[0..100])
                     // ustar splits a long path into a prefix and a name.
                     let prefix: str = archive_text(header[345..500])
-                    if header[257] == 'u' && header[258] == 's' && header[259] == 't' && header[260] == 'a' && header[261] == 'r' && prefix.len > 0 { "$prefix/$short" } else { short }
+                    if h.layout is .Ustar && prefix.len > 0 { "$prefix/$short" } else { short }
                 },
             }
             named = .None
@@ -301,86 +275,4 @@ fn thermite.archive_wrapped(archive: thermite.Archive) -> u64 {
         if !f.path.starts_with(prefix) { return 0 }
     }
     1
-}
-
-/// A tar file of some files, gzipped: what a test serves (Rust: `archive::pack`).
-fn thermite.archive_pack(files: Vec<thermite.PackFile>, comment: Option<str>) -> Vec<u8> {
-    let tar: Vec<u8> = []
-    match comment {
-        .Some(c) => {
-            // A pax record counts its own length.
-            let body: str = " comment=$c\n"
-            let length: u64 = body.len + 1
-            while "${length}".len + body.len != length { length = "${length}".len + body.len }
-            archive_entry(mut tar, "pax_global_header", std.bytes.of_str("${length}$body"), 'g')
-        },
-        .None => (),
-    }
-    for f in files { archive_entry(mut tar, f.path, f.content, '0') }
-    for _i in 0..(ARCHIVE_BLOCK * 2) { tar.push(0u8) }
-    std.compress.gzip.compress(tar)
-}
-
-priv fn archive_entry(mut tar: Vec<u8>, name: str, data: [u8], kind: u8) {
-    let block: [u8; 512] = [0u8; 512]
-    // A long path goes into ustar's prefix and name.
-    let prefix: str = ""
-    let short: str = name.clone()
-    if name.len > 100 {
-        let limit: u64 = if name.len < 155 { name.len } else { 155 }
-        let cut: u64 = limit
-        let found: bool = false
-        let i: u64 = limit
-        while i > 0 {
-            i -= 1
-            if name.byte(i) == '/' { cut = i; found = true; break }
-        }
-        if found {
-            prefix = name[0..cut].clone()
-            short = name[(cut + 1)..name.len].clone()
-        }
-    }
-    let sb: Vec<u8> = std.bytes.of_str(short)
-    let n: u64 = if sb.len() < 100 { sb.len() } else { 100 }
-    for i in 0..n { block[i] = sb[i] }
-    archive_put(mut block, 100, "0000644\0")
-    archive_put(mut block, 108, "0000000\0")
-    archive_put(mut block, 116, "0000000\0")
-    archive_put(mut block, 124, "${archive_octal_text(data.len, 11)}\0")
-    archive_put(mut block, 136, "00000000000\0")
-    archive_put(mut block, 148, "        ")
-    block[156] = kind
-    archive_put(mut block, 257, "ustar\0")
-    archive_put(mut block, 263, "00")
-    archive_put(mut block, 345, prefix)
-    let sum: u64 = 0
-    for i in 0..512 { sum += block[i].to_u64() }
-    archive_put(mut block, 148, "${archive_octal_text(sum, 6)}\0 ")
-    tar.push_bytes(block)
-    tar.push_bytes(data)
-    while tar.len() % ARCHIVE_BLOCK != 0 { tar.push(0u8) }
-}
-
-priv fn archive_put(mut block: [u8; 512], at: u64, text: str) {
-    let b: Vec<u8> = std.bytes.of_str(text)
-    for i in 0..b.len() { block[at + i] = b[i] }
-}
-
-/// `{n:0width$o}`.
-priv fn archive_octal_text(n: u64, width: u64) -> str {
-    let digits: Vec<u8> = []
-    let v: u64 = n
-    if v == 0 { digits.push('0') }
-    while v > 0 {
-        digits.push('0' + (v % 8).to_u8())
-        v = v / 8
-    }
-    let out: str = ""
-    for _i in digits.len()..width { out.push("0") }
-    let i: u64 = digits.len()
-    while i > 0 {
-        i -= 1
-        out.push(std.text.from_utf8_lossy(digits.view_of()[i..(i + 1)]))
-    }
-    out
 }

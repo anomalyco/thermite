@@ -1,0 +1,310 @@
+namespace tmcli;
+
+/// Exit codes (the engine's answer to O19).
+const tmcli.EXIT_OK: u8 = 0u8
+/// Diagnostics, or a failed apply.
+const tmcli.EXIT_FAILED: u8 = 1u8
+const tmcli.EXIT_USAGE: u8 = 2u8
+/// An apply that ended incomplete: run it again to continue.
+const tmcli.EXIT_INCOMPLETE: u8 = 3u8
+/// thermite refresh --check: drift was found (D23).
+const tmcli.EXIT_DRIFT: u8 = 2u8
+/// thermite refresh: nothing was checked, because a deploy was interrupted (D23).
+const tmcli.EXIT_UNCHECKED: u8 = 3u8
+
+/// The command line, parsed (Rust: `main.rs` `Args`).
+@derive(cli.Command)
+struct tmcli.Args {
+    @cli.Command(positional: true) command: Vec<str>
+    @cli.Command(last_wins: true) stage: Option<str>
+    json: bool
+    @cli.Command(last_wins: true) dir: Option<str>
+    @cli.Command(last_wins: true) plan: Option<str>
+    check: bool
+    write: bool
+    update: bool
+    ts: bool
+    live: bool
+    quick: bool
+    @cli.Command(last_wins: true) from: Option<str>
+    only: Vec<str>
+    /// --yes: an apply or a destroy doesn't ask (D42).
+    @cli.Command(short: "y") yes: bool
+    /// --force: thermite stage rm forgets what a stage holds (D44).
+    force: bool
+}
+
+/// A usage error: what the command line got wrong.
+struct tmcli.Usage { message: str }
+
+fn tmcli.parse_args(raw: Vec<str>) -> tmcli.Args fails { tmcli.Usage } {
+    try { cli.parse_as<tmcli.Args>("thermite", raw)? } catch {
+        usage => {
+            if usage.kind is .Error(err) {
+                match err {
+                    .MissingValue { flag, .. } => fail tmcli.Usage { message: "$flag needs a value" },
+                    .UnknownFlag { flag, .. } => fail tmcli.Usage { message: "unknown flag $flag" },
+                    _ => (),
+                }
+            }
+            fail tmcli.Usage { message: usage.message.clone() }
+        },
+    }
+}
+
+/// Writes text to stdout as it is.
+fn tmcli.out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// `println!`.
+fn tmcli.say(text: str) needs { std.sys.Stdio } { tmcli.out("$text\n") }
+
+/// A value as `--json` prints a document: pretty, and a newline.
+fn tmcli.print(v: jv.Json) needs { std.sys.Stdio } { tmcli.say(jv.Json.pretty(v)) }
+
+/// A value as one line: an event of an apply, the result of an apply or a destroy.
+fn tmcli.line(v: jv.Json) needs { std.sys.Stdio } { tmcli.say(jv.Json.write(v)) }
+
+/// `eprintln!`.
+fn tmcli.err(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Pads `text` with spaces to `width` characters, as Rust's `{:<width}` does.
+fn tmcli.pad(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    let n: u64 = text.char_count()
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}
+
+/// A value as Rust's `Display` of a serde_json value prints it: compact JSON, a string with its quotes.
+fn tmcli.shown(v: jv.Json) -> str { jv.Json.write(v) }
+
+/// How a diagnostic ends a command: as JSON with --json, else on stderr (Rust: `main.rs` `fail`).
+fn tmcli.fail_with(json: bool, d: thermite.Diag) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let all = jv.obj()
+        jv.Json.set(mut all, "diagnostics", jv.list([thermite.Diag.json(d)]))
+        tmcli.print(all)
+    } else {
+        tmcli.err(thermite.Diag.text(d))
+    }
+    tmcli.EXIT_FAILED
+}
+
+/// The CLI (Rust: `main.rs` `main`): --help and --version anywhere, then the arguments, then the command.
+fn tmcli.cli(raw: Vec<str>) -> u8 needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend } {
+    let first: str = if raw.len() > 0 { raw[0].clone() } else { "" }
+    let help = first == "help"
+    let version = first == "version"
+    for a in raw {
+        if a == "--help" || a == "-h" { help = true }
+        if a == "--version" || a == "-V" { version = true }
+    }
+    if help {
+        tmcli.say(tmcli.USAGE)
+        return tmcli.EXIT_OK
+    }
+    if version {
+        if thermite.has_str(raw, "--json") {
+            let build = jv.obj()
+            jv.Json.set(mut build, "version", jv.s(thermite.VERSION))
+            jv.Json.set(mut build, "channel", jv.s(thermite.BUILD_CHANNEL))
+            tmcli.print(build)
+            return tmcli.EXIT_OK
+        }
+        tmcli.say("thermite ${thermite.VERSION}")
+        return tmcli.EXIT_OK
+    }
+    let args = try { tmcli.parse_args(raw)? } catch {
+        tmcli.Usage { message } => {
+            tmcli.err("$message\n${tmcli.USAGE}")
+            return tmcli.EXIT_USAGE
+        },
+    }
+    try { tmcli.run(args)? } catch {
+        thermite.Diag { code, at, message, fix, extra } => tmcli.fail_with(args.json, tmcli.context(args, thermite.Diag { code, at, message, fix, extra })),
+    }
+}
+
+/// Runs one command (Rust: `main.rs` `run`).
+fn tmcli.run(args: tmcli.Args) -> u8 needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend } fails { thermite.Diag } {
+    let stack = thermite.open(args.dir ?? ".")
+    let stage = thermite.Stage { stack: stack.clone(), name: args.stage.clone() }
+    let c: Vec<str> = args.command.clone()
+    let n: u64 = c.len()
+    let word: str = if n > 0 { c[0].clone() } else { "" }
+    let second: str = if n > 1 { c[1].clone() } else { "" }
+    if n == 1 && word == "reference" {
+        if args.json {
+            let v = jv.obj()
+            jv.Json.set(mut v, "reference", jv.s(thermite.REFERENCE))
+            tmcli.print(v)
+        } else {
+            tmcli.out(thermite.REFERENCE)
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 1 && word == "init" {
+        let result = stack.init(args.ts)?
+        if args.json { tmcli.print(result) } else {
+            tmcli.say("project ${jv.Json.dig(result, ["project", "name"]).text()} (${jv.Json.dig(result, ["project", "id"]).text()}), stack ${jv.Json.get(result, "stack").text()}")
+            for file in thermite.texts(jv.Json.get(result, "wrote")) { tmcli.say("  wrote $file") }
+            for made in thermite.texts(jv.Json.get(result, "stages")) { tmcli.say("  made stage $made") }
+            for next in thermite.texts(jv.Json.get(result, "next")) { tmcli.say("  next: $next") }
+            tmcli.say("  ${jv.Json.get(result, "reference").text()}")
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 3 && word == "stage" && second == "new" {
+        let result = stack.create_stage(c[2])?
+        if args.json { tmcli.print(result) } else {
+            tmcli.say("stage ${jv.Json.get(result, "stage").text()} of stack ${jv.Json.get(result, "stack").text()}")
+            for next in thermite.texts(jv.Json.get(result, "next")) { tmcli.say("  next: $next") }
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 3 && word == "stage" && second == "rm" {
+        let result = stack.remove_stage(c[2], args.force)?
+        if args.json { tmcli.print(result) } else {
+            tmcli.say("removed stage ${jv.Json.get(result, "stage").text()} of stack ${jv.Json.get(result, "stack").text()}")
+            for left in jv.Json.get(result, "left").items {
+                tmcli.say("  left in the cloud: ${jv.Json.get(left, "key").text()}  [${jv.Json.get(left, "physical").text()}]")
+            }
+            match jv.Json.get(result, "note").as_str() {
+                .Some(note) => tmcli.say("  $note"),
+                .None => (),
+            }
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 2 && word == "stage" && (second == "ls" || second == "list") {
+        let result = stack.stages()?
+        if args.json { tmcli.print(result) } else {
+            for name in thermite.texts(jv.Json.get(result, "stages")) { tmcli.say(name) }
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 1 && word == "lock" {
+        let result = stack.lock(args.update)?
+        if args.json { tmcli.print(result) } else { tmcli.render_lock(result) }
+        return tmcli.EXIT_OK
+    }
+    if n == 1 && word == "plan" {
+        let made = stage.plan()?
+        let result = made.json
+        if args.json { tmcli.print(result) } else { tmcli.render_plan(result) }
+        return if made.diagnostics.len() == 0 { tmcli.EXIT_OK } else { tmcli.EXIT_FAILED }
+    }
+    if n == 1 && (word == "apply" || word == "destroy") {
+        if args.json {
+            return provide { tmcli.JsonEvents } { tmcli.change(stage, word == "destroy", args)? }
+        }
+        return provide { tmcli.TextEvents } { tmcli.change(stage, word == "destroy", args)? }
+    }
+    if n == 1 && word == "refresh" {
+        let refreshed = stage.refresh(args.write)?
+        if args.json { tmcli.print(refreshed.json) } else { tmcli.render_refresh(refreshed.json) }
+        return match refreshed.verdict {
+            .Clean => tmcli.EXIT_OK,
+            .Drift => if args.check { tmcli.EXIT_DRIFT } else { tmcli.EXIT_OK },
+            .Interrupted => tmcli.EXIT_UNCHECKED,
+            .Failed => tmcli.EXIT_FAILED,
+        }
+    }
+    if n == 1 && word == "status" {
+        tmcli.print(stage.status()?)
+        return tmcli.EXIT_OK
+    }
+    if (n == 1 || n == 2) && word == "schema" {
+        let name: Option<str> = if n == 2 { .Some(second.clone()) } else { .None }
+        tmcli.print(stack.schema(name)?)
+        return tmcli.EXIT_OK
+    }
+    if n == 2 && word == "rename" {
+        let result = stack.rename(second)?
+        if args.json { tmcli.print(result) } else {
+            tmcli.say("project ${jv.Json.get(result, "was").text()} is now ${jv.Json.dig(result, ["project", "name"]).text()}")
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 3 && word == "backend" && second == "set" {
+        let result = stack.set_backend(c[2])?
+        if args.json { tmcli.print(result) } else {
+            tmcli.say("backend: ${jv.Json.get(result, "backend").text()}")
+            for next in thermite.texts(jv.Json.get(result, "next")) { tmcli.say("  next: $next") }
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 3 && word == "plugin" && second == "new" {
+        let from: str = match args.from {
+            .Some(f) => f.clone(),
+            .None => fail thermite.diag("E_USAGE", "thermite plugin new needs the API's description", "pass --from <file or URL of an OpenAPI 3 description, as JSON>"),
+        }
+        let result = stack.new_plugin(c[2], from, args.only)?
+        if args.json { tmcli.print(result) } else {
+            tmcli.say("plugin ${jv.Json.get(result, "plugin").text()} in ${jv.Json.get(result, "folder").text()}: ${jv.Json.get(result, "types").len()} types, ${jv.Json.get(result, "reads").len()} reads")
+            for next in thermite.texts(jv.Json.get(result, "next")) { tmcli.say("  next: $next") }
+        }
+        return tmcli.EXIT_OK
+    }
+    if n == 3 && word == "plugin" && second == "test" {
+        let supervisor = tmcli.pt_parent()
+        if supervisor.is_none() { return tmcli.pt_supervise(std.os.args())? }
+        let report = stack.test_plugin(c[2], thermite.TestOptions {
+            live: args.live, only: args.only.clone(), quick: args.quick, supervisor,
+        })?
+        if args.json { tmcli.print(report) } else { tmcli.render_plugin_test(report) }
+        return if jv.Json.get(report, "ok").as_bool() == .Some(true) { tmcli.EXIT_OK } else { tmcli.EXIT_FAILED }
+    }
+    if n == 3 && word == "plugin" && second == "fake" {
+        let (listener, code, info) = stack.listen_fake(c[2])?
+        tmcli.line(info)
+        thermite.fake_serve_forever(listener, code)
+        std.sys.Net.close(move listener) ?? ()
+        return tmcli.EXIT_OK
+    }
+    if n == 1 && word == "abort" {
+        tmcli.print(stage.abort()?)
+        return tmcli.EXIT_OK
+    }
+    if n == 3 && word == "secret" && second == "set" {
+        let value: Vec<u8> = tmcli.read_stdin()?
+        defer std.crypto.Wipe.wipe_in_place(mut value)
+        while value.len() > 0 && (value[value.len() - 1] == 10u8 || value[value.len() - 1] == 13u8) { let _ = value.pop() ?? 0u8 }
+        tmcli.print(stage.set_secret(c[2], value)?)
+        return tmcli.EXIT_OK
+    }
+    tmcli.err(tmcli.USAGE)
+    tmcli.EXIT_USAGE
+}
+
+/// All of stdin.
+fn tmcli.read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { thermite.Diag } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = try { std.sys.Stdio.read_in(mut b)? } catch {
+            std.sys.IoError { .. } => fail thermite.diag("E_STDIN", "could not read the secret from stdin", "pipe the complete value into thermite secret set and try again"),
+        }
+        if got == 0 { break }
+    }
+    b.into_vec()
+}
+
+/// Preserve the original --dir spelling in suggested recovery commands.
+priv fn tmcli.context(args: tmcli.Args, move d: thermite.Diag) -> thermite.Diag {
+    let flag = match args.dir { .Some(path) => " --dir $path", .None => return d }
+    if args.command.len() == 0 { return d }
+    let word = args.command[0]
+    if word == "stage" {
+        if d.code == "E_STAGE_UNKNOWN" { d.fix = d.fix.replace("stage ls lists", "stage ls$flag lists") }
+        if d.code == "E_STAGE_EXISTS" || d.code == "E_APPLY_IN_PROGRESS" { d.fix.push(flag) }
+        if d.code == "E_STAGE_NOT_EMPTY" { d.fix = d.fix.replace(" first.", "$flag first.").replace("--force,", "--force$flag,") }
+    } else if d.code == "E_STAGE_UNKNOWN" && thermite.has_str(["plan", "apply", "destroy", "refresh", "status", "abort"], word) {
+        d.fix.push(flag)
+    }
+    d
+}

@@ -171,7 +171,25 @@ fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs
 
 fn thermite.h_asset(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { std.sys.Host } fails { thermite.Raise } {
     let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 1))
-    let path: str = thermite.eval_text(thermite.eval_arg(args, 0))
+    thermite.checked(w.state, 0, at)?
+    let raw: jv.Json = thermite.eval_arg(args, 0)
+    let refs: thermite.Refs = thermite.refs_of(raw)
+    if refs.secrets.len() > 0 {
+        fail thermite.raise_diag("E_SECRET_LEAK", "a secret handle cannot be used as an asset path", "pass a literal relative path inside the stack directory", at)
+    }
+    if refs.pending.len() > 0 {
+        fail thermite.Raise.Cut { cut: thermite.Cut {
+            at: at.clone() ?? "",
+            kind: "plain",
+            why: "an asset path is known after apply and cannot be hashed at plan",
+            needs: refs.pending.clone(),
+            producers: [],
+        } }
+    }
+    let path: str = match raw.as_str() {
+        .Some(p) => if p.len > 0 { p } else { fail thermite.raise_diag("E_ASSET_MISSING", "thermite.asset requires a non-empty relative path", "pass a path to a file or directory inside the stack's directory", at) },
+        .None => fail thermite.raise_diag("E_ASSET_MISSING", "thermite.asset requires a string path", "pass a path to a file or directory inside the stack's directory", at),
+    }
     match thermite.ctx_asset(mut w.ctx, path) {
         .Some(hash) => {
             let out = jv.obj()
@@ -279,7 +297,12 @@ fn thermite.h_plugin(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs
     }
     jv.Json.set(mut w.state.versions, plugin.name, jv.s(plugin.hash))
     let configured: bool = thermite.eval_arg(args, 2).as_bool() ?? false
-    if !configured {
+    let has_types: bool = thermite.Plugin.has_types(plugin)
+    let schema: Vec<thermite.ConfigEntry> = plugin.manifest.config
+    // A plugin with missing required settings can still supply components.
+    let needs_config: bool = false
+    for e in schema { if e.field.required { needs_config = true } }
+    if !configured && (!has_types || needs_config) {
         let id: str = "${plugin.name}~components"
         if thermite.PassState.instance(w.state, id).is_none() {
             w.state.instances.push(thermite.Instance {
@@ -291,17 +314,16 @@ fn thermite.h_plugin(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs
         jv.Json.set(mut out, "id", jv.s(id))
         return out
     }
-    if !thermite.Plugin.has_types(plugin) {
+    if !has_types {
         fail thermite.raise_diag("E_PLUGIN_NO_CONFIG", "plugin ${plugin.name} only has components, and components take no config", "call thermite.plugin(source) without a config, and pass instances to its components", at)
     }
     thermite.checked(w.state, 1, at)?
-    let config: jv.Json = thermite.eval_arg(args, 1)
+    let config: jv.Json = if configured { thermite.eval_arg(args, 1) } else { jv.obj() }
     let refs: thermite.Refs = thermite.refs_of(config)
     if thermite.Refs.waits_on_read(refs) { fail thermite.Raise.Wait }
     if !jv.Json.is_obj(config) {
         fail thermite.raise_diag("E_PROVIDER_CONFIG", "the config of plugin ${plugin.name} is an object", "pass an object, empty when the plugin has no fields", at)
     }
-    let schema: Vec<thermite.ConfigEntry> = plugin.manifest.config
     for i in 0..config.keys.len() {
         let name: str = config.keys[i]
         let value: jv.Json = config.items[i]
@@ -326,9 +348,11 @@ fn thermite.h_plugin(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs
         }
     }
     for e in schema {
-        if e.field.required && !jv.Json.has(config, e.name) {
+        if jv.Json.has(config, e.name) { continue }
+        if e.field.required {
             fail thermite.raise_diag("E_PROVIDER_CONFIG", "plugin ${plugin.name} needs the config field ${e.name}", "add ${e.name} to the config", at)
         }
+        match e.field.fallback { .Some(v) => jv.Json.set(mut config, e.name, jv.s(v)), .None => () }
     }
     let decorated: jv.Json = thermite.decorate(config)
     // A config without the fingerprints of its secrets: an instance's identity doesn't change when a credential rotates.

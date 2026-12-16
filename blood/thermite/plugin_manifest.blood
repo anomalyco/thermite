@@ -15,51 +15,13 @@ struct thermite.Member {
     vend: u64
 }
 
-priv fn man_space(c: u8) -> bool { c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 }
+priv fn man_ws(text: str, from: u64) -> u64 { std.json.skip_ws(text, from) }
 
-priv fn man_ws(text: str, from: u64) -> u64 {
-    let i: u64 = from
-    while i < text.len && man_space(text.byte(i)) { i += 1 }
-    i
-}
-
-priv fn man_string_end(text: str, at: u64) -> u64 {
-    let i: u64 = at + 1
-    while i < text.len {
-        let c: u8 = text.byte(i)
-        if c == 92u8 { i += 2 }
-        else if c == '"' { return i + 1 }
-        else { i += 1 }
-    }
-    text.len
-}
-
-/// Where the value that starts at `at` ends (the text is known to be JSON).
+/// Called only on documents the JSON decoder has already accepted.
 priv fn man_value_end(text: str, at: u64) -> u64 {
-    let c: u8 = text.byte(at)
-    if c == '"' { return man_string_end(text, at) }
-    if c == '{' || c == '[' {
-        let depth: u64 = 0
-        let i: u64 = at
-        while i < text.len {
-            let d: u8 = text.byte(i)
-            if d == '"' { i = man_string_end(text, i); continue }
-            if d == '{' || d == '[' { depth += 1 }
-            if d == '}' || d == ']' {
-                depth -= 1
-                if depth == 0 { return i + 1 }
-            }
-            i += 1
-        }
-        return text.len
-    }
-    let i: u64 = at
-    while i < text.len {
-        let d: u8 = text.byte(i)
-        if man_space(d) || d == ',' || d == '}' || d == ']' { return i }
-        i += 1
-    }
-    i
+    let end = at
+    std.json.skip_value(text, mut end) ?? { return text.len }
+    end
 }
 
 /// The members of the object that starts at `start`, in the order written, duplicates included.
@@ -72,9 +34,8 @@ fn thermite.members(text: str, start: u64) -> Vec<thermite.Member> {
         let c: u8 = text.byte(i)
         if c == '}' { return out }
         if c == ',' { i += 1; continue }
-        let kend: u64 = man_string_end(text, i)
-        let key: str = ""
-        try { key = jv.Json.text(jv.parse(text[i..kend].clone())?) } catch { jv.Bad { .. } => () }
+        let kend = i
+        let key = std.json.get_str(text, mut kend) ?? { return out }
         let j: u64 = man_ws(text, kend)
         j = man_ws(text, j + 1)
         let vend: u64 = man_value_end(text, j)
@@ -174,16 +135,17 @@ priv fn man_class(text: str, m: thermite.Member) -> thermite.Class fails { therm
 priv fn man_config_field(text: str, entry: thermite.Member) -> thermite.ConfigField fails { thermite.SerdeError } {
     man_expect_struct(text, entry, "ConfigField")?
     let members: Vec<thermite.Member> = thermite.members(text, entry.vstart)
-    let allowed: Vec<str> = ["type", "class", "required", "secret", "verify", "env"]
+    let allowed: Vec<str> = ["type", "class", "required", "secret", "verify", "env", "default"]
     let ty: Option<str> = .None
     let class: Option<thermite.Class> = .None
-    let out = thermite.ConfigField { ty: "", class: thermite.Class.Target, required: false, secret: false, verify: .None, env: .None }
+    let out = thermite.ConfigField { ty: "", class: thermite.Class.Target, required: false, fallback: .None, secret: false, verify: .None, env: .None }
     for i in 0..members.len() {
         man_check_member(text, members, i, allowed)?
         let m: thermite.Member = members[i].clone()
         if m.key == "type" { ty = .Some(man_string(text, m)?) }
         else if m.key == "class" { class = .Some(man_class(text, m)?) }
         else if m.key == "required" { out.required = man_bool(text, m)? }
+        else if m.key == "default" { out.fallback = .Some(man_string(text, m)?) }
         else if m.key == "secret" { out.secret = man_bool(text, m)? }
         else if m.key == "verify" { out.verify = man_opt_string(text, m)? }
         else if m.key == "env" { out.env = man_opt_string(text, m)? }
@@ -195,6 +157,9 @@ priv fn man_config_field(text: str, entry: thermite.Member) -> thermite.ConfigFi
     match class {
         .Some(c) => out.class = c,
         .None => fail man_at(text, "missing field `class`", entry.vend),
+    }
+    if out.fallback.is_some() && (out.required || out.secret || out.ty != "string" || !thermite.Class.same(out.class, thermite.Class.Target)) {
+        fail man_at(text, "default requires an optional, non-secret string target", entry.vend)
     }
     out
 }

@@ -1,84 +1,84 @@
-namespace thermite;
+namespace tmcli;
 
 /// The human view of a plan: a rendering of the same JSON (Rust: `main.rs` `render_plan`, api.md, section 6.7).
-fn thermite.render_plan(plan: jv.Json) needs { std.sys.Stdio } {
+fn tmcli.render_plan(plan: jv.Json) needs { std.sys.Stdio } {
     let stage: str = jv.Json.get(plan, "stage").text()
-    thermite.say("plan ${jv.Json.get(plan, "plan").text()} for stage $stage")
+    tmcli.say("plan ${jv.Json.get(plan, "plan").text()} for stage $stage")
     for pin in jv.Json.get(plan, "pinning").items {
-        thermite.say("new stage $stage: pinning ${jv.Json.get(pin, "field").text()} ${thermite.shown(jv.Json.get(pin, "value"))} of ${jv.Json.get(pin, "instance").text()} (${jv.Json.get(pin, "from").text()})")
+        tmcli.say("new stage $stage: pinning ${jv.Json.get(pin, "field").text()} ${tmcli.shown(jv.Json.get(pin, "value"))} of ${jv.Json.get(pin, "instance").text()} (${jv.Json.get(pin, "from").text()})")
     }
     if jv.Json.get(plan, "complete").as_bool() == .Some(false) {
-        thermite.say("INCOMPLETE: the evaluation stopped at a cut. What follows is everything before it.")
+        tmcli.say("INCOMPLETE: the evaluation stopped at a cut. What follows is everything before it.")
     }
     let changes = jv.Json.get(plan, "changes")
     for wanted in ["delete", "replace", "update", "rename", "adopt", "create"] {
         for change in changes.items {
             let actions: Vec<str> = thermite.texts(jv.Json.get(change, "actions"))
             if actions.len() == 0 || actions[actions.len() - 1] != wanted { continue }
-            thermite.say("  ${thermite.pad(std.text.join(actions, "|"), 16)} ${jv.Json.get(change, "key").text()}  [${jv.Json.get(change, "ctx").text()}]  ${jv.Json.get(change, "at").text()}")
+            tmcli.say("  ${tmcli.pad(std.text.join(actions, "|"), 16)} ${jv.Json.get(change, "key").text()}  [${jv.Json.get(change, "ctx").text()}]  ${jv.Json.get(change, "at").text()}")
             let uncompared: Vec<str> = thermite.texts(jv.Json.get(change, "uncompared"))
             if uncompared.len() > 0 {
-                thermite.say("                   not compared: ${std.text.join(uncompared, ", ")} (write-only: nothing live says what it is, so the program's value is taken)")
+                tmcli.say("                   not compared: ${std.text.join(uncompared, ", ")} (write-only: nothing live says what it is, so the program's value is taken)")
             }
         }
     }
     for cut in jv.Json.get(plan, "cuts").items {
-        thermite.say("  cut (${jv.Json.get(cut, "kind").text()}) at ${jv.Json.get(cut, "at").text()}: ${jv.Json.get(cut, "why").text()}; needs ${thermite.shown(jv.Json.get(cut, "needs"))}")
+        tmcli.say("  cut (${jv.Json.get(cut, "kind").text()}) at ${jv.Json.get(cut, "at").text()}: ${jv.Json.get(cut, "why").text()}; needs ${tmcli.shown(jv.Json.get(cut, "needs"))}")
         for preview in jv.Json.get(cut, "previews").items {
             let keys: Vec<str> = []
             for change in jv.Json.get(preview, "changes").items {
                 match jv.Json.get(change, "key").as_str() { .Some(k) => keys.push(k), .None => () }
             }
             let more: str = if keys.len() == 0 { "nothing more" } else { std.text.join(keys, ", ") }
-            thermite.say("    if ${thermite.shown(jv.Json.get(preview, "assume"))}: $more")
+            tmcli.say("    if ${tmcli.shown(jv.Json.get(preview, "assume"))}: $more")
         }
     }
     for d in jv.Json.get(plan, "diagnostics").items {
         let fix: str = match jv.Json.get(d, "fix").as_str() { .Some(f) => " Fix: $f", .None => "" }
         let at: str = jv.Json.get(d, "at").as_str() ?? "-"
-        thermite.say("  error ${jv.Json.get(d, "code").text()} at $at: ${jv.Json.get(d, "message").text()}$fix")
+        tmcli.say("  error ${jv.Json.get(d, "code").text()} at $at: ${jv.Json.get(d, "message").text()}$fix")
     }
-    thermite.say("summary: ${thermite.shown(jv.Json.get(plan, "summary"))}")
+    tmcli.say("summary: ${tmcli.shown(jv.Json.get(plan, "summary"))}")
 }
 
 /// What a destroy is about to do, for the question it asks (Rust: `render_destroy`), from the state's JSON.
-fn thermite.render_destroy(state: jv.Json) needs { std.sys.Stdio } {
+fn tmcli.render_destroy(state: jv.Json) needs { std.sys.Stdio } {
     let stage: str = jv.Json.get(state, "stage").text()
     let rows = jv.Json.get(state, "rows")
     if rows.len() == 0 {
-        thermite.say("stage $stage holds nothing")
+        tmcli.say("stage $stage holds nothing")
         return
     }
-    thermite.say("destroy deletes what stage $stage holds:")
+    tmcli.say("destroy deletes what stage $stage holds:")
     for row in rows.items {
         let what: str = if jv.Json.get(row, "protect").as_bool() == .Some(true) { "protected" }
             else if jv.Json.get(row, "retain").as_bool() == .Some(true) { "leave" } else { "delete" }
-        thermite.say("  ${thermite.pad(what, 10)} ${jv.Json.get(row, "key").text()}  [${jv.Json.get(row, "physical").text()}]")
+        tmcli.say("  ${tmcli.pad(what, 10)} ${jv.Json.get(row, "key").text()}  [${jv.Json.get(row, "physical").text()}]")
     }
 }
 
 /// The human view of what an apply or a destroy did (Rust: `render_result`).
-fn thermite.render_result(result: jv.Json) needs { std.sys.Stdio } {
+fn tmcli.render_result(result: jv.Json) needs { std.sys.Stdio } {
     for f in jv.Json.get(result, "failed").items {
         let at: str = jv.Json.get(f, "at").as_str() ?? "-"
-        thermite.say("  failed ${jv.Json.get(f, "key").text()} at $at: ${jv.Json.get(f, "tag").text()}: ${jv.Json.get(f, "message").text()}${thermite_fix(f)}")
+        tmcli.say("  failed ${jv.Json.get(f, "key").text()} at $at: ${jv.Json.get(f, "tag").text()}: ${jv.Json.get(f, "message").text()}${thermite_fix(f)}")
     }
     for b in jv.Json.get(result, "blocked").items {
-        thermite.say("  blocked ${jv.Json.get(b, "key").text()} by ${thermite.shown(jv.Json.get(b, "by"))}")
+        tmcli.say("  blocked ${jv.Json.get(b, "key").text()} by ${tmcli.shown(jv.Json.get(b, "by"))}")
     }
     for d in jv.Json.get(result, "diagnostics").items {
         let at: str = jv.Json.get(d, "at").as_str() ?? "-"
-        thermite.say("  error ${jv.Json.get(d, "code").text()} at $at: ${jv.Json.get(d, "message").text()}${thermite_fix(d)}")
+        tmcli.say("  error ${jv.Json.get(d, "code").text()} at $at: ${jv.Json.get(d, "message").text()}${thermite_fix(d)}")
     }
     let next = jv.Json.get(result, "next")
     if jv.Json.is_obj(next) {
-        thermite.say("  next: ${jv.Json.get(next, "why").text()}")
+        tmcli.say("  next: ${jv.Json.get(next, "why").text()}")
         match jv.Json.get(next, "plan").as_str() {
-            .Some(plan) => thermite.say("  run thermite apply again to apply plan $plan"),
+            .Some(plan) => tmcli.say("  run thermite apply again to apply plan $plan"),
             .None => (),
         }
     }
-    thermite.say("${jv.Json.get(result, "outcome").text()}: ${jv.Json.get(result, "applied").len()} applied, ${jv.Json.get(result, "failed").len()} failed")
+    tmcli.say("${jv.Json.get(result, "outcome").text()}: ${jv.Json.get(result, "applied").len()} applied, ${jv.Json.get(result, "failed").len()} failed")
 }
 
 priv fn thermite_fix(v: jv.Json) -> str {
@@ -86,9 +86,9 @@ priv fn thermite_fix(v: jv.Json) -> str {
 }
 
 /// The human view of a lock: every pin, and what changed (Rust: `render_lock`).
-fn thermite.render_lock(result: jv.Json) needs { std.sys.Stdio } {
+fn tmcli.render_lock(result: jv.Json) needs { std.sys.Stdio } {
     let project = jv.Json.get(result, "project")
-    thermite.say("project ${jv.Json.get(project, "name").text()} (${jv.Json.get(project, "id").text()})")
+    tmcli.say("project ${jv.Json.get(project, "name").text()} (${jv.Json.get(project, "id").text()})")
     let added: Vec<str> = thermite.texts(jv.Json.get(result, "added"))
     let plugins = jv.Json.get(result, "plugins")
     for i in 0..plugins.keys.len() {
@@ -98,16 +98,16 @@ fn thermite.render_lock(result: jv.Json) needs { std.sys.Stdio } {
         for a in added { if a == source { mark = "+" } }
         let version: str = match jv.Json.get(pin, "version").as_str() { .Some(v) => "$v ", .None => "" }
         let commit: str = match jv.Json.get(pin, "commit").as_str() { .Some(c) => " at commit $c", .None => "" }
-        thermite.say("  $mark $source: ${jv.Json.get(pin, "name").text()} $version${jv.Json.get(pin, "hash").text()}$commit")
+        tmcli.say("  $mark $source: ${jv.Json.get(pin, "name").text()} $version${jv.Json.get(pin, "hash").text()}$commit")
     }
-    for source in jv.Json.get(result, "removed").items { thermite.say("  - ${source.text()}") }
+    for source in jv.Json.get(result, "removed").items { tmcli.say("  - ${source.text()}") }
 }
 
 /// The human view of a refresh (Rust: `render_refresh`).
-fn thermite.render_refresh(report: jv.Json) needs { std.sys.Stdio } {
+fn tmcli.render_refresh(report: jv.Json) needs { std.sys.Stdio } {
     let drift = jv.Json.get(report, "drift")
     for entry in drift.items {
-        thermite.say("  ${thermite.pad(jv.Json.get(entry, "status").text(), 8)} ${jv.Json.get(entry, "key").text()}")
+        tmcli.say("  ${tmcli.pad(jv.Json.get(entry, "status").text(), 8)} ${jv.Json.get(entry, "key").text()}")
         for section in ["diff", "outputs"] {
             let changes = jv.Json.get(entry, section)
             for i in 0..changes.keys.len() {
@@ -117,50 +117,50 @@ fn thermite.render_refresh(report: jv.Json) needs { std.sys.Stdio } {
                     .Some(false) => " (no deploy puts it back)",
                     .None => "",
                 }
-                thermite.say("             ${changes.keys[i]}: ${thermite.shown(jv.Json.get(change, "state"))} in state, ${thermite.shown(jv.Json.get(change, "live"))} live$note")
+                tmcli.say("             ${changes.keys[i]}: ${tmcli.shown(jv.Json.get(change, "state"))} in state, ${tmcli.shown(jv.Json.get(change, "live"))} live$note")
             }
         }
     }
     for entry in jv.Json.get(report, "deferred").items {
-        thermite.say("  deferred ${jv.Json.get(entry, "key").text()}: ${thermite.shown(jv.Json.get(entry, "fields"))} accepted and not live yet")
+        tmcli.say("  deferred ${jv.Json.get(entry, "key").text()}: ${tmcli.shown(jv.Json.get(entry, "fields"))} accepted and not live yet")
     }
     for entry in jv.Json.get(report, "failed").items {
-        thermite.say("  failed   ${jv.Json.get(entry, "key").text()}: ${jv.Json.get(entry, "code").text()} ${jv.Json.get(entry, "message").text()}")
+        tmcli.say("  failed   ${jv.Json.get(entry, "key").text()}: ${jv.Json.get(entry, "code").text()} ${jv.Json.get(entry, "message").text()}")
     }
     for d in jv.Json.get(report, "diagnostics").items {
-        thermite.say("  error ${jv.Json.get(d, "code").text()}: ${jv.Json.get(d, "message").text()} Fix: ${jv.Json.get(d, "fix").text()}")
+        tmcli.say("  error ${jv.Json.get(d, "code").text()}: ${jv.Json.get(d, "message").text()} Fix: ${jv.Json.get(d, "fix").text()}")
     }
     let interrupted = jv.Json.get(report, "interrupted")
     if jv.Json.is_arr(interrupted) {
-        thermite.say("not checked: a deploy was interrupted with ${thermite.shown(interrupted)} in flight. Run thermite apply again first")
+        tmcli.say("not checked: a deploy was interrupted with ${tmcli.shown(interrupted)} in flight. Run thermite apply again first")
     }
     let wrote: str = if jv.Json.get(report, "wrote").as_bool() == .Some(true) { ", recorded in state" } else { "" }
-    thermite.say("${thermite.shown(jv.Json.get(report, "checked"))} checked, ${drift.len()} drifted$wrote")
+    tmcli.say("${tmcli.shown(jv.Json.get(report, "checked"))} checked, ${drift.len()} drifted$wrote")
 }
 
 /// The human view of a plugin's test report (Rust: `render_plugin_test`).
-fn thermite.render_plugin_test(report: jv.Json) needs { std.sys.Stdio } {
+fn tmcli.render_plugin_test(report: jv.Json) needs { std.sys.Stdio } {
     let mode: str = jv.Json.get(report, "mode").text()
     let against: str = if mode == "live" { "the API itself" } else if mode == "fake" { "its fake" }
         else if mode == "local" { "this machine: it has no API" } else { "nothing: it has no cases" }
-    thermite.say("plugin ${jv.Json.get(report, "plugin").as_str() ?? "?"} against $against")
+    tmcli.say("plugin ${jv.Json.get(report, "plugin").as_str() ?? "?"} against $against")
     for entry in jv.Json.get(report, "checks").items {
-        thermite.say("  ${thermite_mark(entry)} ${jv.Json.get(entry, "check").text()}${thermite_detail(entry)}")
+        tmcli.say("  ${thermite_mark(entry)} ${jv.Json.get(entry, "check").text()}${thermite_detail(entry)}")
     }
     for c in jv.Json.get(report, "cases").items {
-        thermite.say("  ${thermite_mark(c)} case ${jv.Json.get(c, "case").text()}")
+        tmcli.say("  ${thermite_mark(c)} case ${jv.Json.get(c, "case").text()}")
         for step in jv.Json.get(c, "steps").items {
-            thermite.say("       ${thermite_mark(step)} ${jv.Json.get(step, "step").text()}${thermite_detail(step)}")
+            tmcli.say("       ${thermite_mark(step)} ${jv.Json.get(step, "step").text()}${thermite_detail(step)}")
             match jv.Json.get(step, "fix").as_str() {
-                .Some(fix) => thermite.say("            fix: $fix"),
+                .Some(fix) => tmcli.say("            fix: $fix"),
                 .None => (),
             }
         }
     }
     for c in jv.Json.get(report, "skipped").items {
-        thermite.say("  skip case ${c.text()}: tests/test.json keeps it to the fake")
+        tmcli.say("  skip case ${c.text()}: tests/test.json keeps it to the fake")
     }
-    thermite.say(if jv.Json.get(report, "ok").as_bool() == .Some(true) { "everything held" } else { "something failed" })
+    tmcli.say(if jv.Json.get(report, "ok").as_bool() == .Some(true) { "everything held" } else { "something failed" })
 }
 
 priv fn thermite_mark(entry: jv.Json) -> str {

@@ -119,7 +119,7 @@ add("url plain http that is not local", "http://example.com/plugin.tgz", [{}])
 add("url plain http on another port of a local name", "http://localhost.example.com/plugin.tgz", [{}])
 add("url plain http on a name that starts local", "http://127.0.0.10/plugin.tgz", [{}])
 add("url nothing is listening", "http://127.0.0.1:1/plugin.tgz", [{}])
-add("a bare name", "aws", [{}])
+add("a bare name", "dotenv", [{ "/anomalyco/thermite/tar.gz/HEAD": pack(`thermite-${C1}/plugins/dotenv/`, {}, C1) }])
 add("a folder that is not there", "./plugins/missing", [{}])
 
 // ---- what a tar file can hold

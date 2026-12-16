@@ -1,0 +1,12 @@
+Package {
+    name: "embedding"
+    deps: [
+        Dep { name: "jv" },
+        Dep { name: "thermite", caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Process, .Net, .Random, .Sleep], allow_ffi: true },
+        Dep { name: "runtime", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
+        Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
+    ]
+    caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Process, .Net, .Random, .Sleep]
+    test_caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Process, .Net, .Random, .Sleep]
+    ffi: .Some { value: Ffi {} }
+}

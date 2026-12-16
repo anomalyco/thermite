@@ -214,10 +214,8 @@ priv fn thermite_engine_shown(handle: str, v: jv.Json) -> jv.Json {
 }
 
 /// thermite status --stage <stage>.
-fn thermite.cmd_status(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
-    let opened = try { thermite.open_stack(dir, stage)? } catch {
-        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
-    }
+pub fn thermite.Stage.status(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let opened = resolve_stage(target)?
     // Validate an existing local vault without creating a key. S3 status
     // reads redacted metadata and requires no KMS permission.
     if opened.store.remote.is_none() {
@@ -228,9 +226,7 @@ fn thermite.cmd_status(dir: str, stage: Option<str>, m: thermite.Machine, dir_fl
 }
 
 /// thermite abort --stage <stage>.
-fn thermite.cmd_abort(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
-    let opened = try { thermite.open_stack(dir, stage)? } catch {
-        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
-    }
+pub fn thermite.Stage.abort(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let opened = resolve_stage(target)?
     thermite.Opened.abort(opened, thermite.now_ms())?
 }

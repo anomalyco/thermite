@@ -1,7 +1,8 @@
 namespace thermite;
 
 /// thermite schema [<name>] (Rust: `schema::schema`): the project's pinned plugins, found through the lock.
-fn thermite.cmd_schema(dir: str, name: Option<str>) -> jv.Json needs { std.sys.Host } fails { thermite.Diag } {
+pub fn thermite.Stack.schema(target: thermite.Stack, name: Option<str>) -> jv.Json needs { std.sys.Host } fails { thermite.Diag } {
+    let dir = target.dir
     let root: str = match thermite.find_project(dir) {
         .Some(found) => found.clone(),
         .None => fail thermite.schema_no_lock(dir),

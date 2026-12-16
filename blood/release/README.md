@@ -1,10 +1,10 @@
 # Thermite, Linux x86-64
 
-From the checkout root, with [Blood 0.0.2 and its matching std-store](../CONTRIBUTING.md),
+From the checkout root, with [Blood 0.0.4 and its matching std-store](../CONTRIBUTING.md),
 Clang, LLD, glibc development files **including the static archives**, Bash and GNU binutils:
 
 ```sh
-export PATH="$HOME/.local/blood:$PATH"
+source blood/scripts/toolchain.sh
 out=$PWD/blood/release/target
 mkdir -p "$out" "$HOME/.cache"
 export TMPDIR="$out"
@@ -20,9 +20,9 @@ of the same revision with the same toolchain. Don't expect the digest to survive
 the compiler, std-store, linker or system archives.
 
 Blood's ordinary `build` is already optimized. It does section GC, safe identical-code folding
-with LLD, relative relocation packing and symbol stripping. `B2_DIRECT_LD=0` routes the final
-link through the `B2_CC` driver, which adds `-static-pie` only to Blood 0.0.2's response-file
-link. The package manifest doesn't accept this linker flag. `B2_CPU=x86-64` targets the baseline
+with LLD, relative relocation packing and symbol stripping. `BLOOD_DIRECT_LD=0` routes the final
+link through the `BLOOD_CC` driver, which adds `-static-pie` only to Blood 0.0.4's response-file
+link. The package manifest doesn't accept this linker flag. `BLOOD_CPU=x86-64` targets the baseline
 ISA instead of the compiler's default x86-64-v3. Arithmetic traps, bounds checks, crypto
 dispatch and runtime limits stay enabled.
 A static PIE can have a dynamic section for its own relocations; check for `PT_INTERP` and
@@ -34,7 +34,7 @@ Also requires Bubblewrap with user namespaces, `file`, gzip and hyperfine.
 After the static build above, from the same source revision:
 
 ```sh
-(cd blood && flock "$lock" blood build thermite.main -o "$out/dynamic")
+(cd blood && flock "$lock" blood build tmcli.main -o "$out/dynamic")
 blood/release/compare.sh "$out/dynamic"
 ```
 

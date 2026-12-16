@@ -6,9 +6,11 @@ const ENTITIES = { lt: "<", gt: ">", amp: "&", quot: "\"", apos: "'" }
 
 export function unescapeXml(text) {
   return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (whole, name) => {
-    if (name.startsWith("#x")) return String.fromCodePoint(parseInt(name.slice(2), 16))
-    if (name.startsWith("#")) return String.fromCodePoint(parseInt(name.slice(1), 10))
-    return ENTITIES[name] ?? whole
+    if (name.startsWith("#")) {
+      const cp = name.startsWith("#x") ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10)
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : whole
+    }
+    return Object.hasOwn(ENTITIES, name) ? ENTITIES[name] : whole
   })
 }
 
@@ -30,21 +32,28 @@ export function parseXml(text) {
     if (chunk.trim() !== "") stack[stack.length - 1].text += unescapeXml(chunk)
     if (open < 0) break
     if (text.startsWith("<?", open)) {
-      at = text.indexOf("?>", open) + 2
+      const end = text.indexOf("?>", open + 2)
+      if (end < 0) throw new Error("the XML ends inside a processing instruction")
+      at = end + 2
       continue
     }
     if (text.startsWith("<!--", open)) {
-      at = text.indexOf("-->", open) + 3
+      const end = text.indexOf("-->", open + 4)
+      if (end < 0) throw new Error("the XML ends inside a comment")
+      at = end + 3
       continue
     }
     if (text.startsWith("<![CDATA[", open)) {
-      const end = text.indexOf("]]>", open)
+      const end = text.indexOf("]]>", open + 9)
+      if (end < 0) throw new Error("the XML ends inside a CDATA section")
       stack[stack.length - 1].text += text.slice(open + 9, end)
       at = end + 3
       continue
     }
     if (text.startsWith("<!", open)) {
-      at = text.indexOf(">", open) + 1
+      const end = text.indexOf(">", open + 2)
+      if (end < 0) throw new Error("the XML ends inside a declaration")
+      at = end + 1
       continue
     }
     const close = text.indexOf(">", open)

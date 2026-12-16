@@ -28,10 +28,7 @@ priv fn jv_bad(bytes: [u8], at: u64, message: str) -> jv.Bad {
 }
 
 priv fn jv_ws(bytes: [u8], mut at: u64) {
-    while at < bytes.len {
-        let c: u8 = bytes[at]
-        if c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 { at += 1 } else { return }
-    }
+    at = std.json.skip_ws(bytes, at)
 }
 
 /// Reads one JSON document, as serde_json's `from_str::<Value>` does: the same values, the same errors.
@@ -160,107 +157,57 @@ priv fn jv_object(bytes: [u8], mut at: u64, depth: u64) -> jv.Json fails { jv.Ba
     }
 }
 
-priv fn jv_hex(c: u8) -> u64 {
-    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
-    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
-    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
-    16
-}
-
-/// Four hex digits after `\u`: serde_json reads all four before it looks at them.
-priv fn jv_hex4(bytes: [u8], mut at: u64) -> u64 fails { jv.Bad } {
-    if at + 4 > bytes.len {
-        at = bytes.len
-        fail jv_bad(bytes, at, "EOF while parsing a string")
-    }
-    let n: u64 = 0
-    for i in 0..4 {
-        let d: u64 = jv_hex(bytes[at + i])
-        if d == 16 { fail jv_bad(bytes, at + 4, "invalid escape") }
-        n = n * 16 + d
-    }
-    at += 4
-    n
-}
-
-priv fn jv_push_char(mut out: std.bytes.Bytes, cp: u64) {
-    if cp < 128 { out.push_byte(cp.to_u8()) }
-    else if cp < 2048 {
-        out.push_byte((192 + (cp >> 6)).to_u8())
-        out.push_byte((128 + (cp & 63)).to_u8())
-    } else if cp < 65536 {
-        out.push_byte((224 + (cp >> 12)).to_u8())
-        out.push_byte((128 + ((cp >> 6) & 63)).to_u8())
-        out.push_byte((128 + (cp & 63)).to_u8())
-    } else {
-        out.push_byte((240 + (cp >> 18)).to_u8())
-        out.push_byte((128 + ((cp >> 12) & 63)).to_u8())
-        out.push_byte((128 + ((cp >> 6) & 63)).to_u8())
-        out.push_byte((128 + (cp & 63)).to_u8())
-    }
-}
-
-/// A string's content after its opening quote, through its closing one.
+// std.json reports the opening quote and substitutes U+FFFD for lone
+// surrogates. Inspect escapes only on rejection or possible substitution
+// to preserve the exact diagnostic without decoding the string twice.
 priv fn jv_string(bytes: [u8], mut at: u64) -> str fails { jv.Bad } {
-    let out = std.bytes.Bytes.new()
-    let start: u64 = at
-    loop {
-        at = std.json.find_escape(bytes, at)
-        if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
-        let c: u8 = bytes[at]
-        if c == '"' {
-            let end = at
-            at += 1
-            if out.len() == 0 { return std.text.from_utf8_lossy(bytes[start..end]) }
-            if end > start { out.push_bytes(bytes[start..end]) }
-            return std.text.from_utf8_lossy(out.view_of())
-        }
-        if c < 32u8 {
-            fail jv_bad(bytes, at + 1, "control character (\\u0000-\\u001F) found while parsing a string")
-        }
-        if c == 92u8 {
-            if at > start { out.push_bytes(bytes[start..at]) }
-            at += 1
-            if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
-            let e: u8 = bytes[at]
-            at += 1
-            if e == '"' { out.push_byte('"') }
-            else if e == 92u8 { out.push_byte(92u8) }
-            else if e == '/' { out.push_byte('/') }
-            else if e == 'b' { out.push_byte(8u8) }
-            else if e == 'f' { out.push_byte(12u8) }
-            else if e == 'n' { out.push_byte(10u8) }
-            else if e == 'r' { out.push_byte(13u8) }
-            else if e == 't' { out.push_byte(9u8) }
-            else if e == 'u' {
-                let cp: u64 = jv_hex4(bytes, mut at)?
-                if cp >= 56320 && cp <= 57343 { fail jv_bad(bytes, at, "lone leading surrogate in hex escape") }
-                if cp >= 55296 && cp <= 56319 {
-                    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
-                    if bytes[at] != 92u8 {
-                        at += 1
-                        fail jv_bad(bytes, at, "unexpected end of hex escape")
-                    }
-                    at += 1
-                    if at >= bytes.len { fail jv_bad(bytes, at, "EOF while parsing a string") }
-                    if bytes[at] != 'u' {
-                        at += 1
-                        fail jv_bad(bytes, at, "unexpected end of hex escape")
-                    }
-                    at += 1
-                    let low: u64 = jv_hex4(bytes, mut at)?
-                    if low < 56320 || low > 57343 { fail jv_bad(bytes, at, "lone leading surrogate in hex escape") }
-                    jv_push_char(mut out, 65536 + ((cp - 55296) << 10) + (low - 56320))
-                } else {
-                    jv_push_char(mut out, cp)
-                }
-            }
-            else { fail jv_bad(bytes, at, "invalid escape") }
-            start = at
-        } else {
-            at += 1
-        }
+    let start = at
+    at -= 1
+    let value = try { std.json.get_str(bytes, mut at)? } catch {
+        _ => {
+            jv_check_escapes(bytes, start)?
+            fail jv_bad(bytes, start, "invalid escape")
+        },
     }
+    if at - start > value.len + 1 && value.contains("�") { jv_check_escapes(bytes, start)? }
+    value
+}
+
+priv fn jv_check_escapes(bytes: [u8], start: u64) fails { jv.Bad } {
+    let at = start
+    let pair = false
+    while at < bytes.len {
+        if !pair { at = std.json.find_escape(bytes, at) }
+        if at >= bytes.len { break }
+        let c = bytes[at]
+        at += 1
+        if c != '\\' {
+            if pair { fail jv_bad(bytes, at, "unexpected end of hex escape") }
+            if c == '"' { return }
+            fail jv_bad(bytes, at, "control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        if at == bytes.len { break }
+        let esc = bytes[at]
+        at += 1
+        if esc != 'u' {
+            if pair { fail jv_bad(bytes, at, "unexpected end of hex escape") }
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' { continue }
+            fail jv_bad(bytes, at, "invalid escape")
+        }
+        if bytes.len - at < 4 { break }
+        let code: u64 = 0
+        for _i in 0..4 {
+            let d = std.enc.HEX_VALUES[bytes[at].to_u64()]
+            at += 1
+            if d > 15 { fail jv_bad(bytes, at, "invalid escape") }
+            code = code * 16 + d.to_u64()
+        }
+        if pair != (code >= 56320 && code <= 57343) {
+            fail jv_bad(bytes, at, "lone leading surrogate in hex escape")
+        }
+        pair = code >= 55296 && code <= 56319
+    }
+    fail jv_bad(bytes, bytes.len, "EOF while parsing a string")
 }
 
 /// A number after its sign, as serde_json reads one: an integer while it fits, else a float.

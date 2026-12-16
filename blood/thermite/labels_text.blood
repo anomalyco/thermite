@@ -124,6 +124,7 @@ priv fn thermite_placeholder(body: str) -> Option<thermite.TextPart> {
     let layers: u64 = 0
     let k: u64 = slashes
     while k > 1 { k = k / 2; layers += 1 }
+    if layers > thermite.MAX_LAYERS { return .None }
     match thermite_digits(rest[slashes..rest.len].clone()) {
         .Some(i) => .Some(thermite.TextPart.Secret { index: i, layers }),
         .None => .None,

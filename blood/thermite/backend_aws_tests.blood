@@ -47,7 +47,10 @@ test "backend transport reads complete paginated lists and rejects misleading re
     let last: str = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/a&amp;b</Key></Contents></ListBucketResult>"
     assert backend_list_page(last, "p/", "p/a", mut paths)? == ""
     assert paths[1] == "a&b"
-    for invalid in [last.replace("</ListBucketResult>", ""), last.replace("p/a", "p/b"), last.replace("false", "true"), page.replace(">1<", ">2<")] {
+    let numeric = last.replace("p/a&amp;b", "p/a&#x26;b")
+    assert backend_list_page(numeric, "p/", "p/a", mut paths)? == ""
+    assert paths[2] == "a&b"
+    for invalid in [last.replace("&amp;", "&missing;"), last.replace("&amp;", "&foo&amp;"), last.replace("<Key>", "<Key><Nested/>"), last.replace("</ListBucketResult>", ""), last.replace("p/a", "p/b"), last.replace("false", "true"), page.replace(">1<", ">2<")] {
         let rejected: bool = try { let _ = backend_list_page(invalid, "p/", "p/a", mut paths)?; false } catch { _ => true }
         assert rejected
     }

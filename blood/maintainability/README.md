@@ -2,9 +2,10 @@
 
 ## Local edit loop
 
-From the repository root, Python 3.11+, Blood 0.0.2 and its matching standard store:
+From the repository root, Python 3.11+, [the pinned Blood toolchain](../CONTRIBUTING.md):
 
 ```sh
+source blood/scripts/toolchain.sh
 python3 blood/maintainability/check.py blood/thermite/timeouts.blood
 python3 blood/maintainability/check.py
 python3 blood/maintainability/check.py -k 'a duration is written'

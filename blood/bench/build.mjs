@@ -21,7 +21,7 @@ if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (dirty()) throw Error("build from a clean checkout")
   mkdirSync(out, { recursive: true })
   const compiler = process.env.BLOOD || "blood"
-  const command = [compiler, "build", "thermite.main", ...(profiling ? ["--symbols"] : []), "-o", binary]
+  const command = [compiler, "build", "tmcli.main", ...(profiling ? ["--symbols"] : []), "-o", binary]
   mkdirSync(join(homedir(), ".cache"), { recursive: true })
   execFileSync("flock", [join(homedir(), ".cache/thermite-retire.lock"), ...command], {
     cwd: join(root, "blood"), env: { ...process.env, TMPDIR: out }, stdio: "inherit",

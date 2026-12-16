@@ -1,7 +1,6 @@
 namespace thermite;
 
-// thermite plan, end to end (Rust: engine.rs `Engine::plan` and main.rs): open the stack, run the program on the seam
-// until it is answered or cut, build the plan, keep it in the plan store, print it without its kept reads.
+// Evaluate to completion or a cut, persist the plan and return the public preview.
 
 /// The world of a command over an opened stack: what every pass of it shares (Rust: `EvalCtx::new`).
 fn thermite.eval_world(o: thermite.Opened) -> thermite.World {
@@ -34,11 +33,9 @@ fn thermite.plan_stack(o: thermite.Opened) -> thermite.Plan needs { thermite.Eva
     plan
 }
 
-/// thermite plan --stage <stage>: the plan as the CLI prints it.
-fn thermite.cmd_plan(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
-    let opened = try { thermite.open_stack(dir, stage)? } catch {
-        thermite.Diag { code, at, message, fix, extra } => fail thermite.with_dir(thermite.Diag { code, at, message, fix, extra }, dir_flag),
-    }
+/// Persist the full plan but return only the public preview, without private reads.
+pub fn thermite.Stage.plan(target: thermite.Stage) -> thermite.Plan needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
+    let opened = resolve_stage(target)?
     let seed: Vec<u8> = thermite.handle_seed()?
     let plan: thermite.Plan = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem } {
         match thermite.existing_key(thermite.key_scope(opened))? {
@@ -48,5 +45,6 @@ fn thermite.cmd_plan(dir: str, stage: Option<str>, m: thermite.Machine, dir_flag
         thermite.EvalBox.put(thermite.eval_world(opened))
         thermite.plan_stack(opened)?
     }
-    thermite.printable(plan.json)
+    plan.json = thermite.printable(plan.json)
+    plan
 }

@@ -1,0 +1,37 @@
+namespace thermite;
+
+/// Default DNS and TLS implementations for the native host.
+pub layer thermite.Native = { http.DnsLookup, tls.NativeAes }
+
+/// A directory and runtime policy, not a snapshot of the project's lock or state.
+pub struct thermite.Stack {
+    dir: str
+    machine: thermite.Machine
+}
+
+pub fn thermite.open(directory: str) -> thermite.Stack needs { std.sys.Fs, std.sys.Env } {
+    let dir = if std.sys.Fs.exists(directory) ?? false { std.sys.Fs.resolve(directory) ?? directory.clone() } else { directory.clone() }
+    thermite.Stack { dir, machine: thermite.machine() }
+}
+
+pub struct thermite.Stage {
+    stack: thermite.Stack
+    name: Option<str>
+}
+
+pub fn thermite.Stack.stage(stack: thermite.Stack, name: str) -> thermite.Stage {
+    thermite.Stage { stack: stack.clone(), name: .Some(name.clone()) }
+}
+
+/// Resolve the target anew for every operation. The saved plan ID binds approval
+/// to its inputs even when the lock or stage changes between plan and apply.
+fn resolve_stage(target: thermite.Stage) -> thermite.Opened needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    thermite.open_stack(target.stack.dir, target.name)?
+}
+
+pub enum thermite.Verdict { Converged, Incomplete, Failed }
+
+pub struct thermite.Deployment {
+    verdict: thermite.Verdict
+    json: jv.Json
+}

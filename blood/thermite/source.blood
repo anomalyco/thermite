@@ -12,13 +12,15 @@ namespace thermite;
 //
 // Every edit adds text on the line it applies to, so every line number stays the file's own.
 
-/// What a file is to the program: the stack's entry file, whose top-level return is the stack's outputs, or a file
+/// What a file is to the program: the stack's entry file, whose exports are the stack's outputs, or a file
 /// another one imports, which hands back its exports. A plugin's files are modules.
 copy enum thermite.FileKind { Entry, Module }
 
 /// A file ready to compile, with what was found in it without running it.
 struct thermite.Prepared {
     code: str
+    /// Added only at execution, so source sites never point at a synthetic return.
+    entry_outputs: str
     /// Every literal source of a "thermite.plugin" call, as the file writes it: both arms of a conditional count, and
     /// a constant at the top of the file bound to a literal is that literal.
     plugin_sources: Vec<str>
@@ -44,7 +46,7 @@ fn thermite.prepare(source: str, file: str, kind: thermite.FileKind) -> thermite
         thermite_source_prepare_js(erased, file, kind)
     } catch {
         e => thermite.Prepared {
-            code: source.clone(), plugin_sources: [], output_paths: [], imports: [], exports: [],
+            code: source.clone(), entry_outputs: "", plugin_sources: [], output_paths: [], imports: [], exports: [],
             diagnostics: e.diagnostics.clone(),
         },
     }
@@ -86,7 +88,7 @@ priv fn thermite_source_prepare_js(source: str, file: str, kind: thermite.FileKi
     let p = thermite.js_new(source, false)
     let root: u64 = try { thermite.js_program(mut p)? } catch {
         e => {
-            let out = thermite.Prepared { code: source.clone(), plugin_sources: [], output_paths: [], imports: [], exports: [], diagnostics: [] }
+            let out = thermite.Prepared { code: source.clone(), entry_outputs: "", plugin_sources: [], output_paths: [], imports: [], exports: [], diagnostics: [] }
             out.diagnostics.push(thermite.Diag.at(
                 thermite.diag("E_SYNTAX", "$file does not parse: ${e.message}", "fix the syntax. A .js file is plain JavaScript: name the file .ts to have TypeScript's types taken off it"),
                 "$file:${thermite.js_line_of(source, e.at)}",
@@ -98,20 +100,23 @@ priv fn thermite_source_prepare_js(source: str, file: str, kind: thermite.FileKi
 }
 
 priv fn thermite_source_scan(p: thermite.Js, root: u64, file: str, kind: thermite.FileKind) -> thermite.Prepared {
-    let out = thermite.Prepared { code: "", plugin_sources: [], output_paths: [], imports: [], exports: [], diagnostics: [] }
+    let out = thermite.Prepared { code: "", entry_outputs: "", plugin_sources: [], output_paths: [], imports: [], exports: [], diagnostics: [] }
     let scan = thermite.SourceScan {
         file: file.clone(), edits: [], exported: [], locals: [], spreads: [], temp: 0,
         root, resolved: false, consts: Map.new(), out,
     }
     thermite_source_visit(p, root, mut scan)
     let code: str = thermite_source_apply(p.src, mut scan.edits)
-    if !(kind is thermite.FileKind.Entry) {
-        code.push("\n;return {")
+    let exports = scan.exported.len() > 0 || scan.spreads.len() > 0
+    if !(kind is thermite.FileKind.Entry) || exports {
+        let tail: str = "\n;return {"
         for i in 0..scan.exported.len() {
-            code.push(" ${thermite_source_property_name(scan.exported[i])}: ${scan.locals[i]},")
+            tail.push(" ${thermite_source_property_name(scan.exported[i])}: ${scan.locals[i]},")
         }
-        for local in scan.spreads { code.push(" ...$local,") }
-        code.push(" };\n")
+        for local in scan.spreads { tail.push(" ...$local,") }
+        tail.push(" };\n")
+        if kind is thermite.FileKind.Entry { scan.out.entry_outputs = tail }
+        else { code.push(tail) }
     }
     let result: thermite.Prepared = scan.out
     result.exports = scan.exported

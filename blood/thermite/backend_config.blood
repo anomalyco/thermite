@@ -20,24 +20,23 @@ priv fn thermite_backend_bad(reason: str) -> thermite.Diag {
 }
 
 priv fn thermite_backend_decode(raw: str) -> str fails { thermite.Diag } {
-    let bytes = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < raw.len {
+    for i in 0..raw.len {
         let c = raw.byte(i)
-        i += 1
-        if c == '%' {
-            if raw.len - i < 2 { fail thermite_backend_bad("incomplete percent escape in backend URL") }
-            let hi = thermite_unhexd(raw.byte(i))
-            let lo = thermite_unhexd(raw.byte(i + 1))
-            if hi > 15u8 || lo > 15u8 { fail thermite_backend_bad("invalid percent escape in backend URL") }
-            bytes.push_byte(hi * 16u8 + lo)
-            i += 2
-        } else {
-            if c <= 32u8 || c >= 127u8 { fail thermite_backend_bad("percent-encode spaces and non-ASCII characters in the backend URL") }
-            bytes.push_byte(c)
-        }
+        if c <= 32 || c >= 127 { fail thermite_backend_bad("percent-encode spaces and non-ASCII characters in the backend URL") }
     }
-    std.bytes.to_str_view(bytes.view_of()) ?? { fail thermite_backend_bad("backend URL must decode to UTF-8") }
+    let decoded = ""
+    try { std.url.decode_segment(raw, mut decoded)? } catch {
+        std.Malformed { at } => {
+            if at < raw.len && raw.byte(at) == '%' {
+                if raw.len - at < 3 { fail thermite_backend_bad("incomplete percent escape in backend URL") }
+                if std.enc.HEX_VALUES[raw.byte(at + 1).to_u64()] > 15 || std.enc.HEX_VALUES[raw.byte(at + 2).to_u64()] > 15 {
+                    fail thermite_backend_bad("invalid percent escape in backend URL")
+                }
+            }
+            fail thermite_backend_bad("backend URL must decode to UTF-8")
+        },
+    }
+    decoded
 }
 
 priv fn thermite_backend_chars(text: str, allowed: str) -> bool {

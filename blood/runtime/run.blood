@@ -138,8 +138,8 @@ fn rt.missing_runtime() -> rt.Outcome {
     rt.Outcome {
         result: rt.RunResult.Failed { error: rt.RunError {
             kind: "RuntimeMissing",
-            message: "this thermite has no JavaScript runtime yet: psychoscript's Blood runtime doesn't have labels and hooks",
-            line: 0u32, column: 0u32, located: false, suggestions: ["use the Rust thermite until the Blood one reaches parity"],
+            message: "no JavaScript runtime backend is provided for this call",
+            line: 0u32, column: 0u32, located: false, suggestions: ["provide rt.CommandBackend (and ps.CodeStoreMem) around calls into thermite"],
         } },
         logs: [],
     }

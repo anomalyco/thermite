@@ -1,4 +1,4 @@
-// Blood 0.0.2 resolves Git deps at the repository root (compiler/drive/pkg_fetch.blood).
+// Restore the selected subpackages from the pinned source checkout.
 // These are subpackages, with test-only dependencies and local changes. See vendor/*.patch.
 //
 // node blood/scripts/vendor.mjs --check                   offline, no other checkouts
@@ -8,7 +8,7 @@
 // node blood/scripts/vendor.mjs --update blood <rev> [checkout]
 // node blood/scripts/vendor.mjs --update psychoscript <rev> [checkout]
 //
-// Fetch the desired commit into the checkout first. Updates replace the selected pair and
+// Fetch the desired commit into the checkout first. Updates replace the selected packages and
 // its lock entries. Review the diff, run --verify and blood check, commit them together.
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -23,7 +23,7 @@ const assets = join(root, "blood/scripts/vendor")
 const lockfile = join(root, "blood/vendor.lock.json")
 const lock = JSON.parse(readFileSync(lockfile))
 const sources = {
-  blood: { http: "pkg/http", tls: "pkg/tls" },
+  blood: { http: "pkg/http", tls: "pkg/tls", tlsio: "pkg/tlsio", xml: "pkg/xml", tar: "pkg/tar", zip: "pkg/zip" },
   psychoscript: { psychoscript: "blood/psychoscript", regex: "blood/pkg/regex" },
 }
 
@@ -87,16 +87,19 @@ function reproduce(source, stage, rev, checkout) {
       const [info, path] = entry.split("\t")
       if (!info.startsWith("100644 blob ") || !path.startsWith(`${from}/`)) throw Error(`unexpected entry: ${entry}`)
       const rel = path.slice(from.length + 1)
+      if (rel.startsWith("/") || rel.split("/").includes("..")) throw Error(`unsafe entry path: ${entry}`)
       // Older main.blood calls tests_thermite_host's tth_gen_hostile_js in fuzz mode.
       if (/^(tests_.*|.*_tests|tests)\.blood$/.test(basename(rel))) {
         if (!needsHost || rel !== "src/tests_thermite_host.blood") continue
       }
-      if (rel.startsWith("refusals/") || rel === "c/aes_gcm_test.c") continue
+      if (rel.startsWith("refusals/") || rel.startsWith("testdata/") || (source === "blood" && rel.startsWith("c/"))) continue
       const dest = join(dir, rel)
       mkdirSync(dirname(dest), { recursive: true })
       let data = blob(path)
-      // The v0.0.2 tag uses `let mut`; the released compiler accepts `let`.
-      if (source === "blood" && rel.endsWith(".blood")) data = data.toString().replaceAll("let mut ", "let ")
+      if (source === "blood" && rel === "package.blood" && (name === "tls" || name === "tlsio")) {
+        // The test batch cannot be empty after dropping *_tests.blood.
+        data = data.toString().replace(/    batches: \[[\s\S]*?\n    \]\n/, "")
+      }
       writeFileSync(dest, data)
     }
     if (!lstatSync(join(dir, "package.blood")).isFile()) throw Error(`missing manifest: ${from}`)
@@ -108,10 +111,7 @@ function reproduce(source, stage, rev, checkout) {
       writeFileSync(join(dir, "VENDORED.md"), template.replace("@COMMIT@", commit))
     }
   }
-  let patch = readFileSync(join(assets, `${source}.patch`), "utf8")
-  if (source === "blood" && commit !== "06e35d0ed7106a829a53524be2e0b570153c9649") {
-    patch = patch.replaceAll("anomalyco/blood v0.0.2", `anomalyco/blood ${commit}`)
-  }
+  const patch = readFileSync(join(assets, `${source}.patch`), "utf8")
   execFileSync("git", ["apply", "--no-index", `--directory=${stage}`, "-"], { cwd: root, input: patch })
   return commit
 }
@@ -121,33 +121,41 @@ function update(source, stage, commit) {
   for (const name of Object.keys(sources[source])) {
     sha256[name] = digest(join(root, stage, name), source, name, commit)
   }
+  mkdirSync(pkg, { recursive: true })
+  const names = Object.keys(sha256)
   // Also allow a pin updated by another checkout if its files already match exactly.
-  const current = Object.keys(sha256).every(name =>
-    digest(join(pkg, name), source, name, commit) === sha256[name])
-  if (!current) check(source, pkg)
+  const current = names.every(name =>
+    existsSync(join(pkg, name)) && digest(join(pkg, name), source, name, commit) === sha256[name])
+  const hadAll = names.every(name => existsSync(join(pkg, name)))
+  if (!current && hadAll) check(source, pkg)
+  const prevLock = existsSync(lockfile) ? readFileSync(lockfile) : null
   lock[source] = { repository: `https://github.com/anomalyco/${source}`, commit, sha256 }
   const next = join(root, stage, "vendor.lock.json")
   writeFileSync(next, JSON.stringify(lock, null, 2) + "\n")
   const moved = []
+  let lockSwapped = false
   try {
     if (!current) {
-      for (const name of Object.keys(sha256)) {
+      for (const name of names) {
         const dir = join(pkg, name)
         const backup = join(root, stage, `old-${name}`)
-        renameSync(dir, backup)
-        moved.push({ dir, backup })
+        const had = existsSync(dir)
+        if (had) renameSync(dir, backup)
+        moved.push({ dir, backup, had })
         renameSync(join(root, stage, name), dir)
       }
     }
     renameSync(next, lockfile)
+    lockSwapped = true
+    check(source, pkg)
   } catch (error) {
-    for (const { dir, backup } of moved) {
+    if (lockSwapped && prevLock !== null) writeFileSync(lockfile, prevLock)
+    for (const { dir, backup, had } of moved) {
       rmSync(dir, { recursive: true, force: true })
-      renameSync(backup, dir)
+      if (had) renameSync(backup, dir)
     }
     throw error
   }
-  check(source, pkg)
 }
 
 function main([mode = "--check", source, rev, checkout, ...extra]) {
@@ -164,6 +172,7 @@ function main([mode = "--check", source, rev, checkout, ...extra]) {
   const stage = `target/${basename(mkdtempSync(join(root, "target/vendor-")))}`
   try {
     if (restore) {
+      mkdirSync(pkg, { recursive: true })
       const names = Object.keys(sources[source])
       reproduce(source, stage, lock[source].commit)
       check(source, join(root, stage))

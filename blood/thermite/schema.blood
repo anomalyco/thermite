@@ -82,6 +82,7 @@ fn thermite.schema_config(plugin: thermite.Plugin) -> jv.Json {
         jv.Json.set(mut out, "type", jv.s(e.field.ty))
         jv.Json.set(mut out, "class", jv.s(thermite.Class.name(e.field.class)))
         if e.field.required { jv.Json.set(mut out, "required", jv.b(true)) }
+        match e.field.fallback { .Some(v) => jv.Json.set(mut out, "default", jv.s(v)), .None => () }
         if e.field.secret { jv.Json.set(mut out, "secret", jv.b(true)) }
         match e.field.env { .Some(env) => jv.Json.set(mut out, "env", jv.s(env)), .None => () }
         jv.Json.set(mut fields, e.name, out)

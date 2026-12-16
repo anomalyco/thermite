@@ -15,6 +15,8 @@ test "a source is a folder, a registry name, a repository or a URL" {
     assert fetch_t_form("github.com/acme/plugins/providers/aws@release/1", "git", "", .None, "acme/plugins", "providers/aws", .Some("release/1"), "")
     assert fetch_t_form("github.com/acme/plugin@v1", "git", "", .None, "acme/plugin", "", .Some("v1"), "")
     assert fetch_t_form("github.com/acme/plugin", "git", "", .None, "acme/plugin", "", .None, "")
+    assert fetch_t_form("aws", "git", "", .None, "anomalyco/thermite", "plugins/aws", .None, "")
+    assert fetch_t_form("aws@release/1", "git", "", .None, "anomalyco/thermite", "plugins/aws", .Some("release/1"), "")
     for bad in ["github.com/acme", "github.com/acme//a", "github.com/acme/a//b", "github.com/acme/a/../b", "github.com/acme/a@", "github.com/acme/a/b@v1@dev"] {
         assert thermite.project_parse_source(bad).kind == ""
     }
@@ -22,7 +24,7 @@ test "a source is a folder, a registry name, a repository or a URL" {
     assert fetch_t_form("https://example.com/releases/plugin.tgz", "url", "", .None, "", "", .None, "https://example.com/releases/plugin.tgz")
     let sub = thermite.project_parse_source("https://example.com/all.tar.gz//plugins/x")
     assert sub.kind == "url" && sub.url == "https://example.com/all.tar.gz" && sub.subdir == "plugins/x"
-    for other in ["aws", "plugins/aws", "npm:aws", "", "github:acme", "github:acme/plugin@", "github:ac me/plugin", "thermite:", "thermite:a b", "https://"] {
+    for other in [".", "..", "aws@", "aws@a@b", "plugins/aws", "npm:aws", "", "github:acme", "github:acme/plugin@", "github:ac me/plugin", "thermite:", "thermite:a b", "https://"] {
         assert thermite.project_parse_source(other).kind == ""
     }
 }

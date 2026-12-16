@@ -1,0 +1,8 @@
+namespace tmcli;
+
+test "backend URL survives argument parsing" {
+    let url = "s3://state-bucket/team%20one%2Finfra/?kms=alias%2Fthermite&region=us-east-1"
+    let args = tmcli.parse_args(["--dir", "stack", "backend", "set", url.clone(), "--json"])?
+    assert args.json && (args.dir ?? "") == "stack" && args.command.len() == 3
+    assert args.command[2] == url
+}

@@ -39,22 +39,14 @@ struct thermite.SerdeBad {
 
 /// The text "<message> at line <l> column <c>", as serde_json says it.
 fn thermite.SerdeDoc.say(d: thermite.SerdeDoc, bad: thermite.SerdeBad) -> str {
-    let line: u64 = 1
-    let start: u64 = 0
-    let end: u64 = if bad.at > d.text.len { d.text.len } else { bad.at }
-    for i in 0..end {
-        if d.text.byte(i) == '\n' {
-            line += 1
-            start = i + 1
-        }
-    }
-    "${bad.message} at line $line column ${end - start}"
+    let (line, column) = thermite.line_column(d.text, bad.at)
+    "${bad.message} at line $line column $column"
 }
 
 /// Scans a document jv.parse has read.
 fn thermite.SerdeDoc.scan(text: str) -> thermite.SerdeDoc {
     let d = thermite.SerdeDoc { text: text.clone(), spans: [], by_path: Map.new(), root_start: 0, root_end: 0 }
-    let at: u64 = thermite_doc_ws(text, 0)
+    let at: u64 = std.json.skip_ws(text, 0)
     d.root_start = at
     d.root_end = thermite_doc_value(text, at, [], mut d.spans)
     for i in 0..d.spans.len() {
@@ -64,68 +56,32 @@ fn thermite.SerdeDoc.scan(text: str) -> thermite.SerdeDoc {
     d
 }
 
-priv fn thermite_doc_ws(text: str, from: u64) -> u64 {
-    let at: u64 = from
-    while at < text.len {
-        let c: u8 = text.byte(at)
-        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { at += 1 } else { return at }
-    }
-    at
-}
-
-/// Just past a string that starts at `at`.
-priv fn thermite_doc_string_end(text: str, at: u64) -> u64 {
-    let i: u64 = at + 1
-    while i < text.len {
-        let c: u8 = text.byte(i)
-        if c == '\\' { i += 2; continue }
-        if c == '"' { return i + 1 }
-        i += 1
-    }
-    text.len
-}
-
 /// Scans the value at `at` and returns where it ends; objects and arrays go into `spans`.
 priv fn thermite_doc_value(text: str, at: u64, path: Vec<str>, mut spans: Vec<thermite.SerdeSpan>) -> u64 {
     if at >= text.len { return at }
     let c: u8 = text.byte(at)
-    if c == '"' { return thermite_doc_string_end(text, at) }
-    if c != '{' && c != '[' {
-        let i: u64 = at
-        while i < text.len {
-            let x: u8 = text.byte(i)
-            if x == ',' || x == ']' || x == '}' || x == ' ' || x == '\n' || x == '\t' || x == '\r' { break }
-            i += 1
-        }
-        return i
-    }
+    if c != '{' && c != '[' { return man_value_end(text, at) }
     let is_obj: bool = c == '{'
     let close: u8 = if is_obj { '}' } else { ']' }
     let members: Vec<thermite.SerdeMember> = []
-    let i: u64 = thermite_doc_ws(text, at + 1)
+    let i: u64 = std.json.skip_ws(text, at + 1)
     let index: u64 = 0
     while i < text.len && text.byte(i) != close {
         let key: str = "$index"
         let key_end: u64 = i
         if is_obj {
-            key_end = thermite_doc_string_end(text, i)
-            // The document has already parsed. Only escaped keys need decoding.
-            if text[i..key_end].contains("\\") {
-                key = match (try { jv.parse(text[i..key_end])? } catch { jv.Bad { .. } => jv.null() }).as_str() { .Some(k) => k.clone(), .None => "" }
-            } else {
-                key = text[(i + 1)..(key_end - 1)].clone()
-            }
-            i = thermite_doc_ws(text, key_end)
+            key = std.json.get_str(text, mut key_end) ?? { return text.len }
+            i = std.json.skip_ws(text, key_end)
             // The colon.
-            i = thermite_doc_ws(text, i + 1)
+            i = std.json.skip_ws(text, i + 1)
         }
         let inner: Vec<str> = path.clone()
         inner.push(key.clone())
         let end: u64 = thermite_doc_value(text, i, inner, mut spans)
         members.push(thermite.SerdeMember { key, key_end, value_start: i, value_end: end })
         index += 1
-        i = thermite_doc_ws(text, end)
-        if i < text.len && text.byte(i) == ',' { i = thermite_doc_ws(text, i + 1) }
+        i = std.json.skip_ws(text, end)
+        if i < text.len && text.byte(i) == ',' { i = std.json.skip_ws(text, i + 1) }
     }
     let close_end: u64 = if i < text.len { i + 1 } else { i }
     spans.push(thermite.SerdeSpan { path: path.clone(), is_obj, close_end, members })

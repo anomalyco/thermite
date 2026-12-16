@@ -180,7 +180,7 @@ priv fn thermite_walk(value: rt.Value, places: thermite.Placeholders, mut out: t
             for i in 0..keys.len() {
                 if thermite_left_out(values[i]) { continue }
                 let k: str = keys[i].clone()
-                if k.contains(thermite.OPEN) || k.contains(thermite.CLOSE) { out.forged = true }
+                if k.contains(thermite.OPEN) || k.contains(thermite.CLOSE) || k == "$$secret" || k == "$$pending" || k == "$$join" || k == "$$sealed" || k == "$$from" || k == "$$t" || k == "$$n" { out.forged = true }
                 let inner: jv.Json = thermite_walk(values[i], places, mut out)
                 jv.Json.set(mut m, k, inner)
             }

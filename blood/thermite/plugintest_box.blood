@@ -271,6 +271,7 @@ layer thermite.PtEnv: std.sys.Env needs { thermite.PtEnvBox, thermite.MachineEnv
     // A run of plugin test reads no argument and no host name: none reaches a worker's thread (std.os.Argv isn't
     // shareable).
     fn arg(i: u64) -> Option<str> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
 

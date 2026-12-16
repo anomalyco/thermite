@@ -18,20 +18,18 @@ def emit(code, at, message, fix, **extra):
 
 def compiler():
     binary = Path(os.getenv("BLOOD") or shutil.which("blood") or Path.home() / ".local/blood/blood").absolute()
+    setup = "Install the pinned toolchain as described in blood/CONTRIBUTING.md."
     try:
         version = subprocess.check_output([binary, "--version"], text=True, stderr=subprocess.STDOUT).strip()
     except (OSError, subprocess.CalledProcessError) as error:
-        emit("E_COMPILER", str(binary), str(error), "Set BLOOD to the executable for Blood 0.0.2.")
+        emit("E_COMPILER", str(binary), str(error), setup)
         return
-    if version.split()[:2] != ["blood", "0.0.2"]:
-        emit("E_VERSION", str(binary), f"Expected blood 0.0.2; got {version}.",
-             "Set BLOOD to the 0.0.2 binary paired with its v0.0.2 std-store.")
+    if not version.startswith("blood 0.0.4 (#193c10fb,"):
+        emit("E_VERSION", str(binary), f"Expected the pinned Blood compiler; got {version}.", setup)
         return
     store = Path(os.environ.get("BLOOD_STD_STORE", binary.resolve().parent / "std-store")).absolute()
-    if not (store / "heads/main").is_file():
-        emit("E_STD_STORE", str(store), "Missing Blood standard library (heads/main).",
-             "Set BLOOD_STD_STORE to a store built from v0.0.2. "
-             "In a clean Blood v0.0.2 checkout: blood build --std-store ~/.local/blood/std-store")
+    if not (store / "sysroot.k2").is_file():
+        emit("E_STD_STORE", str(store), "Missing Blood standard library (sysroot.k2).", setup)
         return
     os.environ["BLOOD_STD_STORE"] = str(store)
     return binary

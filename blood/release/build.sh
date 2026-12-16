@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 [[ $(uname -sm) == "Linux x86_64" ]] || { echo "expected Linux x86_64" >&2; exit 1; }
-[[ $(blood --version) == "blood 0.0.2 "* ]] || { echo "expected Blood 0.0.2" >&2; exit 1; }
+[[ $(blood --version) == "blood 0.0.4 (#193c10fb,"* ]] || { echo "expected Blood 0.0.4" >&2; exit 1; }
 
 mkdir -p release/target
 export TMPDIR
@@ -12,9 +12,9 @@ TMPDIR=$(mktemp -d "$PWD/release/target/build.XXXXXXXX")
 trap 'rm -rf "$TMPDIR"' EXIT
 # Use the driver for the final link even on toolchains with cached direct LLD recipes.
 # Use the generic x86-64 baseline instead of requiring Blood's default x86-64-v3.
-export B2_CC="$PWD/release/static-clang" B2_DIRECT_LD=0 B2_CPU=x86-64
+export BLOOD_CC="$PWD/release/static-clang" BLOOD_DIRECT_LD=0 BLOOD_CPU=x86-64
 bin="$TMPDIR/thermite"
-time blood build thermite.main -o "$bin"
+time blood build tmcli.main -o "$bin"
 strip --strip-all "$bin"
 
 # A successful compiler invocation doesn't prove our linker override took effect.

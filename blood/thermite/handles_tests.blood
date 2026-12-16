@@ -222,3 +222,36 @@ test "a keyless plan holds driver bytes until it can pin them under the winning 
         assert thermite_handles_secret(thermite.HandleStore.from_driver(jv.s(second))) == .Some("sealed:1")
     }
 }
+
+test "scoped driver secrets block sibling handles, excessive json layers and forged markers" {
+    provide { thermite.HandleStoreMem } {
+        thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("seed"))
+        let _ = thermite.HandleStore.put("local:a", thermite_vt_text("alpha"), jv.obj())
+        let _ = thermite.HandleStore.put("local:b", thermite_vt_text("beta"), jv.obj())
+        let tok_a = thermite.HandleStore.token("local:a", 0)
+        let tok_b = thermite.HandleStore.token("local:b", 0)
+        // More than MAX_LAYERS (8) json escapes is rejected.
+        let deep = tok_a.replace("_0__", "_0jjjjjjjjj__")
+        assert thermite.HandleStore.split(thermite_vt_text(deep)).is_none()
+        assert thermite.HandleStore.from_driver(jv.s(deep)).s == deep
+        provide { thermite.CallScopeMem } {
+            thermite.CallScope.allow("local:b")
+            provide { thermite.ScopedDriverSecrets } {
+                assert rt.Secrets.split(thermite_vt_text("Bearer $tok_b")).is_some()
+                assert rt.Secrets.split(thermite_vt_text("Bearer $tok_a")).is_none()
+                let own = rt.Secrets.seal(thermite_vt_text("gamma"))
+                assert rt.Secrets.split(thermite_vt_text(own)).is_some()
+                assert thermite.HandleStore.from_driver_allowed(jv.s(tok_a), thermite.CallScope.list()).s == tok_a
+                assert thermite_handles_secret(thermite.HandleStore.from_driver_allowed(jv.s(tok_b), thermite.CallScope.list())) == .Some("local:b")
+            }
+        }
+    }
+    assert thermite.has_reserved_marker(thermite_ht_parse("{\"$$secret\":\"local:a\"}"))
+    assert thermite.has_reserved_marker(thermite_ht_parse("{\"x\":[{\"$$pending\":\"a\"}]}"))
+    assert !thermite.has_reserved_marker(thermite_ht_parse("{\"$$schema\":\"https://example.com\",\"ok\":true}"))
+    assert !thermite.has_reserved_marker(thermite_ht_parse("{\"$$asset\":\"./fn\",\"hash\":\"sha256:0\"}"))
+    assert thermite.has_reserved_marker(thermite_ht_parse("{\"$$asset\":\"./fn\",\"leak\":1}"))
+    assert !thermite.is_marker(thermite_ht_parse("{\"$$schema\":\"https://example.com\",\"leak\":{\"$$secret\":\"local:a\"}}"))
+    assert !thermite.is_marker(thermite_ht_parse("{\"$$asset\":\"x\",\"leak\":1}"))
+    assert thermite.is_marker(thermite_ht_parse("{\"$$asset\":\"x\",\"hash\":\"sha256:0\"}"))
+}
