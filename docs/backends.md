@@ -1,10 +1,126 @@
 # State backends
 
-Thermite ships two native backends. `local` keeps a project's state on one
-machine. `s3` shares it between checkouts. Neither is an infrastructure
+Thermite ships three native backends. `local` keeps a project's state on one
+machine. `s3` and `r2` share it between checkouts. None is an infrastructure
 plugin: the backend has to work before the program and its plugins load.
 
-## Set up a shared project
+## Cloudflare R2
+
+Thermite talks directly to `api.cloudflare.com/client/v4` using the R2
+Objects REST API. Use a private, default-jurisdiction bucket with public
+access disabled. No Worker or AWS infrastructure is required.
+
+### Provision once
+
+Create an enabled R2 Bucket Lock rule for **exactly `thermite-v1/`** with
+**indefinite** retention, before writing anything under the prefix. In the
+Cloudflare dashboard, open the bucket's Settings → Bucket Lock Rules.
+Check with `cf r2 buckets locks get thermite-state` (select the account with
+`CLOUDFLARE_ACCOUNT_ID`). The matching rule must look like this:
+
+```json
+{
+  "id": "thermite-state-revisions",
+  "prefix": "thermite-v1/",
+  "enabled": true,
+  "condition": { "type": "Indefinite" }
+}
+```
+
+To bootstrap the bucket and verify or apply the lock rule from the CLI:
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID='<account-id>'
+cf r2 buckets get thermite-state || cf r2 buckets create --name thermite-state --location-hint enam --storage-class Standard
+cf r2 buckets locks get thermite-state
+```
+
+Keep the state bucket itself out of the stacks whose state it stores: if you manage
+it with Thermite, put it in a separate local-state bootstrap stack with
+`{ adopt: "thermite-state", protect: true }`. `plugins/cloudflare` currently manages
+`cloudflare.r2.Bucket` properties only and does not expose R2 Bucket Lock rules
+(`/lock`), so the indefinite `thermite-v1/` lock rule is managed out-of-band via
+`cf r2 buckets locks` or the Cloudflare dashboard.
+
+The rule name is arbitrary. Thermite checks the exact prefix, enabled flag
+and retention type once when opening the store, not on every checkpoint.
+**Keep the policy active continuously.** Policy administration and object
+writes are separate API calls. A runner can't protect against a concurrent
+administrator disabling retention. Restrict policy changes, never reuse
+this namespace with a gap in protection, and stop all writers and audit
+history if protection is interrupted.
+
+### Runner setup
+
+Use `CLOUDFLARE_API_TOKEN` or the default Linux `cf` OAuth login
+(`~/.config/cloudflare/config/default.json`). An explicit token takes
+precedence. The identity must be able to read bucket lock rules and
+list, read and write objects. Check `cf auth whoami` before starting;
+Thermite doesn't refresh OAuth during commands. Plugin credentials are
+separate.
+
+Give all runners the same private mode-0600 file containing 32 random
+bytes in hex. Back it up separately: losing the key loses access to state.
+For a **new** project on Linux:
+
+```sh
+export THERMITE_R2_KEY_FILE="$HOME/.config/thermite/r2.key"
+mkdir -p "$(dirname "$THERMITE_R2_KEY_FILE")"
+# Once only. Never replace an existing key.
+(umask 077; set -C; openssl rand -hex 32 > "$THERMITE_R2_KEY_FILE") || exit 1
+# Public fingerprint: first 32 hex characters of SHA-256 of the raw bytes.
+key_id=$(python3 -c 'import hashlib,os; print(hashlib.sha256(bytes.fromhex(open(os.environ["THERMITE_R2_KEY_FILE"]).read())).hexdigest()[:32])')
+export CLOUDFLARE_ACCOUNT_ID='<account-id>'
+thermite init
+thermite backend set "r2://$CLOUDFLARE_ACCOUNT_ID/thermite-state?keyId=$key_id"
+thermite stage new prod
+thermite plan --stage prod
+```
+
+Commit `thermite.lock`, which pins the URL and project ID. Other checkouts
+only need the key and Cloudflare authentication. Use explicit stages for
+named secrets. Backend selection doesn't migrate state. The REST store
+uses a new namespace; the same URL can have state in an earlier backend
+outside `thermite-v1/`. Do not mix clients or assume an empty stage
+means there are no deployed resources.
+
+### Ordering and retention
+
+The REST upload endpoint ignores HTTP preconditions. Instead, each logical
+object is an append-only sequence under
+`thermite-v1/<project>/<path>!<slot>`. Revision `n` starts at 1 and is
+stored as the 16-digit decimal complement `9999999999999999 - n`. A
+strongly consistent prefix list with `per_page=1` finds the newest revision
+first. Listing paths uses `!` as a delimiter to group all revisions.
+
+A writer holding revision `n` can only publish `n+1`. Two writers therefore
+target the same immutable key. The lock rejects the loser (HTTP 409, R2
+code 10069); only that error is treated as a definite conflict. On a 5xx
+the client can retry the identical encrypted bytes at the same slot. If
+that conflicts, it checks whether those exact bytes already committed.
+The journal rechecks ownership and serial before publishing against a
+new revision. Deletion appends an authenticated tombstone, and recreation
+continues the sequence.
+
+A normal inline checkpoint costs three requests: one bounded LIST, one
+GET of the current head, then one PUT. Additional journal pieces require
+separate requests. A stage listing groups paths and resolves each current
+revision to filter tombstones. The lock rule is not fetched on this hot path.
+
+Every revision, including lease renewals, plans, secrets and tombstones,
+is retained indefinitely. Monitor storage and API quotas. A named secret
+removed today still exists encrypted in older revisions. The host encrypts
+each body with ChaCha20-Poly1305 and derives keys using HMAC-SHA256 over
+the account, bucket, project, logical path, physical slot and random salt.
+Stage keys also bind stack, stage and generation. Paths, sizes and access
+patterns are visible. Separate keys and buckets for different trust
+boundaries. Preserve the entire prefix in backups and trust all writers.
+
+To run the live two-checkout test, set `THERMITE_TEST_R2` to a configured
+URL and run `node --test blood/acceptance/backend-r2.test.mjs` with a
+built CLI. The test uses a new project and leaves immutable test history.
+
+## Amazon S3
 
 Use an existing S3 bucket with versioning enabled and an existing symmetric
 AWS KMS key in the same region. On a new project, before deploying anything:
@@ -34,12 +150,12 @@ of a stage. The local plugin pack cache is not shared.
 
 ## Checkpoints and backups
 
-Both backends store pending operations before dispatch and record results
+All backends store pending operations before dispatch and record results
 before dependent changes run. They can save independent operations together.
 A crash can still leave an operation whose cloud outcome needs to be
 observed. Run the command again to recover.
 
-Small local stages stay in a single JSON file. Larger stages and S3 use
+Small local stages stay in a single JSON file. Larger stages and shared stages use
 a snapshot plus a bounded set of changes. The head names immutable pieces
 and holds the most recent small changes. Each successful write is durable;
 folding changes into a snapshot later does not determine what is committed.
@@ -70,7 +186,7 @@ format tradeoffs and recovery invariants.
 
 ## Who can read a secret?
 
-Each **project + stack path + stage** has its own data key. The key used by
+On S3, each **project + stack path + stage** has its own data key. The key used by
 `app/dev` is not the one used by `app/prod` or `db/dev`. KMS wraps those keys
 with the configured wrapping key. Thermite binds each operation to the scope
 using the KMS encryption context (`thermite:project`, `thermite:stack`, `thermite:stage` and `thermite:generation`) and stores only the wrapped data key in S3.
@@ -101,7 +217,7 @@ so even a delayed write from the old stage cannot populate the new one.
 Run `thermite secret set token --dir app --stage dev` with the value on
 stdin. In `app/thermite.js`, `thermite.secret("token")` returns a handle
 for the current stage only. A missing name never falls back to another
-stage, another stack or an environment variable. With S3 always supply
+stage, another stack or an environment variable. With shared storage always supply
 `--stage`; local projects default to `dev` for this command. Keep secrets
 that already live in an external manager there and reference them via a
 plugin read.

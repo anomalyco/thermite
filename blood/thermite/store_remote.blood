@@ -28,7 +28,7 @@ priv fn thermite_remote_id() -> str needs { std.sys.Host } fails { thermite.Stor
     thermite.hex(bytes)
 }
 
-priv fn thermite_remote_stage(cfg: thermite.S3, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_stage(cfg: thermite.Remote, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
     match thermite_remote_read(cfg, thermite_remote_path(stack, stage))? {
         .Some(r) => r,
         .None => fail thermite.StoreError { text: "$stack@$stage: stage no longer exists" },
@@ -84,7 +84,7 @@ priv fn thermite_remote_transition(mut r: thermite.RemoteStage, holder: str, now
 
 // Retry only a definite precondition failure. A transport error may mean
 // that the write landed; the next command must observe the authoritative head.
-priv fn thermite_remote_change(cfg: thermite.S3, stack: str, stage: str, holder: str, change: thermite.RemoteChange) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_change(cfg: thermite.Remote, stack: str, stage: str, holder: str, change: thermite.RemoteChange) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
     let head = thermite_remote_require(cfg, stack, stage)?
     if change is thermite.RemoteChange.Save { .. } { fail thermite.StoreError { text: "a checkpoint requires journal data" } }
     let generation = head.stage.state.generation.clone()
@@ -132,8 +132,8 @@ fn thermite.journal_pack(objects: thermite.Objects, mut state: thermite.State, g
     thermite.pack_state(objects, state)?
 }
 
-priv fn thermite_remote_save(cfg: thermite.S3, mut state: thermite.State, holder: str) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
-    if state.project != cfg.project { fail thermite.StoreError { text: "state belongs to a different project" } }
+priv fn thermite_remote_save(cfg: thermite.Remote, mut state: thermite.State, holder: str) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+    if state.project != remote_project(cfg) { fail thermite.StoreError { text: "state belongs to a different project" } }
     let path = thermite_remote_path(state.stack, state.stage)
     let meta = thermite_remote_metadata(state)
     if state.serial == 0 {
@@ -180,10 +180,10 @@ priv fn thermite_remote_save(cfg: thermite.S3, mut state: thermite.State, holder
     fail thermite.StoreError { text: "$path: too many concurrent stage updates" }
 }
 
-priv fn thermite_remote_stages(cfg: thermite.S3, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_stages(cfg: thermite.Remote, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let prefix = thermite_remote_prefix(stack)
     let names: Vec<str> = []
-    for path in thermite.s3_list(cfg, prefix)? {
+    for path in remote_list(cfg, prefix)? {
         if !path.starts_with(prefix) { continue }
         let name = path[prefix.len..path.len].clone()
         if !std.text.contains(name, "/") {
@@ -218,9 +218,9 @@ priv fn thermite_remote_consumers(s: thermite.Store, stack: str, stage: str) -> 
         if generation == "" { generation = thermite_remote_meta(cfg, stack, stage)?.state.generation.clone() }
         let id = "$stack@$stage"
         let seen: Map<str, bool> = Map.new()
-        for entry in backend_s3_entries(cfg, "state/")? {
+        for entry in remote_entries(cfg, "state/")? {
             if !entry.path.ends_with(".json") { continue }
-            if seen.lookup_str(entry.path).is_some() { fail backend_bad_xml() }
+            if seen.lookup_str(entry.path).is_some() { fail thermite.StoreError { text: "duplicate remote object in listing" } }
             let _ = seen.put(entry.path.clone(), true)
             if entry.path == producer { continue }
             if thermite_consumer_index(cfg, entry)? is .Some(consumer) {

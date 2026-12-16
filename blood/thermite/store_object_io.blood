@@ -5,11 +5,11 @@ namespace thermite;
 struct thermite.Objects {
     root: str
     project: str
-    remote: Option<thermite.S3>
+    remote: Option<thermite.Remote>
 }
 
-fn thermite.remote_objects(cfg: thermite.S3) -> thermite.Objects {
-    thermite.Objects { root: "", project: cfg.project.clone(), remote: .Some(cfg.clone()) }
+fn thermite.remote_objects(cfg: thermite.Remote) -> thermite.Objects {
+    thermite.Objects { root: "", project: remote_project(cfg).clone(), remote: .Some(cfg.clone()) }
 }
 
 fn thermite.local_objects(store: thermite.Store, project: str, stack: str, stage: str) -> thermite.Objects {

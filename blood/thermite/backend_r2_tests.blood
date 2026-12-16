@@ -1,0 +1,92 @@
+namespace thermite;
+
+test "R2 pins the account, bucket and key independently of AWS" {
+    let account = "abcdef0123456789abcdef0123456789"
+    let id = "0123456789abcdef0123456789abcdef"
+    let url = "r2://$account/team-state?keyId=$id"
+    if thermite_backend_parse(url, "prj_1")? is .Some(cfg) {
+        assert cfg is .Cloudflare(_)
+        assert thermite_backend_same(cfg, cfg)
+        for other in [url.replace("team-state", "other"), url.replace(id, account), url.replace(account, id)] {
+            if thermite_backend_parse(other, "prj_1")? is .Some(next) {
+                assert !thermite_backend_same(cfg, next)
+            } else { assert false }
+        }
+    } else { assert false }
+    for bad in ["r2://", "r2://private@$account/team?keyId=$id", "$url&token=private", "$url/", "r2://$account/team", "r2://$account/..", "$url?keyId=$id", url.replace("team-state", "other.example"), url.replace(id, "$id$id")] {
+        let rejected = try { let _ = thermite_backend_parse(bad, "prj_1")?; false } catch {
+            thermite.Diag { message, .. } => !message.contains("private"),
+        }
+        assert rejected
+    }
+}
+
+test "R2 binds ciphertext to the full path and a fresh revision" {
+    provide { std.sys.Host } {
+        let account = "abcdef0123456789abcdef0123456789"
+        if thermite_backend_parse("r2://$account/test?keyId=$account", "prj_1")? is .Some(.Cloudflare(parsed)) {
+            let cfg = parsed.clone()
+            let digest = std.crypto.sha256("test")
+            cfg.key = [digest[i] for i in 0..32]
+            let first = r2_seal(cfg, "head!9999999999999998", "deleted")?
+            let next = r2_seal(cfg, "head!9999999999999998", "deleted")?
+            assert first != next
+            assert r2_open(cfg, "head!9999999999999998", first)? == "deleted"
+            for bad in ["", first[1..first.len].clone(), "${next[0..32]}${first[32..first.len]}"] {
+                let rejected = try { let _ = r2_open(cfg, "head!9999999999999998", bad)?; false } catch { _ => true }
+                assert rejected
+            }
+            let replay = try { let _ = r2_open(cfg, "head!9999999999999997", first)?; false } catch { _ => true }
+            assert replay
+            let moved = try { let _ = r2_open(cfg, "other", first)?; false } catch { _ => true }
+            assert moved
+            cfg.project = "prj_2"
+            let swapped = try { let _ = r2_open(cfg, "head!9999999999999998", first)?; false } catch { _ => true }
+            assert swapped
+        } else { assert false }
+    }
+}
+
+test "R2 accepts only an enabled indefinite lock on the revision namespace" {
+    let rule = "{\"result\":{\"rules\":[{\"enabled\":true,\"prefix\":\"thermite-v1/\",\"condition\":{\"type\":\"Indefinite\"}}]}}"
+    assert r2_locked(jv.parse(rule)?)
+    for bad in ["{}", rule.replace("true", "false"), rule.replace("Indefinite", "Age"), rule.replace("thermite-v1/", "thermite-v1"), rule.replace("thermite-v1/", "thermite-v1/other/")] {
+        assert !r2_locked(jv.parse(bad)?)
+    }
+    let locked = "{\"success\":false,\"errors\":[{\"code\":10069}]}"
+    assert r2_conflict(jv.parse(locked)?)
+    assert !r2_conflict(jv.parse(locked.replace("10069", "10001"))?)
+    assert !r2_conflict(jv.parse(locked.replace("false", "true"))?)
+}
+
+test "R2 publication maps each prior revision to exactly one earlier sorting slot" {
+    assert r2_next("*")? == "9999999999999998"
+    assert r2_next("\"9999999999999998\"")? == "9999999999999997"
+    assert r2_next("\"1000000000000000\"")? == "0999999999999999"
+    assert r2_next("\"0000000000000001\"")? == "0000000000000000"
+    for invalid in ["", "1", "\"0000000000000000\"", "\"9999999999999999\"", "\"999999999999999a\""] {
+        let rejected = try { let _ = r2_next(invalid)?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "R2 delimited listing handles empty omitted result_info and rejects malformed pagination" {
+    let (empty, next0) = r2_delimited_page(jv.parse("{\"success\":true,\"result\":[]}")?)?
+    assert empty.len() == 0 && next0.is_none()
+    let (empty2, next1) = r2_delimited_page(jv.parse("{\"success\":true,\"result\":[],\"result_info\":{\"is_truncated\":false}}")?)?
+    assert empty2.len() == 0 && next1.is_none()
+    let (done, next2) = r2_delimited_page(jv.parse("{\"success\":true,\"result\":[],\"result_info\":{\"delimited\":[\"a!\"]}}")?)?
+    assert done.len() == 1 && done[0] == "a!" && next2.is_none()
+    let (more, next3) = r2_delimited_page(jv.parse("{\"success\":true,\"result\":[],\"result_info\":{\"delimited\":[\"a!\"],\"is_truncated\":true,\"cursor\":\"tok\"}}")?)?
+    assert more.len() == 1 && next3 == .Some("tok")
+    for bad in [
+        "{\"success\":true,\"result\":[{\"key\":\"x\"}]}",
+        "{\"success\":true,\"result\":[],\"result_info\":null}",
+        "{\"success\":true,\"result\":[],\"result_info\":{\"is_truncated\":true}}",
+        "{\"success\":true,\"result\":[],\"result_info\":{\"delimited\":[\"a!\"],\"is_truncated\":true}}",
+        "{\"success\":true,\"result\":[],\"result_info\":{\"delimited\":[\"a!\"],\"cursor\":\"tok\"}}",
+    ] {
+        let rejected = try { let _ = r2_delimited_page(jv.parse(bad)?)?; false } catch { _ => true }
+        assert rejected
+    }
+}

@@ -4,7 +4,7 @@ namespace thermite;
 // recreated stage with the same serial, even if cleanup was interrupted.
 priv fn thermite_remote_plans(r: thermite.RemoteStage) -> str { "plans/${r.state.generation}/" }
 
-priv fn thermite_remote_save_plan(cfg: thermite.S3, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_save_plan(cfg: thermite.Remote, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
     let r = thermite_remote_meta(cfg, stack, stage)?
     if jv.Json.dig(plan, ["base", "generation"]).text() != r.state.generation {
         fail thermite.StoreError { text: "${r.path}: stage was recreated while planning" }
@@ -16,20 +16,20 @@ priv fn thermite_remote_save_plan(cfg: thermite.S3, stack: str, stage: str, id: 
     jv.Json.set(mut envelope, "body", packed)
     let content = jv.Json.write(envelope)
     if content.len > BACKEND_MAX_BYTES { fail thermite.StoreError { text: "$path: plan exceeds the object size limit" } }
-    let condition = match thermite.s3_get(cfg, path)? {
+    let condition = match remote_get(cfg, path)? {
         .Some(o) => {
             if o.content == content { return }
             o.etag.clone()
         },
         .None => "*",
     }
-    if thermite.s3_put(cfg, path, content, condition)?.is_none() {
-        if thermite.s3_get(cfg, path)? is .Some(o) { if o.content == content { return } }
+    if remote_put(cfg, path, content, condition)?.is_none() {
+        if remote_get(cfg, path)? is .Some(o) { if o.content == content { return } }
         fail thermite.StoreError { text: "$path: saved plan changed concurrently" }
     }
 }
 
-priv fn thermite_remote_load_plan(cfg: thermite.S3, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_load_plan(cfg: thermite.Remote, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
     let stage_head = thermite_remote_meta(cfg, stack, stage)?
     let prefix = thermite_remote_plans(stage_head)
     let wanted = id.replace(":", "-")
@@ -38,7 +38,7 @@ priv fn thermite_remote_load_plan(cfg: thermite.S3, stack: str, stage: str, id: 
     if full.len == 64 && thermite.unhex(full).is_some() {
         found = "${prefix}sha256-$full.json"
     } else {
-        for path in thermite.s3_list(cfg, prefix)? {
+        for path in remote_list(cfg, prefix)? {
             if !path.starts_with(prefix) || !path.ends_with(".json") { continue }
             let name = path[prefix.len..path.len].clone()
             if !name.starts_with(wanted) && !name.starts_with("sha256-$wanted") { continue }
@@ -47,7 +47,7 @@ priv fn thermite_remote_load_plan(cfg: thermite.S3, stack: str, stage: str, id: 
         }
     }
     if found == "" { return .None }
-    match thermite.s3_get(cfg, found)? {
+    match remote_get(cfg, found)? {
         .Some(o) => {
             let plan = try { jv.parse(o.content)? } catch { jv.Bad { .. } => fail thermite.StoreError { text: "$found: unreadable saved plan" } }
             if jv.Json.has(plan, "planFormat") {
@@ -64,30 +64,30 @@ priv fn thermite_remote_load_plan(cfg: thermite.S3, stack: str, stage: str, id: 
 
 // The ETag belongs to the exact snapshot checked for resources and a live
 // lease by stage rm. Only after deleting it may we clean up that generation.
-priv fn thermite_remote_remove(cfg: thermite.S3, r: thermite.RemoteStage) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_remove(cfg: thermite.Remote, r: thermite.RemoteStage) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     if r.lock is .Some(h) {
         if h.expires > thermite.now_ms() { fail thermite.StoreError { text: "${r.path}: stage locked by ${h.holder}" } }
     }
-    if !thermite.s3_delete(cfg, r.path, r.etag)? {
+    if !remote_delete(cfg, r.path, r.etag)? {
         fail thermite.StoreError { text: "${r.path}: stage changed during removal; inspect it again" }
     }
     thermite_remove_objects(cfg, r.state.generation)?
     let paths: Vec<str> = [
         thermite_secret_path(r.state.stack, r.state.stage, r.state.generation),
-        thermite_kms_path(r.state.stack, r.state.stage, r.state.generation),
     ]
+    if cfg is .Amazon(_) { paths.push(thermite_kms_path(r.state.stack, r.state.stage, r.state.generation)) }
     for path in paths {
-        if thermite.s3_get(cfg, path)? is .Some(o) {
-            if !thermite.s3_delete(cfg, path, o.etag)? {
+        if remote_get(cfg, path)? is .Some(o) {
+            if !remote_delete(cfg, path, o.etag)? {
                 fail thermite.StoreError { text: "$path: stage removed but vault cleanup conflicted" }
             }
         }
     }
     let prefix = thermite_remote_plans(r)
-    for path in thermite.s3_list(cfg, prefix)? {
+    for path in remote_list(cfg, prefix)? {
         if !path.starts_with(prefix) || !path.ends_with(".json") { continue }
-        if thermite.s3_get(cfg, path)? is .Some(o) {
-            if !thermite.s3_delete(cfg, path, o.etag)? {
+        if remote_get(cfg, path)? is .Some(o) {
+            if !remote_delete(cfg, path, o.etag)? {
                 fail thermite.StoreError { text: "$path: stage removed but saved plan cleanup conflicted" }
             }
         }

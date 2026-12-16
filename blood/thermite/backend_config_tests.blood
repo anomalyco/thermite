@@ -5,7 +5,7 @@ test "native backend: URL grammar" {
     assert thermite_backend_parse("local", "prj_1")?.is_none()
     let remote = thermite_backend_parse(url, "prj_1")?
     assert remote.is_some()
-    if remote is .Some(s) {
+    if remote is .Some(.Amazon(s)) {
         assert s.bucket == "state-bucket" && s.prefix == "team one/infra"
         assert s.region == "us-east-1" && s.kms == "alias/thermite"
         assert s.project == "prj_1" && s.endpoint == "" && s.kms_endpoint == ""
@@ -38,7 +38,7 @@ test "native backend: loopback overrides are paired and strict" {
     let url = "s3://bucket?region=us-east-1&kms=alias/test"
     let remote = thermite_backend_parse(url, "prj_1")?
     let local = "http://127.0.0.1:8080"
-    if remote is .Some(config) {
+    if remote is .Some(.Amazon(config)) {
         let s = config.clone()
         let partial = try { thermite_backend_endpoints(mut s, .Some(local.clone()), .None)?; false } catch { _ => true }
         assert partial

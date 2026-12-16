@@ -13,7 +13,7 @@ priv fn thermite_local_head(path: str, content: str) -> RemoteHead fails { therm
         let project = jv.Json.get(v, "projectId").text()
         let stack = jv.Json.get(v, "stack").text()
         let stage = jv.Json.get(v, "stage").text()
-        let obj = thermite.S3Object { content: content.clone(), etag: "" }
+        let obj = thermite.RemoteObject { content: content.clone(), etag: "" }
         let head = try { thermite_remote_decode(project, thermite_remote_path(stack, stage), obj)? } catch {
             thermite.StoreError { .. } => fail thermite.StoreError { text: "$path: invalid journal head; restore a valid state file" },
         }

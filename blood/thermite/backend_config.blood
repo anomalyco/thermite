@@ -16,7 +16,7 @@ struct thermite.S3 {
 
 // Never quote a rejected URL: it may contain credentials.
 priv fn thermite_backend_bad(reason: str) -> thermite.Diag {
-    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1&kms=alias/thermite' without credentials or endpoints")
+    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1&kms=alias/thermite' or 'r2://account-id/bucket?keyId=fingerprint' without credentials or endpoints")
 }
 
 priv fn thermite_backend_decode(raw: str) -> str fails { thermite.Diag } {
@@ -122,11 +122,23 @@ priv fn thermite_backend_prefix(raw: str) -> str fails { thermite.Diag } {
     prefix
 }
 
-priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.S3> fails { thermite.Diag } {
+priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.Remote> fails { thermite.Diag } {
     if url == thermite.LOCAL_BACKEND { return .None }
-    if !url.starts_with("s3://") { fail thermite_backend_bad("unsupported backend: expected local or an S3 URL") }
+    if !url.starts_with("r2://") && !url.starts_with("s3://") { fail thermite_backend_bad("unsupported backend: expected local, s3:// or r2://") }
     if !thermite_backend_chars(project, "${thermite.BACKEND_ALPHA}ABCDEFGHIJKLMNOPQRSTUVWXYZ${thermite.BACKEND_DIGITS}_-") {
-        fail thermite.diag("E_BACKEND", "invalid project ID for S3 storage", "restore thermite.lock from version control")
+        fail thermite.diag("E_BACKEND", "invalid project ID for shared storage", "restore thermite.lock from version control")
+    }
+    if url.starts_with("r2://") {
+        let fields = url[5..url.len].clone().split("?keyId=")
+        let ids = fields[0].split("/")
+        if fields.len() != 2 || ids.len() != 2 || !thermite_remote_hex(ids[0], 32) ||
+            !thermite_backend_chars(ids[0], "abcdef0123456789") || !thermite_remote_hex(fields[1], 32) ||
+            !thermite_backend_chars(fields[1], "abcdef0123456789") || ids[1].len < 3 || ids[1].len > 63 ||
+            !thermite_backend_chars(ids[1], "abcdefghijklmnopqrstuvwxyz0123456789-") ||
+            ids[1].starts_with("-") || ids[1].ends_with("-") {
+            fail thermite_backend_bad("expected r2://account-id/bucket?keyId=fingerprint without credentials")
+        }
+        return .Some(.Cloudflare(thermite.R2 { account: ids[0].clone(), bucket: ids[1].clone(), project: project.clone(), key_id: fields[1].clone(), key: [], token: "" }))
     }
     let parts = url[5..url.len].clone().split("?")
     if parts.len() != 2 || url.contains("#") { fail thermite_backend_bad("S3 requires a region and KMS key, with no URL fragment") }
@@ -147,7 +159,7 @@ priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.S3> fa
     }
     if !thermite_backend_region(aws_region) { fail thermite_backend_bad("missing or invalid S3 region") }
     if !thermite_backend_kms(kms, aws_region) { fail thermite_backend_bad("expected kms to name a key ID, alias/name or KMS ARN in the pinned region") }
-    .Some(thermite.S3 { bucket, prefix, r#region: aws_region, kms, project: project.clone(), endpoint: "", kms_endpoint: "", identity: Map.new(), credentials: .None, cache: "" })
+    .Some(.Amazon(thermite.S3 { bucket, prefix, r#region: aws_region, kms, project: project.clone(), endpoint: "", kms_endpoint: "", identity: Map.new(), credentials: .None, cache: "" }))
 }
 
 // Use an IP literal, never DNS. No paths, user info, query strings or fragments.
@@ -171,11 +183,15 @@ priv fn thermite_backend_endpoints(mut s: thermite.S3, endpoint: Option<str>, km
     s.kms_endpoint = b.clone()
 }
 
-fn thermite.backend_of(lock: thermite.Lock) -> Option<thermite.S3> needs { std.sys.Host } fails { thermite.Diag } {
-    let s = thermite_backend_parse(lock.backend, lock.id)? ?? { return .None }
-    thermite_backend_endpoints(mut s, std.sys.Env.var("THERMITE_S3_ENDPOINT"), std.sys.Env.var("THERMITE_KMS_ENDPOINT"))?
-    s.identity = thermite.identity_inputs()
-    .Some(s)
+fn thermite.backend_of(lock: thermite.Lock) -> Option<thermite.Remote> needs { std.sys.Host } fails { thermite.Diag } {
+    let remote = thermite_backend_parse(lock.backend, lock.id)? ?? { return .None }
+    if remote is .Amazon(config) {
+        let s = config.clone()
+        thermite_backend_endpoints(mut s, std.sys.Env.var("THERMITE_S3_ENDPOINT"), std.sys.Env.var("THERMITE_KMS_ENDPOINT"))?
+        s.identity = thermite.identity_inputs()
+        return .Some(.Amazon(s))
+    }
+    .Some(remote)
 }
 // Fail closed: Store.list skips unreadable directories and only returns live
 // JSON. A lease without a stage, backup, intent or secret also prevents a move.
@@ -194,7 +210,7 @@ priv fn thermite_backend_files(dir: str) -> Vec<str> needs { std.sys.Host } fail
 }
 
 priv fn thermite_backend_busy() -> thermite.Diag {
-    thermite.diag("E_BACKEND", "switching backends would leave local state, locks or secrets behind", "keep the existing backend; select S3 in a fresh project before creating resources or secrets")
+    thermite.diag("E_BACKEND", "switching backends would leave local state, locks or secrets behind", "keep the existing backend; select shared storage in a fresh project before creating resources or secrets")
 }
 
 priv fn thermite_backend_check_local(root: str, project: str) needs { std.sys.Host } fails { thermite.Diag } {
@@ -220,6 +236,12 @@ priv fn thermite_backend_check_local(root: str, project: str) needs { std.sys.Ho
     }
 }
 
-priv fn thermite_backend_same(a: thermite.S3, b: thermite.S3) -> bool {
-    a.bucket == b.bucket && a.prefix == b.prefix && a.region == b.region && a.kms == b.kms
+priv fn thermite_backend_same(a: thermite.Remote, b: thermite.Remote) -> bool {
+    if a is .Cloudflare(x) {
+        if b is .Cloudflare(y) { return x.account == y.account && x.bucket == y.bucket && x.key_id == y.key_id }
+    }
+    if a is .Amazon(x) {
+        if b is .Amazon(y) { return x.bucket == y.bucket && x.prefix == y.prefix && x.region == y.region && x.kms == y.kms }
+    }
+    false
 }

@@ -13,7 +13,7 @@ priv fn thermite_remote_check_serial(path: str, packed: jv.Json, serial: u64) fa
     }
 }
 
-priv fn thermite_remote_read(cfg: thermite.S3, path: str) -> Option<thermite.RemoteStage> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_read(cfg: thermite.Remote, path: str) -> Option<thermite.RemoteStage> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
     let head = thermite_remote_fetch(cfg, path)? ?? { return .None }
     // Do not populate the cache by packing a legacy read: packing may write
     // immutable blobs. The first publication will snapshot the legacy state.
@@ -92,7 +92,7 @@ fn thermite.journal_checkpoint(objects: thermite.Objects, mut head: RemoteHead, 
 // A delayed immutable PUT may land after stage rm swept this generation.
 // Only a confirmed removal permits cleanup: a lost response, stale serial
 // or takeover can still leave the objects in use by the current head.
-priv fn thermite_remote_retry(cfg: thermite.S3, path: str, generation: str) -> RemoteHead needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_retry(cfg: thermite.Remote, path: str, generation: str) -> RemoteHead needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let current = thermite_remote_fetch(cfg, path)? ?? {
         thermite_remove_objects(cfg, generation)?
         fail thermite.StoreError { text: "$path: stage no longer exists" }
@@ -106,14 +106,14 @@ priv fn thermite_remote_retry(cfg: thermite.S3, path: str, generation: str) -> R
 
 // Lease traffic and checkpoints both fence on this ETag. Always randomize
 // the bytes, including a release back to the identical unlocked state (ABA).
-priv fn thermite_remote_cas(cfg: thermite.S3, head: RemoteHead) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_cas(cfg: thermite.Remote, head: RemoteHead) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let content = thermite_remote_document(head, thermite_remote_id()?)
-    if content.len > BACKEND_MAX_BYTES { fail thermite.StoreError { text: "${head.stage.path}: S3 head exceeds the remote read limit; split the stack" } }
+    if content.len > BACKEND_MAX_BYTES { fail thermite.StoreError { text: "${head.stage.path}: remote head exceeds the remote read limit; split the stack" } }
     if head.stage.lock is .Some(h) {
         if h.expires <= thermite.now_ms() {
             let _ = thermite_remote_retry(cfg, head.stage.path, head.stage.state.generation)?
             fail thermite.StoreError { text: "${head.stage.path}: lease expired before publication" }
         }
     }
-    thermite.s3_put(cfg, head.stage.path, content, head.stage.etag)?.is_some()
+    remote_put(cfg, head.stage.path, content, head.stage.etag)?.is_some()
 }
