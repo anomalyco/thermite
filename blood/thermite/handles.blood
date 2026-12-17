@@ -306,8 +306,10 @@ service thermite.HandleStore {
     /// before anything else; what the store held is gone.
     fn start(key: Vec<u8>, seed: Vec<u8>);
     fn start_plan(store: thermite.KeyScope, seed: Vec<u8>);
+    fn key_scope() -> Option<thermite.KeyScope>;
     fn pending_key() -> Option<thermite.KeyScope>;
     fn install(key: Vec<u8>);
+    fn ensure_fingerprint(id: str);
     fn token(id: str, layers: u64) -> str;
     fn to_driver(value: jv.Json) -> jv.Json;
     fn from_driver(value: jv.Json) -> jv.Json;
@@ -355,6 +357,11 @@ layer thermite.HandleStoreMem(): thermite.HandleStore {
             h.lazy = .Some(store.clone())
         })
     }
+    fn key_scope() -> Option<thermite.KeyScope> {
+        std.sync.Shared.with_mutex<thermite.Handles, Option<thermite.KeyScope>>(state, |mut h: thermite.Handles| -> Option<thermite.KeyScope> {
+            h.lazy.clone()
+        })
+    }
     fn pending_key() -> Option<thermite.KeyScope> {
         std.sync.Shared.with_mutex<thermite.Handles, Option<thermite.KeyScope>>(state, |mut h: thermite.Handles| -> Option<thermite.KeyScope> {
             if h.vault.sealed > 0 { h.lazy.clone() } else { .None }
@@ -377,6 +384,20 @@ layer thermite.HandleStoreMem(): thermite.HandleStore {
                 }
             }
             h.lazy = .None
+        })
+    }
+    fn ensure_fingerprint(id: str) {
+        std.sync.Shared.with_mutex<thermite.Handles, ()>(state, |mut h: thermite.Handles| {
+            if h.vault.fingerprints.len() != 32 { return }
+            if h.vault.entries.lookup(id) is .Some(entry) {
+                if entry.fingerprint.is_none() {
+                    if entry.value is .Some(bytes) {
+                        let updated = entry.clone()
+                        updated.fingerprint = .Some(thermite.Vault.fingerprint(h.vault, bytes))
+                        h.vault.entries.insert(id.clone(), updated)
+                    }
+                }
+            }
         })
     }
     fn token(id: str, layers: u64) -> str {

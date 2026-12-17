@@ -30,58 +30,39 @@ priv fn r2_connect(config: thermite.R2) -> thermite.R2 needs { std.sys.Host, tls
         fail thermite.StoreError { text: "set CLOUDFLARE_API_TOKEN (or THERMITE_R2_TOKEN) or log in with cf" }
     }
     r2_require_lock(r)?
-    r.key = if r.key_id == "" { r2_managed_key(r)? } else { r2_file_key(r)? }
+    // Encryption keys are loaded lazily only when sealing, opening or fingerprinting a secret.
     r
 }
 
-priv fn r2_file_key(cfg: thermite.R2) -> Vec<u8> needs { std.sys.Host } fails { thermite.StoreError } {
-    let bad = thermite.StoreError { text: "THERMITE_R2_KEY_FILE must be a private 0600 file containing the 32-byte hex key matching the pinned R2 keyId" }
-    let path = thermite.env("THERMITE_R2_KEY_FILE") ?? fail bad.clone()
+priv fn r2_has_key_env() -> bool needs { std.sys.Env } {
+    thermite.env("THERMITE_ENCRYPTION_KEY").is_some() ||
+        thermite.env("THERMITE_ENCRYPTION_KEY_FILE").is_some() ||
+        thermite.env("THERMITE_R2_KEY_FILE").is_some()
+}
+
+priv fn r2_read_key_file(path: str, bad: thermite.StoreError) -> Vec<u8> needs { std.sys.Host } fails { thermite.StoreError } {
     let stat = std.sys.Fs.stat(path) ?? fail bad.clone()
     if !thermite_store_private(stat) || stat.len > 66 { fail bad.clone() }
-    let key = thermite.parse_project_key(std.sys.Fs.read_text(path) ?? fail bad.clone()) ?? fail bad.clone()
-    if thermite.sha256_hex(key)[0..32] != cfg.key_id { fail bad.clone() }
-    key
+    thermite.parse_project_key(std.sys.Fs.read_text(path) ?? fail bad.clone()) ?? fail bad.clone()
 }
 
-priv const R2_KEY_HEADER: str = "thermite r2 key v1:"
-
-// The project's key, next to its state and under the same lock: revision 1 of an object outside the
-// project's prefix ('.' is never in a project ID), so listings never see it and nothing can replace it.
-// Whoever can read the bucket can read the state, as with S3 and a KMS key the same identity may use.
-priv fn r2_key_object(cfg: thermite.R2) -> str fails { thermite.StoreError } {
-    "$R2_PREFIX${cfg.project}.key!${r2_slot(1)?}"
-}
-
-priv fn r2_key_parse(body: [u8]) -> Vec<u8> fails { thermite.StoreError } {
-    let text = std.text.from_utf8_slice(body) ?? fail r2_invalid()
-    if !text.starts_with(R2_KEY_HEADER) { fail r2_invalid() }
-    thermite.parse_project_key(text[R2_KEY_HEADER.len..text.len]) ?? fail r2_invalid()
-}
-
-// The first writer makes the key. A writer that loses the race (409 from the lock), or whose PUT may have
-// landed before a 5xx, reads back what is stored: only a key the bucket returned or accepted is used.
-priv fn r2_managed_key(cfg: thermite.R2) -> Vec<u8> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
-    let object = r2_key_object(cfg)?
-    let url = "/objects/${backend_component(object)}"
-    for attempt in 0..4 {
-        let reply = r2_send(cfg, url, "")?
-        if reply.status == 200 { return r2_key_parse(reply.body)? }
-        if reply.status != 404 {
-            if reply.status < 500 || attempt == 3 { fail r2_status(reply.status) }
-            continue
-        }
-        let bytes = try { std.sys.Random.bytes(32)? } catch {
-            std.os.Errno { .. } => fail thermite.StoreError { text: "cannot generate the project's R2 state key" },
-        }
-        let put = r2_send(cfg, url, "$R2_KEY_HEADER${thermite.hex(bytes)}")?
-        if put.status == 200 {
-            if jv.Json.dig(r2_json(put)?, ["result", "key"]).text() != object { fail r2_bad() }
-            return bytes
-        }
-        if put.status != 409 && put.status < 500 { fail r2_status(put.status) }
+priv fn r2_file_key(cfg: thermite.R2) -> Vec<u8> needs { std.sys.Host } fails { thermite.StoreError } {
+    if cfg.key.len() == 32 { return cfg.key.clone() }
+    if cfg.key_id == "" {
+        fail thermite.StoreError { text: "R2 backend has no encryption key configured; add ?keyId=<fingerprint> and set THERMITE_ENCRYPTION_KEY or THERMITE_ENCRYPTION_KEY_FILE (or read secrets from a versioned external manager)" }
     }
-    fail r2_bad()
+    let bad = thermite.StoreError { text: "set THERMITE_ENCRYPTION_KEY (64 hex chars) or a private 0600 THERMITE_ENCRYPTION_KEY_FILE / THERMITE_R2_KEY_FILE matching the pinned R2 keyId" }
+    let key: Vec<u8> = if thermite.env("THERMITE_ENCRYPTION_KEY") is .Some(raw) {
+        thermite.parse_project_key(raw) ?? fail bad.clone()
+    } else if thermite.env("THERMITE_ENCRYPTION_KEY_FILE") is .Some(path) {
+        r2_read_key_file(path, bad.clone())?
+    } else if thermite.env("THERMITE_R2_KEY_FILE") is .Some(path) {
+        r2_read_key_file(path, bad.clone())?
+    } else {
+        fail bad.clone()
+    }
+    if thermite.sha256_hex(key)[0..32] != cfg.key_id { fail bad }
+    key
 }
 priv fn r2_bad() -> thermite.StoreError {
     thermite.StoreError { text: "invalid Cloudflare R2 response or revision; check the bucket and lock policy" }
@@ -94,7 +75,7 @@ priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.FetchReply 
         method: if put { http.Method.Put } else { http.Method.Get },
         headers: "Authorization: Bearer ${cfg.token}\r\nUser-Agent: Thermite/1.0\r\nContent-Type: application/octet-stream\r\n",
         body: if put { http.FetchBody.Text { value: content.clone() } } else { http.FetchBody.Empty },
-        max_bytes: BACKEND_MAX_BYTES * 2 + 256, timeout_ms: BACKEND_TIMEOUT_MS,
+        max_bytes: BACKEND_MAX_BYTES + 256, timeout_ms: BACKEND_TIMEOUT_MS,
         max_redirects: 0, allow_http: false, allow_private_ips: false,
     }
     let roots = tls.TrustStore.system() ?? fail thermite.StoreError { text: "cannot load TLS roots for R2" }
@@ -195,7 +176,7 @@ priv fn r2_read(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> ne
     let key = "${r2_prefix(cfg, path)?}$slot"
     let reply = r2_http(cfg, "/objects/${backend_component(key)}")?
     let data = std.text.from_utf8_slice(reply.body) ?? fail r2_invalid()
-    .Some(thermite.RemoteObject { content: r2_open(cfg, "$path!$slot", data)?, etag: "\"$slot\"" })
+    .Some(thermite.RemoteObject { content: r2_decode(data)?, etag: "\"$slot\"" })
 }
 
 priv fn r2_conflict(doc: jv.Json) -> bool {
@@ -209,7 +190,7 @@ priv fn r2_conflict(doc: jv.Json) -> bool {
 priv fn r2_write(cfg: thermite.R2, path: str, value: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let slot = r2_next(condition)?
     let key = "${r2_prefix(cfg, path)?}$slot"
-    let body = r2_seal(cfg, "$path!$slot", value)?
+    let body = r2_encode(value)?
     let url = "/objects/${backend_component(key)}"
     for attempt in 0..3 {
         let reply = r2_send(cfg, url, body)?
@@ -291,35 +272,34 @@ priv fn r2_entries(cfg: thermite.R2, prefix: str) -> Vec<BackendEntry> needs { s
     entries
 }
 
-priv fn r2_stage_key(r: thermite.R2, stack: str, stage: str, generation: str) -> Vec<u8> {
+priv fn r2_stage_key(r: thermite.R2, stack: str, stage: str, generation: str) -> Vec<u8> needs { std.sys.Host } fails { thermite.StoreError } {
+    let root = r2_file_key(r)?
+    defer std.crypto.Wipe.wipe_in_place(mut root)
     let context = jv.strs([r.account.clone(), r.bucket.clone(), r.project.clone(), stack.clone(), stage.clone(), generation.clone()])
-    thermite.hmac(r.key, "thermite r2 stage v1:${jv.Json.write(context)}")
+    thermite.hmac(root, "thermite r2 stage v1:${jv.Json.write(context)}")
 }
 
 priv fn r2_invalid() -> thermite.StoreError {
-    thermite.StoreError { text: "cannot authenticate R2 state; check the key and restore a consistent backup" }
+    thermite.StoreError { text: "invalid R2 state revision envelope; check the bucket and revision history" }
 }
 
-// A random revision prevents ABA (including a second removal) and serves
-// as a salt. A ciphertext from another path or revision cannot be replayed
-// under this key. Vault.seal uses ChaCha20-Poly1305.
-priv fn r2_vault(cfg: thermite.R2, path: str, revision: str) -> thermite.Vault fails { thermite.StoreError } {
-    if cfg.key.len() != 32 || !thermite_remote_hex(revision, 32) { fail r2_invalid() }
-    let key = thermite.hmac(cfg.key, "thermite r2 object v1:${cfg.account}/${cfg.bucket}/${cfg.project}/$path:$revision")
-    thermite.Vault.new(key)
+priv const R2_PLAIN_PREFIX: str = "plain:v1:"
+
+// Each revision envelope carries a fresh 32-hex random nonce so a 409 after an ambiguous
+// 5xx proves via `stored == body` whether our own PUT won, and to prevent ABA. State
+// JSON stays readable without a key; only secret values are encrypted inside Vault.
+priv fn r2_encode(content: str) -> str needs { std.sys.Host } fails { thermite.StoreError } {
+    let nonce = thermite_remote_id()?
+    "$R2_PLAIN_PREFIX$nonce:$content"
 }
 
-priv fn r2_seal(cfg: thermite.R2, path: str, content: str) -> str needs { std.sys.Host } fails { thermite.StoreError } {
-    let revision = thermite_remote_id()?
-    let vault = r2_vault(cfg, path, revision)?
-    "$revision:${thermite.Vault.seal(vault, content)}"
-}
-
-priv fn r2_open(cfg: thermite.R2, path: str, body: str) -> str fails { thermite.StoreError } {
-    if body.len < 34 || body.byte(32) != ':' { fail r2_invalid() }
-    let vault = r2_vault(cfg, path, body[0..32])?
-    let bytes = thermite.Vault.open(vault, body[33..body.len]) ?? fail r2_invalid()
-    std.text.from_utf8_slice(bytes) ?? fail r2_invalid()
+priv fn r2_decode(body: str) -> str fails { thermite.StoreError } {
+    let min = R2_PLAIN_PREFIX.len + 33
+    if body.len < min || !body.starts_with(R2_PLAIN_PREFIX) || body.byte(R2_PLAIN_PREFIX.len + 32) != ':' {
+        fail r2_invalid()
+    }
+    if !thermite_remote_hex(body[R2_PLAIN_PREFIX.len..(R2_PLAIN_PREFIX.len + 32)], 32) { fail r2_invalid() }
+    body[min..body.len].clone()
 }
 
 priv fn r2_get(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {

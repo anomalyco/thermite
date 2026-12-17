@@ -21,48 +21,104 @@ test "R2 pins the account, bucket and key independently of AWS" {
     }
 }
 
-test "R2 without keyId keeps the key in the bucket, apart from the project's state" {
-    let account = "abcdef0123456789abcdef0123456789"
-    let id = "0123456789abcdef0123456789abcdef"
-    if thermite_backend_parse("r2://$account/team-state", "prj_1")? is .Some(.Cloudflare(managed)) {
-        assert managed.key_id == ""
-        assert r2_key_object(managed)? == "thermite-v1/prj_1.key!9999999999999998"
-        assert !r2_key_object(managed)?.starts_with(r2_root(managed))
-        if thermite_backend_parse("r2://$account/team-state?keyId=$id", "prj_1")? is .Some(filed) {
-            assert !thermite_backend_same(.Cloudflare(managed), filed)
-        } else { assert false }
-    } else { assert false }
-    let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-    let parsed = r2_key_parse(std.bytes.of_str("$R2_KEY_HEADER$key"))?
-    assert thermite.hex(parsed) == key
-    for bad in ["", key.clone(), "$R2_KEY_HEADER", "$R2_KEY_HEADER${key[0..62]}", "thermite r2 key v2:$key"] {
-        let rejected = try { let _ = r2_key_parse(std.bytes.of_str(bad))?; false } catch { _ => true }
-        assert rejected
+test "R2 plaintext revision envelopes add a fresh random nonce and reject malformed bodies" {
+    provide { std.sys.Host } {
+        let first = r2_encode("value:{\"ok\":true}")?
+        let next = r2_encode("value:{\"ok\":true}")?
+        assert first.starts_with(R2_PLAIN_PREFIX)
+        assert first != next
+        assert r2_decode(first)? == "value:{\"ok\":true}"
+        assert r2_decode(r2_encode("deleted")?)? == "deleted"
+        for bad in [
+            "",
+            "value:plain",
+            "plain:v1:short:value:x",
+            "plain:v2:0123456789abcdef0123456789abcdef:value:x",
+            "plain:v1:0123456789abcdef0123456789abcdeg:value:x",
+            "plain:v1:0123456789abcdef0123456789abcdefxvalue:x",
+            "0123456789abcdef0123456789abcdef:sealed:v1:00:00",
+        ] {
+            let rejected = try { let _ = r2_decode(bad)?; false } catch { _ => true }
+            assert rejected
+        }
     }
 }
-test "R2 binds ciphertext to the full path and a fresh revision" {
-    provide { std.sys.Host } {
+
+test "R2 keys load lazily, support THERMITE_ENCRYPTION_KEY and files, and fail closed when absent or wrong" {
+    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
         let account = "abcdef0123456789abcdef0123456789"
-        if thermite_backend_parse("r2://$account/test?keyId=$account", "prj_1")? is .Some(.Cloudflare(parsed)) {
-            let cfg = parsed.clone()
-            let digest = std.crypto.sha256("test")
-            cfg.key = [digest[i] for i in 0..32]
-            let first = r2_seal(cfg, "head!9999999999999998", "deleted")?
-            let next = r2_seal(cfg, "head!9999999999999998", "deleted")?
-            assert first != next
-            assert r2_open(cfg, "head!9999999999999998", first)? == "deleted"
-            for bad in ["", first[1..first.len].clone(), "${next[0..32]}${first[32..first.len]}"] {
-                let rejected = try { let _ = r2_open(cfg, "head!9999999999999998", bad)?; false } catch { _ => true }
-                assert rejected
+        let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let key_bytes = thermite.parse_project_key(key_hex) ?? []
+        assert key_bytes.len() == 32
+        let key_id = thermite.sha256_hex(key_bytes)[0..32].clone()
+        let root = thermite_store_test_root()
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let key_file = thermite.join(root, "enc.key")
+        thermite_store_fill(key_file, std.bytes.of_str(key_hex), false)?
+        let world_file = thermite.join(root, "world.key")
+        std.sys.Fs.write(world_file, std.bytes.of_str(key_hex))?
+        {
+            let wfd = std.sys.Fs.open(world_file, .Read)?
+            defer std.sys.close_quiet(move wfd)
+            provide { std.os.Libc } { std.os.fchmod(wfd.borrow().raw_fd(), 420)? }
+        }
+        let gen = "11111111111111111111111111111111"
+
+        // Bare R2 (no keyId): existing_key is None; project_key fails closed with E_STATE_KEY.
+        let bare_r2 = thermite.R2 { account: account.clone(), bucket: "team-state", project: "prj_1", key_id: "", key: [], token: "tok" }
+        let bare_store = thermite.Store { root: root.clone(), project: "prj_1", vault_generation: gen.clone(), remote: .Some(.Cloudflare(bare_r2)) }
+        let bare_scope = thermite.KeyScope { store: bare_store, stack: ".", stage: "dev" }
+        assert thermite.existing_key(bare_scope)?.is_none()
+        let bare_code = try { let _ = thermite.project_key(bare_scope)?; "" } catch { d => d.code.clone() }
+        assert bare_code == "E_STATE_KEY"
+
+        // Pinned R2 (?keyId=): without env var, existing_key is None; project_key fails closed.
+        let pinned_r2 = thermite.R2 { account: account.clone(), bucket: "team-state", project: "prj_1", key_id: key_id.clone(), key: [], token: "tok" }
+        let pinned_store = thermite.Store { root: root.clone(), project: "prj_1", vault_generation: gen.clone(), remote: .Some(.Cloudflare(pinned_r2.clone())) }
+        let pinned_scope = thermite.KeyScope { store: pinned_store, stack: ".", stage: "dev" }
+        provide { thermite.MachineEnvOf } {
+        provide { thermite.PtEnvMem, thermite.PtEnv } {
+            thermite.PtEnvBox.set(jv.obj())
+            if !r2_has_key_env() {
+                assert thermite.existing_key(pinned_scope)?.is_none()
+                let miss_code = try { let _ = thermite.project_key(pinned_scope)?; "" } catch { d => d.code.clone() }
+                assert miss_code == "E_STATE_KEY"
             }
-            let replay = try { let _ = r2_open(cfg, "head!9999999999999997", first)?; false } catch { _ => true }
-            assert replay
-            let moved = try { let _ = r2_open(cfg, "other", first)?; false } catch { _ => true }
-            assert moved
-            cfg.project = "prj_2"
-            let swapped = try { let _ = r2_open(cfg, "head!9999999999999998", first)?; false } catch { _ => true }
-            assert swapped
-        } else { assert false }
+            // Wrong THERMITE_ENCRYPTION_KEY fails closed even on existing_key.
+            let wrong = jv.obj()
+            jv.Json.set(mut wrong, "THERMITE_ENCRYPTION_KEY", jv.s("ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"))
+            thermite.PtEnvBox.set(wrong)
+            assert try { let _ = thermite.existing_key(pinned_scope)?; false } catch { d => d.code == "E_STATE_KEY" }
+
+            // Raw THERMITE_ENCRYPTION_KEY works and derives distinct per-stage keys.
+            let raw_env = jv.obj()
+            jv.Json.set(mut raw_env, "THERMITE_ENCRYPTION_KEY", jv.s(key_hex))
+            thermite.PtEnvBox.set(raw_env)
+            let dev_key = thermite.project_key(pinned_scope)?
+            let prod_scope = thermite.KeyScope { store: pinned_scope.store.clone(), stack: ".", stage: "prod" }
+            let prod_key = thermite.project_key(prod_scope)?
+            assert dev_key.len() == 32 && prod_key.len() == 32 && dev_key != prod_key
+
+            // THERMITE_ENCRYPTION_KEY_FILE works and produces the identical stage key.
+            let file_env = jv.obj()
+            jv.Json.set(mut file_env, "THERMITE_ENCRYPTION_KEY_FILE", jv.s(key_file))
+            thermite.PtEnvBox.set(file_env)
+            assert thermite.project_key(pinned_scope)? == dev_key
+
+            // Non-0600 THERMITE_R2_KEY_FILE is rejected.
+            let bad_mode = jv.obj()
+            jv.Json.set(mut bad_mode, "THERMITE_R2_KEY_FILE", jv.s(world_file))
+            thermite.PtEnvBox.set(bad_mode)
+            assert try { let _ = thermite.project_key(pinned_scope)?; false } catch { d => d.code == "E_STATE_KEY" }
+
+            // Legacy THERMITE_R2_KEY_FILE alias works.
+            let legacy_env = jv.obj()
+            jv.Json.set(mut legacy_env, "THERMITE_R2_KEY_FILE", jv.s(key_file))
+            thermite.PtEnvBox.set(legacy_env)
+            assert thermite.project_key(pinned_scope)? == dev_key
+        }
+        }
     }
 }
 

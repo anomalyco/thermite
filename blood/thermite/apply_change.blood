@@ -109,7 +109,10 @@ fn thermite.run_seal(run: thermite.Run, value: jv.Json) -> jv.Json needs { therm
     if refs.secrets.len() > 0 && (thermite.as_secret(value).is_some() || jv.Json.has(value, "$$join")) {
         // A handle, or a string built around one: the bytes are put together here, in the host, and sealed.
         return match thermite.run_assemble(run, value) {
-            .Some(bytes) => thermite_sealed_of(bytes),
+            .Some(bytes) => {
+                thermite.ensure_key()?
+                thermite_sealed_of(bytes)
+            },
             .None => fail thermite_unresolved_output(),
         }
     }
@@ -130,10 +133,12 @@ fn thermite.run_seal(run: thermite.Run, value: jv.Json) -> jv.Json needs { therm
 /// ciphertext and a fingerprint (Rust: `Run::keep_secret`).
 fn thermite.run_keep_secret(run: thermite.Run, handle: str, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
     if jv.Json.is_null(value) { return jv.null() }
+    thermite.ensure_key()?
     let id: str = match thermite.as_secret(value) { .Some(i) => if thermite.json_layers(value) == 0 { i } else { "" }, .None => "" }
     if id.starts_with("sealed:") {
         // What the library sealed for the driver becomes the output.
         thermite.HandleStore.rename(id, handle)
+        thermite.HandleStore.ensure_fingerprint(handle)
     } else if id.len > 0 && id == handle {
         // The output's own handle, handed back unchanged: the bytes are the row's.
         let _ = thermite.run_ensure_secret(run, handle)

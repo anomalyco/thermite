@@ -140,7 +140,7 @@ fn thermite.h_output_used(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json 
     jv.null()
 }
 
-fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, tls.Aes } fails { thermite.Raise } {
+fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
     let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 1))
     let name: str = thermite.eval_text(thermite.eval_arg(args, 0))
     let handle: str = "local:$name"
@@ -157,6 +157,9 @@ fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs
                 let d = thermite.Diag.at_opt(thermite.diag("E_SECRET_MISSING", "$scope has no secret $name", "in ${w.ctx.stack}, ask the user to run thermite secret set $name --stage ${w.ctx.stage}. Never invent or paste a value"), at)
                 fail thermite.Raise.Diag { diag: thermite.Diag.with(d, "tried", jv.list([tried])) }
             },
+        }
+        try { thermite.ensure_existing_key()? } catch {
+            d => fail thermite.Raise.Diag { diag: thermite.Diag.at_opt(d, at) },
         }
         // The store has it, and it was sealed under another key than the one beside state now.
         let bytes: Vec<u8> = try { thermite.HandleStore.open(sealed)? } catch {

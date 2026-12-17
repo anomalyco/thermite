@@ -568,14 +568,29 @@ fn thermite.decorate(value: jv.Json) -> jv.Json needs { thermite.HandleStore } {
 fn thermite.decorate_refs(value: jv.Json, refs: thermite.Refs) -> jv.Json needs { thermite.HandleStore } {
     let ids = refs.secrets
     let fingerprints: Vec<str> = []
-    for id in ids { fingerprints.push(thermite.HandleStore.fingerprint_of(id) ?? "") }
-    thermite_decorate_walk(value, ids, fingerprints)
+    let versions: Vec<jv.Json> = []
+    for id in ids {
+        // Version-pinned reads always decorate by version so row.inputs stays identical
+        // whether or not a stage encryption key was created later for an unrelated secret.
+        let ver = jv.null()
+        if thermite.HandleStore.pin_of(id) is .Some(pin) {
+            if jv.Json.eq(jv.Json.get(pin, "by"), jv.s("version")) { ver = jv.Json.get(pin, "version") }
+        }
+        if !jv.Json.is_null(ver) {
+            fingerprints.push("")
+            versions.push(ver)
+        } else {
+            fingerprints.push(thermite.HandleStore.fingerprint_of(id) ?? "")
+            versions.push(jv.null())
+        }
+    }
+    thermite_decorate_walk(value, ids, fingerprints, versions)
 }
 
-priv fn thermite_decorate_walk(v: jv.Json, ids: Vec<str>, fingerprints: Vec<str>) -> jv.Json {
+priv fn thermite_decorate_walk(v: jv.Json, ids: Vec<str>, fingerprints: Vec<str>, versions: Vec<jv.Json>) -> jv.Json {
     if jv.Json.is_arr(v) {
         let out = jv.arr()
-        for item in v.items { out.items.push(thermite_decorate_walk(item, ids, fingerprints)) }
+        for item in v.items { out.items.push(thermite_decorate_walk(item, ids, fingerprints, versions)) }
         return out
     }
     if !jv.Json.is_obj(v) { return v.clone() }
@@ -583,7 +598,10 @@ priv fn thermite_decorate_walk(v: jv.Json, ids: Vec<str>, fingerprints: Vec<str>
         .Some(id) => {
             let marker = thermite.secret_marker(id)
             for i in 0..ids.len() {
-                if ids[i] == id && fingerprints[i].len > 0 { jv.Json.set(mut marker, "fingerprint", jv.s(fingerprints[i])) }
+                if ids[i] == id {
+                    if fingerprints[i].len > 0 { jv.Json.set(mut marker, "fingerprint", jv.s(fingerprints[i])) }
+                    else if !jv.Json.is_null(versions[i]) { jv.Json.set(mut marker, "version", versions[i].clone()) }
+                }
             }
             if jv.Json.has(v, "json") { jv.Json.set(mut marker, "json", jv.Json.get(v, "json")) }
             return marker
@@ -593,7 +611,7 @@ priv fn thermite_decorate_walk(v: jv.Json, ids: Vec<str>, fingerprints: Vec<str>
     let out = jv.obj()
     for i in 0..v.keys.len() {
         out.keys.push(v.keys[i].clone())
-        out.items.push(thermite_decorate_walk(v.items[i], ids, fingerprints))
+        out.items.push(thermite_decorate_walk(v.items[i], ids, fingerprints, versions))
     }
     out
 }

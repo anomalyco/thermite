@@ -204,16 +204,9 @@ fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) ->
     thermite.PluginBox.set(thermite.PluginRun { name: plugin.name.clone(), hash: plugin.hash.clone(), folder: plugin.folder.clone() })
     let script = rt.Script { name: "<program>", code: thermite.CALL }
     let outcome: rt.Outcome = provide { thermite.PluginHost } { rt.run(spec, script) }
-    // A plan runs drivers serially. Resolve every newly sealed handle before
-    // a read/adoption can pin it, including handles retained across retries.
-    if spec.purpose is rt.Purpose.Driver {
-        if thermite.HandleStore.pending_key() is .Some(store) {
-            let key = try { thermite.project_key(store)? } catch {
-                thermite.Diag { code, message, fix, .. } => fail thermite.DriverError.Coded { code, message, fix: .Some(fix) },
-            }
-            thermite.HandleStore.install(key)
-        }
-    }
+    // Keep key acquisition lazy: ephemeral and version-pinned external reads
+    // hold bytes in HandleStore without needing a stage encryption key. Callers
+    // that seal state or pin unversioned fingerprints call thermite.ensure_key().
     let result: jv.Json = match outcome.result {
         rt.RunResult.Done { value } => thermite.vm_data(value),
         rt.RunResult.Failed { error } => {

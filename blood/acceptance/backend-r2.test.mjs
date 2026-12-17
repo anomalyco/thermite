@@ -41,19 +41,25 @@ test("Cloudflare R2: conditional creates, independent writers, saved plans and s
   await run(a, ["lock"])
   await run(a, ["backend", "set", backend])
   for (const name of ["thermite.js", "thermite.lock"]) copyFileSync(join(a, name), join(b, name))
+  // Inspection and stage operations work without any encryption key (even on ?keyId= URLs).
+  const keyless = { THERMITE_ENCRYPTION_KEY: undefined, THERMITE_ENCRYPTION_KEY_FILE: undefined, THERMITE_R2_KEY_FILE: undefined }
+  await assert.rejects(run(b, ["stage", "ls"], "", { ...keyless, CLOUDFLARE_API_TOKEN: "", THERMITE_R2_TOKEN: "" }), /CLOUDFLARE_API_TOKEN/)
+  const creates = await Promise.allSettled([a, b].map(dir => run(dir, ["stage", "new", "dev"], "", keyless)))
+  assert.equal(creates.filter(r => r.status === "fulfilled").length, 1, String(creates[0].reason))
+  assert.match(String(creates.find(r => r.status === "rejected").reason), /already exists|E_STAGE_EXISTS/)
+  assert.deepEqual((await run(b, ["stage", "ls"], "", keyless)).stages, ["dev"])
+  assert.equal((await run(b, ["status", ...dev], "", keyless)).resources, 0)
   if (backend.includes("?keyId=")) {
     const wrong = join(root, "wrong")
     writeFileSync(wrong, randomBytes(32).toString("hex"), { mode: 0o600 })
-    await assert.rejects(run(b, ["stage", "ls"], "", { THERMITE_R2_KEY_FILE: wrong }), /THERMITE_R2_KEY_FILE/)
+    await assert.rejects(run(b, ["secret", "set", "token", ...dev], value + "\n", { ...keyless, THERMITE_R2_KEY_FILE: wrong }), /E_STATE_KEY|THERMITE_ENCRYPTION_KEY/)
+    await assert.rejects(run(b, ["secret", "set", "token", ...dev], value + "\n", keyless), /E_STATE_KEY|THERMITE_ENCRYPTION_KEY/)
   } else {
-    // No key file anywhere: both checkouts share the key the first one stored in the bucket.
-    await run(b, ["stage", "ls"], "", { THERMITE_R2_KEY_FILE: join(root, "missing") })
+    // Bare r2:// (no ?keyId=) refuses to store secrets rather than writing them unencrypted or putting a key in R2.
+    await assert.rejects(run(a, ["secret", "set", "token", ...dev], value + "\n", keyless), /E_STATE_KEY/)
+    await run(b, ["stage", "rm", "dev"], "", keyless)
+    return
   }
-  await assert.rejects(run(b, ["stage", "ls"], "", { CLOUDFLARE_API_TOKEN: "" }), /CLOUDFLARE_API_TOKEN/)
-  const creates = await Promise.allSettled([a, b].map(dir => run(dir, ["stage", "new", "dev"])))
-  assert.equal(creates.filter(r => r.status === "fulfilled").length, 1, String(creates[0].reason))
-  assert.match(String(creates.find(r => r.status === "rejected").reason), /already exists|E_STAGE_EXISTS/)
-  assert.deepEqual((await run(b, ["stage", "ls"])).stages, ["dev"])
   const { fingerprint } = await run(a, ["secret", "set", "token", ...dev], value + "\n")
   const { plan } = await run(b, ["plan", ...dev])
   const applies = await Promise.allSettled([a, b].map(dir => run(dir, ["apply", ...dev, "--plan", plan])))

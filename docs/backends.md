@@ -61,7 +61,15 @@ Cloudflare plugin. The identity must be able to read bucket lock rules
 state bucket (`Workers R2 Storage Bucket Item Write`). Check `cf auth whoami`
 before starting; Thermite doesn't refresh OAuth during commands.
 
-By default, no separate encryption key file is required. For a **new** project:
+Like `local` and `s3://`, the R2 backend uses **per-value secret encryption**
+with **lazy key loading**. State JSON (resource names, structure, plain
+inputs/outputs, locks and plans) is stored in plaintext inside R2 (relying on
+R2's built-in encryption at rest and bucket ACLs), so `status`, `stage ls`,
+`inspect` and `abort` work without an encryption key. Thermite never stores
+an encryption key inside the R2 bucket.
+
+For a project with **no stored secrets** (including projects that only read
+versioned secrets from an external manager such as AWS Secrets Manager):
 
 ```sh
 export CLOUDFLARE_ACCOUNT_ID='<account-id>'
@@ -71,34 +79,33 @@ thermite stage new prod
 thermite plan --stage prod
 ```
 
-On first use, Thermite generates a 32-byte random key and stores it inside
-the bucket at `thermite-v1/<project>.key!9999999999999998` (outside the
-project's prefix and under the same indefinite lock, so it can never be
-overwritten). Concurrent first-time runners converge on the single accepted
-key. With a managed key, anyone who can read the bucket can read the state —
-the same trust model as S3 with a KMS key accessible to the same identity.
+Bare `r2://` URLs refuse to store secrets (`thermite secret set`, generated
+secret outputs, secret stack outputs) or fingerprint unversioned secret reads
+(`E_STATE_KEY`).
 
-#### Optional: out-of-band key file
+#### Storing secrets in R2 (`?keyId=`)
 
-To keep the encryption key outside R2 so bucket readers alone cannot decrypt
-state, give all runners the same private mode-0600 file containing 32 random
-bytes in hex, and pin its fingerprint in the URL with `?keyId=`. Back it up
-separately: losing the key loses access to state.
+To store named secrets or generated secret outputs in R2, generate a 32-byte
+random key out of band and pin its fingerprint in the URL with `?keyId=`.
+Supply the key only when a command needs to seal, open or fingerprint a secret,
+via `THERMITE_ENCRYPTION_KEY` (64 hex characters in the environment) or a
+private mode-0600 file at `THERMITE_ENCRYPTION_KEY_FILE` (or
+`THERMITE_R2_KEY_FILE`). Back it up separately: losing the key loses access
+to sealed secret values.
 
 ```sh
-export THERMITE_R2_KEY_FILE="$HOME/.config/thermite/r2.key"
-mkdir -p "$(dirname "$THERMITE_R2_KEY_FILE")"
+export THERMITE_ENCRYPTION_KEY_FILE="$HOME/.config/thermite/r2.key"
+mkdir -p "$(dirname "$THERMITE_ENCRYPTION_KEY_FILE")"
 # Once only. Never replace an existing key.
-(umask 077; set -C; openssl rand -hex 32 > "$THERMITE_R2_KEY_FILE") || exit 1
+(umask 077; set -C; openssl rand -hex 32 > "$THERMITE_ENCRYPTION_KEY_FILE") || exit 1
 # Public fingerprint: first 32 hex characters of SHA-256 of the raw bytes.
-key_id=$(python3 -c 'import hashlib,os; print(hashlib.sha256(bytes.fromhex(open(os.environ["THERMITE_R2_KEY_FILE"]).read())).hexdigest()[:32])')
+key_id=$(python3 -c 'import hashlib,os; print(hashlib.sha256(bytes.fromhex(open(os.environ["THERMITE_ENCRYPTION_KEY_FILE"]).read())).hexdigest()[:32])')
 thermite backend set "r2://$CLOUDFLARE_ACCOUNT_ID/thermite-state?keyId=$key_id"
 ```
 
 Commit `thermite.lock`, which pins the URL and project ID. Other checkouts
-only need Cloudflare authentication (plus `THERMITE_R2_KEY_FILE` when using
-`?keyId=`). Switching between a managed URL and a `?keyId=` URL changes
-the backend namespace and requires a fresh project ID. Use explicit stages for
+only need Cloudflare authentication for keyless operations, plus the key
+when sealing or decrypting stored secrets. Use explicit stages for
 named secrets. Backend selection doesn't migrate state. The REST store
 uses a new namespace; the same URL can have state in an earlier backend
 outside `thermite-v1/`. Do not mix clients or assume an empty stage
@@ -116,7 +123,7 @@ first. Listing paths uses `!` as a delimiter to group all revisions.
 A writer holding revision `n` can only publish `n+1`. Two writers therefore
 target the same immutable key. The lock rejects the loser (HTTP 409, R2
 code 10069); only that error is treated as a definite conflict. On a 5xx
-the client can retry the identical encrypted bytes at the same slot. If
+the client can retry the identical nonce-prefixed bytes at the same slot. If
 that conflicts, it checks whether those exact bytes already committed.
 The journal rechecks ownership and serial before publishing against a
 new revision. Deletion appends an authenticated tombstone, and recreation
@@ -129,10 +136,11 @@ revision to filter tombstones. The lock rule is not fetched on this hot path.
 
 Every revision, including lease renewals, plans, secrets and tombstones,
 is retained indefinitely. Monitor storage and API quotas. A named secret
-removed today still exists encrypted in older revisions. The host encrypts
-each body with ChaCha20-Poly1305 and derives keys using HMAC-SHA256 over
-the account, bucket, project, logical path, physical slot and random salt.
-Stage keys also bind stack, stage and generation. Paths, sizes and access
+removed today still exists encrypted in older revisions. Each revision body is wrapped in a plaintext envelope (`plain:v1:<32-hex-nonce>:`)
+so an ambiguous 5xx retry can prove via byte equality whether its own PUT won.
+When `?keyId=` is configured, only secret values are encrypted inside the state
+using ChaCha20-Poly1305 and stage keys derived with HMAC-SHA256 over the
+account, bucket, project, stack, stage and generation. Paths, sizes and access
 patterns are visible. Separate keys and buckets for different trust
 boundaries. Preserve the entire prefix in backups and trust all writers.
 

@@ -49,6 +49,7 @@ priv fn thermite_hold_secret(ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, id:
         cipher = thermite.StoredCipher.local(ctx.store, ctx.stack, ctx.stage, name)
     }
     let c: str = match cipher { .Some(c) => c, .None => return false }
+    if !thermite.StoredCipher.ensure_key() { return false }
     let bytes: Vec<u8> = try { thermite.HandleStore.open(c)? } catch { _ => return false }
     let pin = jv.obj()
     jv.Json.set(mut pin, "by", jv.s("fingerprint"))

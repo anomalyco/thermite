@@ -410,11 +410,32 @@ priv fn thermite_fingerprint_in(value: jv.Json, id: str) -> Option<str> {
     .None
 }
 
+priv fn thermite_version_in(value: jv.Json, id: str) -> Option<str> {
+    if jv.Json.is_obj(value) {
+        if thermite.as_secret(value) == .Some(id.clone()) {
+            let v = jv.Json.get(value, "version")
+            if !jv.Json.is_null(v) { return .Some(jv.Json.write(v)) }
+            return .None
+        }
+        for item in value.items {
+            match thermite_version_in(item, id) { .Some(f) => return .Some(f), .None => () }
+        }
+        return .None
+    }
+    if jv.Json.is_arr(value) {
+        for item in value.items {
+            match thermite_version_in(item, id) { .Some(f) => return .Some(f), .None => () }
+        }
+    }
+    .None
+}
+
 /// Where each secret a pass used goes, with its pin and whether it moved since the rows were written.
 priv fn thermite_secret_pins(pass: thermite.PassOutput, state: thermite.State) -> jv.Json needs { thermite.PlanInputs } {
     let ids: Vec<str> = []
     let uses: Vec<jv.Json> = []
     let befores: Vec<Vec<str>> = []
+    let before_vers: Vec<Vec<str>> = []
     for decl in pass.decls {
         if decl.refs.secrets.len() == 0 { continue }
         let found: Vec<thermite.Change> = []
@@ -422,14 +443,15 @@ priv fn thermite_secret_pins(pass: thermite.PassOutput, state: thermite.State) -
         for f in found {
             let id: str = f.from.s.clone()
             let at: u64 = thermite_pin_slot(mut ids, mut uses, mut befores, id)
+            while before_vers.len() < ids.len() { before_vers.push([]) }
             let entry = jv.obj()
             jv.Json.set(mut entry, "key", jv.s(decl.key))
             jv.Json.set(mut entry, "path", jv.s(f.path))
             uses[at].items.push(entry)
             match thermite.rows_get(state.rows, decl.key) {
-                .Some(row) => match thermite_fingerprint_in(row.inputs, id) {
-                    .Some(fp) => thermite.set_insert(mut befores[at], fp),
-                    .None => (),
+                .Some(row) => {
+                    if thermite_fingerprint_in(row.inputs, id) is .Some(fp) { thermite.set_insert(mut befores[at], fp) }
+                    if thermite_version_in(row.inputs, id) is .Some(ver) { thermite.set_insert(mut before_vers[at], ver) }
                 },
                 .None => (),
             }
@@ -466,26 +488,34 @@ priv fn thermite_secret_pins(pass: thermite.PassOutput, state: thermite.State) -
         let id: str = ids[at]
         let fingerprint: Option<str> = thermite.PlanInputs.fingerprint(id)
         let pin = thermite.PlanInputs.pin(id) ?? jv.null()
-        let entry = thermite_secret_pin(uses[at], befores[at], fingerprint, pin)
+        let bver: Vec<str> = if at < before_vers.len() { before_vers[at].clone() } else { [] }
+        let entry = thermite_secret_pin(uses[at], befores[at], bver, fingerprint, pin)
         jv.Json.set(mut out, id, entry)
     }
     out
 }
 
-priv fn thermite_secret_pin(uses: jv.Json, before: Vec<str>, fingerprint: Option<str>, move pin: jv.Json) -> jv.Json {
+priv fn thermite_secret_pin(uses: jv.Json, before: Vec<str>, before_ver: Vec<str>, fingerprint: Option<str>, move pin: jv.Json) -> jv.Json {
     let data_use: bool = false
     for u in uses.items { if jv.Json.has(u, "key") || jv.Json.has(u, "output") { data_use = true } }
     let status: str = "new"
     if !data_use { status = "credential" } else {
-        match fingerprint {
-            .None => { status = "new" },
-            .Some(now) => {
-                if before.len() == 0 { status = "new" } else {
-                    let all: bool = true
-                    for old in before { if old != now { all = false } }
-                    status = if all { "unchanged" } else { "rotated" }
-                }
-            },
+        if !jv.Json.is_null(pin) && jv.Json.eq(jv.Json.get(pin, "by"), jv.s("version")) && before_ver.len() > 0 {
+            let now_v = jv.Json.write(jv.Json.get(pin, "version"))
+            let all: bool = true
+            for old in before_ver { if old != now_v { all = false } }
+            status = if all { "unchanged" } else { "rotated" }
+        } else {
+            match fingerprint {
+                .None => { status = "new" },
+                .Some(now) => {
+                    if before.len() == 0 { status = "new" } else {
+                        let all: bool = true
+                        for old in before { if old != now { all = false } }
+                        status = if all { "unchanged" } else { "rotated" }
+                    }
+                },
+            }
         }
     }
     if jv.Json.is_null(pin) {

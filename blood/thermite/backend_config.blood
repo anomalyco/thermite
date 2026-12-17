@@ -129,8 +129,8 @@ priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.Remote
         fail thermite.diag("E_BACKEND", "invalid project ID for shared storage", "restore thermite.lock from version control")
     }
     if url.starts_with("r2://") {
-        // Without keyId the backend keeps the project's key in the bucket itself. With keyId the key is a file
-        // every runner holds (THERMITE_R2_KEY_FILE), pinned here by its fingerprint.
+        // Without keyId R2 stores plaintext state and refuses to seal secrets. With keyId only secret values
+        // are encrypted, using THERMITE_ENCRYPTION_KEY or a private file, pinned here by its fingerprint.
         let fields = url[5..url.len].clone().split("?keyId=")
         let ids = fields[0].split("/")
         let key_id = if fields.len() == 2 { fields[1].clone() } else { "" }

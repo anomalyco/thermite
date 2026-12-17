@@ -105,7 +105,10 @@ priv fn thermite_key_obtain(scope: thermite.KeyScope, create: bool) -> Option<Ve
         // a producer. Revalidate the live head before creating anything.
         if !thermite_remote_hex(generation, 32) { fail thermite.StoreError { text: "missing stage generation for key lookup" } }
         let aws = match cfg {
-            .Cloudflare(r) => return .Some(r2_stage_key(r, scope.stack, scope.stage, generation)),
+            .Cloudflare(r) => {
+                if !create && r.key.len() != 32 && (r.key_id == "" || !r2_has_key_env()) { return .None }
+                return .Some(r2_stage_key(r, scope.stack, scope.stage, generation)?)
+            },
             .Amazon(s) => s.clone(),
         }
         let identity = thermite.State.new(aws.project, scope.stack, scope.stage)
@@ -154,5 +157,50 @@ fn thermite.project_key(scope: thermite.KeyScope) -> Vec<u8> needs { std.sys.Hos
     match result {
         .Some(key) => key,
         .None => fail thermite.diag("E_STATE_KEY", "the backend did not return a data key", "check key access"),
+    }
+}
+
+/// Fails E_STATE_KEY if a local stage has no key file yet still holds sealed values or fingerprints.
+fn thermite.check_local_key_present(scope: thermite.KeyScope) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.Diag } {
+    try { thermite_key_check_local(scope)? } catch { e => fail thermite_key_error(e) }
+}
+
+/// Initializes HandleStore with an already-available key, or lazily so keyless commands never create/fetch one.
+fn thermite.start_handles(opened: thermite.Opened, seed: Vec<u8>) needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    let scope = thermite.key_scope(opened)
+    match thermite.existing_key(scope.clone())? {
+        .Some(key) => {
+            defer std.crypto.Wipe.wipe_in_place(mut key)
+            thermite.HandleStore.start(key, seed)
+        },
+        .None => thermite.HandleStore.start_plan(scope, seed),
+    }
+}
+
+/// Loads (or creates, when supported) the stage encryption key into HandleStore if still running lazily.
+fn thermite.ensure_key() needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    if thermite.HandleStore.key_scope() is .Some(scope) {
+        let key = thermite.project_key(scope)?
+        defer std.crypto.Wipe.wipe_in_place(mut key)
+        thermite.HandleStore.install(key)
+    }
+}
+
+/// Loads an already-existing stage encryption key into HandleStore without minting a new one.
+fn thermite.ensure_existing_key() needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+    if thermite.HandleStore.key_scope() is .Some(scope) {
+        match thermite.existing_key(scope.clone())? {
+            .Some(key) => {
+                defer std.crypto.Wipe.wipe_in_place(mut key)
+                thermite.HandleStore.install(key)
+            },
+            .None => {
+                if scope.store.remote is .Some(.Cloudflare(_)) {
+                    let key = thermite.project_key(scope)?
+                    defer std.crypto.Wipe.wipe_in_place(mut key)
+                    thermite.HandleStore.install(key)
+                }
+            },
+        }
     }
 }

@@ -98,6 +98,17 @@ fn thermite.check_binds(o: thermite.Opened, plan: jv.Json, state: thermite.State
             if before.is_some() && now.is_some() && before != now && !jv.Json.eq(jv.Json.get(pinned, "status"), jv.s("credential")) {
                 fail thermite.Diag.with(thermite.diag("E_SECRET_ROTATED", "the secret $id moved since the plan pinned it", "plan again: the next plan shows the update on everything that takes it"), "secret", jv.s(id))
             }
+            if jv.Json.eq(jv.Json.dig(pinned, ["pin", "by"]), jv.s("version")) && !jv.Json.eq(jv.Json.get(pinned, "status"), jv.s("credential")) {
+                let before_ver = jv.Json.dig(pinned, ["pin", "version"])
+                if !jv.Json.is_null(before_ver) {
+                    if thermite.HandleStore.pin_of(id) is .Some(now_pin) {
+                        let now_ver = jv.Json.get(now_pin, "version")
+                        if !jv.Json.is_null(now_ver) && !jv.Json.eq(before_ver, now_ver) {
+                            fail thermite.Diag.with(thermite.diag("E_SECRET_ROTATED", "the secret $id moved since the plan pinned it", "plan again: the next plan shows the update on everything that takes it"), "secret", jv.s(id))
+                        }
+                    }
+                }
+            }
         }
     }
     let shown: jv.Json = jv.Json.get(plan, "changes")
@@ -476,7 +487,12 @@ priv fn deploy(target: thermite.Stage, command: thermite.LockedCommand) -> therm
     let opened = resolve_stage(target)?
     let seed = thermite.handle_seed()?
     let json = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {
-        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        thermite.start_handles(opened, seed)?
+        // A local stage whose state/backup/plans still contain sealed values or fingerprints
+        // cannot be mutated after its key file was deleted (even if the new program has no secrets).
+        if opened.store.remote.is_none() && thermite.HandleStore.key_scope().is_some() {
+            thermite.check_local_key_present(thermite.key_scope(opened))?
+        }
         thermite.EvalBox.put(thermite.eval_world(opened))
         thermite_locked_command(opened, target.stack.machine, command)?
     }

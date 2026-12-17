@@ -115,6 +115,7 @@ priv fn thermite_read_live(mut ctx: thermite.EvalCtx, all: thermite.State, row: 
                 .Some(sealed) => {
                     let handle: str = thermite.output_handle(row.key, name)
                     if !thermite.HandleStore.has_value(handle) {
+                        let _ = try thermite.ensure_existing_key()
                         let bytes: Option<Vec<u8>> = try { .Some(thermite.HandleStore.open(sealed.cipher)?) } catch { _ => .None }
                         match bytes {
                             .Some(b) => {
@@ -379,7 +380,7 @@ pub fn thermite.Stage.refresh(target: thermite.Stage, write: bool) -> thermite.R
     let m = target.stack.machine
     let seed: Vec<u8> = thermite.handle_seed()?
     provide { thermite.HandleStoreMem, thermite.PluginBoxMem } {
-        thermite.HandleStore.start(thermite.project_key(thermite.key_scope(opened))?, seed)
+        thermite.start_handles(opened, seed)?
         let ctx: thermite.EvalCtx = thermite.eval_world(opened).ctx
         if !write {
             let state: thermite.State = thermite.Opened.state(opened)?

@@ -38,10 +38,7 @@ pub fn thermite.Stage.plan(target: thermite.Stage) -> thermite.Plan needs { std.
     let opened = resolve_stage(target)?
     let seed: Vec<u8> = thermite.handle_seed()?
     let plan: thermite.Plan = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem } {
-        match thermite.existing_key(thermite.key_scope(opened))? {
-            .Some(key) => thermite.HandleStore.start(key, seed),
-            .None => thermite.HandleStore.start_plan(thermite.key_scope(opened), seed),
-        }
+        thermite.start_handles(opened, seed)?
         thermite.EvalBox.put(thermite.eval_world(opened))
         thermite.plan_stack(opened)?
     }

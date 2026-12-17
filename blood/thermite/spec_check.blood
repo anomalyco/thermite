@@ -75,7 +75,7 @@ priv fn thermite_only_keys(v: jv.Json, allowed: Vec<str>) -> bool {
 fn thermite.is_marker(v: jv.Json) -> bool {
     if !(v.kind is jv.Kind.Obj) { return false }
     if jv.Json.has(v, "$$pending") { return thermite_only_keys(v, ["$$pending", "$$t", "$$n"]) }
-    if jv.Json.has(v, "$$secret") { return thermite_only_keys(v, ["$$secret", "json", "fingerprint"]) }
+    if jv.Json.has(v, "$$secret") { return thermite_only_keys(v, ["$$secret", "json", "fingerprint", "version"]) }
     if jv.Json.has(v, "$$join") { return thermite_only_keys(v, ["$$join"]) }
     if jv.Json.has(v, "$$asset") { return thermite_only_keys(v, ["$$asset", "hash", "path"]) }
     if jv.Json.has(v, "$$sealed") { return thermite_only_keys(v, ["$$sealed"]) }

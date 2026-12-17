@@ -3,11 +3,18 @@ namespace thermite;
 // Recovery can ask for a sealed value by name or replay one recorded read.
 // Keep the identity check and the driver call together, with the rebuilt config.
 service thermite.StoredCipher {
+    fn ensure_key() -> bool;
     fn stack(store: thermite.Store, stack: str, stage: str, name: str, id: str) -> bool;
     fn local(store: thermite.Store, stack: str, stage: str, name: str) -> Option<str>;
 }
 
 layer thermite.ProjectCipher: thermite.StoredCipher needs { std.sys.Host, thermite.JournalCache, tls.Aes, thermite.HandleStore } {
+    fn ensure_key() -> bool {
+        try {
+            thermite.ensure_existing_key()?
+            true
+        } catch { _ => false }
+    }
     fn stack(store: thermite.Store, stack: str, stage: str, name: str, id: str) -> bool {
         let loaded = try { thermite.Store.load(store, stack, stage)? } catch { _ => return false }
         let producer = loaded ?? { return false }

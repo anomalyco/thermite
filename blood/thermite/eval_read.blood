@@ -152,6 +152,10 @@ fn thermite.run_read(plugin: thermite.Plugin, cwd: str, instance: str, config: j
             .None => (),
         }
         if !def.ephemeral {
+            // Unversioned secret reads must be pinned by keyed HMAC fingerprint (no unkeyed fallback).
+            // Version-pinned reads (e.g. AWS Secrets Manager VersionId) stay keyless unless a key is already loaded.
+            if version.is_none() { thermite.ensure_key()? }
+            thermite.HandleStore.ensure_fingerprint(handle)
             let entry = jv.obj()
             jv.Json.set(mut entry, "pin", thermite.HandleStore.pin_of(handle) ?? jv.null())
             let fp: jv.Json = match thermite.HandleStore.fingerprint_of(handle) { .Some(s) => jv.s(s), .None => jv.null() }
