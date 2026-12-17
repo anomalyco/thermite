@@ -187,8 +187,16 @@ priv fn thermite_backend_endpoints(mut s: thermite.S3, endpoint: Option<str>, km
     s.kms_endpoint = b.clone()
 }
 
-fn thermite.backend_of(lock: thermite.Lock) -> Option<thermite.Remote> needs { std.sys.Host } fails { thermite.Diag } {
-    let remote = thermite_backend_parse(lock.backend, lock.id)? ?? { return .None }
+/// The backend URL for this invocation: `THERMITE_BACKEND` when set and non-empty, else the lockfile's default.
+fn thermite.effective_backend(lock: thermite.Lock) -> str needs { std.sys.Env } {
+    match thermite.env("THERMITE_BACKEND") {
+        .Some(v) => if v.len > 0 { v.clone() } else { lock.backend.clone() },
+        .None => lock.backend.clone(),
+    }
+}
+
+priv fn thermite_backend_resolve(url: str, project: str) -> Option<thermite.Remote> needs { std.sys.Host } fails { thermite.Diag } {
+    let remote = thermite_backend_parse(url, project)? ?? { return .None }
     if remote is .Amazon(config) {
         let s = config.clone()
         thermite_backend_endpoints(mut s, std.sys.Env.var("THERMITE_S3_ENDPOINT"), std.sys.Env.var("THERMITE_KMS_ENDPOINT"))?
@@ -196,6 +204,10 @@ fn thermite.backend_of(lock: thermite.Lock) -> Option<thermite.Remote> needs { s
         return .Some(.Amazon(s))
     }
     .Some(remote)
+}
+
+fn thermite.backend_of(lock: thermite.Lock) -> Option<thermite.Remote> needs { std.sys.Host } fails { thermite.Diag } {
+    thermite_backend_resolve(thermite.effective_backend(lock), lock.id)?
 }
 // Fail closed: Store.list skips unreadable directories and only returns live
 // JSON. A lease without a stage, backup, intent or secret also prevents a move.

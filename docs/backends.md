@@ -4,6 +4,11 @@ Thermite ships three native backends. `local` keeps a project's state on one
 machine. `s3` and `r2` share it between checkouts. None is an infrastructure
 plugin: the backend has to work before the program and its plugins load.
 
+`thermite.lock` records the project's default `backend` (set with `thermite
+backend set`). Set `THERMITE_BACKEND` in the environment to override it for a
+single command or CI stage (for example, pointing `dev` at a separate account's
+bucket without changing `thermite.lock`).
+
 ## Cloudflare R2
 
 Thermite talks directly to `api.cloudflare.com/client/v4` using the R2

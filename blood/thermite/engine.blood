@@ -131,7 +131,7 @@ fn thermite.Opened.status(o: thermite.Opened, now: u64) -> jv.Json needs { std.s
     jv.Json.set(mut out, "project", project)
     jv.Json.set(mut out, "stack", jv.s(o.stack))
     jv.Json.set(mut out, "stage", jv.s(o.stage))
-    jv.Json.set(mut out, "backend", jv.s(o.lock.backend))
+    jv.Json.set(mut out, "backend", jv.s(thermite.effective_backend(o.lock)))
     jv.Json.set(mut out, "serial", jv.u(state.serial))
     jv.Json.set(mut out, "resources", jv.u(resources))
     match held {

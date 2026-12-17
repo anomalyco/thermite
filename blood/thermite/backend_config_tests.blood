@@ -86,3 +86,36 @@ test "native backend: switch only an unused project, preserving identity and pin
         std.sys.Fs.remove_tree(root)?
     }
 }
+
+test "THERMITE_BACKEND overrides lock.backend without modifying thermite.lock" {
+    provide { std.sys.Host } {
+        let acct_a = "11111111111111111111111111111111"
+        let acct_b = "22222222222222222222222222222222"
+        let lock = thermite.Lock { id: "prj_1", name: "one", thermite: thermite.VERSION, backend: "r2://$acct_a/state", plugins: [] }
+        provide { thermite.MachineEnvOf } {
+        provide { thermite.PtEnvMem, thermite.PtEnv } {
+            let empty = jv.obj()
+            jv.Json.set(mut empty, "THERMITE_BACKEND", jv.s(""))
+            thermite.PtEnvBox.set(empty)
+            assert thermite.effective_backend(lock) == "r2://$acct_a/state"
+            if thermite.backend_of(lock)? is .Some(.Cloudflare(r)) { assert r.account == acct_a } else { assert false }
+
+            let other = jv.obj()
+            jv.Json.set(mut other, "THERMITE_BACKEND", jv.s("r2://$acct_b/dev-state"))
+            thermite.PtEnvBox.set(other)
+            assert thermite.effective_backend(lock) == "r2://$acct_b/dev-state"
+            if thermite.backend_of(lock)? is .Some(.Cloudflare(r)) { assert r.account == acct_b && r.bucket == "dev-state" } else { assert false }
+
+            let local_env = jv.obj()
+            jv.Json.set(mut local_env, "THERMITE_BACKEND", jv.s("local"))
+            thermite.PtEnvBox.set(local_env)
+            assert thermite.backend_of(lock)?.is_none()
+
+            let bad = jv.obj()
+            jv.Json.set(mut bad, "THERMITE_BACKEND", jv.s("bogus://secret-val"))
+            thermite.PtEnvBox.set(bad)
+            assert try { let _ = thermite.backend_of(lock)?; false } catch { d => d.code == "E_BACKEND" && !d.message.contains("secret-val") }
+        }
+        }
+    }
+}

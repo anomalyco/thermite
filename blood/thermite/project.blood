@@ -958,7 +958,8 @@ pub fn thermite.Stack.set_backend(target: thermite.Stack, backend: str) -> jv.Js
     let lock = thermite_project_read_raw(root)? ?? { fail thermite.diag("E_NO_LOCK", "missing thermite.lock", "restore thermite.lock from version control") }
     let was = lock.backend.clone()
     lock.backend = backend.clone()
-    let target = thermite.backend_of(lock)?
+    // Validate the URL being written to the lockfile directly, ignoring any THERMITE_BACKEND override.
+    let target = thermite_backend_resolve(lock.backend, lock.id)?
     if was != backend {
         // A legacy marker with no configuration could never hold native S3
         // state. Preserve the ability to reset that marker to local.
