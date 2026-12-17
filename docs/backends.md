@@ -61,9 +61,10 @@ Use `CLOUDFLARE_API_TOKEN` or the default Linux `cf` OAuth login
 (`~/.config/cloudflare/config/default.json`). An explicit token takes
 precedence. Set `THERMITE_R2_TOKEN` instead when the state bucket lives
 in a different Cloudflare account (or uses a separate token) than the
-Cloudflare plugin. The identity must be able to read bucket lock rules
-(`Workers R2 Storage Read`) and list, read and write objects in the
-state bucket (`Workers R2 Storage Bucket Item Write`). Check `cf auth whoami`
+Cloudflare plugin. The identity needs account-scoped `Workers R2 Storage Read`
+and `Workers R2 Storage Write`: the R2 REST API rejects bucket-scoped
+`Workers R2 Storage Bucket Item` tokens with HTTP 403 (those only work with
+the S3-compatible API). Check `cf auth whoami`
 before starting; Thermite doesn't refresh OAuth during commands.
 
 Like `local` and `s3://`, the R2 backend uses **per-value secret encryption**
