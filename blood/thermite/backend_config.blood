@@ -16,7 +16,7 @@ struct thermite.S3 {
 
 // Never quote a rejected URL: it may contain credentials.
 priv fn thermite_backend_bad(reason: str) -> thermite.Diag {
-    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1&kms=alias/thermite' or 'r2://account-id/bucket' without credentials or endpoints")
+    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1' (optional &kms=...) or 'r2://account-id/bucket' without credentials or endpoints")
 }
 
 priv fn thermite_backend_decode(raw: str) -> str fails { thermite.Diag } {
@@ -145,7 +145,7 @@ priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.Remote
         return .Some(.Cloudflare(thermite.R2 { account: ids[0].clone(), bucket: ids[1].clone(), project: project.clone(), key_id: key_id, key: [], token: "" }))
     }
     let parts = url[5..url.len].clone().split("?")
-    if parts.len() != 2 || url.contains("#") { fail thermite_backend_bad("S3 requires a region and KMS key, with no URL fragment") }
+    if parts.len() != 2 || url.contains("#") { fail thermite_backend_bad("S3 requires a region (and optional kms key), with no URL fragment") }
     let path = parts[0]
     let bucket = path.split("/")[0].clone()
     if !thermite_backend_bucket(bucket) { fail thermite_backend_bad("expected a DNS-compatible S3 bucket name without credentials or port") }
@@ -162,7 +162,7 @@ priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.Remote
         else { fail thermite_backend_bad("only region and kms are allowed, once each") }
     }
     if !thermite_backend_region(aws_region) { fail thermite_backend_bad("missing or invalid S3 region") }
-    if !thermite_backend_kms(kms, aws_region) { fail thermite_backend_bad("expected kms to name a key ID, alias/name or KMS ARN in the pinned region") }
+    if kms.len > 0 && !thermite_backend_kms(kms, aws_region) { fail thermite_backend_bad("expected kms to name a key ID, alias/name or KMS ARN in the pinned region") }
     .Some(.Amazon(thermite.S3 { bucket, prefix, r#region: aws_region, kms, project: project.clone(), endpoint: "", kms_endpoint: "", identity: Map.new(), credentials: .None, cache: "" }))
 }
 

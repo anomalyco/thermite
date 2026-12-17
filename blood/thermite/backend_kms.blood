@@ -61,14 +61,63 @@ priv fn thermite_kms_plain(reply: jv.Json, mut bytes: buf<u8>) -> bool {
     n == 32
 }
 
+priv fn thermite_kms_key(cfg: thermite.S3, stage: str) -> str fails { thermite.StoreError } {
+    if cfg.kms.len > 0 { return cfg.kms.clone() }
+    let alias = "alias/thermite/${cfg.project}/$stage"
+    if !thermite_backend_alias(alias) {
+        fail thermite.StoreError { text: "default KMS alias for ${cfg.project} stage $stage exceeds the 256-character KMS limit; configure an explicit ?kms= key" }
+    }
+    alias
+}
+
+priv fn thermite_kms_discard(cfg: thermite.S3, key_id: str) needs { std.sys.Host, tls.Aes } {
+    let body = jv.obj()
+    jv.Json.set(mut body, "KeyId", jv.s(key_id))
+    jv.Json.set(mut body, "PendingWindowInDays", jv.u(7))
+    let _ = try { thermite_kms_send(cfg, "ScheduleKeyDeletion", body)? } catch { _ => KmsReply.Err(0, "") }
+}
+
+// Create the default per-stage CMK and alias lazily on first secret write.
+// If a concurrent writer creates the alias first, schedule deletion of our unused CMK.
+priv fn thermite_kms_ensure(cfg: thermite.S3, stage: str, alias: str) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let create = jv.obj()
+    jv.Json.set(mut create, "Description", jv.s("Thermite state key for ${cfg.project} ($stage)"))
+    jv.Json.set(mut create, "KeySpec", jv.s("SYMMETRIC_DEFAULT"))
+    jv.Json.set(mut create, "KeyUsage", jv.s("ENCRYPT_DECRYPT"))
+    let created = thermite.kms_call(cfg, "CreateKey", create)?
+    let key_id = jv.Json.text(jv.Json.get(jv.Json.get(created, "KeyMetadata"), "KeyId"))
+    if !thermite_backend_key_id(key_id) {
+        fail thermite.StoreError { text: "invalid KMS CreateKey response; check the KMS endpoint and permissions" }
+    }
+    let bind = jv.obj()
+    jv.Json.set(mut bind, "AliasName", jv.s(alias))
+    jv.Json.set(mut bind, "TargetKeyId", jv.s(key_id))
+    if thermite_kms_send(cfg, "CreateAlias", bind)? is .Err(status, code) {
+        thermite_kms_discard(cfg, key_id)
+        if !(status == 400 && code == "AlreadyExistsException") {
+            fail backend_status("KMS CreateAlias", status)
+        }
+    }
+}
+
 priv fn thermite_kms_invalid(path: str) -> thermite.StoreError {
     thermite.StoreError { text: "$path: invalid KMS data key response; check the KMS endpoint and configured key" }
 }
 
-priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, path: str, ctx: jv.Json) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
-    let body = thermite_kms_request(cfg.kms, ctx)
+priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, key: str, path: str, ctx: jv.Json) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let body = thermite_kms_request(key, ctx)
     jv.Json.set(mut body, "KeySpec", jv.s("AES_256"))
-    let reply = thermite.kms_call(cfg, "GenerateDataKey", body)?
+    let reply = match thermite_kms_send(cfg, "GenerateDataKey", body)? {
+        .Ok(value) => value,
+        .Err(status, code) => {
+            if status == 400 && code == "NotFoundException" && cfg.kms.len == 0 {
+                thermite_kms_ensure(cfg, state.stage, key)?
+                thermite.kms_call(cfg, "GenerateDataKey", body)?
+            } else {
+                fail backend_status("KMS GenerateDataKey", status)
+            }
+        },
+    }
     let blob = jv.Json.text(jv.Json.get(reply, "CiphertextBlob"))
     let bytes = std.buf.new<u8>()
     defer thermite_kms_wipe(mut bytes)
@@ -80,13 +129,14 @@ priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, path: str
 /// Only a confirmed miss can create a key. If the conditional write loses,
 /// discard our candidate before reading and decrypting the winner.
 fn thermite.s3_stage_key(cfg: thermite.S3, state: thermite.State, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let key = thermite_kms_key(cfg, state.stage)?
     let path = thermite_kms_path(state.stack, state.stage, state.generation)
     let ctx = thermite_kms_context(cfg.project, state.stack, state.stage, state.generation)
     let object: thermite.RemoteObject = match thermite.s3_get(cfg, path)? {
         .Some(found) => found,
         .None => {
             if !create { return .None }
-            let generated = thermite_kms_generate(cfg, state, path, ctx)?
+            let generated = thermite_kms_generate(cfg, state, key, path, ctx)?
             if generated.is_some() { return generated }
             thermite.s3_get(cfg, path)? ?? {
                 fail thermite.StoreError { text: "$path: stage key disappeared after a concurrent create; check S3 object versions before retrying" }
@@ -96,7 +146,7 @@ fn thermite.s3_stage_key(cfg: thermite.S3, state: thermite.State, create: bool) 
     let blob = thermite_kms_read(ctx, object.content) ?? {
         fail thermite.StoreError { text: "$path: invalid or mismatched stage key; restore the original envelope for this project, stack and stage" }
     }
-    let body = thermite_kms_request(cfg.kms, ctx)
+    let body = thermite_kms_request(key, ctx)
     jv.Json.set(mut body, "CiphertextBlob", jv.s(blob))
     let reply = thermite.kms_call(cfg, "Decrypt", body)?
     let bytes = std.buf.new<u8>()

@@ -14,17 +14,23 @@ test "native backend: URL grammar" {
     for key in [id, "mrk-0123456789abcdef0123456789abcdef", "arn%3Aaws%3Akms%3Aus-east-1%3A123456789012%3Akey%2F$id", "arn:aws:kms:us-east-1:123456789012:alias/test"] {
         assert thermite_backend_parse("s3://state-bucket?region=us-east-1&kms=$key", "prj_1")?.is_some()
     }
+    if thermite_backend_parse("s3://state-bucket?region=us-east-1", "prj_1")? is .Some(.Amazon(s)) {
+        assert s.bucket == "state-bucket" && s.prefix == "" && s.region == "us-east-1" && s.kms == ""
+    } else { assert false }
+    if thermite_backend_parse("s3://state-bucket/prefix/?region=us-east-1", "prj_1")? is .Some(.Amazon(s)) {
+        assert s.prefix == "prefix" && s.kms == ""
+    } else { assert false }
 }
 
 test "native backend: reject malformed and ambiguous URLs without echoing input" {
     let query = "region=us-east-1&kms=alias/test"
     for url in [
-        "", "s3", "file:///tmp", "s3://bucket", "s3://bucket?region=us-east-1", "s3://bucket?kms=alias/test",
+        "", "s3", "file:///tmp", "s3://bucket", "s3://bucket?kms=alias/test",
         "s3://user:private@bucket?$query", "s3://bucket:443?$query", "s3://127.0.0.1?$query", "s3://a..b?$query",
         "s3://bucket/?$query&endpoint=private", "s3://bucket?$query&%72egion=us-west-2", "s3://bucket?$query&kms=alias/b",
         "s3://bucket?$query#private", "s3://bucket?$query&", "s3://bucket/a/%2e%2e?$query", "s3://bucket//b?$query",
         "s3://bucket/%FF?$query", "s3://bucket/%0a?$query", "s3://bucket/%xx?$query", "s3://bucket/%?$query",
-        "s3://bucket?region=us-east-1&kms=alias/", "s3://bucket?region=us-east-1&kms=bad",
+        "s3://bucket?region=us-east-1&kms=", "s3://bucket?region=us-east-1&kms=alias/", "s3://bucket?region=us-east-1&kms=bad",
         "s3://bucket?region=us-east-1&kms=arn:aws:kms:us-west-2:123456789012:alias/test",
     ] {
         let refused = try { let _ = thermite_backend_parse(url, "prj_1")?; false } catch {

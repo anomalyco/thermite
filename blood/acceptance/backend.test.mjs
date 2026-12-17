@@ -610,3 +610,48 @@ test("a second consumer scan reuses only siblings whose exact LIST validator sti
   assert.equal(reads.filter(c => pathOf(c) === same).length, 1)
   assert.equal(reads.filter(c => pathOf(c) === changed).length, 2)
 })
+
+test("S3 without ?kms= lazily creates one default KMS key per stage and cleans up alias races", async t => {
+  const { fake, checkout } = await fixture(t, false, `s3://${bucket}/prefix?region=us-east-1`)
+  const a = checkout()
+  const projectId = await a.init()
+  await a.cmd("stage", "new", "dev")
+  await a.cmd("stage", "new", "prod")
+  // No KMS calls until a secret is actually stored.
+  assert.equal(fake.calls.filter(c => c.service === "kms").length, 0)
+
+  const devAlias = `alias/thermite/${projectId}/dev`
+  const prodAlias = `alias/thermite/${projectId}/prod`
+
+  // First secret in dev creates its stage CMK and alias.
+  await a.set(value, ...dev)
+  assert.ok(fake.aliases.has(devAlias))
+  assert.ok(!fake.aliases.has(prodAlias))
+  const devArn = fake.aliases.get(devAlias)
+  const createsAfterDev = fake.calls.filter(c => c.target === "TrentService.CreateKey").length
+  assert.equal(createsAfterDev, 1)
+
+  // Another stack in the same stage reuses the stage CMK.
+  await a.cmd("stage", "new", "dev", ...db)
+  await a.set(other, ...dev, ...db)
+  assert.equal(fake.calls.filter(c => c.target === "TrentService.CreateKey").length, 1)
+  assert.equal(fake.aliases.get(devAlias), devArn)
+
+  // First secret in prod with a concurrent alias race schedules deletion of the orphan CMK and uses the winner.
+  fake.aliasRace = true
+  await a.set(other, ...prod)
+  assert.ok(fake.aliases.has(prodAlias))
+  const prodArn = fake.aliases.get(prodAlias)
+  assert.notEqual(prodArn, devArn)
+  assert.equal(fake.scheduledDeletions.length, 1)
+  assert.notEqual(fake.scheduledDeletions[0], prodArn)
+
+  // Fresh checkout decrypts each stage with its own default key.
+  const b = checkout(a)
+  assert.equal((await b.cmd("plan", ...dev)).summary.create, 1)
+  assert.equal((await b.cmd("plan", ...prod)).summary.create, 1)
+  await b.cmd("apply", ...dev, "--yes")
+  await b.cmd("apply", ...prod, "--yes")
+  assert.equal((await b.cmd("plan", ...dev)).summary.create, 0)
+  assert.equal((await b.cmd("plan", ...prod)).summary.create, 0)
+})

@@ -139,15 +139,37 @@ priv fn backend_status(operation: str, status: u16) -> thermite.StoreError {
     thermite.StoreError { text: "$operation returned HTTP $status; check region, credentials and permissions" }
 }
 
-fn thermite.kms_call(cfg: thermite.S3, action: str, body: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv enum KmsReply {
+    Ok(jv.Json)
+    Err(u16, str)
+}
+
+priv fn backend_kms_code(text: str) -> str {
+    let doc = jv.parse(text) ?? { return "" }
+    if !jv.Json.is_obj(doc) { return "" }
+    let raw = jv.Json.text(jv.Json.get(doc, "__type"))
+    let i: u64 = raw.find("#") ?? { return raw }
+    raw[(i + 1)..raw.len].clone()
+}
+
+priv fn thermite_kms_send(cfg: thermite.S3, action: str, body: jv.Json) -> KmsReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
     let reply = backend_send(cfg, BackendRequest {
         service: "kms", method: http.Method.Post, path: "/", query: "", condition: "",
         action: action.clone(), body: jv.Json.canonical(body),
     })?
-    if reply.status != 200 { fail backend_status("KMS $action", reply.status) }
-    let text = backend_body(reply)?
+    let text = if reply.status == 200 { backend_body(reply)? } else { backend_body(reply) ?? "" }
+    if reply.status != 200 { return .Err(reply.status, backend_kms_code(text)) }
+    // KMS control-plane actions such as CreateAlias return 200 with an empty body.
+    if text.len == 0 { return .Ok(jv.obj()) }
     let bad = thermite.StoreError { text: "invalid KMS JSON response" }
     let value = try { jv.parse(text)? } catch { _ => fail bad.clone() }
     if !jv.Json.is_obj(value) { fail bad.clone() }
-    value
+    .Ok(value)
+}
+
+fn thermite.kms_call(cfg: thermite.S3, action: str, body: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    match thermite_kms_send(cfg, action, body)? {
+        .Ok(value) => value,
+        .Err(status, _) => fail backend_status("KMS $action", status),
+    }
 }

@@ -155,15 +155,21 @@ built CLI. The test uses a new project and leaves immutable test history.
 
 ## Amazon S3
 
-Use an existing S3 bucket with versioning enabled and an existing symmetric
-AWS KMS key in the same region. On a new project, before deploying anything:
+Use an existing S3 bucket with versioning enabled. On a new project, before
+deploying anything:
 
 ```sh
 thermite init
-thermite backend set 's3://team-state/platform?region=us-east-1&kms=alias/thermite'
+thermite backend set 's3://team-state/platform?region=us-east-1'
 thermite stage new dev
 thermite plan --stage dev
 ```
+
+When `kms` is omitted, Thermite lazily creates a symmetric KMS key per project
+and stage at `alias/thermite/<project>/<stage>` in the same region the first
+time a secret is written (all stacks in that stage share the CMK while keeping
+separate wrapped data keys in S3). Pass `&kms=<id-alias-or-arn>` to pin an
+existing KMS key instead.
 
 Commit `thermite.lock` and the source files. The lock pins the project ID,
 backend URL and plugin hashes. Don't copy `.thermite/` to teammates or CI.
@@ -231,8 +237,10 @@ Different data keys alone do not separate people. Restrict the KMS policy
 by encryption context and IAM principal to control who may unwrap which
 stack's keys. A principal with unrestricted decrypt access to the wrapping
 key and read access to the bucket can read secrets across its stacks.
-Plan for `kms:GenerateDataKey` and `kms:Decrypt` permissions and S3 list,
-read, write and delete access. Consumer discovery reads the project's other
+Plan for `kms:GenerateDataKey` and `kms:Decrypt` permissions (plus
+`kms:CreateKey`, `kms:CreateAlias`, and `kms:ScheduleKeyDeletion` when letting
+Thermite create the default per-stage key) and S3 list, read, write and delete
+access. Consumer discovery reads the project's other
 state objects. Bucket-side encryption may require additional permissions.
 
 A consumer reading a secret through `thermite.outputs` needs access to the

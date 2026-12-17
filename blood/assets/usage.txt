@@ -30,8 +30,8 @@ usage: thermite <command> [--stage <name>] [--json] [--dir <stack>]
   abort                   ask the run that holds the stack's lock to stop dispatching
   rename <name>           change the project's name; no resource is recreated
   backend set <url>       select storage before use: local (default) or a quoted URL such as
-                          's3://bucket/prefix?region=us-east-1&kms=alias/thermite'. Prefix is optional;
-                          supply region and KMS key ID, alias or ARN in either order. No credentials.
+                          's3://bucket/prefix?region=us-east-1'. Prefix and kms are optional (without kms,
+                          S3 creates alias/thermite/<project>/<stage> lazily on first secret write). No credentials.
                           Cloudflare: 'r2://account-id/bucket' with cf login or CLOUDFLARE_API_TOKEN (add ?keyId=fingerprint with THERMITE_ENCRYPTION_KEY to store secrets).
                           This does not migrate data. On fresh shared storage run thermite stage new dev.
   secret set <name> [--stage <name>]

@@ -53,3 +53,24 @@ test "kms accepts exactly 32 decoded bytes and rejects bad padding bits" {
     thermite_kms_wipe(mut bytes)
     assert bytes.get(31) == 0u8
 }
+
+test "kms default key alias is per project and stage; explicit kms passes through" {
+    let base = thermite.S3 {
+        bucket: "b", prefix: "", r#region: "us-east-1", kms: "", project: "prj_1",
+        endpoint: "", kms_endpoint: "", identity: Map.new(), credentials: .None, cache: "",
+    }
+    assert thermite_kms_key(base, "dev")? == "alias/thermite/prj_1/dev"
+    assert thermite_kms_key(base, "production")? == "alias/thermite/prj_1/production"
+    let other_project = base.clone()
+    other_project.project = "prj_2"
+    assert thermite_kms_key(other_project, "dev")? == "alias/thermite/prj_2/dev"
+    let explicit = base.clone()
+    explicit.kms = "alias/custom"
+    assert thermite_kms_key(explicit, "dev")? == "alias/custom"
+    let long_stage = "s".repeat(250)
+    assert try { let _ = thermite_kms_key(base, long_stage)?; false } catch { _ => true }
+    assert backend_kms_code("{\"__type\":\"NotFoundException\"}") == "NotFoundException"
+    assert backend_kms_code("{\"__type\":\"com.amazonaws.kms#AlreadyExistsException\"}") == "AlreadyExistsException"
+    assert backend_kms_code("") == ""
+    assert backend_kms_code("not json") == ""
+}

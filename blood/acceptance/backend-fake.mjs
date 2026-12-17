@@ -54,11 +54,16 @@ const keyArn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-0
 export class Backend {
   objects = new Map()
   keys = new Map()
+  aliases = new Map([["alias/thermite", keyArn]])
+  createdKeys = new Set([keyArn])
+  scheduledDeletions = []
   calls = []
   errors = []
+  nextKey = 2
   delay = 0
   denyS3 = false
   denyDecrypt = false
+  aliasRace = false
   conflict = false
   beforePut
   denyPut
@@ -119,23 +124,69 @@ export class Backend {
     return { status: 200, etag }
   }
 
+  kmsResolve(keyId) {
+    if (!keyId) return null
+    if (this.aliases.has(keyId)) return this.aliases.get(keyId)
+    if (this.createdKeys.has(keyId)) return keyId
+    const byId = `arn:aws:kms:us-east-1:000000000000:key/${keyId}`
+    return this.createdKeys.has(byId) ? byId : null
+  }
+
   kms(target, input) {
+    if (target === "TrentService.CreateKey") {
+      assert.equal(input.KeySpec, "SYMMETRIC_DEFAULT")
+      assert.equal(input.KeyUsage, "ENCRYPT_DECRYPT")
+      const id = `00000000-0000-0000-0000-${String(this.nextKey++).padStart(12, "0")}`
+      const arn = `arn:aws:kms:us-east-1:000000000000:key/${id}`
+      this.createdKeys.add(arn)
+      return { status: 200, body: { KeyMetadata: { KeyId: id, Arn: arn } } }
+    }
+    if (target === "TrentService.CreateAlias") {
+      const { AliasName, TargetKeyId } = input
+      assert.match(AliasName, /^alias\//)
+      const resolved = this.kmsResolve(TargetKeyId)
+      if (!resolved) return kmsError("NotFoundException")
+      if (this.aliasRace) {
+        this.aliasRace = false
+        // Simulate a concurrent writer creating the alias first on a different CMK.
+        const winner = this.kms("TrentService.CreateKey", { KeySpec: "SYMMETRIC_DEFAULT", KeyUsage: "ENCRYPT_DECRYPT" }).body.KeyMetadata
+        this.aliases.set(AliasName, winner.Arn)
+        return kmsError("AlreadyExistsException")
+      }
+      if (this.aliases.has(AliasName)) return kmsError("AlreadyExistsException")
+      this.aliases.set(AliasName, resolved)
+      // Real AWS KMS returns 200 with an empty body for CreateAlias.
+      return { status: 200, body: null }
+    }
+    if (target === "TrentService.ScheduleKeyDeletion") {
+      const { KeyId, PendingWindowInDays } = input
+      assert.ok(PendingWindowInDays >= 7 && PendingWindowInDays <= 30)
+      const resolved = this.kmsResolve(KeyId)
+      if (!resolved) return kmsError("NotFoundException")
+      this.scheduledDeletions.push(resolved)
+      return { status: 200, body: { KeyId: resolved, PendingWindowInDays } }
+    }
     const { EncryptionContext: context, KeyId, CiphertextBlob } = input
     assert.ok(context && Object.keys(context).length && Object.values(context).every(v => typeof v === "string"))
     if (target === "TrentService.GenerateDataKey") {
-      assert.equal(KeyId, "alias/thermite")
+      const resolved = this.kmsResolve(KeyId)
+      if (!resolved) return kmsError("NotFoundException")
       assert.equal(input.KeySpec, "AES_256")
       const blob = randomBytes(64).toString("base64")
       const bytes = randomBytes(32)
-      this.keys.set(blob, { bytes, context })
-      return { status: 200, body: { KeyId: keyArn, CiphertextBlob: blob, Plaintext: bytes.toString("base64") } }
+      this.keys.set(blob, { bytes, context, keyArn: resolved })
+      return { status: 200, body: { KeyId: resolved, CiphertextBlob: blob, Plaintext: bytes.toString("base64") } }
     }
     assert.equal(target, "TrentService.Decrypt")
     if (this.denyDecrypt) return kmsError("AccessDeniedException")
     const key = this.keys.get(CiphertextBlob)
     if (!key || !isDeepStrictEqual(context, key.context)) return kmsError("InvalidCiphertextException")
-    if (KeyId && ![keyArn, "alias/thermite"].includes(KeyId)) return kmsError("IncorrectKeyException")
-    return { status: 200, body: { KeyId: keyArn, Plaintext: key.bytes.toString("base64"), EncryptionAlgorithm: "SYMMETRIC_DEFAULT" } }
+    if (KeyId) {
+      const resolved = this.kmsResolve(KeyId)
+      if (!resolved) return kmsError("NotFoundException")
+      if (resolved !== key.keyArn) return kmsError("IncorrectKeyException")
+    }
+    return { status: 200, body: { KeyId: key.keyArn, Plaintext: key.bytes.toString("base64"), EncryptionAlgorithm: "SYMMETRIC_DEFAULT" } }
   }
 
   async listen(t, service) {
@@ -156,7 +207,7 @@ export class Backend {
         }
         if (this.delay) await new Promise(resolve => setTimeout(resolve, this.delay))
         const result = service === "s3" ? this.s3(method, url, headers, body) : this.kms(target, JSON.parse(body))
-        const response = method === "HEAD" ? "" : service === "s3" ? result.body ?? "" : JSON.stringify(result.body)
+        const response = method === "HEAD" ? "" : service === "s3" ? result.body ?? "" : result.body === null ? "" : JSON.stringify(result.body)
         this.calls.push({ service, method, url, headers, body, target, status: result.status, responseBytes: Buffer.byteLength(response) })
         if (result.etag) res.setHeader("ETag", result.etag)
         res.setHeader("Content-Type", service === "s3" ? "application/xml" : "application/x-amz-json-1.1")
@@ -188,7 +239,7 @@ export const dev = ["--stage", "dev"]
 export const value = "thermite-test-synthetic-apple"
 export const other = "thermite-test-synthetic-pear"
 
-export async function fixture(t, local = false) {
+export async function fixture(t, local = false, url = backend) {
   const root = mkdtempSync(join(homedir(), ".thermite-test-backend-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const fake = new Backend()
@@ -263,8 +314,8 @@ export async function fixture(t, local = false) {
       for (const dir of ["", "db/", "app/"]) write(dir + "thermite.js", source)
       await cmd("lock")
       if (!local) {
-        await cmd("backend", "set", backend)
-        assert.equal(JSON.parse(readFileSync(join(cwd, "thermite.lock"))).backend, backend)
+        await cmd("backend", "set", url)
+        assert.equal(JSON.parse(readFileSync(join(cwd, "thermite.lock"))).backend, url)
       }
       return project.id
     }
