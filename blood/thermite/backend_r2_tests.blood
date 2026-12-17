@@ -13,7 +13,7 @@ test "R2 pins the account, bucket and key independently of AWS" {
             } else { assert false }
         }
     } else { assert false }
-    for bad in ["r2://", "r2://private@$account/team?keyId=$id", "$url&token=private", "$url/", "r2://$account/team", "r2://$account/..", "$url?keyId=$id", url.replace("team-state", "other.example"), url.replace(id, "$id$id")] {
+    for bad in ["r2://", "r2://private@$account/team?keyId=$id", "$url&token=private", "$url/", "r2://$account/..", "r2://$account/team?keyId=", "r2://$account/team/extra", "$url?keyId=$id", url.replace("team-state", "other.example"), url.replace(id, "$id$id")] {
         let rejected = try { let _ = thermite_backend_parse(bad, "prj_1")?; false } catch {
             thermite.Diag { message, .. } => !message.contains("private"),
         }
@@ -21,6 +21,25 @@ test "R2 pins the account, bucket and key independently of AWS" {
     }
 }
 
+test "R2 without keyId keeps the key in the bucket, apart from the project's state" {
+    let account = "abcdef0123456789abcdef0123456789"
+    let id = "0123456789abcdef0123456789abcdef"
+    if thermite_backend_parse("r2://$account/team-state", "prj_1")? is .Some(.Cloudflare(managed)) {
+        assert managed.key_id == ""
+        assert r2_key_object(managed)? == "thermite-v1/prj_1.key!9999999999999998"
+        assert !r2_key_object(managed)?.starts_with(r2_root(managed))
+        if thermite_backend_parse("r2://$account/team-state?keyId=$id", "prj_1")? is .Some(filed) {
+            assert !thermite_backend_same(.Cloudflare(managed), filed)
+        } else { assert false }
+    } else { assert false }
+    let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    let parsed = r2_key_parse(std.bytes.of_str("$R2_KEY_HEADER$key"))?
+    assert thermite.hex(parsed) == key
+    for bad in ["", key.clone(), "$R2_KEY_HEADER", "$R2_KEY_HEADER${key[0..62]}", "thermite r2 key v2:$key"] {
+        let rejected = try { let _ = r2_key_parse(std.bytes.of_str(bad))?; false } catch { _ => true }
+        assert rejected
+    }
+}
 test "R2 binds ciphertext to the full path and a fresh revision" {
     provide { std.sys.Host } {
         let account = "abcdef0123456789abcdef0123456789"
@@ -67,6 +86,22 @@ test "R2 publication maps each prior revision to exactly one earlier sorting slo
     for invalid in ["", "1", "\"0000000000000000\"", "\"9999999999999999\"", "\"999999999999999a\""] {
         let rejected = try { let _ = r2_next(invalid)?; false } catch { _ => true }
         assert rejected
+    }
+}
+
+test "R2 token resolution prefers THERMITE_R2_TOKEN over CLOUDFLARE_API_TOKEN" {
+    provide { std.sys.Host } {
+        provide { thermite.MachineEnvOf } {
+        provide { thermite.PtEnvMem, thermite.PtEnv } {
+            let vars = jv.obj()
+            jv.Json.set(mut vars, "CLOUDFLARE_API_TOKEN", jv.s("cf-tok"))
+            thermite.PtEnvBox.set(vars)
+            assert r2_token() == "cf-tok"
+            jv.Json.set(mut vars, "THERMITE_R2_TOKEN", jv.s("r2-tok"))
+            thermite.PtEnvBox.set(vars)
+            assert r2_token() == "r2-tok"
+        }
+        }
     }
 }
 

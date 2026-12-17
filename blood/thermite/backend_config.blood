@@ -16,7 +16,7 @@ struct thermite.S3 {
 
 // Never quote a rejected URL: it may contain credentials.
 priv fn thermite_backend_bad(reason: str) -> thermite.Diag {
-    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1&kms=alias/thermite' or 'r2://account-id/bucket?keyId=fingerprint' without credentials or endpoints")
+    thermite.diag("E_BACKEND", reason, "use thermite backend set local or thermite backend set 's3://bucket/prefix?region=us-east-1&kms=alias/thermite' or 'r2://account-id/bucket' without credentials or endpoints")
 }
 
 priv fn thermite_backend_decode(raw: str) -> str fails { thermite.Diag } {
@@ -129,16 +129,20 @@ priv fn thermite_backend_parse(url: str, project: str) -> Option<thermite.Remote
         fail thermite.diag("E_BACKEND", "invalid project ID for shared storage", "restore thermite.lock from version control")
     }
     if url.starts_with("r2://") {
+        // Without keyId the backend keeps the project's key in the bucket itself. With keyId the key is a file
+        // every runner holds (THERMITE_R2_KEY_FILE), pinned here by its fingerprint.
         let fields = url[5..url.len].clone().split("?keyId=")
         let ids = fields[0].split("/")
-        if fields.len() != 2 || ids.len() != 2 || !thermite_remote_hex(ids[0], 32) ||
-            !thermite_backend_chars(ids[0], "abcdef0123456789") || !thermite_remote_hex(fields[1], 32) ||
-            !thermite_backend_chars(fields[1], "abcdef0123456789") || ids[1].len < 3 || ids[1].len > 63 ||
+        let key_id = if fields.len() == 2 { fields[1].clone() } else { "" }
+        if fields.len() > 2 || ids.len() != 2 || !thermite_remote_hex(ids[0], 32) ||
+            !thermite_backend_chars(ids[0], "abcdef0123456789") ||
+            (fields.len() == 2 && (!thermite_remote_hex(key_id, 32) || !thermite_backend_chars(key_id, "abcdef0123456789"))) ||
+            ids[1].len < 3 || ids[1].len > 63 ||
             !thermite_backend_chars(ids[1], "abcdefghijklmnopqrstuvwxyz0123456789-") ||
             ids[1].starts_with("-") || ids[1].ends_with("-") {
-            fail thermite_backend_bad("expected r2://account-id/bucket?keyId=fingerprint without credentials")
+            fail thermite_backend_bad("expected r2://account-id/bucket or r2://account-id/bucket?keyId=fingerprint, without credentials")
         }
-        return .Some(.Cloudflare(thermite.R2 { account: ids[0].clone(), bucket: ids[1].clone(), project: project.clone(), key_id: fields[1].clone(), key: [], token: "" }))
+        return .Some(.Cloudflare(thermite.R2 { account: ids[0].clone(), bucket: ids[1].clone(), project: project.clone(), key_id: key_id, key: [], token: "" }))
     }
     let parts = url[5..url.len].clone().split("?")
     if parts.len() != 2 || url.contains("#") { fail thermite_backend_bad("S3 requires a region and KMS key, with no URL fragment") }

@@ -1,4 +1,5 @@
-// Opt in with THERMITE_TEST_R2=r2://account/bucket?keyId=fingerprint and THERMITE_R2_KEY_FILE.
+// Opt in with THERMITE_TEST_R2=r2://account/bucket (the key kept in the bucket), or
+// r2://account/bucket?keyId=fingerprint with THERMITE_R2_KEY_FILE.
 // Requires the indefinite thermite-v1/ lock. Uses a fresh random project
 // ID and leaves immutable history; only the built-in random plugin runs.
 import assert from "node:assert/strict"
@@ -40,9 +41,14 @@ test("Cloudflare R2: conditional creates, independent writers, saved plans and s
   await run(a, ["lock"])
   await run(a, ["backend", "set", backend])
   for (const name of ["thermite.js", "thermite.lock"]) copyFileSync(join(a, name), join(b, name))
-  const wrong = join(root, "wrong")
-  writeFileSync(wrong, randomBytes(32).toString("hex"), { mode: 0o600 })
-  await assert.rejects(run(b, ["stage", "ls"], "", { THERMITE_R2_KEY_FILE: wrong }), /THERMITE_R2_KEY_FILE/)
+  if (backend.includes("?keyId=")) {
+    const wrong = join(root, "wrong")
+    writeFileSync(wrong, randomBytes(32).toString("hex"), { mode: 0o600 })
+    await assert.rejects(run(b, ["stage", "ls"], "", { THERMITE_R2_KEY_FILE: wrong }), /THERMITE_R2_KEY_FILE/)
+  } else {
+    // No key file anywhere: both checkouts share the key the first one stored in the bucket.
+    await run(b, ["stage", "ls"], "", { THERMITE_R2_KEY_FILE: join(root, "missing") })
+  }
   await assert.rejects(run(b, ["stage", "ls"], "", { CLOUDFLARE_API_TOKEN: "" }), /CLOUDFLARE_API_TOKEN/)
   const creates = await Promise.allSettled([a, b].map(dir => run(dir, ["stage", "new", "dev"])))
   assert.equal(creates.filter(r => r.status === "fulfilled").length, 1, String(creates[0].reason))

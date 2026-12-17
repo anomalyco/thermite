@@ -1,7 +1,7 @@
 namespace thermite;
 
-// All state lives behind Cloudflare's account API. Only the account,
-// bucket, project and encryption key fingerprint come from the lockfile.
+// All state lives behind Cloudflare's account API. Only the account, bucket, project and, for a key kept
+// out of band, its fingerprint come from the lockfile.
 struct thermite.R2 {
     account: str
     bucket: str
@@ -15,6 +15,7 @@ priv const R2_PREFIX: str = "thermite-v1/"
 priv const R2_MAX: u64 = 9999999999999999
 
 priv fn r2_token() -> str needs { std.sys.Host } {
+    if thermite.env("THERMITE_R2_TOKEN") is .Some(value) { return value.clone() }
     if thermite.env("CLOUDFLARE_API_TOKEN") is .Some(value) { return value.clone() }
     let home = thermite.env("HOME") ?? { return "" }
     let text = std.sys.Fs.read_text("$home/.config/cloudflare/config/default.json") ?? { return "" }
@@ -23,22 +24,65 @@ priv fn r2_token() -> str needs { std.sys.Host } {
 }
 
 priv fn r2_connect(config: thermite.R2) -> thermite.R2 needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let r = config.clone()
+    r.token = r2_token()
+    if r.token == "" || !backend_header_value(r.token) {
+        fail thermite.StoreError { text: "set CLOUDFLARE_API_TOKEN (or THERMITE_R2_TOKEN) or log in with cf" }
+    }
+    r2_require_lock(r)?
+    r.key = if r.key_id == "" { r2_managed_key(r)? } else { r2_file_key(r)? }
+    r
+}
+
+priv fn r2_file_key(cfg: thermite.R2) -> Vec<u8> needs { std.sys.Host } fails { thermite.StoreError } {
     let bad = thermite.StoreError { text: "THERMITE_R2_KEY_FILE must be a private 0600 file containing the 32-byte hex key matching the pinned R2 keyId" }
     let path = thermite.env("THERMITE_R2_KEY_FILE") ?? fail bad.clone()
     let stat = std.sys.Fs.stat(path) ?? fail bad.clone()
     if !thermite_store_private(stat) || stat.len > 66 { fail bad.clone() }
     let key = thermite.parse_project_key(std.sys.Fs.read_text(path) ?? fail bad.clone()) ?? fail bad.clone()
-    if thermite.sha256_hex(key)[0..32] != config.key_id { fail bad.clone() }
-    let r = config.clone()
-    r.key = key
-    r.token = r2_token()
-    if r.token == "" || !backend_header_value(r.token) {
-        fail thermite.StoreError { text: "set CLOUDFLARE_API_TOKEN or log in with cf" }
-    }
-    r2_require_lock(r)?
-    r
+    if thermite.sha256_hex(key)[0..32] != cfg.key_id { fail bad.clone() }
+    key
 }
 
+priv const R2_KEY_HEADER: str = "thermite r2 key v1:"
+
+// The project's key, next to its state and under the same lock: revision 1 of an object outside the
+// project's prefix ('.' is never in a project ID), so listings never see it and nothing can replace it.
+// Whoever can read the bucket can read the state, as with S3 and a KMS key the same identity may use.
+priv fn r2_key_object(cfg: thermite.R2) -> str fails { thermite.StoreError } {
+    "$R2_PREFIX${cfg.project}.key!${r2_slot(1)?}"
+}
+
+priv fn r2_key_parse(body: [u8]) -> Vec<u8> fails { thermite.StoreError } {
+    let text = std.text.from_utf8_slice(body) ?? fail r2_invalid()
+    if !text.starts_with(R2_KEY_HEADER) { fail r2_invalid() }
+    thermite.parse_project_key(text[R2_KEY_HEADER.len..text.len]) ?? fail r2_invalid()
+}
+
+// The first writer makes the key. A writer that loses the race (409 from the lock), or whose PUT may have
+// landed before a 5xx, reads back what is stored: only a key the bucket returned or accepted is used.
+priv fn r2_managed_key(cfg: thermite.R2) -> Vec<u8> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+    let object = r2_key_object(cfg)?
+    let url = "/objects/${backend_component(object)}"
+    for attempt in 0..4 {
+        let reply = r2_send(cfg, url, "")?
+        if reply.status == 200 { return r2_key_parse(reply.body)? }
+        if reply.status != 404 {
+            if reply.status < 500 || attempt == 3 { fail r2_status(reply.status) }
+            continue
+        }
+        let bytes = try { std.sys.Random.bytes(32)? } catch {
+            std.os.Errno { .. } => fail thermite.StoreError { text: "cannot generate the project's R2 state key" },
+        }
+        let put = r2_send(cfg, url, "$R2_KEY_HEADER${thermite.hex(bytes)}")?
+        if put.status == 200 {
+            if jv.Json.dig(r2_json(put)?, ["result", "key"]).text() != object { fail r2_bad() }
+            return bytes
+        }
+        if put.status != 409 && put.status < 500 { fail r2_status(put.status) }
+    }
+    fail r2_bad()
+}
 priv fn r2_bad() -> thermite.StoreError {
     thermite.StoreError { text: "invalid Cloudflare R2 response or revision; check the bucket and lock policy" }
 }

@@ -54,14 +54,36 @@ history if protection is interrupted.
 
 Use `CLOUDFLARE_API_TOKEN` or the default Linux `cf` OAuth login
 (`~/.config/cloudflare/config/default.json`). An explicit token takes
-precedence. The identity must be able to read bucket lock rules and
-list, read and write objects. Check `cf auth whoami` before starting;
-Thermite doesn't refresh OAuth during commands. Plugin credentials are
-separate.
+precedence. Set `THERMITE_R2_TOKEN` instead when the state bucket lives
+in a different Cloudflare account (or uses a separate token) than the
+Cloudflare plugin. The identity must be able to read bucket lock rules
+(`Workers R2 Storage Read`) and list, read and write objects in the
+state bucket (`Workers R2 Storage Bucket Item Write`). Check `cf auth whoami`
+before starting; Thermite doesn't refresh OAuth during commands.
 
-Give all runners the same private mode-0600 file containing 32 random
-bytes in hex. Back it up separately: losing the key loses access to state.
-For a **new** project on Linux:
+By default, no separate encryption key file is required. For a **new** project:
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID='<account-id>'
+thermite init
+thermite backend set "r2://$CLOUDFLARE_ACCOUNT_ID/thermite-state"
+thermite stage new prod
+thermite plan --stage prod
+```
+
+On first use, Thermite generates a 32-byte random key and stores it inside
+the bucket at `thermite-v1/<project>.key!9999999999999998` (outside the
+project's prefix and under the same indefinite lock, so it can never be
+overwritten). Concurrent first-time runners converge on the single accepted
+key. With a managed key, anyone who can read the bucket can read the state —
+the same trust model as S3 with a KMS key accessible to the same identity.
+
+#### Optional: out-of-band key file
+
+To keep the encryption key outside R2 so bucket readers alone cannot decrypt
+state, give all runners the same private mode-0600 file containing 32 random
+bytes in hex, and pin its fingerprint in the URL with `?keyId=`. Back it up
+separately: losing the key loses access to state.
 
 ```sh
 export THERMITE_R2_KEY_FILE="$HOME/.config/thermite/r2.key"
@@ -70,15 +92,13 @@ mkdir -p "$(dirname "$THERMITE_R2_KEY_FILE")"
 (umask 077; set -C; openssl rand -hex 32 > "$THERMITE_R2_KEY_FILE") || exit 1
 # Public fingerprint: first 32 hex characters of SHA-256 of the raw bytes.
 key_id=$(python3 -c 'import hashlib,os; print(hashlib.sha256(bytes.fromhex(open(os.environ["THERMITE_R2_KEY_FILE"]).read())).hexdigest()[:32])')
-export CLOUDFLARE_ACCOUNT_ID='<account-id>'
-thermite init
 thermite backend set "r2://$CLOUDFLARE_ACCOUNT_ID/thermite-state?keyId=$key_id"
-thermite stage new prod
-thermite plan --stage prod
 ```
 
 Commit `thermite.lock`, which pins the URL and project ID. Other checkouts
-only need the key and Cloudflare authentication. Use explicit stages for
+only need Cloudflare authentication (plus `THERMITE_R2_KEY_FILE` when using
+`?keyId=`). Switching between a managed URL and a `?keyId=` URL changes
+the backend namespace and requires a fresh project ID. Use explicit stages for
 named secrets. Backend selection doesn't migrate state. The REST store
 uses a new namespace; the same URL can have state in an earlier backend
 outside `thermite-v1/`. Do not mix clients or assume an empty stage
