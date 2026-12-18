@@ -1,7 +1,7 @@
 // Workers: a script, its address on workers.dev, a route of a zone to it, and a hostname of its own.
 
 import { coded, typed } from "./api.js"
-import { camel, declaredBy, like, plain, rekey, snake } from "./shape.js"
+import { camel, declaredBy, equal, like, plain, rekey, snake } from "./shape.js"
 import { BINDING_KINDS, FIELDS } from "./spec.js"
 import { inZone, zoneOf, zoneParts } from "./zones.js"
 
@@ -167,6 +167,21 @@ function bindingsFrom(list, declared) {
     if (SECRET_KINDS.includes(binding.type) && !(plain(wanted) && wanted.type === binding.type)) continue
     if (plain(wanted) && wanted.type === binding.type) {
       if (binding.type === "secret_text" && wanted.text !== undefined) fields.text = wanted.text
+      // OAuth scopes are unordered: keep the program's order when the live set is the same, so a reordered read isn't drift.
+      if (
+        binding.type === "federated_credential" &&
+        binding.provider === "gcp" &&
+        Array.isArray(wanted.scopes) &&
+        Array.isArray(fields.scopes) &&
+        equal(wanted.scopes.slice().sort(), fields.scopes.slice().sort())
+      ) {
+        fields.scopes = wanted.scopes
+      }
+      // Cloudflare defaults alg to ES256 and typ to JWT when omitted on read.
+      if (binding.type === "oidc_token") {
+        if (fields.alg === undefined) fields.alg = "ES256"
+        if (fields.typ === undefined) fields.typ = "JWT"
+      }
       out[binding.name] = like(wanted, fields)
     } else out[binding.name] = fields
   }

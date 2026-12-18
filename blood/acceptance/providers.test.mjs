@@ -558,7 +558,17 @@ test("provider SDKs: one plan locates invalid fields, enums and service-specific
     cf.dns.Record("srv", { zoneId: zone.id, type: "SRV", name: "a", data: { priority: 1, wieght: 2 } })
     cf.r2.Bucket("name", { name: "Not_A_Name" })
     cf.workers.Script("no-code", { compatibilityDate: "2026-11-01" })
-    cf.workers.Script("literal", { compatibilityDate: "2026-11-01", content: "x", bindings: { KEY: { type: "secret_text", text: "literal" } } })`)
+    cf.workers.Script("literal", { compatibilityDate: "2026-11-01", content: "x", bindings: { KEY: { type: "secret_text", text: "literal" } } })
+    cf.workers.Script("federated-missing", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "aws", region: "eu-west-1" } } })
+    cf.workers.Script("federated-cross", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "gcp", workloadIdentityProvider: "p", roleArn: "arn" } } })
+    cf.workers.Script("federated-subject", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "gcp", workloadIdentityProvider: "p", subject: "user@example.com" } } })
+    cf.workers.Script("federated-target", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "gcp", workloadIdentityProvider: "p", serviceAccount: "s", targetUrl: "https://x.run.app", scopes: ["a"] } } })
+    cf.workers.Script("federated-target-subject", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "gcp", workloadIdentityProvider: "p", serviceAccount: "s", targetUrl: "https://x.run.app", subject: "user@example.com" } } })
+    cf.workers.Script("federated-empty-scopes", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "gcp", workloadIdentityProvider: "p", scopes: [] } } })
+    cf.workers.Script("federated-audience", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "federated_credential", provider: "aws", roleArn: "arn", region: "eu-west-1", audience: "sts amazonaws.com" } } })
+    cf.workers.Script("oidc-audience-empty", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "oidc_token", audience: "" } } })
+    cf.workers.Script("oidc-wag-audience", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "oidc_token", typ: "oauth-wag+jwt", audience: "http://auth.example.com?a=1" } } })
+    cf.workers.Script("oidc-wag-empty-host", { compatibilityDate: "2026-11-01", content: "x", bindings: { A: { type: "oidc_token", typ: "oauth-wag+jwt", audience: "https://:443" } } })`)
   const { diagnostics } = await p.stage("plan", 1)
   for (const [key, code, detail] of [
     ["github.Repository:topic", "E_PLUGIN_REFUSED", /lower-case/],
@@ -574,6 +584,16 @@ test("provider SDKs: one plan locates invalid fields, enums and service-specific
     ["cloudflare.r2.Bucket:name", "E_PLUGIN_REFUSED", /bucket/],
     ["cloudflare.workers.Script:no-code", "E_PLUGIN_REFUSED", /code/],
     ["cloudflare.workers.Script:literal", "E_SECRET_LITERAL", /secret/],
+    ["cloudflare.workers.Script:federated-missing", "E_PLUGIN_REFUSED", /provider aws needs roleArn/],
+    ["cloudflare.workers.Script:federated-cross", "E_PLUGIN_REFUSED", /provider gcp has no field roleArn/],
+    ["cloudflare.workers.Script:federated-subject", "E_PLUGIN_REFUSED", /subject, which takes serviceAccount/],
+    ["cloudflare.workers.Script:federated-target", "E_PLUGIN_REFUSED", /targetUrl, which can't be combined.*remove scopes from bindings\.A/],
+    ["cloudflare.workers.Script:federated-target-subject", "E_PLUGIN_REFUSED", /targetUrl, which can't be combined.*remove subject from bindings\.A/],
+    ["cloudflare.workers.Script:federated-empty-scopes", "E_PLUGIN_REFUSED", /0 scopes, and GCP takes 1 to 20/],
+    ["cloudflare.workers.Script:federated-audience", "E_PLUGIN_REFUSED", /1 to 2048 printable ASCII characters with no whitespace/],
+    ["cloudflare.workers.Script:oidc-audience-empty", "E_PLUGIN_REFUSED", /1 to 2048 printable ASCII characters with no whitespace/],
+    ["cloudflare.workers.Script:oidc-wag-audience", "E_PLUGIN_REFUSED", /oauth-wag\+jwt, whose audience must be an https issuer URL/],
+    ["cloudflare.workers.Script:oidc-wag-empty-host", "E_PLUGIN_REFUSED", /oauth-wag\+jwt, whose audience must be an https issuer URL/],
   ]) {
     const diagnostic = diagnostics.find(d => d.key === key && d.code === code)
     assert.ok(diagnostic, `${key}: ${JSON.stringify(diagnostics.filter(d => d.key === key))}`)
