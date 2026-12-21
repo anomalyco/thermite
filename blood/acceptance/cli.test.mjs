@@ -334,6 +334,39 @@ export async function getRegion({ args }) { return { zones: [{ name: args.name +
 `)
 }
 
+test("a plugin's component gets its own instance and imports the plugin's files", t => {
+  const p = project(t)
+  const { write, json, refused } = p
+  json("init")
+  shopPlugin(p)
+  write("plugins/shop/lib/names.js", `import { suffix } from "./suffix.js"\nexport const named = id => id + suffix\n`)
+  write("plugins/shop/lib/suffix.js", `export const suffix = "-" + thermite.stage\n`)
+  write("plugins/shop/components.js", `import { named } from "./lib/names.js"
+export function Site(id, args, shop) {
+  return thermite.component(id, () => {
+    const service = shop.store.Service("service", { name: named(id) })
+    return { endpoint: service.endpoint }
+  })
+}
+`)
+  write("thermite.js", `const shop = thermite.plugin("./plugins/shop", {})\nexport const site = shop.Site("blog", {})\n`)
+  json("lock")
+  const { changes } = json("plan", ...dev)
+  assert.equal(changes.length, 1)
+  assert.equal(changes[0].key, "shop.store.Service:blog/service")
+  assert.equal(changes[0].props.name, "blog-dev")
+  write("plugins/shop/components.js", `import { secret } from "../../thermite.js"\nexport function Site() { return secret }\n`)
+  json("lock")
+  assert.match(refused("E_IMPORT", "plan", ...dev).message, /plugin shop has no file \.\.\/\.\.\/thermite\.js/)
+  write("plugins/shop/components.js", `export function Site() { return thermite.plugin("./plugins/shop", {}) }\n`)
+  json("lock")
+  assert.match(refused("E_PLUGIN_SOURCE", "plan", ...dev).message, /components load no plugin/)
+  write("plugins/shop/components.js", `import { named } from "./lib/names.js"\nexport function Site(id) { return named(id) }\n`)
+  write("thermite.js", `import { named } from "plugin:shop/lib/names.js"\nconst shop = thermite.plugin("./plugins/shop", {})\nexport const site = shop.Site("blog", {}) + named("x")\n`)
+  json("lock")
+  assert.match(refused("E_IMPORT", "plan", ...dev).message, /plugin:shop\/lib\/names\.js.*not a file of this program/)
+})
+
 test("source paths follow importing files, assets follow the stack, and only lock updates the shared pin", t => {
   const p = project(t)
   const { path, write, read, json, refused } = p

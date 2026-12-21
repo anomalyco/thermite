@@ -206,8 +206,24 @@ fn thermite.h_asset(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs 
 
 fn thermite.h_resolve(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { std.sys.Host } fails { thermite.Raise } {
     let specifier: str = thermite.eval_text(thermite.eval_arg(args, 0))
-    if specifier.starts_with("plugin:") { return jv.s(specifier) }
+    // A plugin is reached only through its instance: its files are never imported by name.
+    if specifier.starts_with("plugin:") {
+        fail thermite.raise_diag("E_IMPORT", "$specifier is a plugin's file, and a plugin is used through thermite.plugin", "load the plugin with thermite.plugin(source) and use its instance", thermite.at_of(thermite.eval_arg(args, 1)))
+    }
     let importer: str = match thermite.location(thermite.eval_text(thermite.eval_arg(args, 1))) { .Some(l) => l.file.clone(), .None => "" }
+    // A plugin's components import the plugin's own files, relative to the importer and inside the plugin's folder.
+    if importer.starts_with("plugin:") {
+        let rest: str = importer[7..importer.len].clone()
+        let slash: u64 = thermite.find_from(rest, "/", 0) ?? rest.len
+        let plugin: str = rest[0..slash].clone()
+        let within: str = if slash < rest.len { rest[(slash + 1)..rest.len].clone() } else { "" }
+        let target: str = thermite.tidy(thermite.join(thermite.parent(within), specifier))
+        let inside: bool = target.len > 0 && target != "." && target != ".." && !target.starts_with("../") && !target.starts_with("/")
+        if !inside || thermite.ctx_plugin_file(mut w.ctx, plugin, target).is_none() {
+            fail thermite.raise_diag("E_IMPORT", "plugin $plugin has no file $target", "fix the import path. A plugin's components import files of its own folder, relative to the importing file", thermite.at_of(thermite.eval_arg(args, 1)))
+        }
+        return jv.s("plugin:$plugin/$target")
+    }
     let path: str = thermite.tidy(thermite.join(thermite.parent(importer), specifier))
     if thermite.ctx_file(mut w.ctx, path, thermite.FileKind.Module).is_none() {
         fail thermite.raise_diag("E_IMPORT", "there is no file $path under the stack's directory", "fix the import path. It is relative to the importing file", thermite.at_of(thermite.eval_arg(args, 1)))

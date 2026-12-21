@@ -153,14 +153,15 @@ function read(instance, name, args) {
   return wrap(result.value, result.shape, "the result of " + name)
 }
 
-// A component a plugin exports: plugin.Name(id, args).
+// A component a plugin exports: plugin.Name(id, args). The component gets the instance it was called on third, so it
+// can declare that plugin's own types without the caller passing the instance back in.
 function pluginComponent(instance, name, id, args) {
-  const exported = im(__h_plugin_components(instance, name, at()))
+  const exported = load(__h_plugin_components(instance, name, at()))
   const fn = exported[name]
   if (typeof fn !== "function") {
     return __h_diag("E_UNKNOWN_TYPE", "the plugin exports no component " + name, "use one of the names the plugin exports", at())
   }
-  return fn(id, args)
+  return fn(id, args, __thermite_ns[instance])
 }
 
 // ---- thermite.* --------------------------------------------------------------
@@ -209,7 +210,11 @@ const modules = new Map()
 
 // import ... from "./file.js"
 function im(specifier) {
-  const path = __h_resolve(specifier, at())
+  return load(__h_resolve(specifier, at()))
+}
+
+// A module by the path the host resolved: an import's, or a plugin's components.js.
+function load(path) {
   if (modules.has(path)) {
     const loaded = modules.get(path)
     if (loaded === undefined) {

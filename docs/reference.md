@@ -241,7 +241,9 @@ export function staticSite(id, { aws, domain }) {          // the ID first, one 
 
 A component takes the instances it uses as arguments: there are no globals to reach for. A plugin's components are
 called on the plugin: `thermite.plugin("github.com/org/site/plugin@v1").StaticSite("blog", { aws, domain })`, and they
-load no plugin of their own.
+load no plugin of their own. A plugin's component gets the instance it was called on as a third argument
+(`export function StaticSite(id, args, site)`), so it can declare its own plugin's types, and `components.js` can import
+the plugin's other files relative to itself (`import { x } from "./lib/x.js"`), never files outside the plugin's folder.
 
 ## Other stacks
 
