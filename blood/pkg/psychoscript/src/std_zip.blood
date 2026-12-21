@@ -274,6 +274,7 @@ fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
 
 fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let entries: Vec<ZipEntry> = []
+    let any_secret: bool = false
     if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
         let it_opt: Option<Slot> = iter_get_ctx(mut vm, args[0u64], 0u32)
         let it: Slot = match it_opt {
@@ -309,6 +310,7 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                         if !rev.ok {
                             return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
                         }
+                        if rev.secrets.len() > 0u64 { any_secret = true }
                         rev.bytes
                     }
                     .None => return std_reject_coded(mut vm, "TypeError", "the data of zip entry ${name} is a string or bytes", ""),
@@ -328,6 +330,12 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     }
     match zip_create_bytes(entries) {
         .Ok(bytes) => {
+            if any_secret {
+                let handle: str = secret_seal_vm(mut vm.std_state.secrets, bytes)
+                let sid: u32 = str_alloc(mut vm.strs, handle)
+                let sealed: Slot = std_label_secret(mut vm, val_str(sid), handle)
+                return std_resolve_promise(mut vm, sealed)
+            }
             let u: Slot = std_make_uint8_array(mut vm, move bytes)
             std_resolve_promise(mut vm, u)
         }

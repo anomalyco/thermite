@@ -563,7 +563,15 @@ fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> n
         let got: Option<Slot> = ops_get_prop(mut vm, inner, key, is_sym)
         if got is .None { return .None }
         let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
-        if val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_)) {
+        let typed_get: bool = false
+        if val_is_obj(inner) && !is_sym {
+            let ik: u8 = ops_obj_kind(vm, val_as_id(inner))
+            if ik == KIND_TYPED_VIEW || ik == KIND_STORAGE {
+                let ktxt: str = str_get_utf8(vm.strs, key)
+                typed_get = key == ATOM_LENGTH || ktxt == "byteLength" || ktxt == "byteOffset" || ktxt == "buffer" || str_parse_array_index(vm.strs, key) is .Some(_)
+            }
+        }
+        if (val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_))) || typed_get {
             let kslot: Slot = val_str(key)
             let d: Slot = lbl_derived(mut vm, "get", [obj, kslot], r, set)
             if vm.has_exception || vm.has_fatal { return .None }
@@ -622,13 +630,16 @@ fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Hos
         if got is .None { return .None }
         let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
         let set: u32 = lbl_union(mut vm, op.1, kp.1)
-        if val_is_str(op.0) {
+        let is_typed_inner: bool = val_is_obj(op.0) && (ops_obj_kind(vm, val_as_id(op.0)) == KIND_TYPED_VIEW || ops_obj_kind(vm, val_as_id(op.0)) == KIND_STORAGE)
+        if val_is_str(op.0) || is_typed_inner {
             let own: bool = false
             if val_is_num(kp.0) {
                 own = true
             } else if val_is_str(kp.0) {
                 let ksid: u32 = str_intern_id(mut vm.strs, val_as_id(kp.0))
+                let ktxt: str = str_get_utf8(vm.strs, ksid)
                 own = ksid == ATOM_LENGTH || str_parse_array_index(vm.strs, ksid) is .Some(_)
+                    || (is_typed_inner && (ktxt == "byteLength" || ktxt == "byteOffset" || ktxt == "buffer"))
             } else if val_is_big(kp.0) {
                 own = true
             }

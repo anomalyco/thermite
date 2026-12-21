@@ -247,9 +247,81 @@ fn std_opt_field(mut vm: Vm, opts: Slot, name: str) -> Slot {
     }
 }
 
+/// Labels a sealed secret handle when VM labeling is enabled.
+fn std_label_secret(mut vm: Vm, s: Slot, handle: str) -> Slot {
+    if !vm.labels.cfg.enabled { return s }
+    lbl_make_with_labels(mut vm, s, ["secret:${handle}"])
+}
+
+/// Walks a parsed JSON tree and labels any string containing one of `handles`.
+fn std_label_sealed_tree(mut vm: Vm, s: Slot, handles: Vec<str>, depth: u32) -> Slot {
+    if !vm.labels.cfg.enabled || handles.len() == 0u64 || depth > vm.limits.max_value_depth { return s }
+    if val_is_str(s) {
+        let text: str = str_get_utf8(vm.strs, val_as_id(s))
+        let matched: Vec<str> = []
+        for i in 0..handles.len() {
+            if text.contains(handles[i]) {
+                matched.push("secret:${handles[i]}")
+            }
+        }
+        if matched.len() > 0u64 {
+            return lbl_make_with_labels(mut vm, s, matched)
+        }
+        return s
+    }
+    if !val_is_obj(s) { return s }
+    let oid: u32 = val_as_id(s)
+    if oid.to_u64() >= vm.heap.objs.len() { return s }
+    let k: u8 = vm.heap.objs[oid.to_u64()].kind
+    if k == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.arrays.len() {
+            let n: u64 = vm.heap.arrays[p].len()
+            for i in 0..n {
+                let it: Slot = vm.heap.arrays[p][i]
+                vm.heap.arrays[p][i] = std_label_sealed_tree(mut vm, it, handles, depth + 1u32)
+            }
+        }
+        return s
+    }
+    let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+    for i in 0..props_n {
+        let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+        if (pr.flags & PROP_ACCESSOR) == 0u8 && !pr.is_sym {
+            vm.heap.objs[oid.to_u64()].props[i].val = std_label_sealed_tree(mut vm, pr.val, handles, depth + 1u32)
+        }
+    }
+    s
+}
+
+/// Reads the hidden `_sealed_handles` list attached to a sealed `Response` object.
+priv fn std_resp_sealed_handles(mut vm: Vm, resp_slot: Slot) -> Vec<str> {
+    let out: Vec<str> = []
+    if !val_is_obj(resp_slot) { return out }
+    let hs: Slot = std_opt_field(mut vm, resp_slot, "_sealed_handles")
+    if !val_is_obj(hs) { return out }
+    let oid: u64 = val_as_id(hs).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_ARRAY { return out }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if p >= vm.heap.arrays.len() { return out }
+    for i in 0..vm.heap.arrays[p].len() {
+        let item: Slot = vm.heap.arrays[p][i]
+        if val_is_str(item) {
+            out.push(str_get_utf8(vm.strs, val_as_id(item)))
+        }
+    }
+    out
+}
+
 /// Extracts raw bytes from a JS String, ArrayBuffer, or TypedArray/DataView.
-fn std_extract_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
-    if val_is_lbl(s) { return .None }
+fn std_extract_bytes(vm: Vm, raw_s: Slot) -> Option<Vec<u8>> {
+    let s: Slot = if val_is_lbl(raw_s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, raw_s)
+        if lbl_is_pending(lbl_labels_of(vm, pair.1)) { return .None }
+        pair.0
+    } else {
+        raw_s
+    }
     if val_is_str(s) {
         let text: str = str_get_utf8(vm.strs, val_as_id(s))
         let bs: [u8] = text
@@ -935,7 +1007,8 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
     if is_secret {
         let vb: [u8] = val_str_v
         let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, vb)
-        return val_str(str_alloc(mut vm.strs, handle))
+        let hsid: u32 = str_alloc(mut vm.strs, handle)
+        return std_label_secret(mut vm, val_str(hsid), handle)
     }
     val_str(str_alloc(mut vm.strs, val_str_v))
 }
@@ -1068,12 +1141,33 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
             return std_reject_promise(mut vm, e)
         }
         let sid: u32 = str_alloc(mut vm.strs, sealed.text)
-        return std_resolve_promise(mut vm, val_str(sid))
+        let out_s: Slot = if spec.kind == SEAL_KIND_PATHS && sealed.handles.len() > 0u64 && vm.labels.cfg.enabled {
+            let sb: [u8] = sealed.text
+            let labels: Vec<str> = []
+            for hi in 0..sealed.handles.len() {
+                let hs: u64 = sealed.handles[hi].start
+                let he: u64 = sealed.handles[hi].end
+                if hs < he && he <= sb.len {
+                    if he - hs >= 2u64 && sb[hs] == 34u8 && sb[he - 1u64] == 34u8 {
+                        hs += 1u64
+                        he -= 1u64
+                    }
+                    if hs < he {
+                        labels.push("secret:${std.text.from_utf8_lossy(sb[hs..he])}")
+                    }
+                }
+            }
+            if labels.len() > 0u64 { lbl_make_with_labels(mut vm, val_str(sid), labels) } else { val_str(sid) }
+        } else {
+            val_str(sid)
+        }
+        return std_resolve_promise(mut vm, out_s)
     }
     if is_secret {
         let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, data_sl)
         let sid: u32 = str_alloc(mut vm.strs, handle)
-        return std_resolve_promise(mut vm, val_str(sid))
+        let labeled: Slot = std_label_secret(mut vm, val_str(sid), handle)
+        return std_resolve_promise(mut vm, labeled)
     }
     if !has_encoding {
         let vec: Vec<u8> = []
@@ -1351,11 +1445,12 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
                     if ename.len == 0u64 || ename.contains("=") || std_bytes_has_nul(ename) {
                         return std_reject_coded(mut vm, "TypeError", "an environment variable name is non-empty and has no '=' or NUL", "")
                     }
-                    if !val_is_str(pr.val) {
+                    let ev_s: Slot = lbl_see_through(vm, pr.val)
+                    if !val_is_str(ev_s) {
                         return std_reject_coded(mut vm, "TypeError", "the environment value ${ename} is a string", "")
                     }
                     env_keys.push(move ename)
-                    env_vals.push(str_get_utf8(vm.strs, val_as_id(pr.val)))
+                    env_vals.push(str_get_utf8(vm.strs, val_as_id(ev_s)))
                 }
             }
             let in_s: Slot = std_opt_field(mut vm, opt, "stdin")
@@ -1380,7 +1475,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
     let argv_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let prog_raw_bytes: Vec<u8> = []
     for i in 0..argc {
-        let item: Slot = vm.heap.arrays[cp][i]
+        let item: Slot = lbl_see_through(vm, vm.heap.arrays[cp][i])
         if !val_is_str(item) {
             return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
         }
@@ -1605,7 +1700,7 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
     if do_seal {
         let h: str = secret_seal_vm(mut vm.std_state.secrets, made)
         let sid: u32 = str_alloc(mut vm.strs, h)
-        return val_str(sid)
+        return std_label_secret(mut vm, val_str(sid), h)
     }
     std_make_array_buffer(mut vm, move made)
 }
@@ -1888,7 +1983,8 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
         }
     }
     let handle: str = secret_seal_vm(mut vm.std_state.secrets, out)
-    val_str(str_alloc(mut vm.strs, handle))
+    let hsid: u32 = str_alloc(mut vm.strs, handle)
+    std_label_secret(mut vm, val_str(hsid), handle)
 }
 
 priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
@@ -2111,7 +2207,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>> 
         let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
         let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
         if pair.1 { break }
-        let part: Slot = pair.0
+        let part: Slot = lbl_see_through(vm, pair.0)
         if std_is_blob_obj(mut vm, part) {
             let bs: Slot = std_opt_field(mut vm, part, "_bytes")
             let chunk: Vec<u8> = std_extract_bytes(vm, bs) ?? []
@@ -2328,7 +2424,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs 
         for i in 0..n {
             if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
                 let ename: str = std_multipart_escape_name(pair.0)
-                let val_s: Slot = pair.1
+                let val_s: Slot = lbl_see_through(vm, pair.1)
                 out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${ename}\"")
                 if std_is_blob_obj(mut vm, val_s) {
                     let fn_slot: Slot = std_opt_field(mut vm, val_s, "name")
@@ -2508,8 +2604,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
             std_make_blob_obj_lm(mut vm, move raw_b, mime, true, named, has_lm, lm_ms)
         }
     } else {
+        let vset: u32 = lbl_set_of(vm, raw_v)
         let vs_opt: Option<u32> = ops_to_string(mut vm, raw_v)
-        match vs_opt { .Some(sid) => val_str(sid), .None => return SLOT_UNDEF }
+        match vs_opt { .Some(sid) => lbl_relabel(mut vm, val_str(sid), vset), .None => return SLOT_UNDEF }
     }
     let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
     let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
@@ -2922,7 +3019,13 @@ priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     }
     let txt: str = std.text.from_utf8_lossy(data.view_of())
     let sid: u32 = str_alloc(mut vm.strs, txt)
-    std_resolve_promise(mut vm, val_str(sid))
+    let handles: Vec<str> = std_resp_sealed_handles(mut vm, this_val)
+    let out: Slot = if handles.len() > 0u64 {
+        std_label_sealed_tree(mut vm, val_str(sid), handles, 0u32)
+    } else {
+        val_str(sid)
+    }
+    std_resolve_promise(mut vm, out)
 }
 
 priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
@@ -2931,8 +3034,16 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
         .Err(rej) => return rej,
     }
     let txt: str = std.text.from_utf8_lossy(data.view_of())
+    let handles: Vec<str> = std_resp_sealed_handles(mut vm, this_val)
     match bi_json_parse_str(mut vm, txt) {
-        .Some(v) => std_resolve_promise(mut vm, v)
+        .Some(v) => {
+            let out: Slot = if handles.len() > 0u64 {
+                std_label_sealed_tree(mut vm, v, handles, 0u32)
+            } else {
+                v
+            }
+            std_resolve_promise(mut vm, out)
+        }
         .None => {
             if vm.has_exception {
                 let e: Slot = vm.exception
@@ -3119,10 +3230,11 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
 }
 
 priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
-    if args.len() == 0u64 || !val_is_str(args[0u64]) {
+    let url_slot: Slot = if args.len() > 0u64 { lbl_see_through(vm, args[0u64]) } else { SLOT_UNDEF }
+    if args.len() == 0u64 || !val_is_str(url_slot) {
         return std_reject_coded(mut vm, "TypeError", "fetch needs a URL", "")
     }
-    let raw_url: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let raw_url: str = str_get_utf8(vm.strs, val_as_id(url_slot))
     let method: str = "GET"
     let redirect_mode: str = "follow"
     let seal_opt: Option<SealSpec> = .None
@@ -3155,7 +3267,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
         }
         let rs: Slot = std_opt_field(mut vm, init, "redirect")
         if val_is_str(rs) { redirect_mode = str_get_utf8(vm.strs, val_as_id(rs)) }
-        let hs: Slot = std_opt_field(mut vm, init, "headers")
+        let hs: Slot = lbl_see_through(vm, std_opt_field(mut vm, init, "headers"))
         if val_is_obj(hs) {
             let hoid: u32 = val_as_id(hs)
             let hk: u8 = vm.heap.objs[hoid.to_u64()].kind
@@ -3173,17 +3285,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                     let pr: Prop = vm.heap.objs[hoid.to_u64()].props[i]
                     if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
                     let k: str = str_get_utf8(vm.strs, pr.key)
-                    if !val_is_str(pr.val) {
+                    let hv_slot: Slot = lbl_see_through(vm, pr.val)
+                    if !val_is_str(hv_slot) {
                         return std_reject_coded(mut vm, "TypeError", "a header is a name and a value", "")
                     }
-                    let v: str = str_get_utf8(vm.strs, val_as_id(pr.val))
+                    let v: str = str_get_utf8(vm.strs, val_as_id(hv_slot))
                     if first_ct.len == 0u64 && std_ascii_lower(k) == "content-type" { first_ct = v.clone() }
                     hkeys.push(move k)
                     hvals.push(move v)
                 }
             }
         }
-        let bs_slot: Slot = std_opt_field(mut vm, init, "body")
+        let bs_slot: Slot = lbl_see_through(vm, std_opt_field(mut vm, init, "body"))
         if !val_is_nullish(bs_slot) {
             if method == "GET" || method == "HEAD" {
                 return std_reject_coded(mut vm, "TypeError", "A ${method} request has no body.", "")
@@ -3543,12 +3656,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
         let out_hkeys: Vec<str> = resp.header_keys
         let out_hvals: Vec<str> = resp.header_vals
         let out_body: Vec<u8> = resp.body
+        let sealed_handles: Vec<str> = []
         if seal_opt is .Some(spec) {
             let sealed: SealedResult = seal_apply(spec, out_body.view_of(), mut vm.std_state.secrets)
             if sealed.unseal_err != UNSEAL_NONE {
                 return std_reject_coded(mut vm, "TypeError", seal_unseal_message(sealed.unseal_err, "the response"), "")
             }
             let sb: [u8] = sealed.text
+            for hi in 0..sealed.handles.len() {
+                let hs: u64 = sealed.handles[hi].start
+                let he: u64 = sealed.handles[hi].end
+                if hs < he && he <= sb.len {
+                    if he - hs >= 2u64 && sb[hs] == 34u8 && sb[he - 1u64] == 34u8 {
+                        hs += 1u64
+                        he -= 1u64
+                    }
+                    if hs < he {
+                        sealed_handles.push(std.text.from_utf8_lossy(sb[hs..he]))
+                    }
+                }
+            }
             let new_body: Vec<u8> = []
             for i in 0..sb.len { new_body.push(sb[i]) }
             out_body = move new_body
@@ -3566,6 +3693,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
         let resp_obj: Slot = std_make_response_obj(
             mut vm, resp.status, resp.status_text, final_url, redirected, out_hkeys, out_hvals, move out_body,
         )
+        if sealed_handles.len() > 0u64 && val_is_obj(resp_obj) {
+            let haid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+            let hap: u64 = vm.heap.objs[haid.to_u64()].payload.to_u64()
+            for hi in 0..sealed_handles.len() {
+                let hsid: u32 = str_alloc(mut vm.strs, sealed_handles[hi])
+                vm.heap.arrays[hap].push(val_str(hsid))
+            }
+            std_set_own_prop(mut vm, val_as_id(resp_obj), "_sealed_handles", val_obj(haid), PROP_HIDDEN)
+        }
         return std_resolve_promise(mut vm, resp_obj)
     }
 }

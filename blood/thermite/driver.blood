@@ -135,11 +135,113 @@ fn thermite.plugin_module_code(run: thermite.PluginRun, path: str) -> Option<str
     .Some(code)
 }
 
-/// What a run of plugin code asks of the host: its modules. It has no host functions, no labels and no namespaces.
+/// What a pure `plan.js` run asks of the host: its modules. It has no host functions, no labels and no namespaces.
 layer thermite.PluginHost: rt.Host needs { thermite.PluginBox, std.sys.Host } {
     fn call(name: str, args: Vec<rt.Value>) -> rt.Return { rt.Return.Interrupt }
     fn decide(d: rt.Decision) -> rt.Verdict { rt.Verdict.Allow }
     fn derive(d: rt.Derivation) -> rt.Derived { rt.Derived.Allow }
+    fn resolve(ns: str, path: Vec<str>) -> rt.Resolved {
+        rt.Resolved.Missing { failure: rt.failure("Error", "there is no namespace $ns") }
+    }
+    fn module(name: str) -> rt.ModuleSource { thermite.plugin_module(name) }
+}
+
+priv fn thermite_driver_has_secret(labels: rt.Labels) -> bool {
+    for l in labels.items {
+        if l.starts_with(thermite.SECRET) { return true }
+    }
+    false
+}
+
+priv fn thermite_driver_about_null(op: str, inputs: Vec<rt.Value>) -> bool {
+    if op != "===" && op != "!==" && op != "==" && op != "!=" { return false }
+    for v in inputs {
+        match v {
+            rt.Value.Null => return true,
+            rt.Value.Undefined => return true,
+            rt.Value.Str { value, .. } => if value.len == 0 { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn thermite_driver_decide(d: rt.Decision) -> rt.Verdict {
+    if !thermite_driver_has_secret(d.labels) { return rt.Verdict.Allow }
+    match d.kind {
+        rt.DecisionKind.Result => rt.Verdict.Allow,
+        rt.DecisionKind.Nullish => rt.Verdict.Allow,
+        rt.DecisionKind.Throw => rt.Verdict.Allow,
+        rt.DecisionKind.Builtin => {
+            let detail: str = d.detail.clone() ?? ""
+            if detail.starts_with("console.") { return rt.Verdict.Allow }
+            rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot use ${detail} on a secret handle in a driver") }
+        },
+        rt.DecisionKind.Branch | rt.DecisionKind.Logical => {
+            match d.origin {
+                .None => rt.Verdict.Allow,
+                .Some(origin) => {
+                    if origin.op == "!" || origin.op == "typeof" || thermite_driver_about_null(origin.op, origin.inputs) {
+                        return rt.Verdict.Allow
+                    }
+                    rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot branch on ${origin.op} of a secret handle in a driver") }
+                },
+            }
+        },
+        rt.DecisionKind.Iterate => rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot iterate or spread a secret handle in a driver") },
+        rt.DecisionKind.Key => rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot use a secret handle as an object property key in a driver") },
+        rt.DecisionKind.MapKey => rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot use a secret handle as a Map or Set key in a driver") },
+        rt.DecisionKind.Callee => rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot call a secret handle as a function in a driver") },
+        rt.DecisionKind.Sort => rt.Verdict.Throw { failure: rt.failure("TypeError", "cannot sort by a secret handle in a driver") },
+    }
+}
+
+priv fn thermite_driver_derive(d: rt.Derivation) -> rt.Derived {
+    if !thermite_driver_has_secret(d.labels) { return rt.Derived.Allow }
+    let op: str = d.op
+    // Safe metadata & presence checks: return the unlabeled answer.
+    if op == "typeof" || thermite_driver_about_null(op, d.inputs)
+        || op == "Array.isArray" || op == "Buffer.isBuffer" || op == "ArrayBuffer.isView" {
+        return rt.Derived.Give { value: d.result.clone() }
+    }
+    if op == "!" { return rt.Derived.Allow }
+    // Safe composition & host-boundary containers: keep the result labeled.
+    let text: bool = match d.result { rt.Value.Str { .. } => true, _ => false }
+    // A no-op whitespace normalization (e.g. AWS SigV4 canonicalizing `x-amz-security-token`
+    // with `.trim().replace(/\s+/g, " ")`) leaves the handle completely intact.
+    if (op == "String.prototype.trim" || op == "String.prototype.trimStart" || op == "String.prototype.trimEnd"
+        || op == "String.prototype.replace" || op == "String.prototype.replaceAll") && d.inputs.len() > 0 {
+        let before: str = thermite.vm_text(rt.Value.unlabeled(d.inputs[0]))
+        let after: str = thermite.vm_text(d.result)
+        if text && before == after { return rt.Derived.Allow }
+    }
+    if op == "template" || (op == "+" && text) || op == "String" || op == "String.prototype.concat"
+        || op == "Array.prototype.join" || op == "JSON.stringify"
+        || op == "new URL" || op == "URL.prototype.toString" || op == "URL.prototype.toJSON"
+        || op == "URL.prototype.href" || op == "URL.prototype.searchParams" || op == "URL.prototype.search"
+        || op == "URL.prototype.pathname" || op == "URL.prototype.username" || op == "URL.prototype.password"
+        || op == "new URLSearchParams" || op == "URLSearchParams.prototype.set" || op == "URLSearchParams.prototype.append"
+        || op == "URLSearchParams.prototype.toString" || op == "URLSearchParams.prototype.get" || op == "URLSearchParams.prototype.getAll"
+        || op == "new Headers" || op == "Headers.prototype.set" || op == "Headers.prototype.append" || op == "Headers.prototype.get"
+        || op == "encodeURIComponent" || op == "encodeURI"
+        || op == "Buffer.from" || op == "Buffer.concat" || op == "Buffer.prototype.toString"
+        || op == "TextEncoder.prototype.encode" || op == "btoa"
+        || op == "Uint8Array.prototype.toBase64" || op == "Uint8Array.prototype.toHex" {
+        return rt.Derived.Allow
+    }
+    rt.Derived.Throw {
+        failure: rt.failure(
+            "TypeError",
+            "cannot perform ${op} on a secret handle in a driver: secret bytes are sealed on the host; use btoa(), Buffer.from(...).toString(\"base64\"|\"base64url\"|\"hex\"), or new TextEncoder().encode(...).toBase64() for encoding",
+        ),
+    }
+}
+
+/// What a `driver.js` run asks of the host: its modules plus secret label enforcement.
+layer thermite.DriverHost: rt.Host needs { thermite.PluginBox, std.sys.Host } {
+    fn call(name: str, args: Vec<rt.Value>) -> rt.Return { rt.Return.Interrupt }
+    fn decide(d: rt.Decision) -> rt.Verdict { thermite_driver_decide(d) }
+    fn derive(d: rt.Derivation) -> rt.Derived { thermite_driver_derive(d) }
     fn resolve(ns: str, path: Vec<str>) -> rt.Resolved {
         rt.Resolved.Missing { failure: rt.failure("Error", "there is no namespace $ns") }
     }
@@ -181,15 +283,20 @@ priv fn thermite_driver_thrown_at(stack: Option<str>) -> Option<str> {
     .None
 }
 
-/// The bindings of a call: the file, the function, its fallback and the input.
-fn thermite.driver_bindings(file: str, name: str, fallback: Option<str>, input: jv.Json) -> Vec<rt.Global> {
+/// The bindings of a call: the file, the function, its fallback and the input (as a VM value).
+fn thermite.driver_bindings_vm(file: str, name: str, fallback: Option<str>, input: rt.Value) -> Vec<rt.Global> {
     let fb: rt.Value = match fallback { .Some(f) => rt.str(f), .None => rt.Value.Null }
     [
         rt.Global.Value { name: "__file", value: rt.str(file) },
         rt.Global.Value { name: "__name", value: rt.str(name) },
         rt.Global.Value { name: "__fallback", value: fb },
-        rt.Global.Value { name: "__input", value: thermite.vm_of_json(input) },
+        rt.Global.Value { name: "__input", value: input.clone() },
     ]
+}
+
+/// The bindings of a call: the file, the function, its fallback and the input.
+fn thermite.driver_bindings(file: str, name: str, fallback: Option<str>, input: jv.Json) -> Vec<rt.Global> {
+    thermite.driver_bindings_vm(file, name, fallback, thermite.vm_of_json(input))
 }
 
 fn thermite.no_limits() -> rt.Limits {
@@ -203,7 +310,11 @@ fn thermite.plan_mode() -> rt.Mode { rt.Mode.Plan { no_clock: thermite.NO_CLOCK,
 fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) -> Option<jv.Json> needs { rt.Backend, rt.Secrets, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
     thermite.PluginBox.set(thermite.PluginRun { name: plugin.name.clone(), hash: plugin.hash.clone(), folder: plugin.folder.clone() })
     let script = rt.Script { name: "<program>", code: thermite.CALL }
-    let outcome: rt.Outcome = provide { thermite.PluginHost } { rt.run(spec, script) }
+    let outcome: rt.Outcome = if spec.labels {
+        provide { thermite.DriverHost } { rt.run(spec, script) }
+    } else {
+        provide { thermite.PluginHost } { rt.run(spec, script) }
+    }
     // Keep key acquisition lazy: ephemeral and version-pinned external reads
     // hold bytes in HandleStore without needing a stage encryption key. Callers
     // that seal state or pin unversioned fingerprints call thermite.ensure_key().
@@ -261,14 +372,14 @@ fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str,
         max_value_depth: .None,
     }
     let initial: Vec<str> = thermite.refs_of(input).secrets
-    let given: jv.Json = thermite.HandleStore.to_driver(input)
+    let given: rt.Value = thermite.HandleStore.to_driver_vm(input)
     let spec = rt.RunSpec {
         purpose: rt.Purpose.Driver,
         mode: rt.Mode.World,
-        labels: false,
-        derive_prefixes: [],
+        labels: true,
+        derive_prefixes: [thermite.SECRET],
         globals: [],
-        bindings: thermite.driver_bindings("driver.js", function, fallback, given),
+        bindings: thermite.driver_bindings_vm("driver.js", function, fallback, given),
         limits,
         std: .Some(rt.Std { cwd: cwd.clone(), user_agent: "thermite/${thermite.VERSION}" }),
     }

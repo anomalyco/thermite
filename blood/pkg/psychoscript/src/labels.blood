@@ -2274,7 +2274,23 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
         }
         return (LBL_CLASS_PURE, move display)
     }
-    if native_id >= 600u32 && native_id < 700u32 { return (LBL_CLASS_PURE, move display) }
+    if native_id >= 600u32 && native_id < 700u32 {
+        if native_id == BI_TYPED_AB_IS_VIEW { return (LBL_CLASS_PURE, "ArrayBuffer.isView") }
+        if native_id == BI_TYPED_U8_METHOD { return (LBL_CLASS_PURE, "Uint8Array.prototype.${raw_name}") }
+        if native_id == BI_TYPED_BUF_FROM { return (LBL_CLASS_PURE, "Buffer.from") }
+        if native_id == BI_TYPED_BUF_CONCAT { return (LBL_CLASS_PURE, "Buffer.concat") }
+        if native_id == BI_TYPED_BUF_IS_BUFFER { return (LBL_CLASS_PURE, "Buffer.isBuffer") }
+        if native_id == BI_TYPED_BUF_BYTE_LENGTH { return (LBL_CLASS_PURE, "Buffer.byteLength") }
+        if native_id == BI_TYPED_BUF_TO_STRING { return (LBL_CLASS_PURE, "Buffer.prototype.toString") }
+        if native_id == BI_TYPED_BUF_TO_JSON { return (LBL_CLASS_PURE, "Buffer.prototype.toJSON") }
+        if native_id == BI_TYPED_BUF_SLICE { return (LBL_CLASS_PURE, "Buffer.prototype.${raw_name}") }
+        if native_id == BI_TYPED_TE_ENCODE { return (LBL_CLASS_PURE, "TextEncoder.prototype.encode") }
+        if native_id == BI_TYPED_TE_ENCODE_INTO { return (LBL_CLASS_PURE, "TextEncoder.prototype.encodeInto") }
+        if native_id == BI_TYPED_TD_DECODE { return (LBL_CLASS_PURE, "TextDecoder.prototype.decode") }
+        if native_id == BI_TYPED_BTOA { return (LBL_CLASS_PURE, "btoa") }
+        if native_id == BI_TYPED_ATOB { return (LBL_CLASS_PURE, "atob") }
+        return (LBL_CLASS_PURE, move display)
+    }
     if native_id >= 700u32 && native_id < 800u32 {
         if native_id == BI_RE_CTOR { return (LBL_CLASS_PURE, move display) }
         if native_id == BI_RE_PROTO_EXEC || native_id == BI_RE_PROTO_TEST {
@@ -2284,10 +2300,272 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
             return (LBL_CLASS_PURE, "RegExp.prototype.${raw_name}")
         }
         if native_id == BI_RE_ESCAPE { return (LBL_CLASS_PURE, "RegExp.escape") }
+        if native_id == BI_WEB_URL_CTOR { return (LBL_CLASS_PURE, "new URL") }
+        if native_id >= BI_WEB_URL_GET && native_id <= BI_WEB_URL_TO_JSON {
+            return (LBL_CLASS_PURE, "URL.prototype.${raw_name}")
+        }
+        if native_id == BI_WEB_PARAMS_CTOR { return (LBL_CLASS_PURE, "new URLSearchParams") }
+        if native_id >= BI_WEB_PARAMS_APPEND && native_id <= BI_WEB_PARAMS_ITER {
+            return (LBL_CLASS_PURE, "URLSearchParams.prototype.${raw_name}")
+        }
+        if native_id == BI_WEB_HEADERS_CTOR { return (LBL_CLASS_PURE, "new Headers") }
+        if native_id >= BI_WEB_HEADERS_APPEND && native_id <= BI_WEB_HEADERS_ITER {
+            return (LBL_CLASS_PURE, "Headers.prototype.${raw_name}")
+        }
         return (LBL_CLASS_PURE, move display)
     }
     if native_id >= 800u32 && native_id < 900u32 { return (LBL_CLASS_HOST, move display) }
     (LBL_CLASS_HOOK, move display)
+}
+
+priv fn lbl_is_lower_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+/// Bumps every Thermite secret token (`__s<12hex>_<digits><j*>__`) in `text` by one JSON layer
+/// so nested `JSON.stringify` inside a driver escapes the secret bytes the right number of times.
+priv fn lbl_bump_json_tokens(text: str) -> str {
+    let bs: [u8] = text
+    let n: u64 = bs.len
+    if n < 19u64 { return text.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    let changed: bool = false
+    while i < n {
+        if i + 19u64 <= n && bs[i] == 95u8 && bs[i + 1u64] == 95u8 && bs[i + 2u64] == 115u8 && bs[i + 15u64] == 95u8 {
+            let hex_ok: bool = true
+            for k in 3u64..15u64 {
+                if !lbl_is_lower_hex(bs[i + k]) { hex_ok = false; break }
+            }
+            if hex_ok {
+                let d: u64 = i + 16u64
+                let d_start: u64 = d
+                while d < n && bs[d] >= 48u8 && bs[d] <= 57u8 { d += 1u64 }
+                let j_start: u64 = d
+                while d < n && bs[d] == 106u8 { d += 1u64 }
+                let layers: u64 = d - j_start
+                if d > d_start && d + 2u64 <= n && bs[d] == 95u8 && bs[d + 1u64] == 95u8 && layers < 8u64 {
+                    for k in i..d { out.push_byte(bs[k]) }
+                    out.push_byte(106u8) // 'j'
+                    out.push_byte(95u8)
+                    out.push_byte(95u8)
+                    i = d + 2u64
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    if !changed { return text.clone() }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Non-mutating clone for `JSON.stringify`: collects labels into `vm.labels.crossed` and, in std
+/// (driver) mode, bumps JSON escape layers on strings that were already produced by `JSON.stringify`.
+priv fn lbl_clone_for_json_stringify(mut vm: Vm, s: Slot, depth: u32) -> Slot {
+    if depth > vm.limits.max_value_depth { return s }
+    if val_is_lbl(s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, s)
+        vm.labels.crossed = lbl_union(mut vm, vm.labels.crossed, pair.1)
+        if vm.std_state.cfg.enabled && val_is_str(pair.0) {
+            let ls: Vec<str> = lbl_labels_of(vm, pair.1)
+            if lbl_contains(ls, "json:wrapped") {
+                let orig: str = str_get_utf8(vm.strs, val_as_id(pair.0))
+                let bumped: str = lbl_bump_json_tokens(orig)
+                return val_str(str_alloc(mut vm.strs, bumped))
+            }
+        }
+        return lbl_clone_for_json_stringify(mut vm, pair.0, depth)
+    }
+    if !val_is_obj(s) { return s }
+    if !lbl_tree_has_labels(vm, s, depth) { return s }
+    let oid: u32 = val_as_id(s)
+    if oid.to_u64() >= vm.heap.objs.len() { return s }
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    if kind == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p >= vm.heap.arrays.len() { return s }
+        let n: u64 = vm.heap.arrays[p].len()
+        let copy_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+        let cp: u64 = vm.heap.objs[copy_id.to_u64()].payload.to_u64()
+        for i in 0..n {
+            let it: Slot = vm.heap.arrays[p][i]
+            let clean: Slot = lbl_clone_for_json_stringify(mut vm, it, depth + 1u32)
+            vm.heap.arrays[cp].push(clean)
+        }
+        return val_obj(copy_id)
+    }
+    if kind == KIND_ORDINARY {
+        let copy_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        for i in 0..props_n {
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+            if (pr.flags & PROP_ACCESSOR) == 0u8 {
+                let clean: Slot = lbl_clone_for_json_stringify(mut vm, pr.val, depth + 1u32)
+                obj_define_prop(mut vm.heap, copy_id, pr.key, pr.is_sym, clean, pr.flags)
+            }
+        }
+        return val_obj(copy_id)
+    }
+    s
+}
+
+/// Host-side secret transforms for drivers (`vm.std_state.cfg.enabled`): `btoa`, `Buffer.from`,
+/// `Buffer.prototype.toString`, and `Uint8Array.prototype.{toBase64,toHex}`. Secret bytes are
+/// assembled, encoded, and re-sealed on the host without ever entering the JS VM.
+priv fn lbl_try_std_secret_transform(
+    mut vm: Vm,
+    native_id: u32,
+    data: i64,
+    plain_this: Slot,
+    plain_args: Vec<Slot>,
+    recv_set: u32,
+    carry: u32,
+) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !vm.std_state.cfg.enabled { return .None }
+    if !lbl_is_secret(lbl_labels_of(vm, carry)) { return .None }
+
+    if native_id == BI_TYPED_BTOA {
+        if plain_args.len() == 0u64 {
+            vm_throw_type(mut vm, "btoa requires 1 argument (a string)")
+            return .Some(SLOT_UNDEF)
+        }
+        let sv: Option<u32> = ops_to_string(mut vm, plain_args[0u64])
+        if sv is .Some(id) {
+            let bytes: Option<Vec<u8>> = bi_typed_latin1_bytes(vm, id)
+            if bytes is .Some(b) {
+                let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, b.view_of(), SYNTAX_RAW, "")
+                if !rev.ok {
+                    vm_throw_type(mut vm, rev.err_msg)
+                    return .Some(SLOT_UNDEF)
+                }
+                let encoded: str = bi_typed_b64_encode(rev.bytes, false, true)
+                let tok: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded)
+                let tsid: u32 = str_alloc(mut vm.strs, tok)
+                return .Some(std_label_secret(mut vm, val_str(tsid), tok))
+            }
+            vm_throw_type(mut vm, "The string contains invalid characters.")
+            return .Some(SLOT_UNDEF)
+        }
+        return .Some(SLOT_UNDEF)
+    }
+
+    if native_id == BI_TYPED_BUF_FROM || native_id == BI_TYPED_BUF_CTOR {
+        if plain_args.len() > 0u64 && val_is_str(plain_args[0u64]) {
+            let enc: Option<u8> = bi_typed_enc_arg(mut vm, plain_args, 1u64)
+            if enc is .Some(code) {
+                if code == 255u8 {
+                    let label: str = if plain_args.len() > 1u64 && val_is_str(plain_args[1u64]) {
+                        str_get_utf8(vm.strs, val_as_id(plain_args[1u64]))
+                    } else { "" }
+                    bi_typed_throw_encoding(mut vm, label)
+                    return .Some(SLOT_UNDEF)
+                }
+                if code != 0u8 && code != 4u8 && code != 5u8 {
+                    vm_throw_type(mut vm, "Cannot decode a secret handle with Buffer.from(..., encoding); only utf8, latin1, and ascii encodings are supported on secret handles.")
+                    return .Some(SLOT_UNDEF)
+                }
+            } else {
+                return .Some(SLOT_UNDEF)
+            }
+        }
+        return .None
+    }
+
+    if native_id == BI_TYPED_BUF_TO_STRING && recv_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, recv_set)) {
+        let self_opt: Option<u32> = bi_typed_buf_self(mut vm, plain_this)
+        if self_opt is .Some(id) {
+            let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
+            if vopt is .Some(_) {
+                if (plain_args.len() >= 2u64 && !val_is_undef(plain_args[1u64]))
+                    || (plain_args.len() >= 3u64 && !val_is_undef(plain_args[2u64])) {
+                    vm_throw_type(mut vm, "Cannot slice a secret Buffer with Buffer.prototype.toString(encoding, start, end).")
+                    return .Some(SLOT_UNDEF)
+                }
+                let enc: Option<u8> = bi_typed_enc_arg(mut vm, plain_args, 0u64)
+                if enc is .Some(code) {
+                    if code == 255u8 {
+                        let label: str = if plain_args.len() > 0u64 && val_is_str(plain_args[0u64]) {
+                            str_get_utf8(vm.strs, val_as_id(plain_args[0u64]))
+                        } else { "" }
+                        bi_typed_throw_encoding(mut vm, label)
+                        return .Some(SLOT_UNDEF)
+                    }
+                    if code == 1u8 || code == 2u8 || code == 3u8 {
+                        let bytes: Vec<u8> = bi_typed_view_all_bytes(vm, id)
+                        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, bytes.view_of(), SYNTAX_RAW, "")
+                        if !rev.ok {
+                            vm_throw_type(mut vm, rev.err_msg)
+                            return .Some(SLOT_UNDEF)
+                        }
+                        let encoded: str = if code == 1u8 {
+                            bi_typed_hex_encode(rev.bytes)
+                        } else if code == 3u8 {
+                            bi_typed_b64_encode(rev.bytes, true, false)
+                        } else {
+                            bi_typed_b64_encode(rev.bytes, false, true)
+                        }
+                        let tok: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded)
+                        let tsid: u32 = str_alloc(mut vm.strs, tok)
+                        return .Some(std_label_secret(mut vm, val_str(tsid), tok))
+                    }
+                    if code == 0u8 || code == 4u8 || code == 5u8 {
+                        return .None
+                    }
+                    vm_throw_type(mut vm, "Cannot decode a secret Buffer with utf16le encoding.")
+                    return .Some(SLOT_UNDEF)
+                }
+                return .Some(SLOT_UNDEF)
+            }
+        }
+        return .Some(SLOT_UNDEF)
+    }
+
+    if native_id == BI_TYPED_U8_METHOD && recv_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, recv_set)) {
+        let op: u32 = data.to_u64().to_u32()
+        if op == 0u32 || op == 1u32 {
+            let found: Option<u32> = bi_typed_ta_of(vm, plain_this)
+            if found is .Some(id) {
+                let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
+                if view_opt is .Some(_) {
+                    if op == 0u32 {
+                        let opt: Slot = if plain_args.len() > 0u64 { plain_args[0u64] } else { SLOT_UNDEF }
+                        let label: str = "Uint8Array.prototype.toBase64"
+                        if !bi_typed_options_object(mut vm, opt, label) { return .Some(SLOT_UNDEF) }
+                        let u: Option<bool> = bi_typed_alphabet_slot(mut vm, opt, label)
+                        if u is .Some(url) {
+                            let omit: bool = bi_typed_omit_padding(mut vm, opt)
+                            let bytes: Vec<u8> = bi_typed_view_all_bytes(vm, id)
+                            let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, bytes.view_of(), SYNTAX_RAW, "")
+                            if !rev.ok {
+                                vm_throw_type(mut vm, rev.err_msg)
+                                return .Some(SLOT_UNDEF)
+                            }
+                            let encoded: str = bi_typed_b64_encode(rev.bytes, url, !omit)
+                            let tok: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded)
+                            let tsid: u32 = str_alloc(mut vm.strs, tok)
+                            return .Some(std_label_secret(mut vm, val_str(tsid), tok))
+                        }
+                        return .Some(SLOT_UNDEF)
+                    }
+                    let bytes2: Vec<u8> = bi_typed_view_all_bytes(vm, id)
+                    let rev2: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, bytes2.view_of(), SYNTAX_RAW, "")
+                    if !rev2.ok {
+                        vm_throw_type(mut vm, rev2.err_msg)
+                        return .Some(SLOT_UNDEF)
+                    }
+                    let encoded2: str = bi_typed_hex_encode(rev2.bytes)
+                    let tok2: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded2)
+                    let tsid2: u32 = str_alloc(mut vm.strs, tok2)
+                    return .Some(std_label_secret(mut vm, val_str(tsid2), tok2))
+                }
+            }
+        }
+    }
+
+    .None
 }
 
 fn lbl_has_any_labeled(this_val: Slot, args: Vec<Slot>) -> bool {
@@ -2318,7 +2596,7 @@ fn lbl_dispatch_native(
     let direct_labeled: bool = lbl_has_any_labeled(this_val, args)
     let deep_check: bool = cls == LBL_CLASS_LOG || cls == LBL_CLASS_PURE_NO_CB || cls == LBL_CLASS_JOIN
         || cls == LBL_CLASS_SORT || cls == LBL_CLASS_ASSIGN || cls == LBL_CLASS_HOOK
-        || cls == LBL_CLASS_ITERATE
+        || cls == LBL_CLASS_ITERATE || native_id == BI_TYPED_BUF_CONCAT
     if !direct_labeled {
         let nested_found: bool = false
         if deep_check {
@@ -2515,7 +2793,7 @@ fn lbl_dispatch_native(
         vm.labels.crossed = carry
         let run_args: Vec<Slot> = []
         if op_name == "JSON.stringify" && plain_args.len() > 0u64 {
-            let stripped: Slot = lbl_clone_plain_and_collect(mut vm, plain_args[0u64], 0u32)
+            let stripped: Slot = lbl_clone_for_json_stringify(mut vm, plain_args[0u64], 0u32)
             run_args.push(stripped)
             for i in 1..plain_args.len() { run_args.push(plain_args[i]) }
         } else {
@@ -2532,10 +2810,56 @@ fn lbl_dispatch_native(
         let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, run_args, is_ctor)
         vm.labels.in_mode_depth = prev_depth
         if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if op_name == "JSON.parse" && vm.std_state.cfg.enabled && total_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, total_set)) {
+            let ls: Vec<str> = lbl_labels_of(vm, total_set)
+            let handles: Vec<str> = []
+            for li in 0..ls.len() {
+                if lbl_str_starts_with(ls[li], "secret:") {
+                    let s_b: [u8] = ls[li]
+                    if s_b.len > 7u64 {
+                        handles.push(std.text.from_utf8_lossy(s_b[7u64..s_b.len]))
+                    }
+                }
+            }
+            if handles.len() > 0u64 {
+                return std_label_sealed_tree(mut vm, out, handles, 0u32)
+            }
+        }
+        if op_name == "JSON.stringify" && vm.std_state.cfg.enabled && total_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, total_set)) {
+            let jwrap: u32 = lbl_intern(mut vm, ["json:wrapped"])
+            total_set = lbl_union(mut vm, total_set, jwrap)
+        }
         if prev_depth > 0u32 {
             return lbl_relabel(mut vm, out, total_set)
         }
         return lbl_derived(mut vm, op_name, orig_inputs, out, total_set)
+    }
+
+    if native_id == BI_TYPED_BUF_CONCAT && plain_args.len() > 0u64 && val_is_obj(plain_args[0u64]) {
+        let prev_crossed: u32 = vm.labels.crossed
+        vm.labels.crossed = carry
+        let stripped_list: Slot = lbl_clone_plain_and_collect(mut vm, plain_args[0u64], 0u32)
+        let total_set: u32 = vm.labels.crossed
+        vm.labels.crossed = prev_crossed
+        if total_set != 0u32 && plain_args.len() >= 2u64 && !val_is_undef(plain_args[1u64]) && lbl_is_secret(lbl_labels_of(vm, total_set)) {
+            vm_throw_type(mut vm, "Cannot truncate a secret Buffer with Buffer.concat totalLength.")
+            return SLOT_UNDEF
+        }
+        let run_args: Vec<Slot> = [stripped_list]
+        for i in 1..plain_args.len() { run_args.push(plain_args[i]) }
+        let prev_depth: u32 = vm.labels.in_mode_depth
+        vm.labels.in_mode_depth = prev_depth + 1u32
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, run_args, is_ctor)
+        vm.labels.in_mode_depth = prev_depth
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if prev_depth > 0u32 {
+            return lbl_relabel(mut vm, out, total_set)
+        }
+        return lbl_derived(mut vm, op_name, orig_inputs, out, total_set)
+    }
+
+    if lbl_try_std_secret_transform(mut vm, native_id, data, plain_this, plain_args, recv_pair.1, carry) is .Some(transformed) {
+        return transformed
     }
 
     let prev_depth: u32 = vm.labels.in_mode_depth

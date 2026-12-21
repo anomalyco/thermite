@@ -172,6 +172,44 @@ fn thermite.Handles.to_driver(mut h: thermite.Handles, value: jv.Json) -> jv.Jso
     out
 }
 
+/// A plan-form value as a driver with labels enabled gets it: each secret handle is a labeled token,
+/// and a `$join` holding secret handles is a labeled string carrying every secret's label.
+fn thermite.Handles.to_driver_vm(mut h: thermite.Handles, value: jv.Json) -> rt.Value {
+    if jv.Json.is_arr(value) {
+        let items: Vec<rt.Value> = []
+        for item in value.items { items.push(thermite.Handles.to_driver_vm(mut h, item)) }
+        return rt.Value.Array { items }
+    }
+    if !jv.Json.is_obj(value) { return thermite.vm_of_json(value) }
+    match thermite_handles_secret(value) {
+        .Some(id) => {
+            let tok: str = thermite.Handles.token(mut h, id, thermite_handles_layers(value))
+            return rt.labeled(rt.str(tok), rt.labels(["${thermite.SECRET}$id"]))
+        },
+        .None => (),
+    }
+    let join: jv.Json = jv.Json.get(value, "$$join")
+    if jv.Json.is_arr(join) {
+        let text: str = ""
+        let labels: Vec<str> = []
+        for part in join.items {
+            match thermite_handles_secret(part) {
+                .Some(id) => {
+                    text.push(thermite.Handles.token(mut h, id, thermite_handles_layers(part)))
+                    thermite.set_insert(mut labels, "${thermite.SECRET}$id")
+                },
+                .None => match part.as_str() { .Some(literal) => text.push(literal), .None => () },
+            }
+        }
+        if labels.len() > 0 { return rt.labeled(rt.str(text), rt.labels(labels)) }
+        return rt.str(text)
+    }
+    let keys: Vec<str> = value.keys.clone()
+    let values: Vec<rt.Value> = []
+    for item in value.items { values.push(thermite.Handles.to_driver_vm(mut h, item)) }
+    rt.Value.Object { keys, values }
+}
+
 /// True if any object in `v` carries a reserved engine marker key. Drivers must only return plain JSON and tokens.
 fn thermite.has_reserved_marker(v: jv.Json) -> bool {
     if jv.Json.is_arr(v) {
@@ -312,6 +350,7 @@ service thermite.HandleStore {
     fn ensure_fingerprint(id: str);
     fn token(id: str, layers: u64) -> str;
     fn to_driver(value: jv.Json) -> jv.Json;
+    fn to_driver_vm(value: jv.Json) -> rt.Value;
     fn from_driver(value: jv.Json) -> jv.Json;
     fn from_driver_allowed(value: jv.Json, allowed: Vec<str>) -> jv.Json;
     fn split(data: Vec<u8>) -> Option<Vec<rt.Piece>>;
@@ -408,6 +447,11 @@ layer thermite.HandleStoreMem(): thermite.HandleStore {
     fn to_driver(value: jv.Json) -> jv.Json {
         std.sync.Shared.with_mutex<thermite.Handles, jv.Json>(state, |mut h: thermite.Handles| -> jv.Json {
             thermite.Handles.to_driver(mut h, value)
+        })
+    }
+    fn to_driver_vm(value: jv.Json) -> rt.Value {
+        std.sync.Shared.with_mutex<thermite.Handles, rt.Value>(state, |mut h: thermite.Handles| -> rt.Value {
+            thermite.Handles.to_driver_vm(mut h, value)
         })
     }
     fn from_driver(value: jv.Json) -> jv.Json {

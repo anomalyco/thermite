@@ -1,95 +1,812 @@
---- a/regex/package.blood
-+++ b/regex/package.blood
-@@ -7,7 +7,6 @@
-     caps: []
-     test_caps: []
-     batches: [
--        Batch { name: "regex", include: ["pkg/regex/*.blood"], exclude: ["pkg/regex/*_tests.blood"] }
--        Batch { name: "tests", marks: [.Leaf], include: ["pkg/regex/*_tests.blood"] }
-+        Batch { name: "regex", include: ["pkg/regex/*.blood"] }
-     ]
- }
 diff --git a/psychoscript/package.blood b/psychoscript/package.blood
 index 762116d..4500cee 100644
 --- a/psychoscript/package.blood
 +++ b/psychoscript/package.blood
-@@ -4,5 +4,5 @@ Package {
+@@ -3,7 +3,7 @@ Package {
+     name: "psychoscript"
      src: "src"
      entry: "ps.main"
 -    deps: [Dep { name: "regex", caps: [] }]
 +    deps: [Dep { name: "regex" }, Dep { name: "zip" }]
      caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
      test_caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+     ffi: .Some { value: Ffi {
 diff --git a/psychoscript/src/api.blood b/psychoscript/src/api.blood
 index 7dd8d3a..69ba565 100644
 --- a/psychoscript/src/api.blood
 +++ b/psychoscript/src/api.blood
-@@ -886,5 +886,5 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
+@@ -885,7 +885,7 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
+ 
  /// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
  /// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
 -fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
 +fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
      provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
  }
-@@ -897,5 +897,5 @@ fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Hos
-
+ 
+@@ -896,7 +896,7 @@ fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Hos
+ }
+ 
  /// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
 -fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
 +fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
      provide { ps.StdSysOs } { api_run_inner(spec, script, .None, true) }
  }
-@@ -907,5 +907,5 @@ fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
-
+ 
+@@ -906,7 +906,7 @@ fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs {
+ }
+ 
  /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
 -fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
 +fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
      let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
      provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
-@@ -920,5 +920,5 @@ fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome n
+ }
+@@ -919,7 +919,7 @@ fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome n
+ 
  /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
  /// imports in `ps.CodeStore`.
 -fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
 +fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { std.os.Libc, ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
      let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
      provide { ps.StdSysOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+ }
+diff --git a/psychoscript/src/labels.blood b/psychoscript/src/labels.blood
+index 023a2ce..ed46054 100644
+--- a/psychoscript/src/labels.blood
++++ b/psychoscript/src/labels.blood
+@@ -2274,7 +2274,23 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
+         }
+         return (LBL_CLASS_PURE, move display)
+     }
+-    if native_id >= 600u32 && native_id < 700u32 { return (LBL_CLASS_PURE, move display) }
++    if native_id >= 600u32 && native_id < 700u32 {
++        if native_id == BI_TYPED_AB_IS_VIEW { return (LBL_CLASS_PURE, "ArrayBuffer.isView") }
++        if native_id == BI_TYPED_U8_METHOD { return (LBL_CLASS_PURE, "Uint8Array.prototype.${raw_name}") }
++        if native_id == BI_TYPED_BUF_FROM { return (LBL_CLASS_PURE, "Buffer.from") }
++        if native_id == BI_TYPED_BUF_CONCAT { return (LBL_CLASS_PURE, "Buffer.concat") }
++        if native_id == BI_TYPED_BUF_IS_BUFFER { return (LBL_CLASS_PURE, "Buffer.isBuffer") }
++        if native_id == BI_TYPED_BUF_BYTE_LENGTH { return (LBL_CLASS_PURE, "Buffer.byteLength") }
++        if native_id == BI_TYPED_BUF_TO_STRING { return (LBL_CLASS_PURE, "Buffer.prototype.toString") }
++        if native_id == BI_TYPED_BUF_TO_JSON { return (LBL_CLASS_PURE, "Buffer.prototype.toJSON") }
++        if native_id == BI_TYPED_BUF_SLICE { return (LBL_CLASS_PURE, "Buffer.prototype.${raw_name}") }
++        if native_id == BI_TYPED_TE_ENCODE { return (LBL_CLASS_PURE, "TextEncoder.prototype.encode") }
++        if native_id == BI_TYPED_TE_ENCODE_INTO { return (LBL_CLASS_PURE, "TextEncoder.prototype.encodeInto") }
++        if native_id == BI_TYPED_TD_DECODE { return (LBL_CLASS_PURE, "TextDecoder.prototype.decode") }
++        if native_id == BI_TYPED_BTOA { return (LBL_CLASS_PURE, "btoa") }
++        if native_id == BI_TYPED_ATOB { return (LBL_CLASS_PURE, "atob") }
++        return (LBL_CLASS_PURE, move display)
++    }
+     if native_id >= 700u32 && native_id < 800u32 {
+         if native_id == BI_RE_CTOR { return (LBL_CLASS_PURE, move display) }
+         if native_id == BI_RE_PROTO_EXEC || native_id == BI_RE_PROTO_TEST {
+@@ -2284,12 +2300,274 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
+             return (LBL_CLASS_PURE, "RegExp.prototype.${raw_name}")
+         }
+         if native_id == BI_RE_ESCAPE { return (LBL_CLASS_PURE, "RegExp.escape") }
++        if native_id == BI_WEB_URL_CTOR { return (LBL_CLASS_PURE, "new URL") }
++        if native_id >= BI_WEB_URL_GET && native_id <= BI_WEB_URL_TO_JSON {
++            return (LBL_CLASS_PURE, "URL.prototype.${raw_name}")
++        }
++        if native_id == BI_WEB_PARAMS_CTOR { return (LBL_CLASS_PURE, "new URLSearchParams") }
++        if native_id >= BI_WEB_PARAMS_APPEND && native_id <= BI_WEB_PARAMS_ITER {
++            return (LBL_CLASS_PURE, "URLSearchParams.prototype.${raw_name}")
++        }
++        if native_id == BI_WEB_HEADERS_CTOR { return (LBL_CLASS_PURE, "new Headers") }
++        if native_id >= BI_WEB_HEADERS_APPEND && native_id <= BI_WEB_HEADERS_ITER {
++            return (LBL_CLASS_PURE, "Headers.prototype.${raw_name}")
++        }
+         return (LBL_CLASS_PURE, move display)
+     }
+     if native_id >= 800u32 && native_id < 900u32 { return (LBL_CLASS_HOST, move display) }
+     (LBL_CLASS_HOOK, move display)
+ }
+ 
++priv fn lbl_is_lower_hex(c: u8) -> bool {
++    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
++}
++
++/// Bumps every Thermite secret token (`__s<12hex>_<digits><j*>__`) in `text` by one JSON layer
++/// so nested `JSON.stringify` inside a driver escapes the secret bytes the right number of times.
++priv fn lbl_bump_json_tokens(text: str) -> str {
++    let bs: [u8] = text
++    let n: u64 = bs.len
++    if n < 19u64 { return text.clone() }
++    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
++    let i: u64 = 0u64
++    let changed: bool = false
++    while i < n {
++        if i + 19u64 <= n && bs[i] == 95u8 && bs[i + 1u64] == 95u8 && bs[i + 2u64] == 115u8 && bs[i + 15u64] == 95u8 {
++            let hex_ok: bool = true
++            for k in 3u64..15u64 {
++                if !lbl_is_lower_hex(bs[i + k]) { hex_ok = false; break }
++            }
++            if hex_ok {
++                let d: u64 = i + 16u64
++                let d_start: u64 = d
++                while d < n && bs[d] >= 48u8 && bs[d] <= 57u8 { d += 1u64 }
++                let j_start: u64 = d
++                while d < n && bs[d] == 106u8 { d += 1u64 }
++                let layers: u64 = d - j_start
++                if d > d_start && d + 2u64 <= n && bs[d] == 95u8 && bs[d + 1u64] == 95u8 && layers < 8u64 {
++                    for k in i..d { out.push_byte(bs[k]) }
++                    out.push_byte(106u8) // 'j'
++                    out.push_byte(95u8)
++                    out.push_byte(95u8)
++                    i = d + 2u64
++                    changed = true
++                    continue
++                }
++            }
++        }
++        out.push_byte(bs[i])
++        i += 1u64
++    }
++    if !changed { return text.clone() }
++    std.text.from_utf8_lossy(out.view_of())
++}
++
++/// Non-mutating clone for `JSON.stringify`: collects labels into `vm.labels.crossed` and, in std
++/// (driver) mode, bumps JSON escape layers on strings that were already produced by `JSON.stringify`.
++priv fn lbl_clone_for_json_stringify(mut vm: Vm, s: Slot, depth: u32) -> Slot {
++    if depth > vm.limits.max_value_depth { return s }
++    if val_is_lbl(s) {
++        let pair: (Slot, u32) = lbl_unlabel(vm, s)
++        vm.labels.crossed = lbl_union(mut vm, vm.labels.crossed, pair.1)
++        if vm.std_state.cfg.enabled && val_is_str(pair.0) {
++            let ls: Vec<str> = lbl_labels_of(vm, pair.1)
++            if lbl_contains(ls, "json:wrapped") {
++                let orig: str = str_get_utf8(vm.strs, val_as_id(pair.0))
++                let bumped: str = lbl_bump_json_tokens(orig)
++                return val_str(str_alloc(mut vm.strs, bumped))
++            }
++        }
++        return lbl_clone_for_json_stringify(mut vm, pair.0, depth)
++    }
++    if !val_is_obj(s) { return s }
++    if !lbl_tree_has_labels(vm, s, depth) { return s }
++    let oid: u32 = val_as_id(s)
++    if oid.to_u64() >= vm.heap.objs.len() { return s }
++    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
++    if kind == KIND_ARRAY {
++        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
++        if p >= vm.heap.arrays.len() { return s }
++        let n: u64 = vm.heap.arrays[p].len()
++        let copy_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
++        let cp: u64 = vm.heap.objs[copy_id.to_u64()].payload.to_u64()
++        for i in 0..n {
++            let it: Slot = vm.heap.arrays[p][i]
++            let clean: Slot = lbl_clone_for_json_stringify(mut vm, it, depth + 1u32)
++            vm.heap.arrays[cp].push(clean)
++        }
++        return val_obj(copy_id)
++    }
++    if kind == KIND_ORDINARY {
++        let copy_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
++        let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
++        for i in 0..props_n {
++            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
++            if (pr.flags & PROP_ACCESSOR) == 0u8 {
++                let clean: Slot = lbl_clone_for_json_stringify(mut vm, pr.val, depth + 1u32)
++                obj_define_prop(mut vm.heap, copy_id, pr.key, pr.is_sym, clean, pr.flags)
++            }
++        }
++        return val_obj(copy_id)
++    }
++    s
++}
++
++/// Host-side secret transforms for drivers (`vm.std_state.cfg.enabled`): `btoa`, `Buffer.from`,
++/// `Buffer.prototype.toString`, and `Uint8Array.prototype.{toBase64,toHex}`. Secret bytes are
++/// assembled, encoded, and re-sealed on the host without ever entering the JS VM.
++priv fn lbl_try_std_secret_transform(
++    mut vm: Vm,
++    native_id: u32,
++    data: i64,
++    plain_this: Slot,
++    plain_args: Vec<Slot>,
++    recv_set: u32,
++    carry: u32,
++) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
++    if !vm.std_state.cfg.enabled { return .None }
++    if !lbl_is_secret(lbl_labels_of(vm, carry)) { return .None }
++
++    if native_id == BI_TYPED_BTOA {
++        if plain_args.len() == 0u64 {
++            vm_throw_type(mut vm, "btoa requires 1 argument (a string)")
++            return .Some(SLOT_UNDEF)
++        }
++        let sv: Option<u32> = ops_to_string(mut vm, plain_args[0u64])
++        if sv is .Some(id) {
++            let bytes: Option<Vec<u8>> = bi_typed_latin1_bytes(vm, id)
++            if bytes is .Some(b) {
++                let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, b.view_of(), SYNTAX_RAW, "")
++                if !rev.ok {
++                    vm_throw_type(mut vm, rev.err_msg)
++                    return .Some(SLOT_UNDEF)
++                }
++                let encoded: str = bi_typed_b64_encode(rev.bytes, false, true)
++                let tok: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded)
++                let tsid: u32 = str_alloc(mut vm.strs, tok)
++                return .Some(std_label_secret(mut vm, val_str(tsid), tok))
++            }
++            vm_throw_type(mut vm, "The string contains invalid characters.")
++            return .Some(SLOT_UNDEF)
++        }
++        return .Some(SLOT_UNDEF)
++    }
++
++    if native_id == BI_TYPED_BUF_FROM || native_id == BI_TYPED_BUF_CTOR {
++        if plain_args.len() > 0u64 && val_is_str(plain_args[0u64]) {
++            let enc: Option<u8> = bi_typed_enc_arg(mut vm, plain_args, 1u64)
++            if enc is .Some(code) {
++                if code == 255u8 {
++                    let label: str = if plain_args.len() > 1u64 && val_is_str(plain_args[1u64]) {
++                        str_get_utf8(vm.strs, val_as_id(plain_args[1u64]))
++                    } else { "" }
++                    bi_typed_throw_encoding(mut vm, label)
++                    return .Some(SLOT_UNDEF)
++                }
++                if code != 0u8 && code != 4u8 && code != 5u8 {
++                    vm_throw_type(mut vm, "Cannot decode a secret handle with Buffer.from(..., encoding); only utf8, latin1, and ascii encodings are supported on secret handles.")
++                    return .Some(SLOT_UNDEF)
++                }
++            } else {
++                return .Some(SLOT_UNDEF)
++            }
++        }
++        return .None
++    }
++
++    if native_id == BI_TYPED_BUF_TO_STRING && recv_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, recv_set)) {
++        let self_opt: Option<u32> = bi_typed_buf_self(mut vm, plain_this)
++        if self_opt is .Some(id) {
++            let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
++            if vopt is .Some(_) {
++                if (plain_args.len() >= 2u64 && !val_is_undef(plain_args[1u64]))
++                    || (plain_args.len() >= 3u64 && !val_is_undef(plain_args[2u64])) {
++                    vm_throw_type(mut vm, "Cannot slice a secret Buffer with Buffer.prototype.toString(encoding, start, end).")
++                    return .Some(SLOT_UNDEF)
++                }
++                let enc: Option<u8> = bi_typed_enc_arg(mut vm, plain_args, 0u64)
++                if enc is .Some(code) {
++                    if code == 255u8 {
++                        let label: str = if plain_args.len() > 0u64 && val_is_str(plain_args[0u64]) {
++                            str_get_utf8(vm.strs, val_as_id(plain_args[0u64]))
++                        } else { "" }
++                        bi_typed_throw_encoding(mut vm, label)
++                        return .Some(SLOT_UNDEF)
++                    }
++                    if code == 1u8 || code == 2u8 || code == 3u8 {
++                        let bytes: Vec<u8> = bi_typed_view_all_bytes(vm, id)
++                        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, bytes.view_of(), SYNTAX_RAW, "")
++                        if !rev.ok {
++                            vm_throw_type(mut vm, rev.err_msg)
++                            return .Some(SLOT_UNDEF)
++                        }
++                        let encoded: str = if code == 1u8 {
++                            bi_typed_hex_encode(rev.bytes)
++                        } else if code == 3u8 {
++                            bi_typed_b64_encode(rev.bytes, true, false)
++                        } else {
++                            bi_typed_b64_encode(rev.bytes, false, true)
++                        }
++                        let tok: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded)
++                        let tsid: u32 = str_alloc(mut vm.strs, tok)
++                        return .Some(std_label_secret(mut vm, val_str(tsid), tok))
++                    }
++                    if code == 0u8 || code == 4u8 || code == 5u8 {
++                        return .None
++                    }
++                    vm_throw_type(mut vm, "Cannot decode a secret Buffer with utf16le encoding.")
++                    return .Some(SLOT_UNDEF)
++                }
++                return .Some(SLOT_UNDEF)
++            }
++        }
++        return .Some(SLOT_UNDEF)
++    }
++
++    if native_id == BI_TYPED_U8_METHOD && recv_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, recv_set)) {
++        let op: u32 = data.to_u64().to_u32()
++        if op == 0u32 || op == 1u32 {
++            let found: Option<u32> = bi_typed_ta_of(vm, plain_this)
++            if found is .Some(id) {
++                let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
++                if view_opt is .Some(_) {
++                    if op == 0u32 {
++                        let opt: Slot = if plain_args.len() > 0u64 { plain_args[0u64] } else { SLOT_UNDEF }
++                        let label: str = "Uint8Array.prototype.toBase64"
++                        if !bi_typed_options_object(mut vm, opt, label) { return .Some(SLOT_UNDEF) }
++                        let u: Option<bool> = bi_typed_alphabet_slot(mut vm, opt, label)
++                        if u is .Some(url) {
++                            let omit: bool = bi_typed_omit_padding(mut vm, opt)
++                            let bytes: Vec<u8> = bi_typed_view_all_bytes(vm, id)
++                            let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, bytes.view_of(), SYNTAX_RAW, "")
++                            if !rev.ok {
++                                vm_throw_type(mut vm, rev.err_msg)
++                                return .Some(SLOT_UNDEF)
++                            }
++                            let encoded: str = bi_typed_b64_encode(rev.bytes, url, !omit)
++                            let tok: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded)
++                            let tsid: u32 = str_alloc(mut vm.strs, tok)
++                            return .Some(std_label_secret(mut vm, val_str(tsid), tok))
++                        }
++                        return .Some(SLOT_UNDEF)
++                    }
++                    let bytes2: Vec<u8> = bi_typed_view_all_bytes(vm, id)
++                    let rev2: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, bytes2.view_of(), SYNTAX_RAW, "")
++                    if !rev2.ok {
++                        vm_throw_type(mut vm, rev2.err_msg)
++                        return .Some(SLOT_UNDEF)
++                    }
++                    let encoded2: str = bi_typed_hex_encode(rev2.bytes)
++                    let tok2: str = secret_seal_slice_vm(mut vm.std_state.secrets, encoded2)
++                    let tsid2: u32 = str_alloc(mut vm.strs, tok2)
++                    return .Some(std_label_secret(mut vm, val_str(tsid2), tok2))
++                }
++            }
++        }
++    }
++
++    .None
++}
++
+ fn lbl_has_any_labeled(this_val: Slot, args: Vec<Slot>) -> bool {
+     if val_is_lbl(this_val) { return true }
+     for i in 0..args.len() {
+@@ -2318,7 +2596,7 @@ fn lbl_dispatch_native(
+     let direct_labeled: bool = lbl_has_any_labeled(this_val, args)
+     let deep_check: bool = cls == LBL_CLASS_LOG || cls == LBL_CLASS_PURE_NO_CB || cls == LBL_CLASS_JOIN
+         || cls == LBL_CLASS_SORT || cls == LBL_CLASS_ASSIGN || cls == LBL_CLASS_HOOK
+-        || cls == LBL_CLASS_ITERATE
++        || cls == LBL_CLASS_ITERATE || native_id == BI_TYPED_BUF_CONCAT
+     if !direct_labeled {
+         let nested_found: bool = false
+         if deep_check {
+@@ -2515,7 +2793,7 @@ fn lbl_dispatch_native(
+         vm.labels.crossed = carry
+         let run_args: Vec<Slot> = []
+         if op_name == "JSON.stringify" && plain_args.len() > 0u64 {
+-            let stripped: Slot = lbl_clone_plain_and_collect(mut vm, plain_args[0u64], 0u32)
++            let stripped: Slot = lbl_clone_for_json_stringify(mut vm, plain_args[0u64], 0u32)
+             run_args.push(stripped)
+             for i in 1..plain_args.len() { run_args.push(plain_args[i]) }
+         } else {
+@@ -2532,12 +2810,58 @@ fn lbl_dispatch_native(
+         let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, run_args, is_ctor)
+         vm.labels.in_mode_depth = prev_depth
+         if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
++        if op_name == "JSON.parse" && vm.std_state.cfg.enabled && total_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, total_set)) {
++            let ls: Vec<str> = lbl_labels_of(vm, total_set)
++            let handles: Vec<str> = []
++            for li in 0..ls.len() {
++                if lbl_str_starts_with(ls[li], "secret:") {
++                    let s_b: [u8] = ls[li]
++                    if s_b.len > 7u64 {
++                        handles.push(std.text.from_utf8_lossy(s_b[7u64..s_b.len]))
++                    }
++                }
++            }
++            if handles.len() > 0u64 {
++                return std_label_sealed_tree(mut vm, out, handles, 0u32)
++            }
++        }
++        if op_name == "JSON.stringify" && vm.std_state.cfg.enabled && total_set != 0u32 && lbl_is_secret(lbl_labels_of(vm, total_set)) {
++            let jwrap: u32 = lbl_intern(mut vm, ["json:wrapped"])
++            total_set = lbl_union(mut vm, total_set, jwrap)
++        }
+         if prev_depth > 0u32 {
+             return lbl_relabel(mut vm, out, total_set)
+         }
+         return lbl_derived(mut vm, op_name, orig_inputs, out, total_set)
+     }
+ 
++    if native_id == BI_TYPED_BUF_CONCAT && plain_args.len() > 0u64 && val_is_obj(plain_args[0u64]) {
++        let prev_crossed: u32 = vm.labels.crossed
++        vm.labels.crossed = carry
++        let stripped_list: Slot = lbl_clone_plain_and_collect(mut vm, plain_args[0u64], 0u32)
++        let total_set: u32 = vm.labels.crossed
++        vm.labels.crossed = prev_crossed
++        if total_set != 0u32 && plain_args.len() >= 2u64 && !val_is_undef(plain_args[1u64]) && lbl_is_secret(lbl_labels_of(vm, total_set)) {
++            vm_throw_type(mut vm, "Cannot truncate a secret Buffer with Buffer.concat totalLength.")
++            return SLOT_UNDEF
++        }
++        let run_args: Vec<Slot> = [stripped_list]
++        for i in 1..plain_args.len() { run_args.push(plain_args[i]) }
++        let prev_depth: u32 = vm.labels.in_mode_depth
++        vm.labels.in_mode_depth = prev_depth + 1u32
++        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, run_args, is_ctor)
++        vm.labels.in_mode_depth = prev_depth
++        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
++        if prev_depth > 0u32 {
++            return lbl_relabel(mut vm, out, total_set)
++        }
++        return lbl_derived(mut vm, op_name, orig_inputs, out, total_set)
++    }
++
++    if lbl_try_std_secret_transform(mut vm, native_id, data, plain_this, plain_args, recv_pair.1, carry) is .Some(transformed) {
++        return transformed
++    }
++
+     let prev_depth: u32 = vm.labels.in_mode_depth
+     vm.labels.in_mode_depth = prev_depth + 1u32
+     let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
 diff --git a/psychoscript/src/os_abi.blood b/psychoscript/src/os_abi.blood
 index c57f73e..9bd55b0 100644
 --- a/psychoscript/src/os_abi.blood
 +++ b/psychoscript/src/os_abi.blood
-@@ -143,4 +143,5 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
+@@ -142,6 +142,7 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
+         std.sys.IoKind.NotEmpty => 39i64,
          std.sys.IoKind.TimedOut => 110i64,
          std.sys.IoKind.BrokenPipe => 32i64,
 +        std.sys.IoKind.UnexpectedEof => 5i64,
          std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
      }
-@@ -171,5 +172,5 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
+ }
+@@ -170,7 +171,7 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
+ ///   `OpenOptions::new().write(true).create_new(true)`), writes all bytes, and renames atomically.
  /// - On virtual/simulated `std.sys.Fs` layers (`temp_seed == (0, 0)`) or WASM, delegates to
  ///   `std.sys.Fs.write`.
 -priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs } {
 +priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs, std.os.Libc } {
      if p.len == 0u64 { return 2i64 }
      if std.text.find_byte_in(p, 0u64, p.len, 0u8) < p.len { return 22i64 }
-@@ -1066,5 +1067,5 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
+     os_mkdir_parents(p)
+@@ -1065,7 +1066,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
+     out
  }
-
+ 
 -layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
 +layer ps.StdSysOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
-@@ -1193,5 +1194,5 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+@@ -1192,7 +1193,7 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+ //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
  // ---------------------------------------------------------------------------
-
+ 
 -layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
 +layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+diff --git a/psychoscript/src/std_host.blood b/psychoscript/src/std_host.blood
+index 35dccfe..12d70cf 100644
+--- a/psychoscript/src/std_host.blood
++++ b/psychoscript/src/std_host.blood
+@@ -247,9 +247,81 @@ fn std_opt_field(mut vm: Vm, opts: Slot, name: str) -> Slot {
+     }
+ }
+ 
++/// Labels a sealed secret handle when VM labeling is enabled.
++fn std_label_secret(mut vm: Vm, s: Slot, handle: str) -> Slot {
++    if !vm.labels.cfg.enabled { return s }
++    lbl_make_with_labels(mut vm, s, ["secret:${handle}"])
++}
++
++/// Walks a parsed JSON tree and labels any string containing one of `handles`.
++fn std_label_sealed_tree(mut vm: Vm, s: Slot, handles: Vec<str>, depth: u32) -> Slot {
++    if !vm.labels.cfg.enabled || handles.len() == 0u64 || depth > vm.limits.max_value_depth { return s }
++    if val_is_str(s) {
++        let text: str = str_get_utf8(vm.strs, val_as_id(s))
++        let matched: Vec<str> = []
++        for i in 0..handles.len() {
++            if text.contains(handles[i]) {
++                matched.push("secret:${handles[i]}")
++            }
++        }
++        if matched.len() > 0u64 {
++            return lbl_make_with_labels(mut vm, s, matched)
++        }
++        return s
++    }
++    if !val_is_obj(s) { return s }
++    let oid: u32 = val_as_id(s)
++    if oid.to_u64() >= vm.heap.objs.len() { return s }
++    let k: u8 = vm.heap.objs[oid.to_u64()].kind
++    if k == KIND_ARRAY {
++        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
++        if p < vm.heap.arrays.len() {
++            let n: u64 = vm.heap.arrays[p].len()
++            for i in 0..n {
++                let it: Slot = vm.heap.arrays[p][i]
++                vm.heap.arrays[p][i] = std_label_sealed_tree(mut vm, it, handles, depth + 1u32)
++            }
++        }
++        return s
++    }
++    let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
++    for i in 0..props_n {
++        let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
++        if (pr.flags & PROP_ACCESSOR) == 0u8 && !pr.is_sym {
++            vm.heap.objs[oid.to_u64()].props[i].val = std_label_sealed_tree(mut vm, pr.val, handles, depth + 1u32)
++        }
++    }
++    s
++}
++
++/// Reads the hidden `_sealed_handles` list attached to a sealed `Response` object.
++priv fn std_resp_sealed_handles(mut vm: Vm, resp_slot: Slot) -> Vec<str> {
++    let out: Vec<str> = []
++    if !val_is_obj(resp_slot) { return out }
++    let hs: Slot = std_opt_field(mut vm, resp_slot, "_sealed_handles")
++    if !val_is_obj(hs) { return out }
++    let oid: u64 = val_as_id(hs).to_u64()
++    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_ARRAY { return out }
++    let p: u64 = vm.heap.objs[oid].payload.to_u64()
++    if p >= vm.heap.arrays.len() { return out }
++    for i in 0..vm.heap.arrays[p].len() {
++        let item: Slot = vm.heap.arrays[p][i]
++        if val_is_str(item) {
++            out.push(str_get_utf8(vm.strs, val_as_id(item)))
++        }
++    }
++    out
++}
++
+ /// Extracts raw bytes from a JS String, ArrayBuffer, or TypedArray/DataView.
+-fn std_extract_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
+-    if val_is_lbl(s) { return .None }
++fn std_extract_bytes(vm: Vm, raw_s: Slot) -> Option<Vec<u8>> {
++    let s: Slot = if val_is_lbl(raw_s) {
++        let pair: (Slot, u32) = lbl_unlabel(vm, raw_s)
++        if lbl_is_pending(lbl_labels_of(vm, pair.1)) { return .None }
++        pair.0
++    } else {
++        raw_s
++    }
+     if val_is_str(s) {
+         let text: str = str_get_utf8(vm.strs, val_as_id(s))
+         let bs: [u8] = text
+@@ -935,7 +1007,8 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+     if is_secret {
+         let vb: [u8] = val_str_v
+         let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, vb)
+-        return val_str(str_alloc(mut vm.strs, handle))
++        let hsid: u32 = str_alloc(mut vm.strs, handle)
++        return std_label_secret(mut vm, val_str(hsid), handle)
+     }
+     val_str(str_alloc(mut vm.strs, val_str_v))
+ }
+@@ -1068,12 +1141,33 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+             return std_reject_promise(mut vm, e)
+         }
+         let sid: u32 = str_alloc(mut vm.strs, sealed.text)
+-        return std_resolve_promise(mut vm, val_str(sid))
++        let out_s: Slot = if spec.kind == SEAL_KIND_PATHS && sealed.handles.len() > 0u64 && vm.labels.cfg.enabled {
++            let sb: [u8] = sealed.text
++            let labels: Vec<str> = []
++            for hi in 0..sealed.handles.len() {
++                let hs: u64 = sealed.handles[hi].start
++                let he: u64 = sealed.handles[hi].end
++                if hs < he && he <= sb.len {
++                    if he - hs >= 2u64 && sb[hs] == 34u8 && sb[he - 1u64] == 34u8 {
++                        hs += 1u64
++                        he -= 1u64
++                    }
++                    if hs < he {
++                        labels.push("secret:${std.text.from_utf8_lossy(sb[hs..he])}")
++                    }
++                }
++            }
++            if labels.len() > 0u64 { lbl_make_with_labels(mut vm, val_str(sid), labels) } else { val_str(sid) }
++        } else {
++            val_str(sid)
++        }
++        return std_resolve_promise(mut vm, out_s)
+     }
+     if is_secret {
+         let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, data_sl)
+         let sid: u32 = str_alloc(mut vm.strs, handle)
+-        return std_resolve_promise(mut vm, val_str(sid))
++        let labeled: Slot = std_label_secret(mut vm, val_str(sid), handle)
++        return std_resolve_promise(mut vm, labeled)
+     }
+     if !has_encoding {
+         let vec: Vec<u8> = []
+@@ -1351,11 +1445,12 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+                     if ename.len == 0u64 || ename.contains("=") || std_bytes_has_nul(ename) {
+                         return std_reject_coded(mut vm, "TypeError", "an environment variable name is non-empty and has no '=' or NUL", "")
+                     }
+-                    if !val_is_str(pr.val) {
++                    let ev_s: Slot = lbl_see_through(vm, pr.val)
++                    if !val_is_str(ev_s) {
+                         return std_reject_coded(mut vm, "TypeError", "the environment value ${ename} is a string", "")
+                     }
+                     env_keys.push(move ename)
+-                    env_vals.push(str_get_utf8(vm.strs, val_as_id(pr.val)))
++                    env_vals.push(str_get_utf8(vm.strs, val_as_id(ev_s)))
+                 }
+             }
+             let in_s: Slot = std_opt_field(mut vm, opt, "stdin")
+@@ -1380,7 +1475,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+     let argv_b: std.bytes.Bytes = std.bytes.Bytes.new()
+     let prog_raw_bytes: Vec<u8> = []
+     for i in 0..argc {
+-        let item: Slot = vm.heap.arrays[cp][i]
++        let item: Slot = lbl_see_through(vm, vm.heap.arrays[cp][i])
+         if !val_is_str(item) {
+             return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
+         }
+@@ -1605,7 +1700,7 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
+     if do_seal {
+         let h: str = secret_seal_vm(mut vm.std_state.secrets, made)
+         let sid: u32 = str_alloc(mut vm.strs, h)
+-        return val_str(sid)
++        return std_label_secret(mut vm, val_str(sid), h)
+     }
+     std_make_array_buffer(mut vm, move made)
+ }
+@@ -1888,7 +1983,8 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
+         }
+     }
+     let handle: str = secret_seal_vm(mut vm.std_state.secrets, out)
+-    val_str(str_alloc(mut vm.strs, handle))
++    let hsid: u32 = str_alloc(mut vm.strs, handle)
++    std_label_secret(mut vm, val_str(hsid), handle)
+ }
+ 
+ priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+@@ -2111,7 +2207,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+         let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+         let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
+         if pair.1 { break }
+-        let part: Slot = pair.0
++        let part: Slot = lbl_see_through(vm, pair.0)
+         if std_is_blob_obj(mut vm, part) {
+             let bs: Slot = std_opt_field(mut vm, part, "_bytes")
+             let chunk: Vec<u8> = std_extract_bytes(vm, bs) ?? []
+@@ -2328,7 +2424,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+         for i in 0..n {
+             if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+                 let ename: str = std_multipart_escape_name(pair.0)
+-                let val_s: Slot = pair.1
++                let val_s: Slot = lbl_see_through(vm, pair.1)
+                 out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${ename}\"")
+                 if std_is_blob_obj(mut vm, val_s) {
+                     let fn_slot: Slot = std_opt_field(mut vm, val_s, "name")
+@@ -2508,8 +2604,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+             std_make_blob_obj_lm(mut vm, move raw_b, mime, true, named, has_lm, lm_ms)
+         }
+     } else {
++        let vset: u32 = lbl_set_of(vm, raw_v)
+         let vs_opt: Option<u32> = ops_to_string(mut vm, raw_v)
+-        match vs_opt { .Some(sid) => val_str(sid), .None => return SLOT_UNDEF }
++        match vs_opt { .Some(sid) => lbl_relabel(mut vm, val_str(sid), vset), .None => return SLOT_UNDEF }
+     }
+     let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+     let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+@@ -2922,7 +3019,13 @@ priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+     }
+     let txt: str = std.text.from_utf8_lossy(data.view_of())
+     let sid: u32 = str_alloc(mut vm.strs, txt)
+-    std_resolve_promise(mut vm, val_str(sid))
++    let handles: Vec<str> = std_resp_sealed_handles(mut vm, this_val)
++    let out: Slot = if handles.len() > 0u64 {
++        std_label_sealed_tree(mut vm, val_str(sid), handles, 0u32)
++    } else {
++        val_str(sid)
++    }
++    std_resolve_promise(mut vm, out)
+ }
+ 
+ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+@@ -2931,8 +3034,16 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+         .Err(rej) => return rej,
+     }
+     let txt: str = std.text.from_utf8_lossy(data.view_of())
++    let handles: Vec<str> = std_resp_sealed_handles(mut vm, this_val)
+     match bi_json_parse_str(mut vm, txt) {
+-        .Some(v) => std_resolve_promise(mut vm, v)
++        .Some(v) => {
++            let out: Slot = if handles.len() > 0u64 {
++                std_label_sealed_tree(mut vm, v, handles, 0u32)
++            } else {
++                v
++            }
++            std_resolve_promise(mut vm, out)
++        }
+         .None => {
+             if vm.has_exception {
+                 let e: Slot = vm.exception
+@@ -3119,10 +3230,11 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
+ }
+ 
+ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+-    if args.len() == 0u64 || !val_is_str(args[0u64]) {
++    let url_slot: Slot = if args.len() > 0u64 { lbl_see_through(vm, args[0u64]) } else { SLOT_UNDEF }
++    if args.len() == 0u64 || !val_is_str(url_slot) {
+         return std_reject_coded(mut vm, "TypeError", "fetch needs a URL", "")
+     }
+-    let raw_url: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
++    let raw_url: str = str_get_utf8(vm.strs, val_as_id(url_slot))
+     let method: str = "GET"
+     let redirect_mode: str = "follow"
+     let seal_opt: Option<SealSpec> = .None
+@@ -3155,7 +3267,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+         }
+         let rs: Slot = std_opt_field(mut vm, init, "redirect")
+         if val_is_str(rs) { redirect_mode = str_get_utf8(vm.strs, val_as_id(rs)) }
+-        let hs: Slot = std_opt_field(mut vm, init, "headers")
++        let hs: Slot = lbl_see_through(vm, std_opt_field(mut vm, init, "headers"))
+         if val_is_obj(hs) {
+             let hoid: u32 = val_as_id(hs)
+             let hk: u8 = vm.heap.objs[hoid.to_u64()].kind
+@@ -3173,17 +3285,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+                     let pr: Prop = vm.heap.objs[hoid.to_u64()].props[i]
+                     if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
+                     let k: str = str_get_utf8(vm.strs, pr.key)
+-                    if !val_is_str(pr.val) {
++                    let hv_slot: Slot = lbl_see_through(vm, pr.val)
++                    if !val_is_str(hv_slot) {
+                         return std_reject_coded(mut vm, "TypeError", "a header is a name and a value", "")
+                     }
+-                    let v: str = str_get_utf8(vm.strs, val_as_id(pr.val))
++                    let v: str = str_get_utf8(vm.strs, val_as_id(hv_slot))
+                     if first_ct.len == 0u64 && std_ascii_lower(k) == "content-type" { first_ct = v.clone() }
+                     hkeys.push(move k)
+                     hvals.push(move v)
+                 }
+             }
+         }
+-        let bs_slot: Slot = std_opt_field(mut vm, init, "body")
++        let bs_slot: Slot = lbl_see_through(vm, std_opt_field(mut vm, init, "body"))
+         if !val_is_nullish(bs_slot) {
+             if method == "GET" || method == "HEAD" {
+                 return std_reject_coded(mut vm, "TypeError", "A ${method} request has no body.", "")
+@@ -3543,12 +3656,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+         let out_hkeys: Vec<str> = resp.header_keys
+         let out_hvals: Vec<str> = resp.header_vals
+         let out_body: Vec<u8> = resp.body
++        let sealed_handles: Vec<str> = []
+         if seal_opt is .Some(spec) {
+             let sealed: SealedResult = seal_apply(spec, out_body.view_of(), mut vm.std_state.secrets)
+             if sealed.unseal_err != UNSEAL_NONE {
+                 return std_reject_coded(mut vm, "TypeError", seal_unseal_message(sealed.unseal_err, "the response"), "")
+             }
+             let sb: [u8] = sealed.text
++            for hi in 0..sealed.handles.len() {
++                let hs: u64 = sealed.handles[hi].start
++                let he: u64 = sealed.handles[hi].end
++                if hs < he && he <= sb.len {
++                    if he - hs >= 2u64 && sb[hs] == 34u8 && sb[he - 1u64] == 34u8 {
++                        hs += 1u64
++                        he -= 1u64
++                    }
++                    if hs < he {
++                        sealed_handles.push(std.text.from_utf8_lossy(sb[hs..he]))
++                    }
++                }
++            }
+             let new_body: Vec<u8> = []
+             for i in 0..sb.len { new_body.push(sb[i]) }
+             out_body = move new_body
+@@ -3566,6 +3693,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+         let resp_obj: Slot = std_make_response_obj(
+             mut vm, resp.status, resp.status_text, final_url, redirected, out_hkeys, out_hvals, move out_body,
+         )
++        if sealed_handles.len() > 0u64 && val_is_obj(resp_obj) {
++            let haid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
++            let hap: u64 = vm.heap.objs[haid.to_u64()].payload.to_u64()
++            for hi in 0..sealed_handles.len() {
++                let hsid: u32 = str_alloc(mut vm.strs, sealed_handles[hi])
++                vm.heap.arrays[hap].push(val_str(hsid))
++            }
++            std_set_own_prop(mut vm, val_as_id(resp_obj), "_sealed_handles", val_obj(haid), PROP_HIDDEN)
++        }
+         return std_resolve_promise(mut vm, resp_obj)
+     }
+ }
+\ No newline at end of file
 diff --git a/psychoscript/src/std_zip.blood b/psychoscript/src/std_zip.blood
-index 3fc9dc6..70136d2 100644
+index 3fc9dc6..892085e 100644
 --- a/psychoscript/src/std_zip.blood
 +++ b/psychoscript/src/std_zip.blood
-@@ -9,13 +9,4 @@
+@@ -8,15 +8,6 @@
+ ///   dynamic Huffman) with CRC-32 (`std.hash.crc32`) and 1 GiB zip-bomb protection.
  namespace ps;
-
+ 
 -const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50u32
 -const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50u32
 -const ZIP_END_OF_DIR: u32 = 0x0605_4b50u32
@@ -101,9 +818,11 @@ index 3fc9dc6..70136d2 100644
 -const ZIP_DOS_DATE: u16 = 0x0021u16            // 1980-01-01
  const ZIP_DEFAULT_FILE_MODE: u32 = 33188u32    // 0o100644
  const ZIP_DEFAULT_DIR_MODE: u32 = 16877u32     // 0o040755
-@@ -28,35 +19,4 @@ struct ZipEntry {
+ const ZIP_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+@@ -27,37 +18,6 @@ struct ZipEntry {
+     mode: u32
  }
-
+ 
 -// ---------------------------------------------------------------------------
 -// Little-endian helpers
 -// ---------------------------------------------------------------------------
@@ -137,9 +856,11 @@ index 3fc9dc6..70136d2 100644
 -
  struct DeflateBitWriter {
      out: std.bytes.Bytes
-@@ -242,412 +202,69 @@ priv fn zip_deflate_raw(data: [u8]) -> Vec<u8> {
+     bit_buf: u64
+@@ -241,414 +201,71 @@ priv fn zip_deflate_raw(data: [u8]) -> Vec<u8> {
+     res
  }
-
+ 
 -// ---------------------------------------------------------------------------
 -// RFC 1951 Inflate (stored + fixed Huffman + dynamic Huffman, bounded)
 -// ---------------------------------------------------------------------------
@@ -219,7 +940,18 @@ index 3fc9dc6..70136d2 100644
 -        }
 -        idx += cnt
 -        first = (first + cnt) << 1u32
--    }
++priv const ZIP_LIMIT: str = "an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB"
++
++priv fn zip_failure(e: zip.Error) -> str {
++    match e {
++        .TooManyEntries { .. } | .ArchiveTooLarge { .. } | .EntryTooLarge { .. } |
++        .AggregateTooLarge { .. } | .InflatedTooLarge { .. } | .InvalidName { .. } => ZIP_LIMIT,
++        .SizeMismatch => "the data is not a zip archive: an entry's size doesn't match its header",
++        .Truncated => "the data is not a zip archive: it ends in the middle of a record",
++        .DuplicateEntry => "the data is not a zip archive: duplicate entry name",
++        .Unsupported { .. } => "the data is not a zip archive: unsupported ZIP feature",
++        _ => "the data is not a zip archive: malformed archive",
+     }
 -    .None
 -}
 -
@@ -355,18 +1087,7 @@ index 3fc9dc6..70136d2 100644
 -            return .Err("an entry doesn't inflate")
 -        }
 -        if bfinal != 0u32 { break }
-+priv const ZIP_LIMIT: str = "an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB"
-+
-+priv fn zip_failure(e: zip.Error) -> str {
-+    match e {
-+        .TooManyEntries { .. } | .ArchiveTooLarge { .. } | .EntryTooLarge { .. } |
-+        .AggregateTooLarge { .. } | .InflatedTooLarge { .. } | .InvalidName { .. } => ZIP_LIMIT,
-+        .SizeMismatch => "the data is not a zip archive: an entry's size doesn't match its header",
-+        .Truncated => "the data is not a zip archive: it ends in the middle of a record",
-+        .DuplicateEntry => "the data is not a zip archive: duplicate entry name",
-+        .Unsupported { .. } => "the data is not a zip archive: unsupported ZIP feature",
-+        _ => "the data is not a zip archive: malformed archive",
-     }
+-    }
 -    .Ok(out)
 -}
 -
@@ -386,7 +1107,7 @@ index 3fc9dc6..70136d2 100644
 -    zip_push_u16(mut out, nlen)
 -    zip_push_u16(mut out, 0u16) // no extra field
  }
-
+ 
  fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
 -    if entries.len() > 65535u64 {
 -        return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
@@ -404,6 +1125,24 @@ index 3fc9dc6..70136d2 100644
 -        let off64: u64 = out.len()
 -        if off64 > 0xffff_ffffu64 || body_len > 0xffff_ffffu64 || raw.len > 0xffff_ffffu64 {
 -            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+-        }
+-        let name_b: [u8] = entries[i].name
+-        if name_b.len > 65535u64 {
+-            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+-        }
+-        let csize: u32 = body_len.to_u32()
+-        let usize_: u32 = raw.len.to_u32()
+-        let nlen: u16 = name_b.len.to_u16()
+-        let offset: u32 = off64.to_u32()
+-
+-        // Local file header + name + body
+-        zip_push_u32(mut out, ZIP_LOCAL_HEADER)
+-        zip_write_shared(mut out, method, crc, csize, usize_, nlen)
+-        for k in 0..name_b.len { out.push_byte(name_b[k]) }
+-        if use_deflate {
+-            for k in 0..packed.len() { out.push_byte(packed[k]) }
+-        } else {
+-            for k in 0..raw.len { out.push_byte(raw[k]) }
 +    if entries.len() > 65535 { return .Err(ZIP_LIMIT) }
 +    let archive = zip.Archive.new()
 +    let total: u64 = 0
@@ -426,24 +1165,6 @@ index 3fc9dc6..70136d2 100644
 +            uncompressed_size: raw.len,
 +            raw_compressed: move body,
          }
--        let name_b: [u8] = entries[i].name
--        if name_b.len > 65535u64 {
--            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
--        }
--        let csize: u32 = body_len.to_u32()
--        let usize_: u32 = raw.len.to_u32()
--        let nlen: u16 = name_b.len.to_u16()
--        let offset: u32 = off64.to_u32()
--
--        // Local file header + name + body
--        zip_push_u32(mut out, ZIP_LOCAL_HEADER)
--        zip_write_shared(mut out, method, crc, csize, usize_, nlen)
--        for k in 0..name_b.len { out.push_byte(name_b[k]) }
--        if use_deflate {
--            for k in 0..packed.len() { out.push_byte(packed[k]) }
--        } else {
--            for k in 0..raw.len { out.push_byte(raw[k]) }
--        }
 -
 -        // Central directory header
 -        zip_push_u32(mut dir, ZIP_CENTRAL_HEADER)
@@ -481,7 +1202,7 @@ index 3fc9dc6..70136d2 100644
 -    .Ok(res)
 +    .Ok(archive.to_bytes())
  }
-
+ 
  fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
 -    if data.len < 22u64 {
 -        return .Err("the data is not a zip archive: it has no end-of-directory record")
@@ -495,21 +1216,21 @@ index 3fc9dc6..70136d2 100644
 -        }
 -        if scan == 0u64 { break }
 -        scan -= 1u64
+-    }
+-    let end: u64 = match eocd_at {
+-        .Some(p) => p,
+-        .None => return .Err("the data is not a zip archive: it has no end-of-directory record"),
 +    if data.len < 22 { return .Err("the data is not a zip archive: it has no end-of-directory record") }
 +    let limits = zip.Options {
 +        max_entries: 65535, max_archive_bytes: 0xffff_ffff,
 +        max_entry_bytes: ZIP_MAX_ARCHIVE_BYTES, max_inflate_bytes: ZIP_MAX_ARCHIVE_BYTES,
 +        max_inflated_bytes: ZIP_MAX_ARCHIVE_BYTES,
      }
--    let end: u64 = match eocd_at {
--        .Some(p) => p,
--        .None => return .Err("the data is not a zip archive: it has no end-of-directory record"),
+-    if end + 22u64 > data.len {
+-        return .Err("the data is not a zip archive: it ends in the middle of a record")
 +    let archive = try { zip.Archive.from_bytes_with(data, limits)? } catch {
 +        e => return .Err(zip_failure(e)),
      }
--    if end + 22u64 > data.len {
--        return .Err("the data is not a zip archive: it ends in the middle of a record")
--    }
 -    let count: u64 = zip_read_u16(data, end + 10u64).to_u64()
 -    let dir_off: u64 = zip_read_u32(data, end + 16u64).to_u64()
 -
@@ -578,13 +1299,6 @@ index 3fc9dc6..70136d2 100644
 -        }
 -        if std.hash.crc32(content.view_of()) != crc {
 -            return .Err("the entry ${name} doesn't match its checksum")
--        }
--        remaining -= content.len()
--        let raw_mode: u32 = ext_attrs >> 16u32
--        let mode: u32 = if raw_mode == 0u32 {
--            if name.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
--        } else {
--            raw_mode
 +    let entries = archive.entries()
 +    let result: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(entries.len)
 +    for i in 0..entries.len {
@@ -593,6 +1307,13 @@ index 3fc9dc6..70136d2 100644
 +            zip.Error.CrcMismatch => return .Err("the entry ${entry.path} doesn't match its checksum"),
 +            e => return .Err(zip_failure(e)),
          }
+-        remaining -= content.len()
+-        let raw_mode: u32 = ext_attrs >> 16u32
+-        let mode: u32 = if raw_mode == 0u32 {
+-            if name.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
+-        } else {
+-            raw_mode
+-        }
 -        entries.push(ZipEntry { name: move name, data: move content, mode })
 +        let mode = if entry.unix_mode != 0 { entry.unix_mode.to_u32() }
 +            else if entry.path.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
@@ -601,14 +1322,98 @@ index 3fc9dc6..70136d2 100644
 -    .Ok(entries)
 +    .Ok(result)
  }
-
+ 
+ // ---------------------------------------------------------------------------
+@@ -657,6 +274,7 @@ fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
+ 
+ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+     let entries: Vec<ZipEntry> = []
++    let any_secret: bool = false
+     if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
+         let it_opt: Option<Slot> = iter_get_ctx(mut vm, args[0u64], 0u32)
+         let it: Slot = match it_opt {
+@@ -692,6 +310,7 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+                         if !rev.ok {
+                             return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+                         }
++                        if rev.secrets.len() > 0u64 { any_secret = true }
+                         rev.bytes
+                     }
+                     .None => return std_reject_coded(mut vm, "TypeError", "the data of zip entry ${name} is a string or bytes", ""),
+@@ -711,6 +330,12 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+     }
+     match zip_create_bytes(entries) {
+         .Ok(bytes) => {
++            if any_secret {
++                let handle: str = secret_seal_vm(mut vm.std_state.secrets, bytes)
++                let sid: u32 = str_alloc(mut vm.strs, handle)
++                let sealed: Slot = std_label_secret(mut vm, val_str(sid), handle)
++                return std_resolve_promise(mut vm, sealed)
++            }
+             let u: Slot = std_make_uint8_array(mut vm, move bytes)
+             std_resolve_promise(mut vm, u)
+         }
 diff --git a/psychoscript/src/strings.blood b/psychoscript/src/strings.blood
 index 00dcba8..184853a 100644
 --- a/psychoscript/src/strings.blood
 +++ b/psychoscript/src/strings.blood
-@@ -1699,5 +1699,4 @@ priv fn str_push_entry(
+@@ -1698,7 +1698,6 @@ priv fn str_push_entry(
+ /// The common case appends a slot: `grow_refs` is already in step with `entries`, so the
  /// entry goes in whole instead of a blank one being pushed, caught up and then overwritten.
  @inline
 -@inline
  priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -> u32 {
      if tbl.free_ids.is_empty() && tbl.grow_refs.len() == tbl.entries.len() {
+         tbl.entries.push(StrEntry {
+diff --git a/psychoscript/src/vm_ops.blood b/psychoscript/src/vm_ops.blood
+index 5f84625..a782e3e 100644
+--- a/psychoscript/src/vm_ops.blood
++++ b/psychoscript/src/vm_ops.blood
+@@ -563,7 +563,15 @@ fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> n
+         let got: Option<Slot> = ops_get_prop(mut vm, inner, key, is_sym)
+         if got is .None { return .None }
+         let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+-        if val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_)) {
++        let typed_get: bool = false
++        if val_is_obj(inner) && !is_sym {
++            let ik: u8 = ops_obj_kind(vm, val_as_id(inner))
++            if ik == KIND_TYPED_VIEW || ik == KIND_STORAGE {
++                let ktxt: str = str_get_utf8(vm.strs, key)
++                typed_get = key == ATOM_LENGTH || ktxt == "byteLength" || ktxt == "byteOffset" || ktxt == "buffer" || str_parse_array_index(vm.strs, key) is .Some(_)
++            }
++        }
++        if (val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_))) || typed_get {
+             let kslot: Slot = val_str(key)
+             let d: Slot = lbl_derived(mut vm, "get", [obj, kslot], r, set)
+             if vm.has_exception || vm.has_fatal { return .None }
+@@ -622,13 +630,16 @@ fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Hos
+         if got is .None { return .None }
+         let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+         let set: u32 = lbl_union(mut vm, op.1, kp.1)
+-        if val_is_str(op.0) {
++        let is_typed_inner: bool = val_is_obj(op.0) && (ops_obj_kind(vm, val_as_id(op.0)) == KIND_TYPED_VIEW || ops_obj_kind(vm, val_as_id(op.0)) == KIND_STORAGE)
++        if val_is_str(op.0) || is_typed_inner {
+             let own: bool = false
+             if val_is_num(kp.0) {
+                 own = true
+             } else if val_is_str(kp.0) {
+                 let ksid: u32 = str_intern_id(mut vm.strs, val_as_id(kp.0))
++                let ktxt: str = str_get_utf8(vm.strs, ksid)
+                 own = ksid == ATOM_LENGTH || str_parse_array_index(vm.strs, ksid) is .Some(_)
++                    || (is_typed_inner && (ktxt == "byteLength" || ktxt == "byteOffset" || ktxt == "buffer"))
+             } else if val_is_big(kp.0) {
+                 own = true
+             }
+diff --git a/regex/package.blood b/regex/package.blood
+index b46800c..d167c73 100644
+--- a/regex/package.blood
++++ b/regex/package.blood
+@@ -7,7 +7,6 @@ Package {
+     caps: []
+     test_caps: []
+     batches: [
+-        Batch { name: "regex", include: ["pkg/regex/*.blood"], exclude: ["pkg/regex/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Leaf], include: ["pkg/regex/*_tests.blood"] }
++        Batch { name: "regex", include: ["pkg/regex/*.blood"] }
+     ]
+ }

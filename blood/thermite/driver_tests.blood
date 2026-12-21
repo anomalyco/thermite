@@ -26,3 +26,90 @@ test "pure plan results respect pack, ordered input and run isolation" {
         assert thermite.call_plan(plan_test_plugin("second"), input)?.as_i64() == .Some(7)
     }
 }
+
+priv fn driver_test_plugin(hash: str) -> thermite.Plugin {
+    thermite.Plugin {
+        hash: hash.clone(), name: "fixture", modules: ["driver.js"], folder: "", source: "", data: 0,
+        raw_defaults: jv.null(), components: .None, component_names: [],
+        manifest: thermite.Manifest { name: "fixture", contract: 1, config: [], ctx: "", auth: .None },
+    }
+}
+
+priv fn driver_test_reveal_secret(marker: jv.Json) -> str needs { thermite.HandleStore } {
+    let id: str = jv.Json.get(marker, "$$secret").as_str() ?? ""
+    let bytes: Vec<u8> = thermite.HandleStore.value(id) ?? []
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "driver secret transforms encode real bytes on host via btoa, Buffer, and TextEncoder" {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+        thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("driver-seed"))
+        let pin = jv.obj()
+        let _ = thermite.HandleStore.put("local:auth", thermite_vt_text("tskey-auth-k123\"\\n"), pin)
+        let p = driver_test_plugin("sec-xform")
+        thermite.PluginBox.keep("sec-xform|driver.js", "return { async apply({ props }) { const y = 'token: ' + props.secret; const u = 'café: ' + props.secret; const te = new TextEncoder(); return { btoa: btoa(y), bufB64: Buffer.from(u, 'utf8').toString('base64'), bufB64Url: Buffer.from(y).toString('base64url'), bufHex: Buffer.from(y).toString('hex'), teB64: te.encode(u).toBase64(), teB64Url: te.encode(y).toBase64({ alphabet: 'base64url', omitPadding: true }), teHex: te.encode(y).toHex() }; } }")
+        let input = jv.parse("{\"props\":{\"secret\":{\"$$secret\":\"local:auth\"}}}")?
+        let out = thermite.call_driver(p, ".", "apply", .None, input)?
+        // Expected: "token: tskey-auth-k123\"\\n" -> base64 "dG9rZW46IHRza2V5LWF1dGgtazEyMyJcbg=="
+        // Expected UTF-8: "café: tskey-auth-k123\"\\n" -> "Y2Fmw6k6IHRza2V5LWF1dGgtazEyMyJcbg=="
+        assert driver_test_reveal_secret(jv.Json.get(out, "btoa")) == "dG9rZW46IHRza2V5LWF1dGgtazEyMyJcbg=="
+        assert driver_test_reveal_secret(jv.Json.get(out, "bufB64")) == "Y2Fmw6k6IHRza2V5LWF1dGgtazEyMyJcbg=="
+        assert driver_test_reveal_secret(jv.Json.get(out, "bufB64Url")) == "dG9rZW46IHRza2V5LWF1dGgtazEyMyJcbg"
+        assert driver_test_reveal_secret(jv.Json.get(out, "teB64")) == "Y2Fmw6k6IHRza2V5LWF1dGgtazEyMyJcbg=="
+        assert driver_test_reveal_secret(jv.Json.get(out, "teB64Url")) == "dG9rZW46IHRza2V5LWF1dGgtazEyMyJcbg"
+        assert driver_test_reveal_secret(jv.Json.get(out, "bufHex")) == "746f6b656e3a2074736b65792d617574682d6b313233225c6e"
+        assert driver_test_reveal_secret(jv.Json.get(out, "teHex")) == "746f6b656e3a2074736b65792d617574682d6b313233225c6e"
+    }
+}
+
+test "driver secret labels fail closed on slicing, indexing, iteration, comparison, and bad encodings" {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+        thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("driver-fail-seed"))
+        let _ = thermite.HandleStore.put("local:tok", thermite_vt_text("hunter2"), jv.obj())
+        let input = jv.parse("{\"props\":{\"secret\":{\"$$secret\":\"local:tok\"}}}")?
+        let bad_cases: Vec<(str, str)> = [
+            ("slice", "return { async apply({ props }) { return props.secret.slice(0, 4); } }"),
+            ("index", "return { async apply({ props }) { return props.secret[0]; } }"),
+            ("length", "return { async apply({ props }) { return props.secret.length; } }"),
+            ("buf_index", "return { async apply({ props }) { return Buffer.from(props.secret)[0]; } }"),
+            ("buf_len", "return { async apply({ props }) { return Buffer.from(props.secret).length; } }"),
+            ("buf_b64_in", "return { async apply({ props }) { return Buffer.from(props.secret, 'base64').toString('hex'); } }"),
+            ("compare", "return { async apply({ props }) { return props.secret === 'hunter2'; } }"),
+            ("iter", "return { async apply({ props }) { let n = 0; for (const c of props.secret) n++; return n; } }"),
+            ("rand_slice", "return { async apply() { const s = crypto.randomSecret(16, 'abc'); return s.slice(0, 2); } }"),
+        ]
+        for pair in bad_cases {
+            let p = driver_test_plugin("fail-${pair.0}")
+            thermite.PluginBox.keep("fail-${pair.0}|driver.js", pair.1)
+            let failed: bool = try {
+                let _ = thermite.call_driver(p, ".", "apply", .None, input)?
+                false
+            } catch {
+                _ => true
+            }
+            assert failed
+        }
+    }
+}
+
+test "driver secret labels allow safe presence checks, Headers, URLSearchParams, and nested JSON.stringify" {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+        thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("driver-safe-seed"))
+        let _ = thermite.HandleStore.put("local:k", thermite_vt_text("a\"b"), jv.obj())
+        let p = driver_test_plugin("sec-safe")
+        thermite.PluginBox.keep("sec-safe|driver.js", "return { async apply({ props }) { const s = props.secret; const checks = { ty: typeof s, notNull: s !== null && s !== undefined, truthy: !!s, ifOk: s ? true : false, nullish: (s ?? null) !== null, notArr: !Array.isArray(s) }; const h = new Headers(); h.set('Authorization', 'Bearer ' + s); const u = new URL('https://example.com/api'); u.searchParams.set('k', s); const inner = JSON.stringify({ password: s }); const outer = JSON.stringify({ payload: inner }); return { checks, outer }; } }")
+        let input = jv.parse("{\"props\":{\"secret\":{\"$$secret\":\"local:k\"}}}")?
+        let out = thermite.call_driver(p, ".", "apply", .None, input)?
+        assert jv.Json.get(jv.Json.get(out, "checks"), "ty").as_str() == .Some("string")
+        assert jv.Json.get(jv.Json.get(out, "checks"), "notNull").as_bool() == .Some(true)
+        assert jv.Json.get(jv.Json.get(out, "checks"), "truthy").as_bool() == .Some(true)
+        assert jv.Json.get(jv.Json.get(out, "checks"), "ifOk").as_bool() == .Some(true)
+        assert jv.Json.get(jv.Json.get(out, "checks"), "nullish").as_bool() == .Some(true)
+        assert jv.Json.get(jv.Json.get(out, "checks"), "notArr").as_bool() == .Some(true)
+        // Nested JSON.stringify bumped the token to json: 1 so an outer JSON envelope escapes twice.
+        let outer = jv.Json.get(out, "outer")
+        let join = jv.Json.get(outer, "$$join")
+        assert jv.Json.is_arr(join)
+        assert jv.Json.get(join.items[1], "json").as_u64() == .Some(1)
+    }
+}
