@@ -276,7 +276,7 @@ jobs:
           codesign --verify --strict --verbose=2 "$bin"
           if [ "$THERMITE_DRY_RUN" != true ]; then
             codesign --verify --strict \
-              -R='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = "5NZ4Q7NXJ4"' \
+              -R='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "5NZ4Q7NXJ4"' \
               "$bin"
           fi
           test "$("$bin" --version)" = "thermite $THERMITE_VERSION"
