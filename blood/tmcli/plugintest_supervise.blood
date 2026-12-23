@@ -89,7 +89,9 @@ fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks
                 stopped = std.sys.Signal.number(s)
                 // The worker and everything it started: the whole group.
                 let kill: std.sys.Command = std.sys.command(std.sys.which("kill", std.sys.WhichMode.BinaryOnly) ?? "/bin/kill")
-                std.sys.arg(mut kill, "-KILL")
+                std.sys.arg(mut kill, "-s")
+                std.sys.arg(mut kill, "KILL")
+                std.sys.arg(mut kill, "--")
                 std.sys.arg(mut kill, "-$group")
                 let _ = try std.sys.Process.run_status(kill)
                 break
