@@ -5,14 +5,74 @@ priv fn backend_root(cfg: thermite.S3) -> str {
     "${cfg.prefix}/${cfg.project}/"
 }
 
-priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn backend_s3_base(cfg: thermite.S3) -> str {
     // A regional wildcard certificate cannot cover a multi-label bucket.
-    let base: str = if cfg.endpoint != "" || cfg.bucket.contains(".") { "/${cfg.bucket}/" } else { "/" }
+    if cfg.endpoint != "" || cfg.bucket.contains(".") { "/${cfg.bucket}/" } else { "/" }
+}
+
+priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+    let base: str = backend_s3_base(cfg)
     let key: str = if query == "" { backend_component("${backend_root(cfg)}$path").replace("%2F", "/") } else { "" }
     backend_send(cfg, BackendRequest {
         service: "s3", method, path: "$base$key", query: query.clone(),
         condition: condition.clone(), action: "", body: content.clone(),
     })?
+}
+
+priv fn backend_s3_bucket(cfg: thermite.S3, method: http.Method, query: str, content: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+    backend_send(cfg, BackendRequest {
+        service: "s3", method, path: backend_s3_base(cfg), query: query.clone(),
+        condition: "", action: "", body: content.clone(),
+    })?
+}
+
+priv fn backend_s3_error_code(reply: http.FetchReply) -> str {
+    let text: str = try { backend_body(reply)? } catch { _ => return "" }
+    let err = try { backend_xml(text, "Error")? } catch { _ => return "" }
+    err.code
+}
+
+/// Ensures the configured S3 state bucket exists, creating and hardening it on 404.
+/// Existing buckets (200) and buckets where the caller lacks ListBucket (403) are left untouched.
+fn thermite.s3_ensure_bucket(cfg: thermite.S3) needs { std.sys.Host } fails { thermite.StoreError } {
+    let head = backend_s3_bucket(cfg, http.Method.Head, "", "")?
+    if head.status == 200 || head.status == 403 { return }
+    if head.status != 404 { fail backend_status("S3 HeadBucket", head.status) }
+    let create_body: str = if cfg.r#region == "us-east-1" {
+        ""
+    } else {
+        "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>${cfg.r#region}</LocationConstraint></CreateBucketConfiguration>"
+    }
+    let created = backend_s3_bucket(cfg, http.Method.Put, "", create_body)?
+    if created.status == 409 {
+        let code: str = backend_s3_error_code(created)
+        if code == "BucketAlreadyExists" {
+            fail thermite.StoreError { text: "S3 bucket ${cfg.bucket} already exists in another AWS account; choose a different bucket name" }
+        }
+        if code != "BucketAlreadyOwnedByYou" { fail backend_status("S3 CreateBucket", created.status) }
+    } else if created.status != 200 {
+        fail backend_status("S3 CreateBucket", created.status)
+    }
+    let pab = backend_s3_bucket(
+        cfg, http.Method.Put, "publicAccessBlock=",
+        "<PublicAccessBlockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>",
+    )?
+    if pab.status != 200 && pab.status != 204 { fail backend_status("S3 PutPublicAccessBlock", pab.status) }
+    let ver = backend_s3_bucket(
+        cfg, http.Method.Put, "versioning=",
+        "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>",
+    )?
+    if ver.status != 200 && ver.status != 204 { fail backend_status("S3 PutBucketVersioning", ver.status) }
+    let own = backend_s3_bucket(
+        cfg, http.Method.Put, "ownershipControls=",
+        "<OwnershipControls xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>",
+    )?
+    if own.status != 200 && own.status != 204 { fail backend_status("S3 PutBucketOwnershipControls", own.status) }
+    let enc = backend_s3_bucket(
+        cfg, http.Method.Put, "encryption=",
+        "<ServerSideEncryptionConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BucketKeyEnabled>true</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>",
+    )?
+    if enc.status != 200 && enc.status != 204 { fail backend_status("S3 PutBucketEncryption", enc.status) }
 }
 
 priv fn backend_s3_etag(headers: str) -> str fails { thermite.StoreError } {
@@ -44,6 +104,10 @@ priv fn backend_get_response(reply: http.FetchReply) -> Option<thermite.RemoteOb
 
 fn thermite.s3_put(cfg: thermite.S3, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let reply = backend_s3(cfg, http.Method.Put, path, "", content, condition)?
+    if reply.status == 404 && backend_s3_error_code(reply) == "NoSuchBucket" {
+        thermite.s3_ensure_bucket(cfg)?
+        reply = backend_s3(cfg, http.Method.Put, path, "", content, condition)?
+    }
     if reply.status == 412 && condition != "" { return .None }
     if reply.status != 200 { fail backend_status("S3 PutObject", reply.status) }
     .Some(backend_s3_etag(reply.headers)?)

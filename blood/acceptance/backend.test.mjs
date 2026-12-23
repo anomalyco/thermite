@@ -655,3 +655,49 @@ test("S3 without ?kms= lazily creates one default KMS key per stage and cleans u
   assert.equal((await b.cmd("plan", ...dev)).summary.create, 0)
   assert.equal((await b.cmd("plan", ...prod)).summary.create, 0)
 })
+
+test("S3 automatically creates and hardens a missing state bucket on stage new, never on read-only plan", async t => {
+  const { fake, checkout } = await fixture(t, false, `s3://${bucket}/prefix?region=us-east-1`)
+  fake.bucketExists = false
+  const a = checkout()
+  await a.init()
+
+  // Read-only plan on a missing bucket must not create it.
+  const missing = await a.run(["plan", ...dev], "", 1)
+  assert.equal(fake.bucketExists, false)
+  assert.match(missing.diagnostics[0].message, /HTTP 404/)
+
+  // stage new bootstraps the bucket with safe defaults.
+  await a.cmd("stage", "new", "dev")
+  assert.equal(fake.bucketExists, true)
+  assert.equal(fake.bucketConfig.locationConstraint, "")
+  assert.match(fake.bucketConfig.publicAccessBlock, /<BlockPublicAcls>true<\/BlockPublicAcls>/)
+  assert.match(fake.bucketConfig.publicAccessBlock, /<RestrictPublicBuckets>true<\/RestrictPublicBuckets>/)
+  assert.match(fake.bucketConfig.versioning, /<Status>Enabled<\/Status>/)
+  assert.match(fake.bucketConfig.ownershipControls, /<ObjectOwnership>BucketOwnerEnforced<\/ObjectOwnership>/)
+  assert.match(fake.bucketConfig.encryption, /<SSEAlgorithm>AES256<\/SSEAlgorithm>/)
+
+  // Subsequent secret + apply works seamlessly.
+  await a.set(value, ...dev)
+  await a.cmd("apply", ...dev, "--yes")
+  assert.equal((await a.cmd("plan", ...dev)).summary.create, 0)
+})
+
+test("S3 bucket auto-bootstrap handles BucketAlreadyOwnedByYou race and fails on BucketAlreadyExists", async t => {
+  const { fake, checkout } = await fixture(t, false, `s3://${bucket}/prefix?region=us-east-1`)
+  const a = checkout()
+  await a.init()
+
+  // Another account owns the bucket name -> fail closed.
+  fake.bucketExists = false
+  fake.bucketTaken = true
+  const taken = await a.run(["stage", "new", "dev"], "", 1)
+  assert.match(taken.diagnostics[0].message, /already exists in another AWS account/)
+
+  // Race within the same account -> BucketAlreadyOwnedByYou succeeds and hardens.
+  fake.bucketTaken = false
+  fake.bucketRace = true
+  await a.cmd("stage", "new", "dev")
+  assert.equal(fake.bucketExists, true)
+  assert.match(fake.bucketConfig.versioning, /<Status>Enabled<\/Status>/)
+})

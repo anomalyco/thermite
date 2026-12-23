@@ -194,6 +194,10 @@ fn thermite.Store.save_owned(s: thermite.Store, mut state: thermite.State, holde
 }
 
 /// Whether a stack has a stage (D41): whether the stage's state is there, empty or not.
+fn thermite.Store.ensure_backend(s: thermite.Store) needs { std.sys.Host } fails { thermite.StoreError } {
+    if s.remote is .Some(.Amazon(cfg)) { thermite.s3_ensure_bucket(cfg)? }
+}
+
 fn thermite.Store.has_stage(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         return thermite_remote_head(cfg, thermite_remote_path(stack, stage))?.is_some()

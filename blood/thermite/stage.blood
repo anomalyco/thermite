@@ -84,6 +84,7 @@ pub fn thermite.Stack.create_stage(target: thermite.Stack, name: str) -> jv.Json
     let _ = thermite.stage_entry_of(dir)?
     let stack: str = thermite.stack_of(dir, project.root)
     let store = thermite.project_store(project)?
+    try { thermite.Store.ensure_backend(store)? } catch { thermite.StoreError { text } => fail thermite.store_failed(thermite.StoreError { text }) }
     if thermite_stage_exists(store, stack, stage)? {
         fail thermite.diag("E_STAGE_EXISTS", "${thermite.stack_named(stack)} has a stage $stage already", "run thermite plan --stage $stage")
     }

@@ -61,6 +61,16 @@ export class Backend {
   errors = []
   nextKey = 2
   delay = 0
+  bucketExists = true
+  bucketRace = false
+  bucketTaken = false
+  bucketConfig = {
+    locationConstraint: null,
+    publicAccessBlock: null,
+    versioning: null,
+    ownershipControls: null,
+    encryption: null,
+  }
   denyS3 = false
   denyDecrypt = false
   aliasRace = false
@@ -73,6 +83,43 @@ export class Backend {
     assert.equal(name, bucket)
     const key = parts.join("/")
     if (this.denyS3) return error(403, "AccessDenied")
+    if (!key && method === "HEAD") {
+      return this.bucketExists ? { status: 200 } : error(404, "NoSuchBucket")
+    }
+    if (!key && method === "PUT") {
+      const q = url.searchParams
+      const text = body.toString("utf8")
+      if (q.has("publicAccessBlock")) {
+        if (!this.bucketExists) return error(404, "NoSuchBucket")
+        this.bucketConfig.publicAccessBlock = text
+        return { status: 200 }
+      }
+      if (q.has("versioning")) {
+        if (!this.bucketExists) return error(404, "NoSuchBucket")
+        this.bucketConfig.versioning = text
+        return { status: 200 }
+      }
+      if (q.has("ownershipControls")) {
+        if (!this.bucketExists) return error(404, "NoSuchBucket")
+        this.bucketConfig.ownershipControls = text
+        return { status: 200 }
+      }
+      if (q.has("encryption")) {
+        if (!this.bucketExists) return error(404, "NoSuchBucket")
+        this.bucketConfig.encryption = text
+        return { status: 200 }
+      }
+      if (this.bucketTaken) return error(409, "BucketAlreadyExists")
+      if (this.bucketRace) {
+        this.bucketRace = false
+        this.bucketExists = true
+        return error(409, "BucketAlreadyOwnedByYou")
+      }
+      this.bucketExists = true
+      this.bucketConfig.locationConstraint = text
+      return { status: 200 }
+    }
+    if (!this.bucketExists) return error(404, "NoSuchBucket")
     if (method === "GET" && !key) {
       const q = url.searchParams
       assert.equal(q.get("list-type"), "2")
@@ -285,8 +332,11 @@ export async function fixture(t, local = false, url = backend) {
         clean(call.body, call.service)
         clean(call.url.href, "request URL")
         if (call.service === "s3") {
-          const path = decodeURIComponent(call.url.pathname).slice(`/${bucket}/`.length) || call.url.searchParams.get("prefix")
-          assert.ok([...projects].some(id => path?.startsWith(`prefix/${id}/`)), `bad S3 path: ${path}`)
+          const isBucketOp = decodeURIComponent(call.url.pathname) === `/${bucket}/` && (call.method === "HEAD" || call.method === "PUT")
+          if (!isBucketOp) {
+            const path = decodeURIComponent(call.url.pathname).slice(`/${bucket}/`.length) || call.url.searchParams.get("prefix")
+            assert.ok([...projects].some(id => path?.startsWith(`prefix/${id}/`)), `bad S3 path: ${path}`)
+          }
         }
       }
       for (const entry of readdirSync(home, { recursive: true, withFileTypes: true })) {

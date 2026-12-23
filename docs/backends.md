@@ -156,8 +156,7 @@ built CLI. The test uses a new project and leaves immutable test history.
 
 ## Amazon S3
 
-Use an existing S3 bucket with versioning enabled. On a new project, before
-deploying anything:
+On a new project, before deploying anything:
 
 ```sh
 thermite init
@@ -165,6 +164,13 @@ thermite backend set 's3://team-state/platform?region=us-east-1'
 thermite stage new dev
 thermite plan --stage dev
 ```
+
+If the S3 bucket does not exist yet, `thermite stage new` (or the first write)
+automatically creates it in the configured region and hardens it with public
+access blocked, versioning enabled, `BucketOwnerEnforced` ownership controls,
+and default `AES256` bucket encryption. Read-only commands (`plan`, `status`,
+`refresh`) never create a bucket. Existing buckets are used as-is and do not
+require `s3:CreateBucket` or `s3:PutBucket*` permissions.
 
 When `kms` is omitted, Thermite lazily creates a symmetric KMS key per project
 and stage at `alias/thermite/<project>/<stage>` in the same region the first
