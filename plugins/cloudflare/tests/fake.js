@@ -410,10 +410,43 @@ function formParts(request) {
 
 const noWorker = (state) => refused(state, 404, 10007, "This Worker does not exist on your account.")
 
-function workers(request, state, rest) {
+function workersAssetsUpload(request, state) {
+  const auth = String(request.headers.authorization ?? "")
+  const jwt = auth.startsWith("Bearer ") ? auth.slice(7) : ""
+  const sessions = state.workerAssetSessions ?? {}
+  const session = sessions[jwt]
+  if (session === undefined) return refused(state, 401, 10000, "Invalid assets upload token")
+  const parts = formParts(request)
+  const stored = { ...(state.workerAssets ?? {}) }
+  for (const [hash, content] of Object.entries(parts)) stored[hash] = content
+  const remaining = session.hashes.filter((hash) => stored[hash] === undefined)
+  if (remaining.length > 0) {
+    return { status: 202, body: { success: true, errors: [], messages: [], result: {} }, state: { ...state, workerAssets: stored } }
+  }
+  const completion = "complete:" + digest(JSON.stringify(session.manifest))
+  return {
+    status: 201,
+    body: { success: true, errors: [], messages: [], result: { jwt: completion } },
+    state: { ...state, workerAssets: stored, workerAssetSessions: without(sessions, jwt) },
+  }
+}
+
+function workers(request, state, rest, body = {}) {
   const scripts = state.scripts ?? {}
   const name = rest[0]
   const found = scripts[name]
+  if (rest.length === 2 && rest[1] === "assets-upload-session" && request.method === "POST") {
+    const manifest = body.manifest ?? {}
+    const stored = state.workerAssets ?? {}
+    const hashes = [...new Set(Object.values(manifest).map((entry) => entry.hash))].sort()
+    const missing = hashes.filter((hash) => stored[hash] === undefined)
+    if (missing.length === 0) {
+      return ok(state, { jwt: "complete:" + digest(JSON.stringify(manifest)), buckets: [] })
+    }
+    const jwt = "upload:" + digest(name + JSON.stringify(manifest))
+    const sessions = { ...(state.workerAssetSessions ?? {}), [jwt]: { hashes: missing, manifest } }
+    return ok({ ...state, workerAssetSessions: sessions }, { jwt, buckets: [missing] })
+  }
   if (rest.length === 1 && request.method === "PUT") {
     const parts = formParts(request)
     const metadata = JSON.parse(parts.metadata ?? "{}")
@@ -426,9 +459,10 @@ function workers(request, state, rest) {
     }
     const made = {
       id: name,
-      etag: digest(parts[main]),
+      etag: digest(parts[main] + (metadata.assets?.jwt ?? "")),
       main,
       bindings,
+      assets: metadata.assets === undefined ? undefined : { config: metadata.assets.config ?? {} },
       compatibility_date: metadata.compatibility_date,
       compatibility_flags: metadata.compatibility_flags ?? [],
       subdomain: found?.subdomain ?? false,
@@ -453,7 +487,7 @@ function workers(request, state, rest) {
   if (rest[1] === "settings" && request.method === "GET") {
     // A secret's text is never given back.
     const bindings = found.bindings.map((binding) => (binding.type === "secret_text" ? { name: binding.name, type: "secret_text" } : binding))
-    return ok(state, { bindings, compatibility_date: found.compatibility_date, compatibility_flags: found.compatibility_flags, logpush: false, tags: [], placement: {} })
+    return ok(state, { bindings, ...(found.assets === undefined ? {} : { assets: found.assets }), compatibility_date: found.compatibility_date, compatibility_flags: found.compatibility_flags, logpush: false, tags: [], placement: {} })
   }
   if (rest[1] === "secrets" && rest.length === 3 && request.method === "DELETE") {
     const made = { ...found, bindings: found.bindings.filter((binding) => binding.name !== rest[2]) }
@@ -1214,8 +1248,9 @@ export function handle(request, held) {
   }
   if (parts[0] === "accounts" && parts[2] === "cfd_tunnel") return tunnels(request, state, parts.slice(3), body)
   if (parts[0] === "accounts" && parts[2] === "workers" && parts[3] === "domains") return domains(request, state, parts.slice(4), body)
+  if (parts[0] === "accounts" && parts[2] === "workers" && parts[3] === "assets" && parts[4] === "upload") return workersAssetsUpload(request, state)
   if (parts[0] === "accounts" && parts[2] === "workers" && parts[3] === "scripts" && parts.length >= 5) {
-    const answered = workers(request, state, parts.slice(4))
+    const answered = workers(request, state, parts.slice(4), body)
     if (answered !== null) return answered
   }
   if (parts[0] === "accounts" && (parts[2] === "r2" || parts[2] === "storage" || parts[2] === "d1")) {
