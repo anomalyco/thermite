@@ -1,5 +1,18 @@
 name: Release
 
+# Builds, signs, verifies, and publishes Thermite for linux-x64, linux-arm64,
+# and macos-arm64 from one exact commit of dev, following the canonical Anomaly
+# release architecture:
+#
+# - build and staging jobs (build-*, verify-macos, homebrew-stage, aur-stage,
+#   npm-stage) run repository code with no environment, no secrets, and no
+#   id-token, and upload SHA256SUMS-verified artifacts with digest outputs.
+# - sign and publish jobs (sign-macos, publish, github, homebrew, record-brew,
+#   aur, record-aur, npm, record-npm) run in environment: release, check out
+#   only .github/release/ (plus /changelog/ for github), verify every downloaded
+#   artifact digest, and fetch AWS secrets only as step outputs via
+#   .github/release/with-secrets.sh.
+
 on:
   workflow_dispatch:
     inputs:
@@ -16,7 +29,7 @@ on:
         default: patch
         required: true
       dry_run:
-        description: Build and verify only
+        description: Build, sign (ad-hoc), and verify only
         type: boolean
         default: true
         required: true
@@ -28,20 +41,31 @@ concurrency:
   group: thermite-release
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  THERMITE_TEAM_ID: 5NZ4Q7NXJ4
+
 jobs:
-  build:
+  plan:
     if: github.ref == 'refs/heads/dev' && github.repository == 'anomalyco/thermite'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
-      digest: ${{ steps.pack.outputs.digest }}
+      channel: ${{ steps.plan.outputs.channel }}
+      tag: ${{ steps.plan.outputs.tag }}
+      notes-url: ${{ steps.plan.outputs.notes-url }}
+      service: ${{ steps.plan.outputs.service }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Require green CI for this revision
@@ -56,6 +80,20 @@ jobs:
           BUMP: ${{ inputs.bump }}
           CHANNEL: ${{ inputs.channel }}
         run: bash .github/release/plan.sh
+
+  # ---- Build: repository code; no environment, secrets, or id-token ----------
+
+  build-linux-x64:
+    needs: plan
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.24.0
@@ -63,70 +101,550 @@ jobs:
       - name: Install pinned Blood toolchain
         run: bash blood/scripts/ci-install.sh
       - name: Build and smoke-test Linux x64
-        id: pack
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
-          CHANNEL: ${{ inputs.channel }}
-        run: |
-          bash .github/release/package.sh
-          echo "digest=$(sha256sum dist/thermite-linux-x64.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TARGET: linux-x64
+        run: bash .github/release/package.sh
+      - id: upload
+        uses: ./.github/release/upload
         with:
-          name: thermite-linux-x64
-          path: dist/thermite-linux-x64.tar.gz
-          if-no-files-found: error
-          retention-days: 3
+          name: build-linux-x64
+          path: dist
+
+  build-linux-arm64:
+    needs: plan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Install pinned Blood toolchain
+        run: bash blood/scripts/ci-install.sh
+      - name: Build and smoke-test Linux arm64
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TARGET: linux-arm64
+        run: bash .github/release/package.sh
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-linux-arm64
+          path: dist
+
+  build-macos-arm64:
+    needs: plan
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Install pinned Blood toolchain
+        run: bash blood/scripts/ci-install.sh
+      - name: Build and smoke-test macOS arm64
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TARGET: macos-arm64
+        run: bash .github/release/package.sh
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-macos-arm64
+          path: dist
+
+  # ---- Sign: release environment; only .github/release/ is checked out -------
+
+  sign-macos:
+    needs: [plan, build-macos-arm64]
+    if: ${{ !cancelled() && needs.build-macos-arm64.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      THERMITE_DRY_RUN: ${{ inputs.dry_run }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - &checkout-release
+        name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Require Apple notary vars
+        if: ${{ !inputs.dry_run }}
+        env:
+          KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=
+          [ -n "$KEY_ID" ] || missing="$missing APPLE_NOTARY_KEY_ID"
+          [ -n "$ISSUER" ] || missing="$missing APPLE_NOTARY_ISSUER_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::The release environment lacks:$missing."
+            exit 1
+          fi
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: build-macos-arm64
+          digests: build-macos-arm64=${{ needs.build-macos-arm64.outputs.digest }}
+      - &aws-credentials
+        id: aws
+        name: Configure AWS credentials
+        if: ${{ !inputs.dry_run }}
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/thermite-release
+          role-session-name: thermite-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Import the certificate and notary key
+        if: ${{ !inputs.dry_run }}
+        env: &aws-env
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh \
+            APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
+            -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign and notarize
+        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/build-macos-arm64/thermite-macos-arm64.tar.gz" "$RUNNER_TEMP/out"
+        env:
+          THERMITE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          THERMITE_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+      - name: Remove the credentials
+        if: ${{ always() && !inputs.dry_run }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/credentials"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: sign-macos
+          path: ${{ runner.temp }}/out
+
+  # ---- Verify: unprivileged runner on the signed macOS binary; no secrets ----
+
+  verify-macos:
+    needs: [plan, sign-macos]
+    if: ${{ !cancelled() && needs.sign-macos.result == 'success' }}
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 15
+    env:
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+      THERMITE_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - *checkout-release
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-macos
+          digests: sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Verify signed macOS binary
+        run: |
+          check=$(mktemp -d)
+          trap 'rm -rf "$check"' EXIT
+          tar -xzf "$RUNNER_TEMP/in/sign-macos/thermite-macos-arm64.tar.gz" -C "$check"
+          bin="$check/thermite"
+          codesign --verify --strict --verbose=2 "$bin"
+          if [ "$THERMITE_DRY_RUN" != true ]; then
+            codesign --verify --strict \
+              -R='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.13] and certificate leaf[subject.OU] = "5NZ4Q7NXJ4"' \
+              "$bin"
+          fi
+          test "$("$bin" --version)" = "thermite $THERMITE_VERSION"
+          codesign -dv "$bin" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=)' >> "$GITHUB_STEP_SUMMARY" || true
+
+  # ---- Publish: release environment; only .github/release/ is checked out ----
 
   publish:
-    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/dev' }}
-    needs: build
+    needs: [plan, build-linux-x64, build-linux-arm64, sign-macos, verify-macos]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && needs.build-linux-x64.result == 'success'
+      && needs.build-linux-arm64.result == 'success'
+      && needs.verify-macos.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
     permissions:
       contents: read
       id-token: write
+    env: &publish-env
+      RELEASE: ${{ needs.plan.outputs.service }}
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+      THERMITE_RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
+    outputs:
+      linux-x64-url: ${{ steps.publish.outputs.linux-x64-url }}
+      linux-arm64-url: ${{ steps.publish.outputs.linux-arm64-url }}
+      macos-arm64-url: ${{ steps.publish.outputs.macos-arm64-url }}
+    steps:
+      - *checkout-release
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: "{build-linux-*,sign-macos}"
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+            sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Gather the release files
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$RUNNER_TEMP/in/build-linux-x64/thermite-linux-x64.tar.gz" "$RUNNER_TEMP/dist/"
+          cp "$RUNNER_TEMP/in/build-linux-arm64/thermite-linux-arm64.tar.gz" "$RUNNER_TEMP/dist/"
+          cp "$RUNNER_TEMP/in/sign-macos/thermite-macos-arm64.tar.gz" "$RUNNER_TEMP/dist/"
+          sed "s/THERMITE_CHANNEL:-stable/THERMITE_CHANNEL:-$THERMITE_RELEASE_CHANNEL/" \
+            .github/release/install.sh > "$RUNNER_TEMP/dist/install.sh"
+      - id: publish
+        name: Publish to anoma.ly/release
+        env:
+          NOTES_URL: ${{ needs.plan.outputs.notes-url }}
+        run: |
+          bash .github/release/release-service.sh publish "$RUNNER_TEMP/dist" "$NOTES_URL"
+          for target in linux-x64 linux-arm64 macos-arm64; do
+            echo "$target-url=${RELEASE%/release}$(jq -r --arg target "$target" '.release.targets[$target].url' "$RUNNER_TEMP/dist/manifest.json")" >> "$GITHUB_OUTPUT"
+          done
+          { echo '### Manifest'; echo '```json'; cat "$RUNNER_TEMP/dist/manifest.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  github:
+    name: Tag and GitHub release
+    needs: [plan, build-linux-x64, build-linux-arm64, sign-macos, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.plan.outputs.channel == 'stable' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    env:
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: /.github/release/
+          sparse-checkout: |
+            /.github/release/
+            /changelog/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download
+        uses: ./.github/release/download
         with:
-          name: thermite-linux-x64
-          path: dist
-      - name: Verify handoff and publish
-        env:
-          DIGEST: ${{ needs.build.outputs.digest }}
-          VERSION: ${{ needs.build.outputs.version }}
-          CHANNEL: ${{ inputs.channel }}
-        run: bash .github/release/publish.sh
+          pattern: "{build-linux-*,sign-macos}"
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+            sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Create GitHub release
+        run: |
+          [[ $THERMITE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$RUNNER_TEMP/in/build-linux-x64/thermite-linux-x64.tar.gz" "$RUNNER_TEMP/dist/"
+          cp "$RUNNER_TEMP/in/build-linux-arm64/thermite-linux-arm64.tar.gz" "$RUNNER_TEMP/dist/"
+          cp "$RUNNER_TEMP/in/sign-macos/thermite-macos-arm64.tar.gz" "$RUNNER_TEMP/dist/"
+          (
+            cd "$RUNNER_TEMP/dist"
+            sha256sum thermite-linux-x64.tar.gz thermite-linux-arm64.tar.gz thermite-macos-arm64.tar.gz > SHA256SUMS
+          )
+          gh release create "v$THERMITE_VERSION" \
+            "$RUNNER_TEMP/dist/thermite-linux-x64.tar.gz" \
+            "$RUNNER_TEMP/dist/thermite-linux-arm64.tar.gz" \
+            "$RUNNER_TEMP/dist/thermite-macos-arm64.tar.gz" \
+            "$RUNNER_TEMP/dist/SHA256SUMS" \
+            -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "thermite $THERMITE_VERSION" \
+            --notes-file "changelog/$THERMITE_VERSION.md"
 
-  mirror:
-    if: ${{ !inputs.dry_run && inputs.channel == 'stable' && github.ref == 'refs/heads/dev' }}
-    needs: [build, publish]
+  # ---- Homebrew (stable only) ------------------------------------------------
+
+  homebrew-stage:
+    name: Homebrew formula
+    needs: [plan, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.plan.outputs.channel == 'stable' && needs.publish.result == 'success' }}
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 20
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Render the formula from the published manifest
+        run: |
+          curl -fsS "$RELEASE/thermite/cli/$RELEASE_CHANNEL.json" -o "$RUNNER_TEMP/manifest.json"
+          version=$(jq -er .release.version "$RUNNER_TEMP/manifest.json")
+          test "$version" = "$THERMITE_VERSION"
+          url_of() { printf '%s%s' "${RELEASE%/release}" "$(jq -er --arg t "$1" '.release.targets[$t].url' "$RUNNER_TEMP/manifest.json")"; }
+          sha_of() { jq -er --arg t "$1" '.release.targets[$t].sha256' "$RUNNER_TEMP/manifest.json"; }
+          mkdir -p "$RUNNER_TEMP/formula"
+          scripts/release-homebrew.sh render "$version" \
+            "$(url_of macos-arm64)" "$(sha_of macos-arm64)" \
+            "$(url_of linux-x64)" "$(sha_of linux-x64)" \
+            "$(url_of linux-arm64)" "$(sha_of linux-arm64)" \
+            "$RUNNER_TEMP/formula/thermite.rb"
+          { echo '### thermite.rb'; echo '```ruby'; cat "$RUNNER_TEMP/formula/thermite.rb"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check it with brew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+        run: |
+          brew tap anomalyco/tap
+          cp "$RUNNER_TEMP/formula/thermite.rb" "$(brew --repo anomalyco/tap)/thermite.rb"
+          if brew trust --help > /dev/null 2>&1; then brew trust anomalyco/tap; fi
+          brew style anomalyco/tap/thermite
+          brew audit --formula --strict anomalyco/tap/thermite
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-homebrew
+          path: ${{ runner.temp }}/formula
+
+  homebrew:
+    name: Homebrew
+    needs: [plan, homebrew-stage]
+    if: ${{ !cancelled() && needs.homebrew-stage.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+    env:
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - *checkout-release
+      - uses: ./.github/release/download
         with:
-          name: thermite-linux-x64
-          path: dist
-      - name: Tag the published commit and mirror the verified archive
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DIGEST: ${{ needs.build.outputs.digest }}
-          VERSION: ${{ needs.build.outputs.version }}
+          pattern: build-homebrew
+          digests: build-homebrew=${{ needs.homebrew-stage.outputs.digest }}
+      - *aws-credentials
+      - name: Push to anomalyco/homebrew-tap
+        env: *aws-env
         run: |
-          set -euo pipefail
-          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $DIGEST =~ ^[0-9a-f]{64}$ ]]
-          echo "$DIGEST  dist/thermite-linux-x64.tar.gz" | sha256sum -c -
-          gh api "repos/$GITHUB_REPOSITORY/contents/changelog/$VERSION.md?ref=$GITHUB_SHA" \
-            --jq .content | base64 -d > "$RUNNER_TEMP/notes.md"
-          gh release create "v$VERSION" dist/thermite-linux-x64.tar.gz -R "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "thermite $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          bash .github/release/with-secrets.sh HOMEBREW_TAP_DEPLOY_KEY=shared/HOMEBREW_TAP_DEPLOY_KEY \
+            -- bash .github/release/push-homebrew.sh "$RUNNER_TEMP/in/build-homebrew/thermite.rb" "$THERMITE_VERSION"
+
+  record-brew:
+    needs: [plan, homebrew]
+    if: ${{ !cancelled() && needs.homebrew.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env: *publish-env
+    steps:
+      - *checkout-release
+      - run: bash .github/release/release-service.sh distribution brew "$THERMITE_VERSION"
+
+  # ---- AUR (stable only) -----------------------------------------------------
+
+  aur-stage:
+    name: AUR package
+    needs: [plan, build-linux-x64, build-linux-arm64, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.plan.outputs.channel == 'stable' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: archlinux:base-devel
+    env:
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+      LINUX_X64_URL: ${{ needs.publish.outputs.linux-x64-url }}
+      LINUX_ARM64_URL: ${{ needs.publish.outputs.linux-arm64-url }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git
+          useradd --create-home builder
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: build-linux-*
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+      - name: Stage and test thermite-bin
+        run: |
+          x64="$RUNNER_TEMP/in/build-linux-x64/thermite-linux-x64.tar.gz"
+          arm64="$RUNNER_TEMP/in/build-linux-arm64/thermite-linux-arm64.tar.gz"
+          src=/home/builder/src
+          stage=/home/builder/aur
+          mkdir "$src"
+          cp -R scripts packaging "$x64" "$arm64" "$src/"
+          chown -R builder: "$src"
+          runuser -u builder -- "$src/scripts/release-aur.sh" stage "$THERMITE_VERSION" \
+            "$src/${x64##*/}" "$LINUX_X64_URL" "$src/${arm64##*/}" "$LINUX_ARM64_URL" "$stage"
+          runuser -u builder -- "$src/scripts/release-aur.sh" test "$stage"
+          pacman -U --noconfirm "$stage"/thermite-bin-*.pkg.tar.zst
+          test "$(thermite --version)" = "thermite $THERMITE_VERSION"
+          # Verify the PKGBUILD's sources are the published files.
+          curl -fsS "$LINUX_X64_URL" | cmp - "$x64"
+          curl -fsS "$LINUX_ARM64_URL" | cmp - "$arm64"
+          mkdir -p "$RUNNER_TEMP/aur-out"
+          cp "$stage/PKGBUILD" "$stage/.SRCINFO" "$RUNNER_TEMP/aur-out/"
+          { echo '### AUR PKGBUILD'; echo '```'; cat "$stage/PKGBUILD"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-aur
+          path: ${{ runner.temp }}/aur-out
+
+  aur:
+    name: AUR
+    needs: [plan, aur-stage]
+    if: ${{ !cancelled() && needs.aur-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout-release
+      - uses: ./.github/release/download
+        with:
+          pattern: build-aur
+          digests: build-aur=${{ needs.aur-stage.outputs.digest }}
+      - *aws-credentials
+      - name: Push to the AUR
+        env: *aws-env
+        run: |
+          bash .github/release/with-secrets.sh AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY \
+            -- bash .github/release/push-aur.sh "$RUNNER_TEMP/in/build-aur"
+
+  record-aur:
+    needs: [plan, aur]
+    if: ${{ !cancelled() && needs.aur.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env: *publish-env
+    steps:
+      - *checkout-release
+      - run: bash .github/release/release-service.sh distribution aur "$THERMITE_VERSION"
+
+  # ---- npm (stable only) -----------------------------------------------------
+
+  npm-stage:
+    name: npm packages
+    needs: [plan, build-linux-x64, build-linux-arm64, sign-macos, verify-macos, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.plan.outputs.channel == 'stable' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - uses: ./.github/release/download
+        with:
+          pattern: "{build-linux-*,sign-macos}"
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+            sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Pack npm tarballs
+        run: |
+          bins="$RUNNER_TEMP/bins"
+          out="$RUNNER_TEMP/npm-out"
+          mkdir -p "$bins" "$out"
+          tar -xzOf "$RUNNER_TEMP/in/build-linux-x64/thermite-linux-x64.tar.gz" thermite > "$bins/linux-x64"
+          tar -xzOf "$RUNNER_TEMP/in/build-linux-arm64/thermite-linux-arm64.tar.gz" thermite > "$bins/linux-arm64"
+          tar -xzOf "$RUNNER_TEMP/in/sign-macos/thermite-macos-arm64.tar.gz" thermite > "$bins/darwin-arm64"
+          chmod 755 "$bins/linux-x64" "$bins/linux-arm64" "$bins/darwin-arm64"
+          node scripts/package-npm.mjs "$THERMITE_VERSION" "$bins" "$out"
+          ls -l "$out"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-npm
+          path: ${{ runner.temp }}/npm-out
+
+  npm:
+    name: npm
+    needs: [plan, npm-stage]
+    if: ${{ !cancelled() && needs.npm-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      THERMITE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - *checkout-release
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - uses: ./.github/release/download
+        with:
+          pattern: build-npm
+          digests: build-npm=${{ needs.npm-stage.outputs.digest }}
+      - name: Publish to npm
+        run: bash .github/release/publish-npm.sh "$RUNNER_TEMP/in/build-npm"
+
+  record-npm:
+    needs: [plan, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env: *publish-env
+    steps:
+      - *checkout-release
+      - run: bash .github/release/release-service.sh distribution npm "$THERMITE_VERSION"
