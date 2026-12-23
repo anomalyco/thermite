@@ -138,6 +138,9 @@ fn tmcli.run(args: tmcli.Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, ther
     let n: u64 = c.len()
     let word: str = if n > 0 { c[0].clone() } else { "" }
     let second: str = if n > 1 { c[1].clone() } else { "" }
+    if n == 1 && word == "update" {
+        return tmcli.update(args.check, args.json)?
+    }
     if n == 1 && word == "reference" {
         if args.json {
             let v = jv.obj()

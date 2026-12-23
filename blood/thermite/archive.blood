@@ -265,6 +265,16 @@ fn thermite.archive_folder(archive: thermite.Archive, strip: u64, subdir: str) -
     out
 }
 
+/// Extracts a single file by exact path from an unpacked archive.
+fn thermite.archive_find(archive: thermite.Archive, name: str) -> Option<Vec<u8>> {
+    for f in archive.files {
+        if f.path == name {
+            return .Some(archive.tar.view_of()[f.start..f.end].to_vec())
+        }
+    }
+    .None
+}
+
 /// How many leading folders the files of an archive share that isn't a plugin folder itself: one when everything is
 /// under a single folder and nothing at the top is a manifest, as a release tarball has it.
 fn thermite.archive_wrapped(archive: thermite.Archive) -> u64 {

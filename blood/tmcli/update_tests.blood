@@ -1,0 +1,80 @@
+namespace tmcli;
+
+test "install method detection covers direct, npm, brew, thorn, aur, system and source" {
+    // npm
+    let npm = tmcli.detect_install("/home/u/.nvm/versions/node/v22/lib/node_modules/@anomaly/thermite/bin/thermite", .None, .None)
+    assert npm.method == "npm" && npm.guide == "npm i -g @anomaly/thermite@latest"
+
+    // brew
+    let brew1 = tmcli.detect_install("/opt/homebrew/Cellar/thermite/0.1.0/bin/thermite", .None, .None)
+    assert brew1.method == "brew" && brew1.guide == "brew upgrade anomalyco/tap/thermite"
+    let brew2 = tmcli.detect_install("/home/linuxbrew/.linuxbrew/homebrew/bin/thermite", .None, .None)
+    assert brew2.method == "brew"
+
+    // thorn (via default paths and THORN_HOME)
+    let thorn1 = tmcli.detect_install("/home/u/.local/share/thorn/store/abc-thermite/bin/thermite", .None, .None)
+    assert thorn1.method == "thorn" && thorn1.guide == "thorn upgrade thermite"
+    let thorn2 = tmcli.detect_install("/opt/custom-thorn/profile/bin/thermite", .Some("/opt/custom-thorn"), .None)
+    assert thorn2.method == "thorn"
+    let thorn3 = tmcli.detect_install("/srv/thorn/store/hash/bin/thermite", .None, .None)
+    assert thorn3.method == "thorn"
+
+    // aur / system
+    let aur = tmcli.detect_install("/usr/bin/thermite", .None, .None)
+    assert aur.method == "aur" && aur.guide == "yay -Syu thermite-bin"
+    let nix = tmcli.detect_install("/nix/store/aaaa-thermite-0.1.0/bin/thermite", .None, .None)
+    assert nix.method == "system"
+
+    // direct with valid receipt
+    let receipt = "{\"app\":\"thermite\",\"artifact\":\"cli\",\"channel\":\"dev\",\"method\":\"direct\",\"root\":\"/home/u/.local/bin\"}"
+    let direct = tmcli.detect_install("/home/u/.local/bin/thermite", .None, .Some(receipt))
+    assert direct.method == "direct" && direct.channel == "dev" && direct.root == "/home/u/.local/bin"
+
+    // direct with mismatched root falls back to source
+    let wrong_root = "{\"app\":\"thermite\",\"artifact\":\"cli\",\"channel\":\"stable\",\"method\":\"direct\",\"root\":\"/other/bin\"}"
+    let src1 = tmcli.detect_install("/home/u/.local/bin/thermite", .None, .Some(wrong_root))
+    assert src1.method == "source"
+
+    // source build (no receipt)
+    let src2 = tmcli.detect_install("/home/u/dev/thermite/blood/out/thermite", .None, .None)
+    assert src2.method == "source" && src2.guide == tmcli.INSTALL_CMD
+}
+
+test "release origin override allows only loopback 127.0.0.1" {
+    assert tmcli.release_origin(.None)? == "https://anoma.ly"
+    assert tmcli.release_origin(.Some("http://127.0.0.1:4321"))? == "http://127.0.0.1:4321"
+    for bad in ["https://evil.example", "http://127.0.0.1:4321/path", "http://localhost:4321", "http://127.0.0.1@evil.example"] {
+        let refused: bool = try { let _ = tmcli.release_origin(.Some(bad.clone()))?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "manifest validation checks schema, fields, target url and anti-rollback" {
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let good_text = "{\"schema\":1,\"app\":\"thermite\",\"artifact\":\"cli\",\"channel\":\"stable\",\"sequence\":5,\"published_at\":\"2026-12-23T00:00:00Z\",\"release\":{\"version\":\"0.2.0\",\"notes_url\":\"https://anoma.ly/thermite/releases/0.2.0\",\"targets\":{\"linux-x64\":{\"url\":\"/release/thermite/files/$sha/thermite-linux-x64.tar.gz\",\"sha256\":\"$sha\",\"size\":12345}},\"distributions\":[{\"kind\":\"direct\"},{\"kind\":\"brew\",\"version\":\"0.2.0\",\"command\":\"brew upgrade anomalyco/tap/thermite\"}]}}"
+    let doc = jv.parse(good_text)?
+    let m = tmcli.validate_manifest(doc, "stable", "linux-x64", 4)?
+    assert m.sequence == 5 && m.version == "0.2.0" && m.target.size == 12345 && m.notes_url == "https://anoma.ly/thermite/releases/0.2.0"
+
+    // anti-rollback refuses sequence < cached_sequence
+    let rolled_back: bool = try { let _ = tmcli.validate_manifest(doc, "stable", "linux-x64", 6)?; false } catch { _ => true }
+    assert rolled_back
+
+    // channel mismatch refused
+    let wrong_ch: bool = try { let _ = tmcli.validate_manifest(doc, "dev", "linux-x64", 0)?; false } catch { _ => true }
+    assert wrong_ch
+
+    // bad sha256 or url refused
+    let bad_url_doc = jv.parse(good_text.replace("thermite-linux-x64.tar.gz", "evil.tar.gz"))?
+    let bad_url: bool = try { let _ = tmcli.validate_manifest(bad_url_doc, "stable", "linux-x64", 0)?; false } catch { _ => true }
+    assert bad_url
+
+    // distribution gating for npm vs brew
+    let brew_info = tmcli.detect_install("/opt/homebrew/Cellar/thermite/0.1.0/bin/thermite", .None, .None)
+    let (brew_ready, brew_cmd) = tmcli.distribution_status(brew_info, m)
+    assert brew_ready && brew_cmd == "brew upgrade anomalyco/tap/thermite"
+
+    let npm_info = tmcli.detect_install("/usr/lib/node_modules/@anomaly/thermite/bin/thermite", .None, .None)
+    let (npm_ready, _) = tmcli.distribution_status(npm_info, m)
+    assert !npm_ready
+}

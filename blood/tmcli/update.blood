@@ -1,0 +1,663 @@
+namespace tmcli;
+
+// Self-update and release manifest checking (`thermite update [--check] [--json]`).
+// Follows the Anomaly Release protocol: HTTPS manifest at anoma.ly/release/thermite/cli/<channel>.json,
+// ETag / If-None-Match caching, anti-rollback sequence check, exact size + SHA-256 verification,
+// in-process gzip+tar extraction, and atomic rename. Never overwrites package-manager installs.
+
+const tmcli.RELEASE_ORIGIN: str = "https://anoma.ly"
+const tmcli.MAX_MANIFEST_BYTES: u64 = 1048576
+const tmcli.MAX_RELEASE_ARCHIVE: u64 = 268435456
+const tmcli.INSTALL_CMD: str = "curl -fsSL https://anoma.ly/release/thermite/cli/stable/install | sh"
+
+struct tmcli.InstallInfo {
+    method: str
+    channel: str
+    root: str
+    exe: str
+    dist_kind: str
+    guide: str
+}
+
+struct tmcli.ReleaseTarget {
+    url: str
+    sha256: str
+    size: u64
+}
+
+struct tmcli.ReleaseDist {
+    kind: str
+    version: str
+    command: str
+}
+
+struct tmcli.ReleaseManifest {
+    channel: str
+    sequence: u64
+    version: str
+    notes_url: str
+    target: tmcli.ReleaseTarget
+    distributions: Vec<tmcli.ReleaseDist>
+}
+
+struct tmcli.ManifestCache {
+    etag: str
+    channel: str
+    sequence: u64
+    manifest: Option<jv.Json>
+}
+
+priv fn tmcli_strip_trailing_slash(path: str) -> str {
+    let out: str = path.clone()
+    while out.len > 1 && out.ends_with("/") {
+        out = out[0..(out.len - 1)].clone()
+    }
+    out
+}
+
+priv fn tmcli_default_channel() -> str {
+    if thermite.BUILD_CHANNEL == "dev" { "dev" } else { "stable" }
+}
+
+priv fn tmcli_is_hex64(s: str) -> bool {
+    if s.len != 64 { return false }
+    for i in 0..64 {
+        let c: u8 = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn tmcli_header_safe(s: str) -> bool {
+    if s.len == 0 || s.len > 512 { return false }
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c == 10u8 || c == 13u8 || c == 0u8 { return false }
+    }
+    true
+}
+
+priv fn tmcli_find_header(head: str, name: str) -> Option<str> {
+    let at: u64 = 0
+    while at < head.len {
+        let end: u64 = std.text.find_byte_in(head, at, head.len, '\n')
+        let colon: u64 = std.text.find_byte_in(head, at, end, ':')
+        if colon < end && head[at..colon].eq_ignore_ascii_case(name) {
+            return .Some(head[(colon + 1)..end].trim().clone())
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Validates and resolves the release origin. Only loopback `http://127.0.0.1:<port>` overrides are allowed.
+fn tmcli.release_origin(override_url: Option<str>) -> str fails { thermite.Diag } {
+    let raw: str = match override_url {
+        .Some(v) => v.trim().clone(),
+        .None => return tmcli.RELEASE_ORIGIN,
+    }
+    if raw.len == 0 { return tmcli.RELEASE_ORIGIN }
+    let base: str = "http://127.0.0.1"
+    let bad = thermite.diag(
+        "E_UPDATE",
+        "THERMITE_RELEASE_URL must be http://127.0.0.1:<port>",
+        "unset THERMITE_RELEASE_URL or point it at a local loopback server",
+    )
+    let u = try { http.parse_url(raw)? } catch { _ => fail bad.clone() }
+    if raw != "$base:${u.port}" { fail bad.clone() }
+    if u.port == 80 { return base }
+    raw
+}
+
+/// Classifies how the running binary was installed, from its resolved path, optional THORN_HOME,
+/// and optional adjacent install.json receipt.
+fn tmcli.detect_install(exe: str, thorn_home: Option<str>, receipt_text: Option<str>) -> tmcli.InstallInfo {
+    let clean_exe: str = tmcli_strip_trailing_slash(exe)
+    let root: str = tmcli_strip_trailing_slash(thermite.parent(clean_exe))
+    let fallback_channel: str = tmcli_default_channel()
+
+    // 1. npm
+    if clean_exe.contains("/node_modules/") {
+        return tmcli.InstallInfo {
+            method: "npm",
+            channel: fallback_channel,
+            root,
+            exe: clean_exe,
+            dist_kind: "npm",
+            guide: "npm i -g @anomaly/thermite@latest",
+        }
+    }
+
+    // 2. Homebrew
+    if clean_exe.contains("/Cellar/") || clean_exe.contains("/homebrew/") {
+        return tmcli.InstallInfo {
+            method: "brew",
+            channel: fallback_channel,
+            root,
+            exe: clean_exe,
+            dist_kind: "brew",
+            guide: "brew upgrade anomalyco/tap/thermite",
+        }
+    }
+
+    // 3. Thorn
+    let is_thorn: bool = clean_exe.contains("/.local/share/thorn/")
+        || clean_exe.contains("/thorn/store/")
+        || clean_exe.contains("/thorn/profile/")
+    if !is_thorn {
+        match thorn_home {
+            .Some(th) => {
+                let norm: str = tmcli_strip_trailing_slash(th.trim())
+                if norm.len > 0 && (clean_exe == norm || clean_exe.starts_with("$norm/")) {
+                    is_thorn = true
+                }
+            },
+            .None => (),
+        }
+    }
+    if is_thorn {
+        return tmcli.InstallInfo {
+            method: "thorn",
+            channel: fallback_channel,
+            root,
+            exe: clean_exe,
+            dist_kind: "thorn",
+            guide: "thorn upgrade thermite",
+        }
+    }
+
+    // 4. Nix / AUR / system package managers
+    if clean_exe.starts_with("/nix/store/") {
+        return tmcli.InstallInfo {
+            method: "system",
+            channel: fallback_channel,
+            root,
+            exe: clean_exe,
+            dist_kind: "nix",
+            guide: "upgrade thermite with your system package manager",
+        }
+    }
+    if clean_exe.starts_with("/usr/bin/") {
+        return tmcli.InstallInfo {
+            method: "aur",
+            channel: fallback_channel,
+            root,
+            exe: clean_exe,
+            dist_kind: "aur",
+            guide: "yay -Syu thermite-bin",
+        }
+    }
+
+    // 5. Direct install (valid install.json next to thermite)
+    if thermite.file_name(clean_exe) == "thermite" {
+        match receipt_text {
+            .Some(text) => {
+                let parsed: Option<jv.Json> = try { .Some(jv.parse(text)?) } catch { _ => .None }
+                match parsed {
+                    .Some(doc) => {
+                        let app: str = jv.Json.get(doc, "app").as_str() ?? ""
+                        let artifact: str = jv.Json.get(doc, "artifact").as_str() ?? ""
+                        let method: str = jv.Json.get(doc, "method").as_str() ?? ""
+                        let ch: str = jv.Json.get(doc, "channel").as_str() ?? ""
+                        let receipt_root: str = tmcli_strip_trailing_slash(jv.Json.get(doc, "root").as_str() ?? "")
+                        if app == "thermite"
+                            && artifact == "cli"
+                            && method == "direct"
+                            && (ch == "stable" || ch == "dev")
+                            && receipt_root == root {
+                            return tmcli.InstallInfo {
+                                method: "direct",
+                                channel: ch,
+                                root,
+                                exe: clean_exe,
+                                dist_kind: "direct",
+                                guide: "thermite update",
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // 6. Unmanaged / source build
+    tmcli.InstallInfo {
+        method: "source",
+        channel: fallback_channel,
+        root,
+        exe: clean_exe,
+        dist_kind: "",
+        guide: tmcli.INSTALL_CMD,
+    }
+}
+
+/// Validates a Release manifest document against the Anomaly Release protocol and anti-rollback floor.
+fn tmcli.validate_manifest(doc: jv.Json, channel: str, target_name: str, cached_sequence: u64) -> tmcli.ReleaseManifest fails { thermite.Diag } {
+    let fix: str = "try again later, or check https://anoma.ly/release/thermite/cli/$channel.json"
+    if !jv.Json.is_obj(doc) {
+        fail thermite.diag("E_UPDATE_MANIFEST", "invalid release manifest: expected JSON object", fix)
+    }
+    let schema: i64 = jv.Json.get(doc, "schema").as_i64() ?? -1
+    if schema != 1 {
+        fail thermite.diag("E_UPDATE_MANIFEST", "unsupported release manifest schema: $schema", fix)
+    }
+    let app: str = jv.Json.get(doc, "app").as_str() ?? ""
+    if app != "thermite" {
+        fail thermite.diag("E_UPDATE_MANIFEST", "unexpected release manifest app: $app", fix)
+    }
+    let artifact: str = jv.Json.get(doc, "artifact").as_str() ?? ""
+    if artifact != "cli" {
+        fail thermite.diag("E_UPDATE_MANIFEST", "unexpected release manifest artifact: $artifact", fix)
+    }
+    let got_channel: str = jv.Json.get(doc, "channel").as_str() ?? ""
+    if got_channel != channel {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release manifest channel mismatch: expected $channel, got $got_channel", fix)
+    }
+    let seq_i: i64 = jv.Json.get(doc, "sequence").as_i64() ?? 0
+    if seq_i <= 0 {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release manifest sequence must be positive", fix)
+    }
+    let sequence: u64 = seq_i.to_u64()
+    if sequence < cached_sequence {
+        fail thermite.diag(
+            "E_UPDATE_ROLLBACK",
+            "release manifest $channel #$sequence is older than cached #$cached_sequence",
+            "refusing stale or rolled-back manifest",
+        )
+    }
+
+    let rel = jv.Json.get(doc, "release")
+    if !jv.Json.is_obj(rel) {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release manifest is missing release object", fix)
+    }
+    let version: str = jv.Json.get(rel, "version").as_str() ?? ""
+    if version.len == 0 {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release manifest is missing release.version", fix)
+    }
+    let notes_url: str = jv.Json.get(rel, "notes_url").as_str() ?? ""
+
+    let targets = jv.Json.get(rel, "targets")
+    if !jv.Json.is_obj(targets) {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release manifest is missing release.targets", fix)
+    }
+    let tdoc = jv.Json.get(targets, target_name)
+    if !jv.Json.is_obj(tdoc) {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release manifest has no target for $target_name", fix)
+    }
+    let sha256: str = jv.Json.get(tdoc, "sha256").as_str() ?? ""
+    if !tmcli_is_hex64(sha256) {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release target $target_name has invalid sha256", fix)
+    }
+    let size_i: i64 = jv.Json.get(tdoc, "size").as_i64() ?? 0
+    if size_i <= 0 || size_i.to_u64() > tmcli.MAX_RELEASE_ARCHIVE {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release target $target_name has invalid size", fix)
+    }
+    let size: u64 = size_i.to_u64()
+    let url: str = jv.Json.get(tdoc, "url").as_str() ?? ""
+    let expected_url: str = "/release/thermite/files/$sha256/thermite-$target_name.tar.gz"
+    if url != expected_url {
+        fail thermite.diag("E_UPDATE_MANIFEST", "release target $target_name has unexpected url: $url", fix)
+    }
+
+    let distributions: Vec<tmcli.ReleaseDist> = []
+    let dists = jv.Json.get(rel, "distributions")
+    if jv.Json.is_arr(dists) {
+        for item in dists.items {
+            if !jv.Json.is_obj(item) { continue }
+            let kind: str = jv.Json.get(item, "kind").as_str() ?? ""
+            if kind.len == 0 { continue }
+            let dver: str = jv.Json.get(item, "version").as_str() ?? ""
+            let dcmd: str = jv.Json.get(item, "command").as_str() ?? ""
+            distributions.push(tmcli.ReleaseDist { kind, version: dver, command: dcmd })
+        }
+    }
+
+    tmcli.ReleaseManifest {
+        channel: got_channel,
+        sequence,
+        version,
+        notes_url,
+        target: tmcli.ReleaseTarget { url, sha256, size },
+        distributions,
+    }
+}
+
+/// Detects the current platform target string: linux-x64, linux-arm64, or macos-arm64.
+priv fn tmcli_detect_target() -> str needs { std.sys.Process } fails { thermite.Diag } {
+    let arch: str = ""
+    let cmd = std.sys.command("uname")
+    std.sys.arg(mut cmd, "-m")
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let ok: bool = match res.status { .Code { code } => code == 0, _ => false }
+        if ok { arch = res.stdout.trim().clone() }
+    } catch { _ => () }
+    if std.os.linux() {
+        if arch == "aarch64" || arch == "arm64" { return "linux-arm64" }
+        if arch == "x86_64" || arch == "amd64" || arch.len == 0 { return "linux-x64" }
+        fail thermite.diag("E_UPDATE_PLATFORM", "unsupported Linux architecture: $arch", "Thermite ships for linux-x64, linux-arm64, and macos-arm64")
+    }
+    if std.os.macos() {
+        if arch == "arm64" || arch == "aarch64" || arch.len == 0 { return "macos-arm64" }
+        fail thermite.diag("E_UPDATE_PLATFORM", "unsupported macOS architecture: $arch", "Thermite ships for linux-x64, linux-arm64, and macos-arm64")
+    }
+    fail thermite.diag("E_UPDATE_PLATFORM", "unsupported platform for thermite update", "Thermite ships for linux-x64, linux-arm64, and macos-arm64")
+}
+
+priv fn tmcli_cache_path(channel: str, install: tmcli.InstallInfo) -> str needs { std.sys.Env } {
+    match thermite.env("XDG_CACHE_HOME") {
+        .Some(v) => {
+            let trimmed: str = tmcli_strip_trailing_slash(v.trim())
+            if trimmed.len > 0 { return "$trimmed/thermite/release-$channel.json" }
+        },
+        .None => (),
+    }
+    match thermite.env("HOME") {
+        .Some(h) => {
+            let trimmed: str = tmcli_strip_trailing_slash(h.trim())
+            if trimmed.len > 0 { return "$trimmed/.cache/thermite/release-$channel.json" }
+        },
+        .None => (),
+    }
+    if install.method == "direct" && install.root.len > 0 {
+        return "${install.root}/release.json"
+    }
+    ""
+}
+
+priv fn tmcli_load_cache(path: str, channel: str) -> tmcli.ManifestCache needs { std.sys.Fs } {
+    let empty = tmcli.ManifestCache { etag: "", channel: channel.clone(), sequence: 0, manifest: .None }
+    if path.len == 0 { return empty }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return empty }
+    let doc: jv.Json = try { jv.parse(text)? } catch { _ => return empty }
+    if !jv.Json.is_obj(doc) { return empty }
+    let cached_ch: str = jv.Json.get(doc, "channel").as_str() ?? ""
+    if cached_ch != channel { return empty }
+    let etag: str = jv.Json.get(doc, "etag").as_str() ?? ""
+    let seq_i: i64 = jv.Json.get(doc, "sequence").as_i64() ?? 0
+    let seq: u64 = if seq_i > 0 { seq_i.to_u64() } else { 0 }
+    let m = jv.Json.get(doc, "manifest")
+    let manifest: Option<jv.Json> = if jv.Json.is_obj(m) { .Some(m) } else { .None }
+    tmcli.ManifestCache { etag, channel: cached_ch, sequence: seq, manifest }
+}
+
+priv fn tmcli_save_cache(path: str, etag: str, channel: str, sequence: u64, manifest: jv.Json) needs { std.sys.Fs } {
+    if path.len == 0 { return }
+    let dir: str = thermite.parent(path)
+    if dir.len > 0 {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    let doc = jv.obj()
+    jv.Json.set(mut doc, "etag", jv.s(etag))
+    jv.Json.set(mut doc, "channel", jv.s(channel))
+    jv.Json.set(mut doc, "sequence", jv.u(sequence))
+    jv.Json.set(mut doc, "manifest", manifest.clone())
+    let seed = std.sys.Fs.temp_seed(path)
+    let tmp: str = std.os.temp_name(dir, thermite.file_name(path), seed.0, seed.1)
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(jv.Json.write(doc)))?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch { _ => false }
+    if !wrote {
+        let _ = try std.sys.Fs.remove(tmp)
+    }
+}
+
+priv fn tmcli_http_get(url: str, headers: str, max_bytes: u64, timeout_ms: u64) -> http.FetchReply needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
+    let clear: bool = url.starts_with("http://")
+    let roots: tls.TrustStore = if clear {
+        tls.TrustStore.new()
+    } else {
+        try { tls.TrustStore.system()? } catch {
+            e => fail thermite.diag("E_UPDATE_TLS", "could not load system TLS root certificates: ${std.text.show(e)}", "check your system CA bundle and try again"),
+        }
+    }
+    let req = http.FetchRequest {
+        url: url.clone(),
+        headers: headers.clone(),
+        max_bytes,
+        timeout_ms,
+        max_redirects: 0,
+        allow_http: clear,
+        allow_private_ips: clear,
+    }
+    try { thermite.http_fetch(req, roots)? } catch {
+        e => fail thermite.diag("E_UPDATE_NETWORK", "could not fetch $url: ${std.text.show(e)}", "check your network connection and try again"),
+    }
+}
+
+/// Checks whether a package-manager distribution entry matches the manifest's release version.
+/// Returns (available, effective_guide_command).
+fn tmcli.distribution_status(install: tmcli.InstallInfo, manifest: tmcli.ReleaseManifest) -> (bool, str) {
+    let guide: str = install.guide.clone()
+    if install.method == "direct" {
+        return (true, guide)
+    }
+    let has_dists: bool = manifest.distributions.len() > 0
+    for d in manifest.distributions {
+        if d.kind == install.dist_kind {
+            if d.command.len > 0 { guide = d.command.clone() }
+            if d.version.len == 0 || d.version == manifest.version {
+                return (true, guide)
+            }
+            return (false, guide)
+        }
+    }
+    // If distributions list is present and doesn't yet list this package manager,
+    // npm/brew wait until their distribution is mirrored; thorn/aur/system still show the guide.
+    if has_dists && (install.method == "npm" || install.method == "brew") {
+        return (false, guide)
+    }
+    (true, guide)
+}
+
+/// Extracts `thermite` from a downloaded gzipped tarball and atomically swaps it over `exe`.
+priv fn tmcli_install_tarball(move body: Vec<u8>, target: tmcli.ReleaseTarget, install: tmcli.InstallInfo) needs { std.sys.Host } fails { thermite.Diag } {
+    if body.len() != target.size {
+        fail thermite.diag(
+            "E_UPDATE_INTEGRITY",
+            "downloaded archive size mismatch: expected ${target.size} bytes, got ${body.len()}",
+            "retry thermite update",
+        )
+    }
+    let got_sha: str = thermite.sha256_hex(body.view_of())
+    if got_sha != target.sha256 {
+        fail thermite.diag(
+            "E_UPDATE_INTEGRITY",
+            "downloaded archive checksum mismatch: expected ${target.sha256}, got $got_sha",
+            "retry thermite update",
+        )
+    }
+    let archive: thermite.Archive = try { thermite.unpack(move body)? } catch {
+        thermite.ArchiveError { text } => fail thermite.diag("E_UPDATE_ARCHIVE", "could not unpack release archive: $text", "retry thermite update"),
+    }
+    let bin_bytes: Vec<u8> = match thermite.archive_find(archive, "thermite") {
+        .Some(b) => b,
+        .None => fail thermite.diag("E_UPDATE_ARCHIVE", "release archive does not contain a thermite binary", "retry thermite update"),
+    }
+    if bin_bytes.len() == 0 {
+        fail thermite.diag("E_UPDATE_ARCHIVE", "release archive contains an empty thermite binary", "retry thermite update")
+    }
+
+    let seed = std.sys.Fs.temp_seed(install.exe)
+    let tmp_dir: str = "${install.root}/.thermite-update-${seed.0}-${seed.1}"
+    try { std.sys.Fs.create_dir_mode(tmp_dir, 448u32)? } catch {
+        e => fail thermite.diag("E_UPDATE_IO", "cannot create staging directory $tmp_dir: ${thermite.io_text(e)}", "check write permissions on ${install.root}"),
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+
+    let staged: str = "$tmp_dir/thermite"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staged), .CreateNew, 493u32)?
+        {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bin_bytes.view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename(staged, install.exe)?
+    } catch {
+        e => fail thermite.diag("E_UPDATE_IO", "cannot install updated binary to ${install.exe}: ${thermite.io_text(e)}", "check write permissions on ${install.root}"),
+    }
+}
+
+/// Runs `thermite update [--check] [--json]`.
+fn tmcli.update(check: bool, json: bool) -> u8 needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
+    let raw_exe: str = try { std.sys.Process.self_path()? } catch {
+        e => fail thermite.diag("E_UPDATE", "cannot determine running executable path: ${thermite.io_text(e)}", "reinstall thermite"),
+    }
+    let exe: str = std.sys.Fs.resolve(raw_exe) ?? raw_exe.clone()
+    let receipt_path: str = thermite.join(thermite.parent(exe), "install.json")
+    let receipt_text: Option<str> = try { .Some(std.sys.Fs.read_text(receipt_path)?) } catch { _ => .None }
+    let install: tmcli.InstallInfo = tmcli.detect_install(exe, thermite.env("THORN_HOME"), receipt_text)
+
+    let origin: str = tmcli.release_origin(thermite.env("THERMITE_RELEASE_URL"))?
+    let target_name: str = tmcli_detect_target()?
+    let channel: str = install.channel.clone()
+    let current: str = thermite.VERSION
+
+    let cache_path: str = tmcli_cache_path(channel, install)
+    let cache: tmcli.ManifestCache = tmcli_load_cache(cache_path, channel)
+
+    let manifest_url: str = "$origin/release/thermite/cli/$channel.json"
+    let headers: str = "User-Agent: thermite/$channel/$current\r\nAccept: application/json\r\n"
+    if cache.etag.len > 0 && cache.manifest.is_some() && tmcli_header_safe(cache.etag) {
+        headers.push("If-None-Match: ${cache.etag}\r\n")
+    }
+
+    let reply: http.FetchReply = tmcli_http_get(manifest_url, headers, tmcli.MAX_MANIFEST_BYTES, 30000)?
+    let from_cache: bool = false
+    let manifest_doc: jv.Json = jv.null()
+    let etag: str = cache.etag.clone()
+
+    if reply.status == 304 {
+        match cache.manifest {
+            .Some(m) => {
+                manifest_doc = m
+                from_cache = true
+            },
+            .None => fail thermite.diag("E_UPDATE", "received 304 Not Modified without a cached manifest", "retry thermite update"),
+        }
+    } else if reply.status == 200 {
+        let body_text: str = std.text.from_utf8_slice(reply.body) ?? fail thermite.diag("E_UPDATE_MANIFEST", "release manifest is not valid UTF-8", "try again later")
+        manifest_doc = try { jv.parse(body_text)? } catch {
+            _ => fail thermite.diag("E_UPDATE_MANIFEST", "release manifest is not valid JSON", "try again later"),
+        }
+        etag = tmcli_find_header(reply.headers, "etag") ?? ""
+    } else {
+        fail thermite.diag("E_UPDATE", "could not check for updates: the server answered ${reply.status}", "try again later")
+    }
+
+    let manifest: tmcli.ReleaseManifest = tmcli.validate_manifest(manifest_doc, channel, target_name, cache.sequence)?
+    if !from_cache {
+        tmcli_save_cache(cache_path, etag, channel, manifest.sequence, manifest_doc)
+    }
+
+    let (dist_ready, guide) = tmcli.distribution_status(install, manifest)
+    let version_differs: bool = manifest.version != current
+    let up_to_date: bool = !version_differs
+    let update_available: bool = version_differs && dist_ready
+
+    if check {
+        if json {
+            let out = jv.obj()
+            jv.Json.set(mut out, "method", jv.s(install.method))
+            jv.Json.set(mut out, "channel", jv.s(channel))
+            jv.Json.set(mut out, "current", jv.s(current))
+            jv.Json.set(mut out, "latest", jv.s(manifest.version))
+            jv.Json.set(mut out, "upToDate", jv.b(up_to_date))
+            jv.Json.set(mut out, "updateAvailable", jv.b(update_available))
+            jv.Json.set(mut out, "cached", jv.b(from_cache))
+            if manifest.notes_url.len > 0 {
+                jv.Json.set(mut out, "notesUrl", jv.s(manifest.notes_url))
+            }
+            if install.method != "direct" {
+                jv.Json.set(mut out, "command", jv.s(guide))
+            }
+            tmcli.print(out)
+        } else {
+            if up_to_date {
+                tmcli.say("thermite $current is up to date ($channel)")
+            } else if !update_available {
+                tmcli.say("thermite ${manifest.version} is released, but not yet available via ${install.method} (current: $current)")
+            } else if install.method == "direct" {
+                tmcli.say("thermite ${manifest.version} is available (current: $current)")
+                if manifest.notes_url.len > 0 { tmcli.say("  notes: ${manifest.notes_url}") }
+                tmcli.say("  run: thermite update")
+            } else if install.method == "source" {
+                tmcli.say("thermite ${manifest.version} is available (current: $current)")
+                if manifest.notes_url.len > 0 { tmcli.say("  notes: ${manifest.notes_url}") }
+                tmcli.say("  install: $guide")
+            } else {
+                tmcli.say("thermite ${manifest.version} is available via ${install.method} (current: $current)")
+                if manifest.notes_url.len > 0 { tmcli.say("  notes: ${manifest.notes_url}") }
+                tmcli.say("  upgrade: $guide")
+            }
+        }
+        return tmcli.EXIT_OK
+    }
+
+    // Never overwrite non-direct installs!
+    if install.method == "source" {
+        fail thermite.diag(
+            "E_UPDATE_UNMANAGED",
+            "this thermite binary (${install.exe}) is not a managed direct install; refusing to overwrite",
+            "install a managed copy with: $guide",
+        )
+    }
+    if install.method != "direct" {
+        fail thermite.diag(
+            "E_UPDATE_MANAGED",
+            "thermite is managed by ${install.method} (${install.exe}); refusing to overwrite",
+            "run: $guide",
+        )
+    }
+
+    if up_to_date {
+        if json {
+            let out = jv.obj()
+            jv.Json.set(mut out, "updated", jv.b(false))
+            jv.Json.set(mut out, "upToDate", jv.b(true))
+            jv.Json.set(mut out, "method", jv.s("direct"))
+            jv.Json.set(mut out, "channel", jv.s(channel))
+            jv.Json.set(mut out, "current", jv.s(current))
+            jv.Json.set(mut out, "latest", jv.s(manifest.version))
+            jv.Json.set(mut out, "cached", jv.b(from_cache))
+            tmcli.print(out)
+        } else {
+            tmcli.say("thermite $current is already up to date ($channel)")
+        }
+        return tmcli.EXIT_OK
+    }
+
+    let archive_url: str = "$origin${manifest.target.url}"
+    let dl_headers: str = "User-Agent: thermite/$channel/$current\r\n"
+    let dl_reply: http.FetchReply = tmcli_http_get(archive_url, dl_headers, manifest.target.size + 1, 180000)?
+    if dl_reply.status != 200 {
+        fail thermite.diag("E_UPDATE_DOWNLOAD", "could not download release archive: the server answered ${dl_reply.status}", "try again later")
+    }
+    let http.FetchReply { body, .. } = dl_reply
+    tmcli_install_tarball(move body, manifest.target, install)?
+
+    if json {
+        let out = jv.obj()
+        jv.Json.set(mut out, "updated", jv.b(true))
+        jv.Json.set(mut out, "upToDate", jv.b(false))
+        jv.Json.set(mut out, "method", jv.s("direct"))
+        jv.Json.set(mut out, "channel", jv.s(channel))
+        jv.Json.set(mut out, "current", jv.s(current))
+        jv.Json.set(mut out, "latest", jv.s(manifest.version))
+        jv.Json.set(mut out, "cached", jv.b(from_cache))
+        if manifest.notes_url.len > 0 {
+            jv.Json.set(mut out, "notesUrl", jv.s(manifest.notes_url))
+        }
+        tmcli.print(out)
+    } else {
+        tmcli.say("updated thermite $current -> ${manifest.version} ($channel)")
+        if manifest.notes_url.len > 0 { tmcli.say("  notes: ${manifest.notes_url}") }
+    }
+    tmcli.EXIT_OK
+}

@@ -38,4 +38,10 @@ tar -xzf "$tmp/archive" -C "$tmp" thermite
 [ -f "$tmp/thermite" ] && [ ! -L "$tmp/thermite" ] || exit 1
 chmod 755 "$tmp/thermite"
 mv -f "$tmp/thermite" "$dir/thermite"
+root=$(cd "$dir" && pwd -P)
+jq -nc --arg channel "$channel" --arg root "$root" \
+  '{app:"thermite",artifact:"cli",channel:$channel,method:"direct",root:$root}' \
+  > "$tmp/install.json"
+chmod 644 "$tmp/install.json"
+mv -f "$tmp/install.json" "$dir/install.json"
 echo "Installed thermite $(jq -r .release.version "$tmp/manifest") ($target) in $dir"
