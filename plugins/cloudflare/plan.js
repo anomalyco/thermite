@@ -107,6 +107,12 @@ function script({ prior, props }) {
   if (props.code !== undefined && !(marker(props.code) && props.code.$secret === undefined)) {
     return refuse("code is not an asset", "write code: thermite.asset(\"./worker\"): a file, or a folder of the Worker's modules")
   }
+  if (props.assets !== undefined && !(marker(props.assets) && props.assets.$secret === undefined)) {
+    return refuse("assets is not an asset", "write assets: thermite.asset(\"./assets\"): a folder of static assets")
+  }
+  if (props.assetsConfig !== undefined && props.assets === undefined) {
+    return refuse("assetsConfig needs assets", "add assets: thermite.asset(\"./assets\"), or remove assetsConfig")
+  }
   if (text(props.name) && !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(props.name)) {
     return refuse(
       "\"" + props.name + "\" is not a name a Worker can have",

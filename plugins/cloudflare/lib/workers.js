@@ -28,6 +28,70 @@ const MODULE_TYPES = {
   bin: "application/octet-stream",
 }
 
+// Content types attached when uploading Workers static assets.
+const ASSET_MIME_TYPES = {
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  map: "application/json; charset=utf-8",
+  webmanifest: "application/manifest+json; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  txt: "text/plain; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  avif: "image/avif",
+  ico: "image/x-icon",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  ttf: "font/ttf",
+  otf: "font/otf",
+  wasm: "application/wasm",
+  pdf: "application/pdf",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mp3: "audio/mpeg",
+  ogg: "audio/ogg",
+}
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const encoder = new TextEncoder()
+
+function hex(buffer) {
+  const bytes = new Uint8Array(buffer)
+  let out = ""
+  for (let at = 0; at < bytes.length; at++) out += (bytes[at] < 16 ? "0" : "") + bytes[at].toString(16)
+  return out
+}
+
+function base64(bytes) {
+  let out = ""
+  for (let at = 0; at < bytes.length; at += 3) {
+    const [a, b, c] = [bytes[at], bytes[at + 1], bytes[at + 2]]
+    out += B64[a >> 2] + B64[((a & 3) << 4) | ((b ?? 0) >> 4)]
+    out += b === undefined ? "=" : B64[((b & 15) << 2) | ((c ?? 0) >> 6)]
+    out += c === undefined ? "=" : B64[c & 63]
+  }
+  return out
+}
+
+function assetExtension(name) {
+  const dot = name.lastIndexOf(".")
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ""
+}
+
+function assetContentType(name) {
+  return ASSET_MIME_TYPES[assetExtension(name)] ?? "application/octet-stream"
+}
+
 // The bindings whose values are secrets. Cloudflare keeps them across uploads.
 const SECRET_KINDS = ["secret_text", "secret_key"]
 
@@ -109,12 +173,79 @@ function bindingsFrom(list, declared) {
   return out
 }
 
+// Upload a folder of static assets via Cloudflare's direct-upload session API and return the completion JWT.
+async function uploadAssets(api, name, props) {
+  const root = String(props.assets.$asset).replace(/\/+$/, "")
+  const found = await fs.stat(root)
+  if (found === null) throw typed("cloudflare.workers.ScriptInvalid", "the Worker's assets " + root + " is no longer there")
+  if (found.type !== "directory") {
+    throw typed("cloudflare.workers.ScriptInvalid", "the Worker's assets " + root + " must be a folder, not a file")
+  }
+  const manifest = {}
+  const byHash = new Map()
+  const walk = async (folder, prefix) => {
+    const entries = [...(await fs.list(folder))].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const entry of entries) {
+      const full = folder + "/" + entry.name
+      const rel = prefix + entry.name
+      if (entry.type === "directory") {
+        await walk(full, rel + "/")
+        continue
+      }
+      const raw = await fs.read(full)
+      const bytes = typeof raw === "string" ? encoder.encode(raw) : raw instanceof Uint8Array ? raw : new Uint8Array(raw)
+      const b64 = base64(bytes)
+      const ext = assetExtension(entry.name)
+      const hash = hex(await crypto.subtle.digest("SHA-256", encoder.encode(b64 + ext))).slice(0, 32)
+      manifest["/" + rel] = { hash, size: bytes.byteLength }
+      if (!byHash.has(hash)) byHash.set(hash, { b64, contentType: assetContentType(entry.name) })
+    }
+  }
+  await walk(root, "")
+  if (Object.keys(manifest).length === 0) {
+    throw typed("cloudflare.workers.ScriptInvalid", "the Worker's assets folder " + root + " is empty")
+  }
+  const session = await api.request("POST", scriptPath(api, name) + "/assets-upload-session", {
+    json: { manifest },
+    codes: SCRIPT_CODES,
+  })
+  let completionJwt = session?.jwt
+  const buckets = Array.isArray(session?.buckets) ? session.buckets : []
+  for (const bucket of buckets) {
+    const form = new FormData()
+    for (const hash of bucket) {
+      const entry = byHash.get(hash)
+      if (entry === undefined) {
+        throw typed("cloudflare.workers.ScriptInvalid", "Cloudflare asked for an unknown asset hash: " + hash)
+      }
+      form.append(hash, new File([entry.b64], hash, { type: entry.contentType }))
+    }
+    const uploaded = await api.request("POST", api.inAccount("/workers/assets/upload"), {
+      query: { base64: "true" },
+      form,
+      headers: { authorization: "Bearer " + session.jwt },
+      codes: SCRIPT_CODES,
+    })
+    if (typeof uploaded?.jwt === "string" && uploaded.jwt !== "") completionJwt = uploaded.jwt
+  }
+  if (typeof completionJwt !== "string" || completionJwt === "") {
+    throw typed("cloudflare.workers.ScriptInvalid", "Cloudflare did not return a completion JWT for the Worker's static assets")
+  }
+  return completionJwt
+}
+
 // The upload's metadata: the settings of the script, under their wire names.
-function metadataOf(props, main) {
+function metadataOf(props, main, assetsJwt) {
   const out = { main_module: main, bindings: bindingsOf(props.bindings ?? {}) }
   for (const [prop, wire] of Object.entries(FIELDS[SCRIPT].props)) {
     if (prop === "main" || prop === "bindings" || props[prop] === undefined) continue
     out[wire] = rekey(props[prop], snake)
+  }
+  if (assetsJwt !== undefined) {
+    out.assets = {
+      jwt: assetsJwt,
+      ...(props.assetsConfig === undefined ? {} : { config: rekey(props.assetsConfig, snake) }),
+    }
   }
   return out
 }
@@ -143,9 +274,10 @@ async function applyScript(api, { op, props, prior, physical, recovering }) {
     )
   }
   const { main, modules } = await modulesOf(props)
+  const assetsJwt = props.assets === undefined ? undefined : await uploadAssets(api, name, props)
   const form = new FormData()
   // A secret binding's text is a handle here: its bytes go in as the request leaves the process.
-  form.append("metadata", new Blob([JSON.stringify(metadataOf(props, main))], { type: "application/json" }))
+  form.append("metadata", new Blob([JSON.stringify(metadataOf(props, main, assetsJwt))], { type: "application/json" }))
   for (const module of modules) form.append(module.name, new File([module.data], module.name, { type: module.type }))
   const script = await api.request("PUT", scriptPath(api, name), { form, codes: SCRIPT_CODES })
   // An upload replaces every binding but the secrets: one it doesn't name stays. A secret binding the program
@@ -207,6 +339,9 @@ async function readScript(api, input) {
   for (const prop of ["placement", "limits", "observability"]) {
     if (declared[prop] !== undefined && settings[prop] !== undefined) props[prop] = like(declared[prop], rekey(settings[prop] ?? {}, camel))
   }
+  if (declared.assetsConfig !== undefined && settings.assets?.config !== undefined) {
+    props.assetsConfig = like(declared.assetsConfig, rekey(settings.assets.config, camel))
+  }
   // The code that is live is the code the program names for as long as the script's etag is the one its upload
   // returned. After that it is somebody else's: the asset is reported with the etag in place of its hash, and a
   // module's text as the text that is live.
@@ -216,6 +351,9 @@ async function readScript(api, input) {
     if ((declared.content !== undefined || declared.code !== undefined) && (await sameCode(code, declared))) {
       for (const prop of ["main", "content", "code"]) if (declared[prop] !== undefined) props[prop] = declared[prop]
     }
+    // Cloudflare exposes no download endpoint for static assets; keep the declared folder when the live script
+    // already carries assets, matching secret_text semantics.
+    if (declared.assets !== undefined && settings.assets !== undefined) props.assets = declared.assets
     if (!code.response.bodyUsed && code.response.body !== null) await code.response.body.cancel()
     return { physical, props, outputs: { name: physical, etag: code.etag } }
   }
@@ -223,6 +361,7 @@ async function readScript(api, input) {
   const changed = code.etag !== row.outputs.etag
   if (mine.main !== undefined) props.main = code.main ?? mine.main
   if (mine.code !== undefined) props.code = changed ? { ...mine.code, hash: "etag:" + code.etag } : mine.code
+  if (mine.assets !== undefined) props.assets = changed ? { ...mine.assets, hash: "etag:" + code.etag } : mine.assets
   if (mine.content !== undefined) {
     if (changed) {
       const module = (await code.response.formData()).get(code.main ?? "")
