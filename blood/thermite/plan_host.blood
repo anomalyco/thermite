@@ -16,7 +16,7 @@ service thermite.PlanInputs {
     fn pin(id: str) -> Option<jv.Json>;
 }
 
-layer thermite.PlanHost: thermite.PlanPass, thermite.PlanInputs needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+layer thermite.PlanHost: thermite.PlanPass, thermite.PlanInputs needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     fn run(input: thermite.PassInput) -> thermite.PassOutput { thermite.run_pass(input) }
     fn reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead> { thermite.fetch_reads(requests, instances) }
     fn adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>) { thermite.fetch_adoptions(requests, instances) }
@@ -29,11 +29,11 @@ layer thermite.PlanHost: thermite.PlanPass, thermite.PlanInputs needs { thermite
     fn pin(id: str) -> Option<jv.Json> { thermite.HandleStore.pin_of(id) }
 }
 
-fn thermite.evaluate(rows: Vec<thermite.Row>, targets: jv.Json, mut reads: Vec<thermite.ReadEntry>, assumptions: Vec<bool>) -> thermite.PassOutput needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.evaluate(rows: Vec<thermite.Row>, targets: jv.Json, mut reads: Vec<thermite.ReadEntry>, assumptions: Vec<bool>) -> thermite.PassOutput needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     provide { thermite.PlanHost } { thermite_evaluate(rows, targets, mut reads, assumptions) }
 }
 
-fn thermite.build_plan(state: thermite.State, pass: thermite.PassOutput, mut reads: Vec<thermite.ReadEntry>, with_previews: bool) -> thermite.Plan needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.build_plan(state: thermite.State, pass: thermite.PassOutput, mut reads: Vec<thermite.ReadEntry>, with_previews: bool) -> thermite.Plan needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     provide { thermite.PlanHost } {
         thermite_build_plan(state, pass, mut reads, with_previews)
     }

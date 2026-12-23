@@ -60,7 +60,7 @@ test "a fingerprint is keyed and says nothing else" {
     assert thermite.Vault.fingerprint(vault, thermite_vt_text("hunter2")) == fingerprint
     assert thermite.Vault.fingerprint(vault, thermite_vt_text("hunter3")) != fingerprint
     assert thermite.Vault.fingerprint(thermite.Vault.new(thermite_vt_bytes(32, 2)), thermite_vt_text("hunter2")) != fingerprint
-    provide { std.sys.SystemRandom } {
+    provide { std.sys.Random.Live } {
         let a: Vec<u8> = thermite.random(16)?
         let b: Vec<u8> = thermite.random(16)?
         assert a.len() == 16

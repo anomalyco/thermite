@@ -1,80 +1,127 @@
---- a/http/package.blood
-+++ b/http/package.blood
-@@ -2,17 +2,8 @@
- /// routing, forms, cookies, HTML and SSE. `rest` holds the tests.
- Package {
-     name: "http"
--    // Grants `Cap.Ffi` for test-only `provide { std.os.Libc }` and `provide { tls.NativeAes }`;
--    // `test_caps` cannot list `.Ffi`. Production `pkg/http` has no C sources or FFI calls.
--    ffi: .Some { value: Ffi {} }
-     deps: [
--        Dep { name: "tls", allow_ffi: true }
-+        Dep { name: "tls" }
-         Dep { name: "tlsio", allow_ffi: true }
--        Dep { name: "verify" }
-     ]
--    batches: [
--        Batch { name: "http", include: ["pkg/http/*.blood"], exclude: ["pkg/http/*_tests.blood", "pkg/http/tests.blood", "pkg/http/refusals"] }
--        Batch { name: "rest", marks: [.Leaf], include: ["pkg/http/*.blood"] }
--    ]
--    unloaded: ["pkg/http/refusals/read_reply_body.blood"]
- }
---- a/http/client.blood
-+++ b/http/client.blood
-@@ -228,7 +228,8 @@
+--- a/http/client/client.blood
++++ b/http/client/client.blood
+@@ -345,12 +345,12 @@
          out.push(":")
          out.push_u64(port.to_u64())
      }
--    out.push("\r\nUser-Agent: blood\r\n")
 +    out.push("\r\n")
-+    if !headers_have(headers, "user-agent") { out.push("User-Agent: blood\r\n") }
-     if !headers_have(headers, "accept") {
-         out.push("Accept: ")
++    if !http.headers_have(headers, "user-agent") { out.push("User-Agent: blood\r\n") }
+     if (hflags & REQ_HDR_ACCEPT) == 0u8 {
+-        out.push("\r\nUser-Agent: blood\r\nAccept: ")
++        out.push("Accept: ")
          out.push(accept)
+         out.push("\r\n")
+-    } else {
+-        out.push("\r\nUser-Agent: blood\r\n")
+     }
+     if (hflags & REQ_HDR_CONN) == 0u8 {
+         out.push(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
 --- a/tar/header.blood
 +++ b/tar/header.blood
-@@ -226,5 +226,5 @@
+@@ -186,10 +186,10 @@
+ /// for extension blocks, and superseded partial UTF-8 fallback fields are never
+ /// decoded. The owning reader resolves text from the same block before advancing.
+ @derive(Copy)
+-priv struct RawHeader {
++pub struct RawHeader {
+     priv layout: Layout
+-    priv kind_flag: u8
+-    priv size: u64
++    pub kind_flag: u8
++    pub size: u64
+     priv mode: u32
+     priv uid: u64
+     priv gid: u64
+--- a/tar/header/block.blood
++++ b/tar/header/block.blood
+@@ -51,7 +51,7 @@
+ 
+ /// Whether `block` is an all-zero end-of-archive marker (any short block answers `false`).
+ @inline
+-priv fn is_zero_block(block: [u8]) -> bool {
++pub fn is_zero_block(block: [u8]) -> bool {
+     if block.len < BLOCK_SIZE { return false }
+     if block[0] != 0u8 { return false }
+     is_zero_block_512(block[0..BLOCK_SIZE])
+@@ -60,12 +60,12 @@
+ /// Zero bytes needed after `size` payload bytes to reach the next 512-byte boundary.
+ @inline
+ @overflow(wrap)
+-priv fn pad_size(size: u64) -> u64 {
++pub fn pad_size(size: u64) -> u64 {
+     (0u64 - size) & 511u64
+ }
+ 
+ /// Append `count` zero bytes to `out` in place using the inline zero-fill loop.
+-priv fn push_zero_bytes(mut out: Vec<u8>, count: u64) {
++pub fn push_zero_bytes(mut out: Vec<u8>, count: u64) {
+     if count > 0u64 { out.resize_u8(out.len() + count, 0u8) }
+ }
+ 
+@@ -191,7 +191,7 @@
+ /// POSIX USTAR joins `prefix` and `name`; GNU stores atime/ctime where POSIX stores `prefix`, so
+ /// its bytes 345..500 are never read as a prefix.
+ @inline
+-priv fn decode_raw_header(block: [u8], at: u64, opts: Options) -> RawHeader fails { Error } {
++pub fn decode_raw_header(block: [u8], at: u64, opts: Options) -> RawHeader fails { Error } {
+     if block.len < BLOCK_SIZE { fail Error.Truncated { at } }
+     let b: [u8] = block[0..BLOCK_SIZE]
+     let stored: u64 = parse_checksum_field(b, at)?
+@@ -537,7 +537,7 @@
+ 
+ /// Emit one verified member or extension. The prefix area in the old GNU
+ /// layout is reserved for times and sparse-file information, not a path.
+-priv fn write_header_into(h: Header, format: Format, typeflag: u8, mut out: Vec<u8>) {
++pub fn write_header_into(h: Header, format: Format, typeflag: u8, mut out: Vec<u8>) {
+     write_header_with_split(h, format, typeflag, 0u64, mut out)
+ }
+ 
+--- a/tar/header/pax.blood
++++ b/tar/header/pax.blood
+@@ -33,12 +33,12 @@
+ 
  /// Bounds of one `<len> <key>=<value>\n` record inside a PAX body.
  @derive(Copy)
 -priv struct PaxRecord {
+-    priv next: u64
+-    priv key_start: u64
+-    priv key_end: u64
+-    priv val_start: u64
+-    priv val_end: u64
 +pub struct PaxRecord {
-     next: u64
-     key_start: u64
-@@ -559,5 +559,5 @@
- /// `pos + len - 1` with a newline, carry exactly one space after the digits, a non-empty key, a
- /// `=`, and a valid keyword. Unknown extension values may be binary (e.g. xattrs).
++    pub next: u64
++    pub key_start: u64
++    pub key_end: u64
++    pub val_start: u64
++    pub val_end: u64
+ }
+ 
+ /// The field a PAX record's key names; `Other` is framed, validated and ignored.
+@@ -355,7 +355,7 @@
+ }
+ 
+ /// Emit `<len> <key>=<value>\n` with the length computed to its own fixed point.
+-priv fn push_pax_record(mut out: Vec<u8>, key: str, value: str) {
++pub fn push_pax_record(mut out: Vec<u8>, key: str, value: str) {
+     push_pax_kv(mut out, key, value)
+ }
+ 
+@@ -400,7 +400,7 @@
+ /// Frame one `<len> <key>=<value>\n` record starting at `pos`.
+ @inline(always)
+ @overflow(wrap)
 -priv fn pax_record_at(body: [u8], at: u64, pos: u64) -> PaxRecord fails { Error } {
 +pub fn pax_record_at(body: [u8], at: u64, pos: u64) -> PaxRecord fails { Error } {
      let p: u64 = pos
-     let digits: u64 = 0
---- a/zip/zip.blood
-+++ b/zip/zip.blood
-@@ -99,4 +99,6 @@
-     uncompressed_size: u64,
-     raw_compressed: Vec<u8>,
-+    /// Unix mode, including file type. Zero leaves the ZIP platform and attributes unspecified.
-+    unix_mode: u16 = 0,
- }
-
-@@ -467,4 +469,5 @@
-             uncompressed_size: plain,
-             raw_compressed: raw,
-+            unix_mode: if (zip16(data, p + 4) >> 8) == 3 { zip16(data, p + 40).to_u16() } else { 0 },
-         })
-         p = next
-@@ -614,5 +617,5 @@
-     if central {
-         out.push_u32_le(SIG_CENTRAL)
--        out.push_u16_le(version)
-+        out.push_u16_le(if entry.unix_mode == 0 { version } else { version | 0x0300 })
-     } else {
-         out.push_u32_le(SIG_LOCAL)
-@@ -630,5 +633,7 @@
-     if central {
-         out.push_u16_le(0)
--        out.push_u64_le(0)
-+        out.push_u32_le(0)
-+        out.push_u16_le(0)
-+        out.push_u16_le(entry.unix_mode)
-         out.push_u32_le(zip_narrow(offset))
+     let len: u64 = 0u64
+     while p < body.len {
+--- a/tar/path.blood
++++ b/tar/path.blood
+@@ -254,6 +254,6 @@
+ /// Normalize an archive-relative entry path: strip `.` and empty segments, join with `/`, and
+ /// fail on anything that could escape the archive root.
+-priv fn normalize_path(raw: str, opts: Options) -> str fails { Error } {
++pub fn normalize_path(raw: str, opts: Options) -> str fails { Error } {
+     if (scan_canonical_path(raw, opts.max_path_bytes) & 4u64) == 0u64 {
+         return raw.clone()
      }

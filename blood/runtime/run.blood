@@ -2,7 +2,8 @@ namespace rt;
 
 /// What a run is for. A tape keys its runs by it, and a backend may treat them differently: a `Program`, a plugin's
 /// `Plan` and a `Fake` run in plan mode; a `Driver` talks to the world; `Check` only compiles.
-copy enum rt.Purpose { Program, Plan, Driver, Fake, Check }
+@derive(Copy)
+enum rt.Purpose { Program, Plan, Driver, Fake, Check }
 
 /// How the run reaches the clock and random numbers.
 enum rt.Mode {
@@ -88,7 +89,8 @@ struct rt.Outcome {
 }
 
 /// Which runtime runs scripts.
-copy enum rt.BackendKind {
+@derive(Copy)
+enum rt.BackendKind {
     /// None yet: every run fails with `RuntimeMissing`.
     Missing,
     /// A tape recorded from the Rust engine, replayed into the host (tape.blood).
@@ -147,7 +149,7 @@ fn rt.missing_runtime() -> rt.Outcome {
 
 /// Programs and fakes have no standard library. Keeping their runtime entry point separate
 /// avoids specializing the entire std-enabled VM for each of these hosts.
-fn rt.run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Clock, std.sys.Time } {
+fn rt.run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Clock } {
     if spec.std.is_some() {
         return rt.Outcome {
             result: rt.RunResult.Failed { error: rt.RunError {
@@ -167,7 +169,7 @@ fn rt.run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Hos
 /// Runs `script` under `spec` on the process's backend, with `rt.Host` answering for it.
 /// psychoscript-std, for a driver, reaches the machine through `std.sys` (the files, the environment, processes, the
 /// network, the clock), as the host provides them where it calls `rt.run`.
-fn rt.run(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn rt.run(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     if spec.std.is_none() { return rt.run_pure(spec, script) }
     match rt.Engine.kind() {
         rt.BackendKind.Tape => rt.replay(spec, script),

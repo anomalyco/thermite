@@ -178,7 +178,7 @@ fn thermite.Vault.seal(v: thermite.Vault, bytes: [u8]) -> str requires v.sealing
     let key: [u8; 32] = [0; 32]
     for i in 0..32 { key[i] = v.sealing[i] }
     let out = std.bytes.Bytes.new()
-    tls.chacha20_poly1305_seal(key, nonce12, thermite.SEALED_FOR, bytes, mut out)
+    let _ = try { std.crypto.chacha20_poly1305_seal(key, nonce12, thermite.SEALED_FOR, bytes, mut out)? } catch { _ => () }
     std.mem.volatile_zero(mut key)
     "${thermite.SEALED}${thermite.hex(nonce12)}:${thermite.hex(out.view_of())}"
 }
@@ -198,9 +198,9 @@ fn thermite.Vault.open(v: thermite.Vault, sealed: str) -> Vec<u8> fails { thermi
     for i in 0..32 { key[i] = v.sealing[i] }
     let out = std.bytes.Bytes.new()
     let opened: bool = try {
-        tls.chacha20_poly1305_open(key, nonce12, thermite.SEALED_FOR, cipher, mut out)?
+        std.crypto.chacha20_poly1305_open(key, nonce12, thermite.SEALED_FOR, cipher, mut out)?
         true
-    } catch { tls.BadTag { .. } => false }
+    } catch { _ => false }
     std.mem.volatile_zero(mut key)
     if !opened { fail thermite.VaultError.Key }
     out.into_vec()

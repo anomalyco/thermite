@@ -28,7 +28,8 @@ const BYTE_FREQ: [u16; 256] = [
 
 /// An ASCII byte-membership mask: bits `0..63` in `lo`, `64..127` in `hi`, and `wide` when any
 /// UTF-8 byte `>= 128` is permitted.
-copy struct ByteMask {
+@derive(Copy)
+struct ByteMask {
     priv lo: u64,
     priv hi: u64,
     priv wide: bool,
@@ -49,7 +50,8 @@ fn ByteMask.allows(m: ByteMask, b: u8) -> bool {
 /// One ASCII byte required inside every match. When `fold` is true, `b` is lowercase `'a'..'z'`
 /// and `(x | 32u8) == b` matches exactly `{b, b - 32u8}` across all 256 byte values. `prev` and
 /// `next` over-approximate the adjacent bytes when `min_before > 0` and `min_after > 0`.
-copy struct ReqByte {
+@derive(Copy)
+struct ReqByte {
     b: u8,
     fold: bool,
     min_before: u64,
@@ -59,7 +61,8 @@ copy struct ReqByte {
 }
 
 /// A sound required-byte prefilter for an unanchored or anchored line search.
-copy enum Prefilter {
+@derive(Copy)
+enum Prefilter {
     None,
     /// One required byte, plus an optional second required byte guaranteed to sit at least
     /// `after_gap` bytes later in the same match.
@@ -90,7 +93,8 @@ priv const PREFILTER_MAX_UNROLL: u64 = 8;
 
 /// Byte-length bounds of one AST node; `max == std.u64.MAX` means unbounded, `dead` marks an
 /// impossible empty character set so extraction conservatively returns `Prefilter.None`.
-priv copy struct ByteBounds {
+@derive(Copy)
+priv struct ByteBounds {
     min: u64,
     max: u64,
     dead: bool,
@@ -98,13 +102,15 @@ priv copy struct ByteBounds {
 
 /// Over-approximation of a node's leading or trailing byte; `ne` is true only when every match
 /// of the node consumes at least one byte.
-priv copy struct EdgeMask {
+@derive(Copy)
+priv struct EdgeMask {
     mask: ByteMask,
     ne: bool,
 }
 
 /// One exact or ASCII-folded required byte recorded during the left-to-right AST walk.
-priv copy struct ReqEntry {
+@derive(Copy)
+priv struct ReqEntry {
     b: u8,
     fold: bool,
     seg: u64,
@@ -127,7 +133,8 @@ priv struct WalkState {
 }
 
 /// One exact ASCII literal byte extracted from a `Set`.
-priv copy struct ExactByte {
+@derive(Copy)
+priv struct ExactByte {
     ok: bool,
     b: u8,
     fold: bool,
@@ -501,7 +508,8 @@ priv fn to_req_byte(r: ReqEntry) -> ReqByte {
 }
 
 /// Sound inner required-byte or fixed-gap pair skip backed by `max_before` or newline boundary.
-priv copy enum InnerSkip {
+@derive(Copy)
+priv enum InnerSkip {
     None,
     Byte {
         b: u8,
@@ -531,7 +539,8 @@ priv copy enum InnerSkip {
     },
 }
 
-priv copy struct PrefilterPlan {
+@derive(Copy)
+priv struct PrefilterPlan {
     pf: Prefilter,
     inner: InnerSkip,
 }
@@ -662,7 +671,8 @@ priv fn extract_prefilter_plan(parsed: Parsed) -> PrefilterPlan {
 
 /// `copy` leading skip descriptor (literal bytes live separately on `Matcher.lead_lit` / `PikeProg.lead_lit`
 /// so hot scan loops incur zero enum rehoming).
-priv copy enum LeadSkip {
+@derive(Copy)
+priv enum LeadSkip {
     None,
     Exact { full: bool },
     Fold { full: bool, o1: u64, c1: u8, m1: u8, o2: u64, c2: u8, m2: u8, fmask: u64 },

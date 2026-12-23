@@ -8,7 +8,7 @@ service thermite.StoredCipher {
     fn local(store: thermite.Store, stack: str, stage: str, name: str) -> Option<str>;
 }
 
-layer thermite.ProjectCipher: thermite.StoredCipher needs { std.sys.Host, thermite.JournalCache, tls.Aes, thermite.HandleStore } {
+layer thermite.ProjectCipher: thermite.StoredCipher needs { std.sys.Host, thermite.JournalCache, thermite.HandleStore } {
     fn ensure_key() -> bool {
         try {
             thermite.ensure_existing_key()?
@@ -44,7 +44,7 @@ service thermite.RecipeRead {
     fn replay(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, recipe: thermite.Recipe, config: jv.Json) fails { thermite.Diag };
 }
 
-layer thermite.DriverRecipeRead: thermite.RecipeRead needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+layer thermite.DriverRecipeRead: thermite.RecipeRead needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     fn replay(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, recipe: thermite.Recipe, config: jv.Json) fails { thermite.Diag } {
         let target: jv.Json = recipe.plugin.target.clone()
         thermite.ctx_verify_target(mut ctx, plugin, thermite.driver_config(config, target), target, thermite.Plugin.ctx(plugin, target))?
@@ -52,15 +52,15 @@ layer thermite.DriverRecipeRead: thermite.RecipeRead needs { rt.Backend, thermit
     }
 }
 
-fn thermite.hold_secret(ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, id: str) -> bool needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.hold_secret(ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, id: str) -> bool needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     provide { thermite.ProjectCipher } { thermite_hold_secret(ctx, rows, id) }
 }
 
-fn thermite.hold(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, id: str, depth: u64) -> bool needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.hold(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, id: str, depth: u64) -> bool needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     provide { thermite.ProjectCipher, thermite.DriverRecipeRead } { thermite_hold(mut ctx, rows, recipes, id, depth) }
 }
 
-fn thermite.row_config(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, plugin: thermite.PluginRef) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.row_config(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, plugin: thermite.PluginRef) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     provide { thermite.ProjectCipher, thermite.DriverRecipeRead } {
         thermite.driver_config(thermite_config_again(mut ctx, rows, recipes, plugin, 0), plugin.target)
     }

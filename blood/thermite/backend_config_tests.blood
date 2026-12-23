@@ -61,7 +61,7 @@ priv fn thermite_backend_refused(root: str, url: str) -> bool needs { std.sys.Ho
 }
 
 test "native backend: switch only an unused project, preserving identity and pins" {
-    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+    provide { std.sys.Host, thermite.JournalMemory } {
         let root = thermite_store_test_root()
         let store = thermite.Store.new(root)
         let stage = thermite.State.new("prj_1", ".", "dev")

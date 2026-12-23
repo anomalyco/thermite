@@ -42,7 +42,7 @@ priv fn project_install(store: thermite.Store, source: str, move files: Vec<ther
 /// URL. A pin that stands is kept, and its pack is fetched again when the store doesn't hold it, at the commit the pin
 /// names and not wherever the ref is now; "update" resolves the source again, which is how a branch that moved is
 /// followed (Rust: the end of `resolve`).
-fn thermite.project_fetched(store: thermite.Store, source: str, form: thermite.ProjectSource, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+fn thermite.project_fetched(store: thermite.Store, source: str, form: thermite.ProjectSource, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let repository: Option<str> = .None
     let subdir: str = form.subdir.clone()
     let reference: Option<str> = .None
@@ -82,7 +82,7 @@ fn thermite.project_fetched(store: thermite.Store, source: str, form: thermite.P
     thermite.Pin { name: installed.1.clone(), version, hash: installed.0.clone(), commit, catalog: .None }
 }
 
-priv fn project_get(source: str, repository: Option<str>, subdir: str, at: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+priv fn project_get(source: str, repository: Option<str>, subdir: str, at: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     match repository {
         .Some(r) => thermite.fetch_git(source, r, subdir, at)?,
         .None => thermite.fetch_url(source, at, subdir)?,

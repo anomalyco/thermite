@@ -421,7 +421,7 @@ service rt.Transport {
     fn fetch(req: ps.FetchRequest) -> ps.FetchResponse;
 }
 
-layer rt.Https: rt.Transport needs { std.sys.Host, http.HostLookup, tls.Aes } {
+layer rt.Https: rt.Transport needs { std.sys.Host, http.HostLookup } {
     fn fetch(req: ps.FetchRequest) -> ps.FetchResponse { rt.ps_fetch(req) }
 }
 

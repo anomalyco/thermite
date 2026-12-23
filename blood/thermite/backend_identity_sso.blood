@@ -44,7 +44,7 @@ priv fn identity_login(text: str, now: u64) -> str fails { thermite.StoreError }
 
 const IDENTITY_TIMEOUT_MS: u64 = 10000
 
-priv fn identity_exchange(role: IdentityRole, token: str) -> thermite.AwsCredentials needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn identity_exchange(role: IdentityRole, token: str) -> thermite.AwsCredentials needs { std.sys.Host } fails { thermite.StoreError } {
     let req = http.FetchRequest {
         url: role.url.clone(), headers: "x-amz-sso_bearer_token: $token\r\n",
         max_bytes: 65536, timeout_ms: IDENTITY_TIMEOUT_MS, max_redirects: 0,
@@ -53,7 +53,7 @@ priv fn identity_exchange(role: IdentityRole, token: str) -> thermite.AwsCredent
         _ => fail thermite.StoreError { text: "install system TLS roots to use AWS SSO" },
     }
     let reply = provide { http.DnsLookup } {
-        try { http.fetch(req, roots)? } catch {
+        try { thermite.http_fetch(req, roots)? } catch {
             _ => fail thermite.StoreError { text: "check network access and TLS trust for the AWS SSO portal and retry" },
         }
     }
@@ -61,7 +61,7 @@ priv fn identity_exchange(role: IdentityRole, token: str) -> thermite.AwsCredent
     if reply.status != 200 {
         fail thermite.StoreError { text: "AWS SSO rejected the request; check the selected account, role and SSO session and retry" }
     }
-    let body = try { std.bytes.to_str_view(reply.body)? } catch { _ => fail identity_login_error() }
+    let body = try { std.bytes.to_str(reply.body)? } catch { _ => fail identity_login_error() }
     identity_response(body, thermite.now_ms())?
 }
 

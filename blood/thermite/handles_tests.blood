@@ -194,7 +194,7 @@ test "the store and rt.Secrets work over one run's handles" {
 }
 
 test "a keyless plan holds driver bytes until it can pin them under the winning key" {
-    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes, thermite.HandleStoreMem, thermite.DriverSecrets } {
+    provide { std.sys.Host, thermite.JournalMemory, thermite.HandleStoreMem, thermite.DriverSecrets } {
         let root = thermite_store_test_root()
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let store = thermite.KeyScope { store: thermite.Store.new(root), stack: ".", stage: "dev" }

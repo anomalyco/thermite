@@ -82,7 +82,8 @@ priv enum PcreStartScan {
 }
 
 /// Up to 4 fixed-offset ASCII `ByteMask`s starting at match-execution offset `pos + 0..3`.
-priv copy struct PcrePosMasks {
+@derive(Copy)
+priv struct PcrePosMasks {
     len: u8,
     m0: ByteMask,
     m1: ByteMask,
@@ -423,7 +424,8 @@ priv fn pcre_push_utf8_scalar(c: u64, mut dst: Vec<u8>) {
 }
 
 /// Single exact scalar (ASCII or Unicode) or exact ASCII fold pair from `Set`.
-priv copy struct PcreFixedScalar {
+@derive(Copy)
+priv struct PcreFixedScalar {
     kind: u8, // 0 = none, 1 = exact_ascii/fold_ascii, 2 = exact wide scalar
     b: u8,
     fold: bool,
@@ -797,7 +799,8 @@ priv fn pcre_collect_reqs(ast: PcreAst, sets: buf<Set>, node_id: u32, depth: u64
     }
 }
 
-priv copy struct PcreMinSpan {
+@derive(Copy)
+priv struct PcreMinSpan {
     consumed: u64,
     needed: u64,
 }

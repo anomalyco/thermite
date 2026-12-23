@@ -31,7 +31,7 @@ priv fn thermite_local_object(path: str, digest: str) -> str needs { std.sys.Hos
     content
 }
 
-fn thermite.journal_get(objects: thermite.Objects, generation: str, kind: str, digest: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.journal_get(objects: thermite.Objects, generation: str, kind: str, digest: str) -> str needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let path = thermite_object_path(generation, kind, digest)?
     if objects.remote is .Some(cfg) { return thermite_remote_get_object(cfg, path, kind, digest)? }
     let local = thermite.join(objects.root, path)
@@ -41,7 +41,7 @@ fn thermite.journal_get(objects: thermite.Objects, generation: str, kind: str, d
     content
 }
 
-fn thermite.journal_put(objects: thermite.Objects, generation: str, kind: str, content: str) -> str needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.journal_put(objects: thermite.Objects, generation: str, kind: str, content: str) -> str needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if content.len > BACKEND_MAX_BYTES { fail thermite.StoreError { text: "state object exceeds the read limit; split the stack" } }
     let digest = thermite.sha256_hex(content)
     let path = thermite_object_path(generation, kind, digest)?

@@ -8,7 +8,7 @@ priv struct ConsumerIndex {
 
 // LIST is mandatory on every pass. Only an exact strong validator for this
 // object can stand in for a GET of a previously decoded head in this command.
-priv fn thermite_consumer_index(cfg: thermite.Remote, entry: BackendEntry) -> Option<ConsumerIndex> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_consumer_index(cfg: thermite.Remote, entry: BackendEntry) -> Option<ConsumerIndex> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let key = ""
     if entry.etag != "" {
         let parts = jv.strs([remote_namespace(cfg), entry.path.clone(), entry.etag.clone()])

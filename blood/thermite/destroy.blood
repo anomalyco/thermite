@@ -11,7 +11,7 @@ priv fn thermite_failed_has(failed: Vec<thermite.Failed>, key: str) -> bool {
 
 /// A destroy of an opened stack, under its lock (Rust: `Engine::destroy_locked`). The command's world is in
 /// `thermite.EvalBox`.
-fn thermite.destroy_locked(o: thermite.Opened, m: thermite.Machine, run_id: str) -> jv.Json needs { thermite.WorkerMail, std.tasks.Tasks, http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+fn thermite.destroy_locked(o: thermite.Opened, m: thermite.Machine, run_id: str) -> jv.Json needs { thermite.WorkerMail, std.tasks.Tasks, http.HostLookup, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     let state: thermite.State = thermite.Opened.state(o)?
     let diagnostics: Vec<thermite.Diag> = []
     let consumers: jv.Json = try { thermite.Store.consumers(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
@@ -112,7 +112,7 @@ fn thermite.destroy_locked(o: thermite.Opened, m: thermite.Machine, run_id: str)
 
 // Each scope joins one isolated driver worker. Close both queues even on journal failure
 // so workers awaiting host services can finish before the renewer is stopped.
-priv fn thermite_destroy_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, parallel: u64, inline: bool, uses: jv.Json, left: jv.Json) -> Result<jv.Json, thermite.Diag> needs { http.HostLookup, tls.Aes, std.tasks.Tasks, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
+priv fn thermite_destroy_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, parallel: u64, inline: bool, uses: jv.Json, left: jv.Json) -> Result<jv.Json, thermite.Diag> needs { http.HostLookup, std.tasks.Tasks, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     if n == 0 {
         let result: Result<jv.Json, thermite.Diag> = try {
             .Ok(thermite_destroy_loop(input, mut run, parallel, inline, uses, left)?)
@@ -122,7 +122,7 @@ priv fn thermite_destroy_pool(n: u64, input: std.sync.Channel<thermite.DriverWor
         result
     } else {
         scope {
-            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals, rt.PsBackend } {
+            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, std.sys.Signals.Live, rt.PsBackend } {
                 fork { thermite_worker(input) }
             }
             let result = thermite_destroy_pool(n - 1, input, mut run, parallel, inline, uses, left)
@@ -132,7 +132,7 @@ priv fn thermite_destroy_pool(n: u64, input: std.sync.Channel<thermite.DriverWor
     }
 }
 
-priv fn thermite_destroy_loop(input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, parallel: u64, inline: bool, uses: jv.Json, left: jv.Json) -> jv.Json needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Diag } {
+priv fn thermite_destroy_loop(input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, parallel: u64, inline: bool, uses: jv.Json, left: jv.Json) -> jv.Json needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     let o = run.o.clone()
     let applied: Vec<thermite.AppliedEntry> = []
     let failed: Vec<thermite.Failed> = []
@@ -241,6 +241,6 @@ priv fn thermite_destroy_land(f: thermite.Flight, mut applied: Vec<thermite.Appl
 
 /// thermite destroy of an opened stack (Rust: `Engine::destroy`): under the stack's lock, which it lets go of, with
 /// any abort asked of it, whatever happened. Its events go to `thermite.Events`.
-fn thermite.engine_destroy(o: thermite.Opened, m: thermite.Machine) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+fn thermite.engine_destroy(o: thermite.Opened, m: thermite.Machine) -> jv.Json needs { http.HostLookup, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     thermite_locked_command(o, m, .Destroy)?
 }

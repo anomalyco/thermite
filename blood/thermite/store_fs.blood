@@ -24,10 +24,12 @@ priv fn thermite_store_guard(path: str) -> std.os.Fd needs { std.sys.Host } fail
         for attempt in 0..1000 {
             let busy = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch {
                 e => {
-                    if e.kind is std.sys.IoKind.Other { code } {
+                    if e.kind is std.sys.IoKind.WouldBlock {
+                        true
+                    } else if e.kind is std.sys.IoKind.Other { code } {
                         if code != std.os.EAGAIN { fail e }
+                        true
                     } else { fail e }
-                    true
                 },
             }
             if !busy { break }
@@ -147,19 +149,8 @@ priv fn thermite_store_commit(path: str, content: [u8], guard: std.os.Fd) needs 
     if !(st.kind is std.sys.FileKind.File) { fail thermite.StoreError { text: "$path: expected a regular state file" } }
     try { std.sys.Fs.create_dir_mode(dir, 448)? } catch { e => fail thermite_store_io(path, e) }
     errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
-    provide { std.tasks.BlockingTasks } {
-        scope {
-            let staged: std.tasks.Task<(), std.sys.IoError> = fork {
-                thermite_store_fill("$dir/data", content, true)?
-            }
-            let failed: Option<std.sys.IoError> = try { thermite_store_backup(path, "$dir/backup", st)?; .None } catch {
-                e => .Some(e),
-            }
-            let result = std.tasks.Task.join<(), std.sys.IoError>(move staged)
-            if result is .Err(e) { fail thermite_store_io(path, e.clone()) }
-            if failed is .Some(e) { fail thermite_store_io(backup, e.clone()) }
-        }
-    }
+    try { thermite_store_fill("$dir/data", content, true)? } catch { e => fail thermite_store_io(path, e) }
+    try { thermite_store_backup(path, "$dir/backup", st)? } catch { e => fail thermite_store_io(backup, e) }
     try {
         std.sys.Fs.rename("$dir/backup", backup)?
         std.sys.Fs.sync(guard, .Stable)?

@@ -1,6 +1,6 @@
 namespace tmcli;
 
-fn tmcli.change(stage: thermite.Stage, destroy: bool, args: tmcli.Args) -> u8 needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+fn tmcli.change(stage: thermite.Stage, destroy: bool, args: tmcli.Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend, thermite.Events } fails { thermite.Diag } {
     let plan = args.plan.clone()
     if tmcli.asks(args.yes, args.json) {
         if destroy {

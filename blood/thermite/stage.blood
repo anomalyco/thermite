@@ -36,16 +36,16 @@ fn thermite.stack_named(stack: str) -> str {
     "stack $stack"
 }
 
-priv fn thermite_stage_exists(store: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_stage_exists(store: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host } fails { thermite.Diag } {
     try { thermite.Store.has_stage(store, stack, stage)? } catch { e => fail thermite.store_failed(e) }
 }
 
-priv fn thermite_stage_names(store: thermite.Store, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_stage_names(store: thermite.Store, stack: str) -> Vec<str> needs { std.sys.Host } fails { thermite.Diag } {
     try { thermite.Store.stages(store, stack)? } catch { e => fail thermite.store_failed(e) }
 }
 
 /// What stages a stack has, as a message says it.
-priv fn thermite_stage_has(store: thermite.Store, stack: str) -> str needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_stage_has(store: thermite.Store, stack: str) -> str needs { std.sys.Host } fails { thermite.Diag } {
     let names: Vec<str> = thermite_stage_names(store, stack)?
     if names.len() == 0 { return "it has no stage yet" }
     if names.len() == 1 { return "its one stage is ${names[0]}" }
@@ -53,7 +53,7 @@ priv fn thermite_stage_has(store: thermite.Store, stack: str) -> str needs { std
 }
 
 /// A command for a stage the stack doesn't have.
-fn thermite.stage_unknown(store: thermite.Store, stack: str, stage: str) -> thermite.Diag needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+fn thermite.stage_unknown(store: thermite.Store, stack: str, stage: str) -> thermite.Diag needs { std.sys.Host } fails { thermite.Diag } {
     thermite.diag("E_STAGE_UNKNOWN", "${thermite.stack_named(stack)} has no stage $stage: ${thermite_stage_has(store, stack)?}", "run thermite stage new $stage")
 }
 
@@ -77,7 +77,7 @@ fn thermite.stage_entry_of(stack_dir: str) -> str needs { std.sys.Host } fails {
 }
 
 /// thermite stage new: makes a stage of the stack in "dir", with nothing in it.
-pub fn thermite.Stack.create_stage(target: thermite.Stack, name: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.create_stage(target: thermite.Stack, name: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let dir = target.dir
     let stage: str = thermite.checked_stage(.Some(name.clone()))?
     let project = thermite.usable_project(dir)?
@@ -105,7 +105,7 @@ pub fn thermite.Stack.create_stage(target: thermite.Stack, name: str) -> jv.Json
 /// that holds resources is refused unless "force", and then its resources are forgotten, never deleted: the result
 /// says so, and lists them by the physical IDs an adopt takes them back by. A stage a run holds the lock of is
 /// refused either way.
-pub fn thermite.Stack.remove_stage(target: thermite.Stack, name: str, force: bool) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.remove_stage(target: thermite.Stack, name: str, force: bool) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let dir = target.dir
     let now = thermite.now_ms()
     let stage: str = thermite.checked_stage(.Some(name.clone()))?
@@ -188,7 +188,7 @@ priv fn thermite_stage_left(row: thermite.Row, physical: str) -> jv.Json {
 }
 
 /// thermite stage ls: the stages of the stack in "dir".
-pub fn thermite.Stack.stages(target: thermite.Stack) -> jv.Json needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.stages(target: thermite.Stack) -> jv.Json needs { std.sys.Host } fails { thermite.Diag } {
     let dir = target.dir
     let project = try { thermite.usable_project(dir)? } catch {
         d => {

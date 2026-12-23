@@ -1,7 +1,7 @@
 namespace thermite;
 
 test "a sealed backup prevents silent replacement in its own stack only" {
-    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+    provide { std.sys.Host, thermite.JournalMemory } {
         let root = thermite_store_test_root()
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let store = thermite.Store.new(root)

@@ -138,7 +138,7 @@ fn thermite.test_settings(text: str) -> thermite.TestSettings fails { thermite.S
 }
 
 /// tests/test.json of a folder's tests, or the default when it can't be read or doesn't parse (`plugin fake`).
-priv fn pt_settings_lenient(tests: str) -> thermite.TestSettings needs { std.sys.Host } {
+priv fn pt_settings_lenient(tests: str) -> thermite.TestSettings needs { std.sys.Host, std.tasks.Tasks } {
     let text: str = match (thermite.store_read_text(thermite.join(tests, "test.json")) ?? .None) {
         .Some(t) => t,
         .None => return thermite.test_settings_default(),
@@ -151,7 +151,7 @@ priv fn pt_opt(v: Option<str>) -> jv.Json {
 }
 
 /// Bind a fake without entering a server loop. The caller owns the listener.
-pub fn thermite.Stack.listen_fake(target: thermite.Stack, path: str) -> (std.os.Fd, thermite.FakeCode, jv.Json) needs { std.sys.Host, rt.Backend } fails { thermite.Diag } {
+pub fn thermite.Stack.listen_fake(target: thermite.Stack, path: str) -> (std.os.Fd, thermite.FakeCode, jv.Json) needs { std.sys.Host, std.tasks.Tasks, rt.Backend } fails { thermite.Diag } {
     let folder = thermite.join(target.dir, path)
     let fix: str = "name the folder of a plugin that has a tests/fake.js and a tests/test.json"
     let manifest: str = match (thermite.store_read_text(thermite.join(folder, "manifest.json")) ?? .None) {
@@ -211,7 +211,7 @@ fn thermite.file_stem(path: str) -> str {
 }
 
 /// The cases of a plugin's tests/: its programs, in the order of their paths.
-fn thermite.pt_programs(tests: str) -> Vec<str> needs { std.sys.Host } {
+fn thermite.pt_programs(tests: str) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tests)? } catch { _ => [] }
     let names: Vec<str> = []
     for e in entries {
@@ -253,7 +253,7 @@ pub struct thermite.TestOptions {
 
 /// thermite plugin test: the checks of a plugin's folder and the cases of its tests/, or with "only" the cases whose
 /// names hold one of its texts. With "quick" a case goes through its life and nothing more (Rust: `test`).
-pub fn thermite.Stack.test_plugin(target: thermite.Stack, path: str, options: thermite.TestOptions) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend } fails { thermite.Diag } {
+pub fn thermite.Stack.test_plugin(target: thermite.Stack, path: str, options: thermite.TestOptions) -> jv.Json needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend } fails { thermite.Diag } {
     let folder = thermite.join(target.dir, path)
     let live = options.live
     let only = options.only
@@ -452,7 +452,7 @@ fn thermite.pt_scratch(owner: u64) -> str needs { std.sys.Host } {
 
 
 /// The cases of one run of plugin test, each through its life and the checks beside it, as the report lists them.
-fn thermite.pt_run_cases(ctx: thermite.PtCtx, programs: Vec<str>, scratch: str) -> jv.Json needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.PtPlugins, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+fn thermite.pt_run_cases(ctx: thermite.PtCtx, programs: Vec<str>, scratch: str) -> jv.Json needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.PtPlugins, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup } {
     let cases = jv.arr()
     for number in 0..programs.len() {
         let program: str = programs[number].clone()

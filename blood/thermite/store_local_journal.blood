@@ -34,7 +34,7 @@ priv fn thermite_local_head(path: str, content: str) -> RemoteHead fails { therm
     RemoteHead { stage, snapshot: "", deltas: [], active: jv.null() }
 }
 
-fn thermite.local_state(store: thermite.Store, path: str, content: str) -> thermite.State needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.local_state(store: thermite.Store, path: str, content: str) -> thermite.State needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let head = thermite_local_head(path, content)?
     if head.snapshot == "" { return head.stage.state }
     let objects = thermite.local_objects(store, head.stage.state.project, head.stage.state.stack, head.stage.state.stage)
@@ -77,7 +77,7 @@ priv fn thermite_local_publish(path: str, serial: u64, content: [u8], guard: std
 
 // Store.save_owned holds the directory guard and advances the serial only
 // after publication. Keep the packed base in step with that same commit.
-fn thermite.local_checkpoint(store: thermite.Store, path: str, mut state: thermite.State, guard: std.os.Fd) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.local_checkpoint(store: thermite.Store, path: str, mut state: thermite.State, guard: std.os.Fd) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let head = thermite_local_current(path, state)?
     if state.journal_id != "" && state.journal_id != thermite_journal_identity(head) {
         fail thermite.StoreError { text: "$path: journal changed before publication" }

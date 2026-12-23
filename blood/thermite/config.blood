@@ -35,7 +35,7 @@ fn thermite.machine() -> thermite.Machine needs { std.sys.Env } {
 fn thermite.env(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
 
 /// Unix milliseconds, from the clock the root provides.
-fn thermite.now_ms() -> u64 needs { std.sys.Time } {
+fn thermite.now_ms() -> u64 needs { std.sys.Clock } {
     let ns: i64 = std.time.wall_ns()
     if ns < 0 { return 0 }
     ns.to_u64() / 1000000

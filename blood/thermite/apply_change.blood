@@ -72,7 +72,7 @@ priv fn thermite_json_content(bytes: [u8]) -> Option<Vec<u8>> {
 
 /// The bytes a handle, a string built around handles or a plain string stands for (Rust: `Run::assemble`). None when a
 /// handle's bytes can't be had.
-fn thermite.run_assemble(run: thermite.Run, value: jv.Json) -> Option<Vec<u8>> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.run_assemble(run: thermite.Run, value: jv.Json) -> Option<Vec<u8>> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     let parts: Vec<jv.Json> = if jv.Json.has(value, "$$join") && jv.Json.is_arr(jv.Json.get(value, "$$join")) { jv.Json.get(value, "$$join").items.clone() } else { [value.clone()] }
     let out = std.bytes.Bytes.new()
     for part in parts {
@@ -104,7 +104,7 @@ priv fn thermite_sealed_of(bytes: [u8]) -> jv.Json needs { thermite.HandleStore 
 }
 
 /// A value for state: every handle in it sealed, with its fingerprint (Rust: `Run::seal`).
-fn thermite.run_seal(run: thermite.Run, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.run_seal(run: thermite.Run, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let refs: thermite.Refs = thermite.refs_of(value)
     if refs.secrets.len() > 0 && (thermite.as_secret(value).is_some() || jv.Json.has(value, "$$join")) {
         // A handle, or a string built around one: the bytes are put together here, in the host, and sealed.
@@ -131,7 +131,7 @@ fn thermite.run_seal(run: thermite.Run, value: jv.Json) -> jv.Json needs { therm
 
 /// Keeps what a driver returned for a secret output under the output's handle, and returns what the row stores of it:
 /// ciphertext and a fingerprint (Rust: `Run::keep_secret`).
-fn thermite.run_keep_secret(run: thermite.Run, handle: str, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.run_keep_secret(run: thermite.Run, handle: str, value: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if jv.Json.is_null(value) { return jv.null() }
     thermite.ensure_key()?
     let id: str = match thermite.as_secret(value) { .Some(i) => if thermite.json_layers(value) == 0 { i } else { "" }, .None => "" }
@@ -239,7 +239,7 @@ priv fn thermite_plugin_ref(plugin: thermite.Plugin, instance: thermite.Instance
 }
 
 /// The first step of a change: everything before its plugin call (Rust: the start of `run_change`).
-fn thermite.change_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job) -> thermite.JobState needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+fn thermite.change_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job) -> thermite.JobState needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let decl: thermite.Decl = match job.decl { .Some(d) => d, .None => return thermite_job_over(.None) }
     let planned: thermite.Planned = match job.planned { .Some(p) => p, .None => return thermite_job_over(.None) }
     let instance: thermite.Instance = match job.instance { .Some(i) => i, .None => return thermite_job_over(.None) }
@@ -405,7 +405,7 @@ fn thermite.change_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, 
 
 /// The plugin answered, and the answer was no (Rust: `settle`). For an update and an effect nothing is in flight any
 /// more, so the intent goes; a create keeps it, unless the driver said this stack made nothing.
-priv fn thermite_settle(mut run: thermite.Run, mut batch: thermite.Checkpoint, decl: thermite.Decl, def: thermite.ResourceDef, op: str, made_nothing: bool) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_settle(mut run: thermite.Run, mut batch: thermite.Checkpoint, decl: thermite.Decl, def: thermite.ResourceDef, op: str, made_nothing: bool) needs { thermite.Crash, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     if !made_nothing && !def.effect && op != "update" { return }
     match thermite.State.row_index(run.state, decl.key) {
         .Some(i) => {
@@ -417,7 +417,7 @@ priv fn thermite_settle(mut run: thermite.Run, mut batch: thermite.Checkpoint, d
 }
 
 /// Build the calls on the coordinator, where the eval world and journal live.
-priv fn thermite_prepare_change(run: thermite.Run, job: thermite.Job, prep: thermite.ChangePrep, mut work: thermite.DriverWork) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_prepare_change(run: thermite.Run, job: thermite.Job, prep: thermite.ChangePrep, mut work: thermite.DriverWork) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let decl: thermite.Decl = match job.decl { .Some(d) => d, .None => return }
     let planned: thermite.Planned = match job.planned { .Some(p) => p, .None => return }
     let instance: thermite.Instance = match job.instance { .Some(i) => i, .None => return }
@@ -460,7 +460,7 @@ priv fn thermite_prepare_change(run: thermite.Run, job: thermite.Job, prep: ther
 }
 
 /// Each attempt has its own timeout. Only a declared transient error gets another attempt.
-priv fn thermite_execute_change(cwd: str, call: thermite.ApplyCall, mut answer: thermite.DriverAnswer) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Failed } {
+priv fn thermite_execute_change(cwd: str, call: thermite.ApplyCall, mut answer: thermite.DriverAnswer) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Failed } {
     let input = call.input.clone()
     let key = call.decl.key.clone()
     let ms: Option<u64> = match call.bound { .Some(b) => .Some(b.ms), .None => .None }
@@ -521,7 +521,7 @@ priv fn thermite_execute_change(cwd: str, call: thermite.ApplyCall, mut answer: 
 }
 
 /// Commit against the current journal, never a worker's copy of an earlier pass.
-priv fn thermite_commit_change(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job, prep: thermite.ChangePrep, answer: thermite.DriverAnswer) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_commit_change(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job, prep: thermite.ChangePrep, answer: thermite.DriverAnswer) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let decl: thermite.Decl = match job.decl { .Some(d) => d, .None => return }
     let planned: thermite.Planned = match job.planned { .Some(p) => p, .None => return }
     let instance: thermite.Instance = match job.instance { .Some(i) => i, .None => return }

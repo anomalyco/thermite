@@ -143,7 +143,8 @@ fn Matcher.matches(m: Matcher, s: str) -> bool {
 }
 
 /// A half-open byte span: the text from `lo` up to `hi`.
-copy struct Span { lo: u64, hi: u64 }
+@derive(Copy)
+struct Span { lo: u64, hi: u64 }
 
 /// Whether `m`'s pattern matches anywhere in `s`.
 fn is_match(m: Matcher, s: str) -> bool { is_match_bytes(m, s) }
@@ -248,10 +249,10 @@ fn find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
         match search(m, d, at) {
             Option.Some { value: sp } => {
                 if sp.lo == sp.hi && sp.hi == last_end {
-                    recur(pike_step_empty(d, sp.lo), last_end)
+                    continue(pike_step_empty(d, sp.lo), last_end)
                 } else {
                     out.push(sp);
-                    recur(pike_advance(d, sp), sp.hi)
+                    continue(pike_advance(d, sp), sp.hi)
                 }
             },
             Option.None {} => break out,
@@ -260,7 +261,8 @@ fn find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
 }
 priv const NO_SPAN: u64 = std.u64.MAX;
 priv const FWD_OVER: u64 = std.u64.MAX - 1;
-priv copy struct WideStep { width: u64, cls: u64 }
+@derive(Copy)
+priv struct WideStep { width: u64, cls: u64 }
 
 /// Whether DFA state `st` (with accept mask `acc`) ends a match at byte `at`.
 /// `is_un` selects `m.un.inv` vs `m.inv` only on the cold ill-formed UTF-8 branch.

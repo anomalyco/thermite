@@ -669,7 +669,7 @@ priv fn thermite_project_held(store: thermite.Store, pin: thermite.Pin) -> bool 
 /// Resolves one source to its pin and puts its pack in the store (Rust: `resolve`). A folder of the project and a
 /// plugin the binary ships are resolved again every time; a source that is fetched keeps the pin it has while the
 /// store holds its pack, and is fetched again otherwise (fetch.blood).
-priv fn thermite_project_resolve(root: str, store: thermite.Store, source: str, written: str, named_in: str, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_project_resolve(root: str, store: thermite.Store, source: str, written: str, named_in: str, previous: Option<thermite.Pin>, update: bool) -> thermite.Pin needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let shipped_plugins: Vec<thermite.EmbeddedPlugin> = thermite.embedded_plugins()
     let shipped: Vec<str> = []
     for p in shipped_plugins { shipped.push("thermite:${p.name}") }
@@ -738,7 +738,7 @@ struct thermite.FoundSource {
 /// thermite lock: pins every plugin the project uses (api.md, section 5.3). It runs no program: it scans every file
 /// for thermite.plugin("...") literals. On its first run it generates the project ID and takes the name from the
 /// directory. With "update", a source that is fetched is resolved again where it would keep its pin.
-pub fn thermite.Stack.lock(target: thermite.Stack, update: bool) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.lock(target: thermite.Stack, update: bool) -> jv.Json needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let dir = target.dir
     let root: str = thermite.find_project(dir) ?? dir.clone()
     // A lockfile that can't be read stops the command: writing a new one would give the project a new identity.
@@ -833,7 +833,7 @@ priv fn thermite_project_identity(lock: thermite.Lock) -> jv.Json {
 /// that runs as it is, pins its plugins in thermite.lock, which gives the project its ID and its name, and keeps the
 /// state folder out of version control. In a directory under a project it adds a stack to that project. It never
 /// overwrites a program. With "ts" the entry file is thermite.ts.
-pub fn thermite.Stack.init(target: thermite.Stack, ts: bool) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.init(target: thermite.Stack, ts: bool) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup } fails { thermite.Diag } {
     let dir = target.dir
     for entry in thermite.project_entries() {
         if thermite.store_exists(thermite.join(dir, entry)) {

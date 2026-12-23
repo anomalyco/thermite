@@ -72,7 +72,7 @@ layer thermite.NoSecrets: rt.Secrets {
 }
 
 /// Reads tests/fake.js and makes it one program with the call (Rust: `Fake::start` before it serves).
-fn thermite.fake_code(file: str, plugin: str) -> thermite.FakeCode needs { std.sys.Host } fails { thermite.Diag } {
+fn thermite.fake_code(file: str, plugin: str) -> thermite.FakeCode needs { std.sys.Host, std.tasks.Tasks } fails { thermite.Diag } {
     let fix: str = "a fake is one file that exports function handle(request, state) and returns { status, body, state }"
     let source: str = try { std.sys.Fs.read_text(file)? } catch {
         std.sys.IoError { kind, .. } => fail thermite.diag("E_PLUGIN_TEST", "$file: ${thermite.io_text(std.sys.io(kind, ""))}", fix),
@@ -149,7 +149,7 @@ fn thermite.fake_spec(request: jv.Json, state: jv.Json) -> rt.RunSpec {
 
 /// Answers one request that isn't the harness's own: runs handle(), keeps the state it gives, logs the request,
 /// counts a write and loses the answer that is to be lost.
-fn thermite.fake_handle(code: thermite.FakeCode, mut held: thermite.FakeHeld, request: jv.Json) -> thermite.FakeAnswer needs { rt.Backend, std.sys.Host } {
+fn thermite.fake_handle(code: thermite.FakeCode, mut held: thermite.FakeHeld, request: jv.Json) -> thermite.FakeAnswer needs { rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let method: str = jv.Json.get(request, "method").text()
     let path: str = jv.Json.get(request, "path").text()
     let spec: rt.RunSpec = thermite.fake_spec(request, held.state)
@@ -442,7 +442,7 @@ fn thermite.fake_read(fd: std.os.Fd, mut r: thermite.FakeReader) -> Option<jv.Js
 }
 
 /// Serves one connection: a request, through a tunnel when it asks for one, and its answer.
-pub fn thermite.fake_serve_one(fd: std.os.Fd, code: thermite.FakeCode, mut held: thermite.FakeHeld) needs { std.sys.Host, rt.Backend } {
+pub fn thermite.fake_serve_one(fd: std.os.Fd, code: thermite.FakeCode, mut held: thermite.FakeHeld) needs { std.sys.Host, std.tasks.Tasks, rt.Backend } {
     let r = thermite.FakeReader { buf: std.bytes.Bytes.new(), at: 0, ended: false }
     let request: jv.Json = thermite.fake_read(fd, mut r) ?? return ()
     if jv.Json.get(request, "method").text() == "CONNECT" {
@@ -469,7 +469,7 @@ priv fn thermite_fake_send(fd: std.os.Fd, text: str) needs { std.sys.Net } {
 
 /// A listener on a port of this machine, and its address.
 fn thermite.fake_listen() -> (std.os.Fd, str) needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Net.listen(2130706433u32, 0u16, 128i32)?
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
     let port: u16 = match (try std.sys.Net.local_port(fd)) {
         .Ok(p) => p,
         .Err(e) => {
@@ -481,7 +481,7 @@ fn thermite.fake_listen() -> (std.os.Fd, str) needs { std.sys.Net } fails { std.
 }
 
 /// Serves the fake on `listener` until the process is stopped.
-pub fn thermite.fake_serve_forever(listener: std.os.Fd, code: thermite.FakeCode) needs { std.sys.Host, rt.Backend } {
+pub fn thermite.fake_serve_forever(listener: std.os.Fd, code: thermite.FakeCode) needs { std.sys.Host, std.tasks.Tasks, rt.Backend } {
     let held: thermite.FakeHeld = thermite.fake_held()
     let serving: bool = true
     while serving {

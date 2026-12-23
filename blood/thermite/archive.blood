@@ -34,7 +34,7 @@ priv fn archive_error(text: str) -> thermite.ArchiveError { thermite.ArchiveErro
 /// Unpacks a gzipped tar file.
 fn thermite.unpack(move gzipped: Vec<u8>) -> thermite.Archive fails { thermite.ArchiveError } {
     let tar: Vec<u8> = try { archive_gunzip(gzipped)? } catch {
-        std.compress.gzip.GzipError.OutputTooLarge => fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes"),
+        std.compress.gzip.Error.OutputTooLarge => fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes"),
         e => fail archive_error("it is not a gzipped archive: ${archive_gzip_text(gzipped, e)}"),
     }
     if tar.len() > thermite.MAX_UNPACKED { fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes") }
@@ -44,20 +44,20 @@ fn thermite.unpack(move gzipped: Vec<u8>) -> thermite.Archive fails { thermite.A
 /// The decoded bytes of a gzip stream, as flate2's reader gives them: of the first member, whatever follows it
 /// (padding, another member, garbage) not being its to read. The decoder reads concatenated members, so what fails
 /// after a whole member is the end of what is wanted.
-priv fn archive_gunzip(input: [u8]) -> Vec<u8> fails { std.compress.gzip.GzipError } {
-    let d = std.compress.gzip.GzipDecoder.with_options(std.compress.gzip.GzipOptions { max_out: thermite.MAX_UNPACKED + 1 })
+priv fn archive_gunzip(input: [u8]) -> Vec<u8> fails { std.compress.gzip.Error } {
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: thermite.MAX_UNPACKED + 1 })
     let out: Vec<u8> = []
     let at: u64 = 0
     try {
         while at < input.len {
             let end: u64 = if input.len - at > 65536 { at + 65536 } else { input.len }
-            let _ = std.compress.gzip.GzipDecoder.push_bounded(mut d, input[at..end], 0, mut out)?
+            let _ = std.compress.gzip.Decoder.push_bounded(mut d, input[at..end], 0, mut out)?
             at = end
         }
-        let _ = std.compress.gzip.GzipDecoder.finish(mut d, mut out)?
+        let _ = std.compress.gzip.Decoder.finish(mut d, mut out)?
     } catch {
-        std.compress.gzip.GzipError.OutputTooLarge => fail std.compress.gzip.GzipError.OutputTooLarge,
-        e => if std.compress.gzip.GzipDecoder.members(d) == 0 { fail e },
+        std.compress.gzip.Error.OutputTooLarge => fail std.compress.gzip.Error.OutputTooLarge,
+        e => if std.compress.gzip.Decoder.members(d) == 0 { fail e },
     }
     out
 }
@@ -65,17 +65,17 @@ priv fn archive_gunzip(input: [u8]) -> Vec<u8> fails { std.compress.gzip.GzipErr
 /// What flate2 says of a gzip stream the decoder refused. flate2 reads the header first, and says of it what it finds
 /// (the input ends: "unexpected end of file"; the magic, the method or a reserved flag is wrong: "invalid gzip header"; its
 /// own checksum doesn't hold: the checksum message), and then of the data what the decoder found.
-priv fn archive_gzip_text(input: [u8], e: std.compress.gzip.GzipError) -> str {
+priv fn archive_gzip_text(input: [u8], e: std.compress.gzip.Error) -> str {
     let header: (u64, u64) = archive_gzip_header(input)
     if header.0 == 1 { return "unexpected end of file" }
     if header.0 == 2 { return "invalid gzip header" }
     if header.0 == 3 { return "corrupt gzip stream does not have a matching checksum" }
     match e {
-        std.compress.gzip.GzipError.BadMagic => "invalid gzip header",
-        std.compress.gzip.GzipError.Corrupt => "corrupt deflate stream",
-        std.compress.gzip.GzipError.ChecksumMismatch => "corrupt gzip stream does not have a matching checksum",
-        std.compress.gzip.GzipError.Truncated => archive_cut_text(input),
-        std.compress.gzip.GzipError.OutputTooLarge => "corrupt deflate stream",
+        std.compress.gzip.Error.BadMagic => "invalid gzip header",
+        std.compress.gzip.Error.Corrupt => "corrupt deflate stream",
+        std.compress.gzip.Error.ChecksumMismatch => "corrupt gzip stream does not have a matching checksum",
+        std.compress.gzip.Error.Truncated => archive_cut_text(input),
+        std.compress.gzip.Error.OutputTooLarge => "corrupt deflate stream",
     }
 }
 
@@ -115,14 +115,14 @@ priv fn archive_gzip_header(input: [u8]) -> (u64, u64) {
 priv fn archive_cut_text(input: [u8]) -> str {
     // Every candidate shares the stream up to its last seven bytes. Replay that prefix once,
     // keeping only a decoder checkpoint and the running CRC, then try the small tails.
-    let prefix = std.compress.gzip.GzipDecoder.with_options(std.compress.gzip.GzipOptions { max_out: thermite.MAX_UNPACKED + 1 })
+    let prefix = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: thermite.MAX_UNPACKED + 1 })
     let split: u64 = if input.len > 7 { input.len - 7 } else { 0 }
     let at: u64 = 0
     let chunk: Vec<u8> = []
     let sum: u32 = 0
     while at < split {
         let end: u64 = if split - at > 65536 { at + 65536 } else { split }
-        let _ = std.compress.gzip.GzipDecoder.push_bounded(mut prefix, input[at..end], 0, mut chunk) ?? return "incomplete deflate stream"
+        let _ = std.compress.gzip.Decoder.push_bounded(mut prefix, input[at..end], 0, mut chunk) ?? return "incomplete deflate stream"
         sum = std.hash.crc32_from(sum, chunk)
         chunk.clear()
         at = end
@@ -133,12 +133,12 @@ priv fn archive_cut_text(input: [u8]) -> str {
         let d = prefix.clone()
         let out: Vec<u8> = []
         // What the data decodes to, with whatever it fails on at the end (the trailer is not there, or is wrong) set aside.
-        let pushed: bool = try { let _ = std.compress.gzip.GzipDecoder.push_bounded(mut d, tail, 0, mut out)?; true } catch { _ => false }
+        let pushed: bool = try { let _ = std.compress.gzip.Decoder.push_bounded(mut d, tail, 0, mut out)?; true } catch { _ => false }
         if !pushed { continue }
-        let _ = try { std.compress.gzip.GzipDecoder.finish(mut d, mut out)? }
+        let _ = try { std.compress.gzip.Decoder.finish(mut d, mut out)? }
         let trailer: Vec<u8> = []
         let crc: u32 = std.hash.crc32_from(sum, out)
-        let size: u64 = std.compress.gzip.GzipDecoder.bytes_out(prefix) + out.len()
+        let size: u64 = std.compress.gzip.Decoder.bytes_out(prefix) + out.len()
         for k in 0..4 { trailer.push(((crc >> (k * 8).to_u32()) & 255).to_u8()) }
         for k in 0..4 { trailer.push(((size >> (k * 8)) & 255).to_u8()) }
         let held: [u8] = input[(input.len - t)..input.len]
@@ -150,8 +150,8 @@ priv fn archive_cut_text(input: [u8]) -> str {
         whole.push_bytes(trailer)
         let scratch: Vec<u8> = []
         let ends: bool = try {
-            let _ = std.compress.gzip.GzipDecoder.push_bounded(mut check, whole, 0, mut scratch)?
-            let _ = std.compress.gzip.GzipDecoder.finish(mut check, mut scratch)?
+            let _ = std.compress.gzip.Decoder.push_bounded(mut check, whole, 0, mut scratch)?
+            let _ = std.compress.gzip.Decoder.finish(mut check, mut scratch)?
             true
         } catch { _ => false }
         if ends { return "unexpected end of file" }

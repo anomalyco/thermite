@@ -45,7 +45,7 @@ test "R2 plaintext revision envelopes add a fresh random nonce and reject malfor
 }
 
 test "R2 keys load lazily, support THERMITE_ENCRYPTION_KEY and files, and fail closed when absent or wrong" {
-    provide { std.sys.Host, thermite.JournalMemory, tls.NativeAes } {
+    provide { std.sys.Host, thermite.JournalMemory } {
         let account = "abcdef0123456789abcdef0123456789"
         let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
         let key_bytes = thermite.parse_project_key(key_hex) ?? []

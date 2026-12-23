@@ -42,7 +42,7 @@ priv fn thermite_answer(key: str) -> thermite.DriverAnswer {
     thermite.DriverAnswer { key: key.clone(), attempt: 0, result: jv.null(), failure: .None, settle: false, made_nothing: false }
 }
 
-priv fn thermite_prepare(run: thermite.Run, f: thermite.Flight) -> thermite.DriverWork needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_prepare(run: thermite.Run, f: thermite.Flight) -> thermite.DriverWork needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let work = thermite.DriverWork { key: f.job.change.key.clone(), cwd: thermite.run_cwd(run), deletes: [], apply: .None }
     match f.state.prep {
         .Some(prep) => match prep.delete_row {
@@ -54,7 +54,7 @@ priv fn thermite_prepare(run: thermite.Run, f: thermite.Flight) -> thermite.Driv
     work
 }
 
-priv fn thermite_execute(move work: thermite.DriverWork) -> thermite.DriverAnswer needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+priv fn thermite_execute(move work: thermite.DriverWork) -> thermite.DriverAnswer needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let answer = thermite_answer(work.key)
     try {
         for call in work.deletes { thermite_execute_delete(work.key, work.cwd, call)? }
@@ -66,7 +66,7 @@ priv fn thermite_execute(move work: thermite.DriverWork) -> thermite.DriverAnswe
     answer
 }
 
-priv fn thermite_commit(mut run: thermite.Run, mut batch: thermite.Checkpoint, mut f: thermite.Flight, answer: thermite.DriverAnswer) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+priv fn thermite_commit(mut run: thermite.Run, mut batch: thermite.Checkpoint, mut f: thermite.Flight, answer: thermite.DriverAnswer) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     let failure: Option<thermite.Failed> = try {
         match f.state.prep {
             .Some(prep) => if prep.delete_row.is_some() {
@@ -82,7 +82,7 @@ priv fn thermite_commit(mut run: thermite.Run, mut batch: thermite.Checkpoint, m
 }
 
 // A narrow frontier may never reach every thread. Allocate worker state on first use.
-priv fn thermite_worker(input: std.sync.Channel<thermite.DriverWork>) needs { thermite.WorkerMail, rt.Backend, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+priv fn thermite_worker(input: std.sync.Channel<thermite.DriverWork>) needs { thermite.WorkerMail, rt.Backend, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let work: thermite.DriverWork = try { input.recv()? } catch { _ => return }
     provide { thermite.WorkerPlugin } {
         loop {
@@ -93,7 +93,7 @@ priv fn thermite_worker(input: std.sync.Channel<thermite.DriverWork>) needs { th
     }
 }
 
-priv fn thermite_submit(mut run: thermite.Run, mut f: thermite.Flight, input: std.sync.Channel<thermite.DriverWork>) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+priv fn thermite_submit(mut run: thermite.Run, mut f: thermite.Flight, input: std.sync.Channel<thermite.DriverWork>) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     if f.state.over { return }
     try {
         let work = thermite_prepare(run, f)?
@@ -118,7 +118,7 @@ const thermite.MAIL_STEP_NS: u64 = 500000
 
 /// Keep servicing the workers during the window and stage replies as they arrive.
 /// No evaluation, dispatch or done event can observe a reply until the group is durable.
-priv fn thermite_collect_answers(mut run: thermite.Run, mut batch: thermite.Checkpoint, mut flights: Vec<thermite.Flight>) -> Vec<str> needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+priv fn thermite_collect_answers(mut run: thermite.Run, mut batch: thermite.Checkpoint, mut flights: Vec<thermite.Flight>) -> Vec<str> needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     let landed: Vec<str> = []
     for f in flights { if f.state.over { landed.push(f.job.change.key.clone()) } }
     let collect = flights.len() > 2 && landed.len() == 0
@@ -130,7 +130,7 @@ priv fn thermite_collect_answers(mut run: thermite.Run, mut batch: thermite.Chec
                 let elapsed = burst.elapsed_ns()
                 if elapsed >= until { break }
                 let left = until - elapsed
-                std.sys.Sleep.sleep(if left < thermite.MAIL_STEP_NS { left } else { thermite.MAIL_STEP_NS })
+                std.sys.Clock.sleep(std.time.Duration { ns: (if left < thermite.MAIL_STEP_NS { left } else { thermite.MAIL_STEP_NS }).to_i64() })
                 continue
             },
         }
@@ -154,7 +154,7 @@ priv fn thermite_collect_answers(mut run: thermite.Run, mut batch: thermite.Chec
 }
 // Each nested scope owns one linear task. Closing the queue wakes all workers before the
 // scopes unwind and join them. Blood's blocking pool has 64 slots; reserve one for the lease.
-priv fn thermite_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { http.HostLookup, tls.Aes, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events, std.tasks.Tasks } {
+priv fn thermite_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { http.HostLookup, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events, std.tasks.Tasks } {
     if n == 0 {
         let progress = thermite_drive_loop(input, mut run, m, mut approved, previews, mut reads, mut initial)
         input.close()
@@ -162,7 +162,7 @@ priv fn thermite_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut 
         progress
     } else {
         scope {
-            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals, rt.PsBackend } {
+            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, std.sys.Signals.Live, rt.PsBackend } {
                 fork { thermite_worker(input) }
             }
             let progress = thermite_pool(n - 1, input, mut run, m, mut approved, previews, mut reads, mut initial)
@@ -172,7 +172,7 @@ priv fn thermite_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut 
     }
 }
 
-fn thermite.drive(mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { http.HostLookup, tls.Aes, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
+fn thermite.drive(mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { http.HostLookup, thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, thermite.Events } {
     let input = std.sync.Channel.unbounded<thermite.DriverWork>()
     let n: u64 = if rt.Engine.kind() is rt.BackendKind.Tape || m.inline { 0 } else if m.parallel == 0 { 1 } else if m.parallel > 63 { 63 } else { m.parallel }
     // With no preview, only approved keys and leftover replacements can be
@@ -182,16 +182,14 @@ fn thermite.drive(mut run: thermite.Run, m: thermite.Machine, mut approved: jv.J
         for row in run.state.rows { if row.replaced.len() > 0 { possible += 1 } }
         if possible < n { n = possible }
     }
-    let progress = provide { std.tasks.Tasks = std.tasks.BlockingTasks } {
-        thermite_pool(n, input, mut run, m, mut approved, previews, mut reads, mut initial)
-    }
+    let progress = thermite_pool(n, input, mut run, m, mut approved, previews, mut reads, mut initial)
     let _ = input.into_vec()
     progress
 }
 
 /// The VM enforces its own deadline. A synchronous host call can also return straight to
 /// completion without another VM budget check. Never commit that late reply as success.
-priv fn thermite_bounded_call(plugin: thermite.Plugin, cwd: str, function: str, input: jv.Json, ms: Option<u64>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+priv fn thermite_bounded_call(plugin: thermite.Plugin, cwd: str, function: str, input: jv.Json, ms: Option<u64>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
     let timer = std.time.Timer.start()
     let reply: Result<jv.Json, thermite.DriverError> = try {
         .Ok(thermite.call_driver_within(plugin, cwd, function, .None, input, ms)?)
@@ -214,11 +212,11 @@ priv fn thermite_immediate() -> thermite.Checkpoint {
     thermite.Checkpoint { group: false, dirty: false }
 }
 
-priv fn thermite_checkpoint(mut run: thermite.Run, mut batch: thermite.Checkpoint) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_checkpoint(mut run: thermite.Run, mut batch: thermite.Checkpoint) needs { thermite.Crash, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if batch.group { batch.dirty = true } else { thermite.run_save(mut run)? }
 }
 
-priv fn thermite_flush(mut run: thermite.Run, batch: thermite.Checkpoint, mut progress: thermite.Progress) -> bool needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } {
+priv fn thermite_flush(mut run: thermite.Run, batch: thermite.Checkpoint, mut progress: thermite.Progress) -> bool needs { thermite.Crash, std.sys.Host, thermite.JournalCache } {
     if !batch.dirty { return true }
     try { thermite.run_save(mut run)? } catch {
         e => {

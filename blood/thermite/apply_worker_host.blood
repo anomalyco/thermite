@@ -116,7 +116,15 @@ priv fn thermite_service_message(move msg: thermite.WorkerMessage) -> Option<the
 // The Host bundle also includes Tty, Zone and process-global controls, unavailable on workers.
 layer thermite.WorkerEnv: std.sys.Env needs { thermite.WorkerMail } {
     fn var(name: str) -> Option<str> { thermite.WorkerMail.env(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match thermite.WorkerMail.env(name) {
+            .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
     fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
@@ -130,9 +138,6 @@ layer thermite.WorkerProcess: std.sys.Process {
     fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
     fn ignore_sigpipe() { () }
     fn exit(code: u8) { () }
-}
-layer thermite.WorkerZone: std.sys.Zone {
-    fn offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
 
 layer thermite.WorkerTty: std.sys.Tty {

@@ -2,7 +2,7 @@ namespace rt;
 
 // Exercise the same cache through the runtime seam, with fresh globals and bindings on every run.
 test "cached scripts and modules respect source, ordered bindings, labels and fresh globals" {
-    provide { std.sys.ProcSys, std.tasks.BlockingTasks, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.TapeTestSecrets } {
+    provide { std.sys.ProcSys, std.tasks.PoolTasks, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.TapeTestSecrets } {
         let spec = rt_tt_program_spec()
         spec.labels = false
         let script = rt.Script { name: "entry.js", code: "const m = __ps_module('x'); m.count = (m.count || 0) + 1; globalThis.n = (globalThis.n || 0) + 1; return Object.keys(input).join('') + m.count + n" }
@@ -14,7 +14,7 @@ test "cached scripts and modules respect source, ordered bindings, labels and fr
         assert ps.CodeStore.get(false, false, script.name, script.code).is_some()
         scope {
             let reader = fork { ps.CodeStore.get(true, false, "x", "return {}").is_some() }
-            assert (reader.join_ok() ?? false)
+            assert reader.join_ok()
         }
         assert ps.CodeStore.get(false, true, script.name, script.code).is_none()
         spec.labels = true

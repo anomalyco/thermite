@@ -50,7 +50,7 @@ priv fn thermite_ts_parse(mut p: thermite.Js, file: str) -> u64 fails { thermite
 
 priv fn thermite_ts_erase(p: thermite.Js) -> str {
     if p.blanks.len() == 0 { return p.src.clone() }
-    let bytes: Vec<u8> = std.text.to_bytes(p.src)
+    let bytes: Vec<u8> = std.slice.to_vec<u8>(p.src)
     let i: u64 = 0
     while i + 1 < p.blanks.len() {
         let start: u64 = p.blanks[i]

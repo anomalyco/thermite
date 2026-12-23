@@ -4,7 +4,8 @@ namespace thermite;
 // run in the plugin's VMs. Rust: plugin.rs. The loading is in plugin.blood, the manifest's text in plugin_manifest.blood.
 
 /// What a config field says (design.md, section 5.9).
-copy enum thermite.Class {
+@derive(Copy)
+enum thermite.Class {
     /// Where calls land. Never secret. It makes the ctx.
     Target
     /// How to authenticate. Changing one never changes a resource.
@@ -103,7 +104,8 @@ struct thermite.ErrorDef {
     transient: bool
 }
 
-copy enum thermite.ReplaceOrder {
+@derive(Copy)
+enum thermite.ReplaceOrder {
     /// The new one is created, dependents move to it, the old one is deleted last.
     CreateFirst
     /// The type can't hold both at once. The plan labels it.

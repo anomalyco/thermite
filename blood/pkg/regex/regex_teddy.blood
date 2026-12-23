@@ -13,7 +13,8 @@ priv const TEDDY_MAX_AST_LIT_LEN: u64 = 64;
 priv const TEDDY_MAX_REPEAT_UNROLL: u64 = 8;
 
 /// Tie-breaking semantics when multiple literals match at the same earliest start offset.
-copy enum MatchKind {
+@derive(Copy)
+enum MatchKind {
     /// Return the matching pattern with the smallest 0-based index (standard NFA / `bgrep` / `Pike`).
     LeftmostFirst,
     /// Return the longest matching pattern, breaking ties by smallest 0-based index (`Matcher`).
@@ -21,7 +22,8 @@ copy enum MatchKind {
 }
 
 /// One multi-literal match: 0-based `pattern` index plus half-open byte span `[lo, hi)`.
-copy struct MultiMatch {
+@derive(Copy)
+struct MultiMatch {
     pattern: u64,
     lo: u64,
     hi: u64,
@@ -32,7 +34,8 @@ copy struct MultiMatch {
 /// - 8-bucket Slim (`2..=8` literals): bank A (`lo0a..hi2a`, `c0..c2`, `two_byte`, `has_c2`).
 /// - 16-bucket dual-bank Fat (`9..=64` literals): bank A (`0..7`) + bank B (`8..15`) across
 ///   columns `c0..c3` (`lo0a..hi3b`, `two_byte`, `has_c2`, `inline_c2`, `has_c3`).
-priv copy struct TeddyTables {
+@derive(Copy)
+priv struct TeddyTables {
     c0: u64,
     c1: u64,
     c2: u64,
@@ -1111,7 +1114,8 @@ priv struct TeddyAcc {
     aborted: bool,
 }
 
-priv copy struct ExactAtom {
+@derive(Copy)
+priv struct ExactAtom {
     kind: u8, // 0 = non-literal, 1 = exact scalar, 2 = exact ASCII fold pair
     scalar: u64,
 }

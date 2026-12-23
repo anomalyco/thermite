@@ -38,7 +38,7 @@ struct tmcli.Args {
 struct tmcli.Usage { message: str }
 
 fn tmcli.parse_args(raw: Vec<str>) -> tmcli.Args fails { tmcli.Usage } {
-    try { cli.parse_as<tmcli.Args>("thermite", raw)? } catch {
+    try { cli.parse_versioned<tmcli.Args>("thermite", "", raw)? } catch {
         usage => {
             if usage.kind is .Error(err) {
                 match err {
@@ -96,7 +96,7 @@ fn tmcli.fail_with(json: bool, d: thermite.Diag) -> u8 needs { std.sys.Stdio } {
 }
 
 /// The CLI (Rust: `main.rs` `main`): --help and --version anywhere, then the arguments, then the command.
-fn tmcli.cli(raw: Vec<str>) -> u8 needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend } {
+fn tmcli.cli(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend } {
     let first: str = if raw.len() > 0 { raw[0].clone() } else { "" }
     let help = first == "help"
     let version = first == "version"
@@ -131,7 +131,7 @@ fn tmcli.cli(raw: Vec<str>) -> u8 needs { std.sys.Host, thermite.JournalCache, h
 }
 
 /// Runs one command (Rust: `main.rs` `run`).
-fn tmcli.run(args: tmcli.Args) -> u8 needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend } fails { thermite.Diag } {
+fn tmcli.run(args: tmcli.Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend } fails { thermite.Diag } {
     let stack = thermite.open(args.dir ?? ".")
     let stage = thermite.Stage { stack: stack.clone(), name: args.stage.clone() }
     let c: Vec<str> = args.command.clone()

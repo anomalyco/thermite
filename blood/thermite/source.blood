@@ -14,7 +14,8 @@ namespace thermite;
 
 /// What a file is to the program: the stack's entry file, whose exports are the stack's outputs, or a file
 /// another one imports, which hands back its exports. A plugin's files are modules.
-copy enum thermite.FileKind { Entry, Module }
+@derive(Copy)
+enum thermite.FileKind { Entry, Module }
 
 /// A file ready to compile, with what was found in it without running it.
 struct thermite.Prepared {

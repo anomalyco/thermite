@@ -25,7 +25,7 @@ priv fn remote_namespace(cfg: thermite.Remote) -> str {
     }
 }
 
-priv fn remote_connect(cfg: thermite.Remote, root: str) -> thermite.Remote needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_connect(cfg: thermite.Remote, root: str) -> thermite.Remote needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(config) => {
             let s = config.clone()
@@ -62,42 +62,42 @@ priv const BACKEND_TIMEOUT_MS: u64 = 30000
 priv const BACKEND_MAX_BYTES: u64 = 134217728
 
 
-priv fn remote_get(cfg: thermite.Remote, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_get(cfg: thermite.Remote, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(s) => thermite.s3_get(s, path)?,
         .Cloudflare(r) => r2_get(r, path)?,
     }
 }
 
-priv fn remote_put(cfg: thermite.Remote, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_put(cfg: thermite.Remote, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(s) => thermite.s3_put(s, path, content, condition)?,
         .Cloudflare(r) => r2_put(r, path, content, condition)?,
     }
 }
 
-priv fn remote_delete(cfg: thermite.Remote, path: str, etag: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_delete(cfg: thermite.Remote, path: str, etag: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(s) => thermite.s3_delete(s, path, etag)?,
         .Cloudflare(r) => r2_delete(r, path, etag)?,
     }
 }
 
-priv fn remote_head(cfg: thermite.Remote, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_head(cfg: thermite.Remote, path: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(s) => backend_s3_head(s, path)?,
         .Cloudflare(r) => r2_head(r, path)?,
     }
 }
 
-priv fn remote_entries(cfg: thermite.Remote, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_entries(cfg: thermite.Remote, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(s) => backend_s3_entries(s, prefix)?,
         .Cloudflare(r) => r2_entries(r, prefix)?,
     }
 }
 
-priv fn remote_list(cfg: thermite.Remote, prefix: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn remote_list(cfg: thermite.Remote, prefix: str) -> Vec<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let paths: Vec<str> = []
     for entry in remote_entries(cfg, prefix)? { paths.push(entry.path.clone()) }
     paths

@@ -11,17 +11,17 @@ namespace thermite;
 
 /// The syntax that decides: `if` or `?:` (Branch), the test of a `while`, `do` or `for` loop, a switch, `&&`
 /// or `||`.
-@derive(Eq)
-copy enum thermite.Construct { Branch, Loop, Switch, Logical }
+@derive(Eq, Copy)
+enum thermite.Construct { Branch, Loop, Switch, Logical }
 
 /// What the deciding expression asks: `typeof x === "string"` and the like (Type), `x === null` and the like
 /// (Null), another comparison (Compare), text with something around its parts or a constant that holds such text
 /// (Text), the value itself (Plain).
-@derive(Eq)
-copy enum thermite.Question { Type, Null, Compare, Text, Plain }
+@derive(Eq, Copy)
+enum thermite.Question { Type, Null, Compare, Text, Plain }
 
-@derive(Eq)
-copy struct thermite.Site {
+@derive(Eq, Copy)
+struct thermite.Site {
     construct: thermite.Construct
     question: thermite.Question
 }

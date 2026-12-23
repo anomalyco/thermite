@@ -27,7 +27,8 @@ struct Compiled {
 }
 
 /// A run of scalars no atom splits: every atom holds all of it or none.
-priv copy struct Piece {
+@derive(Copy)
+priv struct Piece {
     lo: u64,
     hi: u64,
     class: u64,
@@ -508,7 +509,8 @@ priv fn pat_wb_set(parts: buf<Part>) -> u64 {
 }
 
 /// Entry NFA nodes for the two previous-scalar lanes: non-word (`nw`) and word (`w`).
-priv copy struct LanePair { nw: u64, w: u64 }
+@derive(Copy)
+priv struct LanePair { nw: u64, w: u64 }
 
 /// Two-lane Thompson lowering for patterns with `\b`/`\B`. Word symbols step into `to.w` and
 /// non-word symbols into `to.nw`, turning `\b`/`\B` into ordinary one-symbol `Ahead` nodes.

@@ -1,7 +1,8 @@
 namespace jv;
 
 /// What a JSON value is.
-copy enum jv.Kind { Null, Bool, Int, UInt, Float, Str, Arr, Obj }
+@derive(Copy)
+enum jv.Kind { Null, Bool, Int, UInt, Float, Str, Arr, Obj }
 
 /// A JSON value: serde_json's `Value`, as a struct so that a tree can be changed in place (`v.items.push(x)`,
 /// `jv.Json.set(mut v, key, x)`): Blood's patterns give views, so an enum's payload can't be changed where it is.
@@ -65,7 +66,7 @@ fn jv.Json.index(v: jv.Json, key: str) -> Option<u64> {
 /// Borrows a member without copying its subtree. The view lives as long as the object.
 fn jv.Json.field_view(v: jv.Json, key: str) -> Option<view jv.Json> from { v } {
     match jv.Json.index(v, key) {
-        .Some(i) => v.items.view_at(i),
+        .Some(i) => v.items.get_view(i),
         .None => .None,
     }
 }

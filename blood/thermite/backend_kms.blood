@@ -70,7 +70,7 @@ priv fn thermite_kms_key(cfg: thermite.S3, stage: str) -> str fails { thermite.S
     alias
 }
 
-priv fn thermite_kms_discard(cfg: thermite.S3, key_id: str) needs { std.sys.Host, tls.Aes } {
+priv fn thermite_kms_discard(cfg: thermite.S3, key_id: str) needs { std.sys.Host } {
     let body = jv.obj()
     jv.Json.set(mut body, "KeyId", jv.s(key_id))
     jv.Json.set(mut body, "PendingWindowInDays", jv.u(7))
@@ -79,7 +79,7 @@ priv fn thermite_kms_discard(cfg: thermite.S3, key_id: str) needs { std.sys.Host
 
 // Create the default per-stage CMK and alias lazily on first secret write.
 // If a concurrent writer creates the alias first, schedule deletion of our unused CMK.
-priv fn thermite_kms_ensure(cfg: thermite.S3, stage: str, alias: str) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_kms_ensure(cfg: thermite.S3, stage: str, alias: str) needs { std.sys.Host } fails { thermite.StoreError } {
     let create = jv.obj()
     jv.Json.set(mut create, "Description", jv.s("Thermite state key for ${cfg.project} ($stage)"))
     jv.Json.set(mut create, "KeySpec", jv.s("SYMMETRIC_DEFAULT"))
@@ -104,7 +104,7 @@ priv fn thermite_kms_invalid(path: str) -> thermite.StoreError {
     thermite.StoreError { text: "$path: invalid KMS data key response; check the KMS endpoint and configured key" }
 }
 
-priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, key: str, path: str, ctx: jv.Json) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, key: str, path: str, ctx: jv.Json) -> Option<Vec<u8>> needs { std.sys.Host } fails { thermite.StoreError } {
     let body = thermite_kms_request(key, ctx)
     jv.Json.set(mut body, "KeySpec", jv.s("AES_256"))
     let reply = match thermite_kms_send(cfg, "GenerateDataKey", body)? {
@@ -128,7 +128,7 @@ priv fn thermite_kms_generate(cfg: thermite.S3, state: thermite.State, key: str,
 
 /// Only a confirmed miss can create a key. If the conditional write loses,
 /// discard our candidate before reading and decrypting the winner.
-fn thermite.s3_stage_key(cfg: thermite.S3, state: thermite.State, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.s3_stage_key(cfg: thermite.S3, state: thermite.State, create: bool) -> Option<Vec<u8>> needs { std.sys.Host } fails { thermite.StoreError } {
     let key = thermite_kms_key(cfg, state.stage)?
     let path = thermite_kms_path(state.stack, state.stage, state.generation)
     let ctx = thermite_kms_context(cfg.project, state.stack, state.stage, state.generation)

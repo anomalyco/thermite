@@ -23,7 +23,7 @@ fn thermite.handle_seed() -> Vec<u8> needs { std.sys.Random } fails { thermite.D
 
 /// thermite plan: evaluates the program for the stage and returns the plan. It changes nothing but the plan store
 /// (Rust: `Engine::plan`). The world, the handles and the plugin runs are the caller's layers.
-fn thermite.plan_stack(o: thermite.Opened) -> thermite.Plan needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.plan_stack(o: thermite.Opened) -> thermite.Plan needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let _ = thermite.entry_of(o.stack_dir)?
     let state: thermite.State = thermite.Opened.state(o)?
     let plan = provide { thermite.PlanHost } { thermite_plan_from_state(state) }
@@ -34,7 +34,7 @@ fn thermite.plan_stack(o: thermite.Opened) -> thermite.Plan needs { thermite.Eva
 }
 
 /// Persist the full plan but return only the public preview, without private reads.
-pub fn thermite.Stage.plan(target: thermite.Stage) -> thermite.Plan needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
+pub fn thermite.Stage.plan(target: thermite.Stage) -> thermite.Plan needs { std.sys.Host, thermite.JournalCache, rt.Backend } fails { thermite.Diag } {
     let opened = resolve_stage(target)?
     let seed: Vec<u8> = thermite.handle_seed()?
     let plan: thermite.Plan = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem } {

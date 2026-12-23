@@ -31,7 +31,7 @@ priv fn thermite_delta_wrap(tag: str, move value: jv.Json) -> jv.Json {
 
 // Extract strings before considering the containing field. The same Worker
 // source in a plan, an intent and a committed row has the same JSON bytes.
-priv fn thermite_delta_pack(cfg: thermite.Objects, generation: str, mut v: jv.Json, field: bool, mut remaining: u64) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_delta_pack(cfg: thermite.Objects, generation: str, mut v: jv.Json, field: bool, mut remaining: u64) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if jv.Json.is_str(v) {
         // Each input byte contributes at most six JSON bytes plus two quotes.
         if v.s.len < 10923 { return }
@@ -60,7 +60,7 @@ priv fn thermite_delta_pack(cfg: thermite.Objects, generation: str, mut v: jv.Js
     }
 }
 
-priv fn thermite_delta_unpack(cfg: thermite.Objects, generation: str, mut v: jv.Json, field: bool, mut remaining: u64) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_delta_unpack(cfg: thermite.Objects, generation: str, mut v: jv.Json, field: bool, mut remaining: u64) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let tag = thermite_delta_tag(v)
     if tag == "$$inline" {
         let literal = v.items.pop() ?? jv.null()
@@ -100,14 +100,14 @@ priv fn thermite_delta_unpack(cfg: thermite.Objects, generation: str, mut v: jv.
     }
 }
 
-fn thermite.pack_document(cfg: thermite.Objects, generation: str, doc: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.pack_document(cfg: thermite.Objects, generation: str, doc: jv.Json) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let out = doc.clone()
     let remaining = DELTA_BLOB_BUDGET
     thermite_delta_pack(cfg, generation, mut out, false, mut remaining)?
     out
 }
 
-fn thermite.unpack_document(cfg: thermite.Objects, generation: str, packed: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.unpack_document(cfg: thermite.Objects, generation: str, packed: jv.Json) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let out = packed.clone()
     let remaining = DELTA_BLOB_BUDGET
     thermite_delta_unpack(cfg, generation, mut out, false, mut remaining)?
@@ -116,7 +116,7 @@ fn thermite.unpack_document(cfg: thermite.Objects, generation: str, packed: jv.J
 
 // Keep row identities, serial and stage identity visible to replay. All user
 // data is below a field boundary, never interpreted as part of this schema.
-priv fn thermite_delta_fields(cfg: thermite.Objects, generation: str, mut doc: jv.Json, packing: bool) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_delta_fields(cfg: thermite.Objects, generation: str, mut doc: jv.Json, packing: bool) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let remaining = DELTA_BLOB_BUDGET
     let at = jv.Json.index(doc, "rows") ?? { fail thermite_delta_invalid() }
     if !jv.Json.is_obj(doc.items[at]) { fail thermite_delta_invalid() }
@@ -131,7 +131,7 @@ priv fn thermite_delta_fields(cfg: thermite.Objects, generation: str, mut doc: j
     }
 }
 
-priv fn thermite_delta_row(cfg: thermite.Objects, generation: str, mut row: jv.Json, packing: bool, mut remaining: u64) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_delta_row(cfg: thermite.Objects, generation: str, mut row: jv.Json, packing: bool, mut remaining: u64) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     for i in 0..row.keys.len() {
         if row.keys[i] == "key" { continue }
         if packing { thermite_delta_pack(cfg, generation, mut row.items[i], true, mut remaining)? }
@@ -139,14 +139,14 @@ priv fn thermite_delta_row(cfg: thermite.Objects, generation: str, mut row: jv.J
     }
 }
 
-fn thermite.pack_state(cfg: thermite.Objects, state: thermite.State) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.pack_state(cfg: thermite.Objects, state: thermite.State) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let out = thermite.State.json(state)
     jv.Json.set(mut out, "useGenerations", thermite.store_sorted_keys(state.use_generations))
     thermite_delta_fields(cfg, state.generation, mut out, true)?
     out
 }
 
-fn thermite.unpack_state(cfg: thermite.Objects, generation: str, packed: jv.Json) -> thermite.State needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.unpack_state(cfg: thermite.Objects, generation: str, packed: jv.Json) -> thermite.State needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if generation.len != 32 || thermite.unhex(generation).is_none() { fail thermite_delta_invalid() }
     let doc = packed.clone()
     thermite_delta_fields(cfg, generation, mut doc, false)?

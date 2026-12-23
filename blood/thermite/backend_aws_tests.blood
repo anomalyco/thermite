@@ -60,7 +60,7 @@ test "backend transport reads complete paginated lists and rejects misleading re
 test "backend transport only treats a missing object as absent" {
     let reply = http.FetchReply {
         status: 404, headers: "", final_url: "",
-        body: std.text.to_bytes("<Error><Code>NoSuchKey</Code></Error>"),
+        body: std.slice.to_vec<u8>("<Error><Code>NoSuchKey</Code></Error>"),
     }
     assert backend_get_response(reply)?.is_none()
     for status in [403u16, 307u16, 500u16, 200u16] {
@@ -70,7 +70,7 @@ test "backend transport only treats a missing object as absent" {
     }
     reply.status = 404
     for body in ["", "<Error><Code>NoSuchBucket</Code></Error>", "<Error><Code>NoSuchKey</Code>", "<Error><Code>NoSuchBucket</Code><Code>NoSuchKey</Code></Error>"] {
-        reply.body = std.text.to_bytes(body)
+        reply.body = std.slice.to_vec<u8>(body)
         let refused: bool = try { let _ = backend_get_response(reply)?; false } catch { _ => true }
         assert refused
     }

@@ -18,7 +18,7 @@ struct thermite.Opened {
 }
 
 /// Opens the stack in "dir" for one of its stages (Rust: `Engine::open`).
-fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let project = thermite.usable_project(dir)?
     let name: str = thermite.checked_stage(stage)?
     let stack: str = thermite.stack_of(dir, project.root)
@@ -58,7 +58,7 @@ fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { 
 }
 
 /// The stage's state: an empty one when it has none yet.
-fn thermite.Opened.state(o: thermite.Opened) -> thermite.State needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.Opened.state(o: thermite.Opened) -> thermite.State needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let loaded: Option<thermite.State> = try { thermite.Store.load(o.store, o.stack, o.stage)? } catch {
         thermite.StoreError { text } => fail thermite.diag("E_STATE", text, "repair or remove the state file"),
     }
@@ -84,7 +84,7 @@ fn thermite.Opened.state(o: thermite.Opened) -> thermite.State needs { std.sys.H
 }
 
 /// The lock of the stage, when a run holds it now.
-priv fn thermite_engine_held(o: thermite.Opened, now: u64) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_engine_held(o: thermite.Opened, now: u64) -> Option<thermite.LockRecord> needs { std.sys.Host } fails { thermite.Diag } {
     let held = try { thermite.Store.lock_holder(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
     match held {
         .Some(lock) => if lock.expires > now { .Some(lock.clone()) } else { .None },
@@ -93,7 +93,7 @@ priv fn thermite_engine_held(o: thermite.Opened, now: u64) -> Option<thermite.Lo
 }
 
 /// thermite status: the stack's state and the commands that are legal next (api.md, section 5.7).
-fn thermite.Opened.status(o: thermite.Opened, now: u64) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.Opened.status(o: thermite.Opened, now: u64) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     // Status should describe one observation. The S3 head already contains
     // the lease associated with the exact journal being replayed.
     let held: Option<thermite.LockRecord> = .None
@@ -161,7 +161,7 @@ fn thermite.Opened.status(o: thermite.Opened, now: u64) -> jv.Json needs { std.s
 }
 
 /// thermite abort: asks the run that holds the stack's lock to stop dispatching. Calls in flight finish (D18).
-fn thermite.Opened.abort(o: thermite.Opened, now: u64) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.Opened.abort(o: thermite.Opened, now: u64) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let out = jv.obj()
     match thermite_engine_held(o, now)? {
         .Some(holder) => {
@@ -214,7 +214,7 @@ priv fn thermite_engine_shown(handle: str, v: jv.Json) -> jv.Json {
 }
 
 /// thermite status --stage <stage>.
-pub fn thermite.Stage.status(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stage.status(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let opened = resolve_stage(target)?
     // Validate an existing local vault without creating a key. S3 status
     // reads redacted metadata and requires no KMS permission.
@@ -226,7 +226,7 @@ pub fn thermite.Stage.status(target: thermite.Stage) -> jv.Json needs { std.sys.
 }
 
 /// thermite abort --stage <stage>.
-pub fn thermite.Stage.abort(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stage.abort(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let opened = resolve_stage(target)?
     thermite.Opened.abort(opened, thermite.now_ms())?
 }

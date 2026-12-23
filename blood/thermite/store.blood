@@ -118,7 +118,7 @@ fn thermite.Store.new(project_root: str) -> thermite.Store {
 }
 
 /// Packs are cached locally even when the project's durable records live remotely.
-fn thermite.project_store(p: thermite.Project) -> thermite.Store needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+fn thermite.project_store(p: thermite.Project) -> thermite.Store needs { std.sys.Host } fails { thermite.Diag } {
     let remote = thermite.backend_of(p.lock)?
     if remote is .Some(config) {
         remote = .Some(try { remote_connect(config, p.root)? } catch { e => fail thermite.store_failed(e) })
@@ -147,7 +147,7 @@ priv fn thermite_store_plans(s: thermite.Store, stack: str, stage: str) -> str {
 fn thermite.store_pid() -> u64 needs { std.sys.Host } { std.sys.Process.pid().to_u64() }
 
 /// A stage's state, or None when the stage has none.
-fn thermite.Store.load(s: thermite.Store, stack: str, stage: str) -> Option<thermite.State> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.load(s: thermite.Store, stack: str, stage: str) -> Option<thermite.State> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let _ = try { thermite.checked_stage(.Some(stage.clone()))? } catch {
         thermite.Diag { .. } => fail thermite.StoreError { text: "invalid referenced stage name" },
     }
@@ -171,11 +171,11 @@ fn thermite.Store.load(s: thermite.Store, stack: str, stage: str) -> Option<ther
 }
 
 /// Writes a state. Every write raises the serial, and the version it replaces stays beside it as a ".bak" (D26).
-fn thermite.Store.save(s: thermite.Store, mut state: thermite.State) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.save(s: thermite.Store, mut state: thermite.State) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     thermite.Store.save_owned(s, mut state, "")?
 }
 
-fn thermite.Store.save_owned(s: thermite.Store, mut state: thermite.State, holder: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.save_owned(s: thermite.Store, mut state: thermite.State, holder: str) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let path = thermite.Store.state_path(s, state.stack, state.stage)
     if state.serial == 18446744073709551615u64 { fail thermite.StoreError { text: "$path: state serial exhausted" } }
     let next = state.serial + 1
@@ -194,7 +194,7 @@ fn thermite.Store.save_owned(s: thermite.Store, mut state: thermite.State, holde
 }
 
 /// Whether a stack has a stage (D41): whether the stage's state is there, empty or not.
-fn thermite.Store.has_stage(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.has_stage(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         return thermite_remote_head(cfg, thermite_remote_path(stack, stage))?.is_some()
     }
@@ -204,7 +204,7 @@ fn thermite.Store.has_stage(s: thermite.Store, stack: str, stage: str) -> bool n
 /// Removes a stage and every record of it (D44): its state and the version before it, its lock, an abort asked of
 /// it, who reads its outputs, and its saved plans. The state goes last: a stage whose removal stopped half-way is
 /// still a stage, and is removed again.
-fn thermite.Store.remove_stage(s: thermite.Store, stack: str, stage: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.remove_stage(s: thermite.Store, stack: str, stage: str) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         thermite_remote_remove(cfg, thermite_remote_stage(cfg, stack, stage)?)?
         return
@@ -258,7 +258,7 @@ fn thermite.store_sort_strs(mut v: Vec<str>) {
 }
 
 /// A stack's stages, by name.
-fn thermite.Store.stages(s: thermite.Store, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.stages(s: thermite.Store, stack: str) -> Vec<str> needs { std.sys.Host } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         return thermite_remote_stages(cfg, stack)?
     }
@@ -275,7 +275,7 @@ fn thermite.Store.stages(s: thermite.Store, stack: str) -> Vec<str> needs { std.
 }
 
 /// Every stack and stage that has state, in the order the system lists them.
-fn thermite.Store.list(s: thermite.Store) -> Vec<thermite.State> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.list(s: thermite.Store) -> Vec<thermite.State> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         let states: Vec<thermite.State> = []
         for path in remote_list(cfg, "state/")? {
@@ -339,7 +339,7 @@ priv fn thermite_store_held(path: str) -> Option<thermite.LockRecord> needs { st
 }
 
 /// Publish only a complete record. Never unlink an expired record before replacing it.
-fn thermite.Store.lock(s: thermite.Store, stack: str, stage: str, holder: str, now: u64, lease: u64) -> Option<thermite.LockRecord> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.lock(s: thermite.Store, stack: str, stage: str, holder: str, now: u64, lease: u64) -> Option<thermite.LockRecord> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         return thermite_remote_change(cfg, stack, stage, holder, thermite.RemoteChange.Acquire { record: thermite_store_record(holder, now, lease) })?
     }
@@ -369,7 +369,7 @@ fn thermite.Store.lock(s: thermite.Store, stack: str, stage: str, holder: str, n
     .Some(thermite_store_held(path)? ?? thermite.LockRecord { holder: "another run", pid: 0, expires: record.expires })
 }
 
-fn thermite.Store.renew(s: thermite.Store, stack: str, stage: str, holder: str, now: u64, lease: u64) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.renew(s: thermite.Store, stack: str, stage: str, holder: str, now: u64, lease: u64) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         let _ = thermite_remote_change(cfg, stack, stage, holder, thermite.RemoteChange.Renew { record: thermite_store_record(holder, now, lease) })?
         return
@@ -387,7 +387,7 @@ fn thermite.Store.renew(s: thermite.Store, stack: str, stage: str, holder: str, 
     fail thermite.StoreError { text: "$path: lock lost by $holder" }
 }
 
-fn thermite.Store.unlock(s: thermite.Store, stack: str, stage: str, holder: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.unlock(s: thermite.Store, stack: str, stage: str, holder: str) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         let _ = thermite_remote_change(cfg, stack, stage, holder, .Release)?
         return
@@ -403,7 +403,7 @@ fn thermite.Store.unlock(s: thermite.Store, stack: str, stage: str, holder: str)
     }
 }
 
-fn thermite.Store.lock_holder(s: thermite.Store, stack: str, stage: str) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.lock_holder(s: thermite.Store, stack: str, stage: str) -> Option<thermite.LockRecord> needs { std.sys.Host } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         return thermite_remote_meta(cfg, stack, stage)?.lock
     }
@@ -411,7 +411,7 @@ fn thermite.Store.lock_holder(s: thermite.Store, stack: str, stage: str) -> Opti
 }
 
 /// Asks the run that holds the stack's lock to stop dispatching (D18).
-fn thermite.Store.request_abort(s: thermite.Store, stack: str, stage: str, holder: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.request_abort(s: thermite.Store, stack: str, stage: str, holder: str) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         let _ = thermite_remote_change(cfg, stack, stage, holder, .Abort)?
         return
@@ -419,7 +419,7 @@ fn thermite.Store.request_abort(s: thermite.Store, stack: str, stage: str, holde
     thermite.store_write_whole(thermite.Store.abort_path(s, stack, stage), "abort")?
 }
 
-fn thermite.Store.abort_requested(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.abort_requested(s: thermite.Store, stack: str, stage: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         return thermite_remote_meta(cfg, stack, stage)?.abort
     }
@@ -437,7 +437,7 @@ fn thermite.Store.plan_path(s: thermite.Store, stack: str, stage: str, id: str) 
     thermite.join(thermite_store_plans(s, stack, stage), "${id.replace(":", "-")}.json")
 }
 
-fn thermite.Store.save_plan(s: thermite.Store, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.save_plan(s: thermite.Store, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote is .Some(cfg) {
         thermite_remote_save_plan(cfg, stack, stage, id, plan)?
         return
@@ -475,7 +475,7 @@ fn thermite.Store.save_plan(s: thermite.Store, stack: str, stage: str, id: str, 
 }
 
 /// A saved plan, by its ID or a prefix of it.
-fn thermite.Store.load_plan(s: thermite.Store, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.load_plan(s: thermite.Store, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let wanted: str = id.replace(":", "-")
     if wanted.len == 0 || wanted == "sha256-" { return .None }
     if s.remote is .Some(cfg) {
@@ -537,7 +537,7 @@ fn thermite.store_sorted_keys(v: jv.Json) -> jv.Json {
 }
 
 /// Who reads a stack's outputs: "<stack>@<stage>" to the output names it uses (O30), sorted.
-fn thermite.Store.consumers(s: thermite.Store, stack: str, stage: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+fn thermite.Store.consumers(s: thermite.Store, stack: str, stage: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if s.remote.is_some() {
         return thermite_remote_consumers(s, stack, stage)?
     }

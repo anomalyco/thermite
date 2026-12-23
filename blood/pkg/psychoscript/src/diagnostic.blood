@@ -73,7 +73,8 @@ struct VmLimits {
 
 /// How a host call receives a program function or promise: `functions_mode` is 0 error, 1 drop,
 /// 2 mark, 3 source, and `promises_mode` is 0 error, 1 await.
-copy struct TranslateCfg {
+@derive(Copy)
+struct TranslateCfg {
     functions_mode: u32
     promises_mode: u32
 }

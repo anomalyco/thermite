@@ -202,7 +202,7 @@ fn thermite.recipes_of(pass: thermite.PassOutput, reads: Vec<thermite.ReadEntry>
 }
 
 /// A change dispatched: its first step taken at once, unless a recording says when.
-fn thermite.flight_dispatch(mut run: thermite.Run, mut batch: thermite.Checkpoint, move job: thermite.Job) -> thermite.Flight needs { thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+fn thermite.flight_dispatch(mut run: thermite.Run, mut batch: thermite.Checkpoint, move job: thermite.Job) -> thermite.Flight needs { thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let f = thermite.Flight { job: move job, started: false, state: thermite.JobState { prep: .None, over: false, failure: .None }, saved: 0, noted: 0 }
     if !thermite.Schedule.follows() {
         f.started = true
@@ -213,7 +213,7 @@ fn thermite.flight_dispatch(mut run: thermite.Run, mut batch: thermite.Checkpoin
 
 /// Takes the next step of a change in flight: its first (the start of `run_job`, before its call), or its call and
 /// what it writes after. False when there is none left.
-fn thermite.flight_step(mut run: thermite.Run, mut f: thermite.Flight) -> bool needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+fn thermite.flight_step(mut run: thermite.Run, mut f: thermite.Flight) -> bool needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let before: u64 = run.saves
     if !f.started {
         f.started = true
@@ -229,13 +229,13 @@ fn thermite.flight_step(mut run: thermite.Run, mut f: thermite.Flight) -> bool n
 }
 
 /// Every step a change in flight has left.
-fn thermite.flight_finish(mut run: thermite.Run, mut f: thermite.Flight) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+fn thermite.flight_finish(mut run: thermite.Run, mut f: thermite.Flight) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     while thermite.flight_step(mut run, mut f) { () }
 }
 
 /// The writes of an interval, made in the tape's order: each of a change's takes its next step until it has made as
 /// many as the Rust run's thread had. Then, when the Rust run was killed, this one is.
-fn thermite.flights_follow(mut run: thermite.Run, mut in_flight: Vec<thermite.Flight>, iv: thermite.Interval) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+fn thermite.flights_follow(mut run: thermite.Run, mut in_flight: Vec<thermite.Flight>, iv: thermite.Interval) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     for key in iv.saves {
         if key.len == 0 { continue }
         for i in 0..in_flight.len() {
@@ -250,7 +250,7 @@ fn thermite.flights_follow(mut run: thermite.Run, mut in_flight: Vec<thermite.Fl
 }
 
 /// A change's first step, and its start (Rust: the start of `run_job`).
-priv fn thermite_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job) -> thermite.JobState needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+priv fn thermite_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, job: thermite.Job) -> thermite.JobState needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let start = jv.obj()
     jv.Json.set(mut start, "key", jv.s(job.change.key))
     let names = jv.arr()
@@ -271,7 +271,7 @@ priv fn thermite_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, jo
 }
 
 /// Makes a change's call and writes its result, once (Rust: the rest of `run_job`, before it reports).
-priv fn thermite_work(mut run: thermite.Run, mut f: thermite.Flight) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+priv fn thermite_work(mut run: thermite.Run, mut f: thermite.Flight) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     if f.state.over { return }
     let answer: thermite.DriverAnswer = try {
         let work = thermite_prepare(run, f)?
@@ -321,7 +321,7 @@ priv fn thermite_dispatch_order(changes: Vec<thermite.PlanChange>, slots: u64, p
 }
 
 /// The loop (Rust: `drive`).
-priv fn thermite_drive_loop(input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } {
+priv fn thermite_drive_loop(input: std.sync.Channel<thermite.DriverWork>, mut run: thermite.Run, m: thermite.Machine, mut approved: jv.Json, previews: jv.Json, mut reads: Vec<thermite.ReadEntry>, mut initial: Vec<thermite.PassOutput>) -> thermite.Progress needs { thermite.WorkerMail, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } {
     let replay: bool = rt.Engine.kind() is rt.BackendKind.Tape
     // Calls made here, one after the other, with this thread's backend (Machine.inline): no worker sees them.
     let inline: bool = !replay && m.inline

@@ -52,7 +52,8 @@ struct Refused {
 }
 
 /// A scalar range, `lo` up to but not including `hi`.
-copy struct Chars {
+@derive(Copy)
+struct Chars {
     lo: u64,
     hi: u64,
 }
@@ -91,7 +92,8 @@ priv enum Part {
 }
 
 /// Which word-boundary relation to assert between the preceding and following scalars.
-priv copy enum WordBoundKind {
+@derive(Copy)
+priv enum WordBoundKind {
     Boundary,
     NotBoundary,
     Start,
@@ -99,7 +101,8 @@ priv copy enum WordBoundKind {
 }
 
 /// Inline parser flags scoped to a group or following atoms: `i`, `u`, `s`, `m`, `x`, `U`.
-priv copy struct Flags {
+@derive(Copy)
+priv struct Flags {
     icase: bool,
     unicode: bool,
     dotall: bool = false,
@@ -154,7 +157,8 @@ priv struct Parser {
 }
 
 /// Whether parsing and DFA compilation enforce `const`-refinement ceilings or runtime search caps.
-priv copy enum BudgetMode {
+@derive(Copy)
+priv enum BudgetMode {
     ConstBounded,
     Runtime,
 }
@@ -590,7 +594,7 @@ priv fn pat_normalize(ranges: buf<Chars>) -> Set {
                 break k
             } else {
                 list.set(k, list.get(k - 1));
-                recur(k - 1)
+                continue(k - 1)
             }
         };
         list.set(j, x);

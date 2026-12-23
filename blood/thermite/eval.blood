@@ -221,7 +221,7 @@ layer thermite.EvalBoxMem: thermite.EvalBox {
 }
 
 /// What the runtime asks of the host during a pass.
-layer thermite.PassHost: rt.Host needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+layer thermite.PassHost: rt.Host needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     fn call(name: str, args: Vec<rt.Value>) -> rt.Return { thermite.pass_call(name, args) }
     fn decide(d: rt.Decision) -> rt.Verdict { thermite.pass_decide(d) }
     fn derive(d: rt.Derivation) -> rt.Derived { thermite.pass_derive(d) }
@@ -463,7 +463,7 @@ fn thermite.ctx_plugin_by_source(ctx: thermite.EvalCtx, source: str) -> Option<u
 
 /// Asks the plugin's driver who this machine's credentials are, for the target a config names (Rust:
 /// `EvalCtx::identity`). Null for a plugin without an identity check.
-fn thermite.ctx_identity(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, config: jv.Json, at: Option<str>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.ctx_identity(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, config: jv.Json, at: Option<str>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     let whoami: str = match plugin.manifest.auth { .Some(a) => a.whoami.clone(), .None => return jv.null() }
     let cache_key: str = "${plugin.hash}|${jv.Json.canonical(config)}"
     for o in ctx.identities {
@@ -494,7 +494,7 @@ fn thermite.ctx_identity(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, con
 
 /// Checks that the credentials a row's config resolves to today reach the target the row recorded (Rust:
 /// `EvalCtx::verify_target`): what a destroy does before it deletes anything, and a refresh before it reads.
-fn thermite.ctx_verify_target(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, config: jv.Json, target: jv.Json, where_: str) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.ctx_verify_target(mut ctx: thermite.EvalCtx, plugin: thermite.Plugin, config: jv.Json, target: jv.Json, where_: str) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let identity: jv.Json = try { thermite.ctx_identity(mut ctx, plugin, config, .None)? } catch {
         e => match e {
             thermite.Raise.Diag { diag } => fail diag.clone(),
@@ -713,7 +713,7 @@ fn thermite.rows_get(rows: Vec<thermite.Row>, key: str) -> Option<thermite.Row> 
 // ---- the host -----------------------------------------------------------------
 
 /// A host call the prelude makes (Rust: `host` and the functions beside it in run_pass).
-fn thermite.pass_call(name: str, args: Vec<rt.Value>) -> rt.Return needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pass_call(name: str, args: Vec<rt.Value>) -> rt.Return needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     let w: thermite.World = thermite.EvalBox.take()
     let answer: rt.Return = thermite_pass_call_in(mut w, name, args)
     thermite.EvalBox.put(w)
@@ -724,7 +724,7 @@ priv fn thermite_arg_value(args: Vec<rt.Value>, index: u64) -> rt.Value {
     if index < args.len() { args[index].clone() } else { rt.Value.Undefined }
 }
 
-priv fn thermite_pass_call_in(mut w: thermite.World, name: str, args: Vec<rt.Value>) -> rt.Return needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+priv fn thermite_pass_call_in(mut w: thermite.World, name: str, args: Vec<rt.Value>) -> rt.Return needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     if name == "__h_component_exit" {
         let _ = w.state.frames.pop() ?? thermite.Frame { id: "", renamed_from: .None }
         return rt.Return.Value { value: rt.Value.Undefined }
@@ -780,7 +780,7 @@ priv fn thermite_pass_call_in(mut w: thermite.World, name: str, args: Vec<rt.Val
     rt.Return.Value { value: thermite.to_vm(result, mut w.state.places) }
 }
 
-priv fn thermite_pass_handle(mut w: thermite.World, name: str, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+priv fn thermite_pass_handle(mut w: thermite.World, name: str, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     if name == "__h_plugin" { return thermite.h_plugin(mut w, args)? }
     if name == "__h_declare" { return thermite.h_declare(mut w, args)? }
     if name == "__h_read" { return thermite.h_read(mut w, args)? }
@@ -1002,7 +1002,7 @@ priv fn thermite_in_plugin(at: str) -> bool {
 }
 
 /// Runs the program once (Rust: `run_pass`).
-fn thermite.run_pass(input: thermite.PassInput) -> thermite.PassOutput needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.run_pass(input: thermite.PassInput) -> thermite.PassOutput needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
     let out = thermite.pass_output_none()
     let w: thermite.World = thermite.EvalBox.take()
     let name: str = try { thermite.entry_of(w.ctx.stack_dir)? } catch {

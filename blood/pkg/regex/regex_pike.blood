@@ -8,7 +8,8 @@
 namespace regex;
 
 /// Zero-width line or text anchor evaluated by `Pike` without consuming input.
-priv copy enum AssertKind {
+@derive(Copy)
+priv enum AssertKind {
     StartText,
     EndText,
     StartLine,
@@ -16,7 +17,8 @@ priv copy enum AssertKind {
 }
 
 /// 256-bit byte membership mask for byte-stepping `Pike` (`(?-u)` raw-byte mode).
-priv copy struct ByteMask256 {
+@derive(Copy)
+priv struct ByteMask256 {
     w0: u64,
     w1: u64,
     w2: u64,
@@ -60,7 +62,8 @@ priv fn byte_mask256_set_range(mut m: ByteMask256, lo: u8, hi_incl: u8) {
 }
 
 /// One bytecode instruction in a compiled Thompson / PikeVM program (`const`/BIR-VM safe).
-priv copy enum PikeOp {
+@derive(Copy)
+priv enum PikeOp {
     /// Consume one valid UTF-8 scalar whose class bit is set in `mask`, jumping to `to`.
     Sym { mask: u64, to: u32 },
     /// Consume one raw byte whose bit is set in `byte_sets[set_id]`, jumping to `to`.

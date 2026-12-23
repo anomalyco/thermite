@@ -37,7 +37,7 @@ priv fn thermite_stale(plan: jv.Json, what: str) -> thermite.Diag {
 }
 
 /// What a plan binds (design.md, section 2.5): if any of it differs when apply starts, apply stops.
-fn thermite.check_binds(o: thermite.Opened, plan: jv.Json, state: thermite.State, pass: thermite.PassOutput, rows: Vec<thermite.Row>) needs { thermite.EvalBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.check_binds(o: thermite.Opened, plan: jv.Json, state: thermite.State, pass: thermite.PassOutput, rows: Vec<thermite.Row>) needs { thermite.EvalBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if !jv.Json.eq(jv.Json.get(plan, "stack"), jv.s(o.stack)) || !jv.Json.eq(jv.Json.get(plan, "stage"), jv.s(o.stage)) {
         fail thermite_stale(plan, "it was made for ${jv.Json.write(jv.Json.get(plan, "stack"))}@${jv.Json.write(jv.Json.get(plan, "stage"))}")
     }
@@ -124,7 +124,7 @@ fn thermite.check_binds(o: thermite.Opened, plan: jv.Json, state: thermite.State
 
 /// What a converged apply records besides rows: the stack's outputs, what it read from other stacks, and with each of
 /// those stacks, that this one is a consumer (Rust: `finish`). The outputs and the uses, as state keeps them.
-priv fn thermite_finish(run: thermite.Run, before: thermite.State, pass: thermite.PassOutput) -> (jv.Json, jv.Json) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_finish(run: thermite.Run, before: thermite.State, pass: thermite.PassOutput) -> (jv.Json, jv.Json) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let own: str = "${run.o.stack}@${run.o.stage}"
     let sealed = jv.obj()
     match pass.outputs {
@@ -167,7 +167,7 @@ priv fn thermite_recipes_json(s: thermite.State) -> str {
 
 /// An apply of an opened stack, under its lock (Rust: `Engine::apply_locked`). The command's world is in
 /// `thermite.EvalBox`.
-fn thermite.apply_locked(o: thermite.Opened, m: thermite.Machine, plan_id: Option<str>, run_id: str) -> jv.Json needs { thermite.WorkerMail, http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+fn thermite.apply_locked(o: thermite.Opened, m: thermite.Machine, plan_id: Option<str>, run_id: str) -> jv.Json needs { thermite.WorkerMail, http.HostLookup, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     let state: thermite.State = thermite.Opened.state(o)?
     let rows: Vec<thermite.Row> = thermite.rows_for_eval(state)
     let reads: Vec<thermite.ReadEntry> = []
@@ -347,7 +347,7 @@ fn thermite.apply_locked(o: thermite.Opened, m: thermite.Machine, plan_id: Optio
 /// thermite apply of an opened stack (Rust: `Engine::apply`): the plan `plan_id` names, or one made now, applied
 /// under the stack's lock, which it lets go of, with any abort asked of it, whatever happened. Its events go to
 /// `thermite.Events`. Running it again is always safe: it continues where the last run stopped.
-fn thermite.engine_apply(o: thermite.Opened, m: thermite.Machine, plan_id: Option<str>) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+fn thermite.engine_apply(o: thermite.Opened, m: thermite.Machine, plan_id: Option<str>) -> jv.Json needs { http.HostLookup, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     thermite_locked_command(o, m, thermite.LockedCommand.Apply { plan: plan_id.clone() })?
 }
 
@@ -356,7 +356,7 @@ priv enum thermite.LockedCommand {
     Destroy,
 }
 
-priv fn thermite_locked_command(o: thermite.Opened, m: thermite.Machine, command: thermite.LockedCommand) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+priv fn thermite_locked_command(o: thermite.Opened, m: thermite.Machine, command: thermite.LockedCommand) -> jv.Json needs { http.HostLookup, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     let run_id = thermite_run_id(o.store)?
     thermite.take_lock(o, run_id, thermite.now_ms(), m.lock_lease_ms)?
     let done: jv.Json = try { thermite_renewing(o, m, command, run_id)? } catch {
@@ -371,15 +371,15 @@ priv fn thermite_locked_command(o: thermite.Opened, m: thermite.Machine, command
 
 // A pass may itself call a driver (a read, or recovery of a credential). Keep renewing during
 // those calls too, and join the renewer on every exit before the caller unlocks.
-priv fn thermite_renewing(o: thermite.Opened, m: thermite.Machine, command: thermite.LockedCommand, run_id: str) -> jv.Json needs { http.HostLookup, tls.Aes, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
+priv fn thermite_renewing(o: thermite.Opened, m: thermite.Machine, command: thermite.LockedCommand, run_id: str) -> jv.Json needs { http.HostLookup, thermite.EvalBox, thermite.Crash, thermite.Schedule, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, thermite.Events } fails { thermite.Diag } {
     let store = o.store.clone()
     let stack = o.stack.clone()
     let stage = o.stage.clone()
     let lease = m.lock_lease_ms
     let stop = std.sync.WaitFlag.new()
-    let done: Result<jv.Json, thermite.Diag> = provide { thermite.WorkerInbox, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    let done: Result<jv.Json, thermite.Diag> = provide { thermite.WorkerInbox } {
         scope {
-            let renewer = provide { thermite.LeaseEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals } {
+            let renewer = provide { thermite.LeaseEnv, thermite.WorkerProcess, thermite.WorkerTty, std.sys.Signals.Live } {
                 fork { thermite_renew(store, stack, stage, lease, run_id, stop) }
             }
             let result: Result<jv.Json, thermite.Diag> = try {
@@ -399,7 +399,7 @@ priv fn thermite_renewing(o: thermite.Opened, m: thermite.Machine, command: ther
     match done { .Ok(value) => value.clone(), .Err(e) => fail e.clone() }
 }
 
-priv fn thermite_renew(store: thermite.Store, stack: str, stage: str, lease: u64, run_id: str, stop: std.sync.WaitFlag) -> bool needs { std.sys.Host, thermite.JournalCache, tls.Aes } {
+priv fn thermite_renew(store: thermite.Store, stack: str, stage: str, lease: u64, run_id: str, stop: std.sync.WaitFlag) -> bool needs { std.sys.Host, thermite.JournalCache } {
     let tick: u64 = if lease < 3 { 1 } else if lease > 180000 { 60000 } else { lease / 3 }
     while !stop.wait_timeout(tick * 1000000) {
         try { thermite.Store.renew(store, stack, stage, run_id, thermite.now_ms(), lease)? } catch {
@@ -409,7 +409,7 @@ priv fn thermite_renew(store: thermite.Store, stack: str, stage: str, lease: u64
     true
 }
 
-priv fn thermite_owns_lock(o: thermite.Opened, id: str) -> bool needs { std.sys.Host, tls.Aes } {
+priv fn thermite_owns_lock(o: thermite.Opened, id: str) -> bool needs { std.sys.Host } {
     thermite_held_by(thermite.Store.lock_holder(o.store, o.stack, o.stage) ?? .None, id)
 }
 
@@ -422,7 +422,7 @@ priv fn thermite_held_by(lock: Option<thermite.LockRecord>, id: str) -> bool nee
 
 // One fresh head per pass carries both answers. Never reuse it across a
 // driver call or as authorization to publish an intent.
-priv fn thermite_apply_aborted(run: thermite.Run) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_apply_aborted(run: thermite.Run) -> bool needs { std.sys.Host } fails { thermite.Diag } {
     if run.o.store.remote is .Some(cfg) {
         let stage = try { thermite_remote_meta(cfg, run.o.stack, run.o.stage)? } catch { e => fail thermite.store_failed(e) }
         if stage.state.generation != run.state.generation || !thermite_held_by(stage.lock, run.id) {
@@ -437,7 +437,7 @@ priv fn thermite_lost_lock(id: str) -> thermite.Diag {
     thermite.diag("E_STATE", "lock lost by $id", "run the same command again: it continues from what the journal says")
 }
 
-priv fn thermite_end_command(o: thermite.Opened, run_id: str) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_end_command(o: thermite.Opened, run_id: str) needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if o.store.remote.is_none() && thermite_owns_lock(o, run_id) { thermite.Store.clear_abort(o.store, o.stack, o.stage) }
     try { thermite.Store.unlock(o.store, o.stack, o.stage, run_id)? } catch { e => fail thermite.store_failed(e) }
 }
@@ -454,36 +454,39 @@ priv fn thermite_run_id(store: thermite.Store) -> str needs { std.sys.Host } fai
 // WorkerMail for environment variables: the coordinator may be joining us.
 layer thermite.LeaseEnv: std.sys.Env {
     fn var(name: str) -> Option<str> { .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
     fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
 
-priv fn thermite_aborted(o: thermite.Opened) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_aborted(o: thermite.Opened) -> bool needs { std.sys.Host } fails { thermite.Diag } {
     try { thermite.Store.abort_requested(o.store, o.stack, o.stage)? } catch { e => fail thermite.store_failed(e) }
 }
 
 /// Apply exactly this persisted preview. Only its ID crosses the trust boundary:
 /// the engine reloads the saved plan, validates its bindings and checks for drift.
-pub fn thermite.Stage.apply(target: thermite.Stage, plan: thermite.Plan) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+pub fn thermite.Stage.apply(target: thermite.Stage, plan: thermite.Plan) -> thermite.Deployment needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend, thermite.Events } fails { thermite.Diag } {
     target.apply_id(.Some(plan.id.clone()))?
 }
 
 /// Use a saved ID from another session, or .None to plan under the lease.
-pub fn thermite.Stage.apply_id(target: thermite.Stage, plan: Option<str>) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+pub fn thermite.Stage.apply_id(target: thermite.Stage, plan: Option<str>) -> thermite.Deployment needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend, thermite.Events } fails { thermite.Diag } {
     deploy(target, .Apply { plan: plan.clone() })?
 }
 
-pub fn thermite.Stage.destroy(target: thermite.Stage) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+pub fn thermite.Stage.destroy(target: thermite.Stage) -> thermite.Deployment needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend, thermite.Events } fails { thermite.Diag } {
     deploy(target, .Destroy)?
 }
 
-pub fn thermite.Stage.inspect(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stage.inspect(target: thermite.Stage) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let opened = resolve_stage(target)?
     thermite.State.json(thermite.Opened.state(opened)?)
 }
 
-priv fn deploy(target: thermite.Stage, command: thermite.LockedCommand) -> thermite.Deployment needs { std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes, rt.Backend, thermite.Events } fails { thermite.Diag } {
+priv fn deploy(target: thermite.Stage, command: thermite.LockedCommand) -> thermite.Deployment needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup, rt.Backend, thermite.Events } fails { thermite.Diag } {
     let opened = resolve_stage(target)?
     let seed = thermite.handle_seed()?
     let json = provide { thermite.EvalBoxMem, thermite.HandleStoreMem, thermite.PluginBoxMem, thermite.NoCrash, thermite.TapeSchedule } {

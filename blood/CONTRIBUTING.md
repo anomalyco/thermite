@@ -4,24 +4,23 @@
 
 ## Toolchain
 
-Use the compiler and standard library from `blood/vendor.lock.json`'s Blood revision,
-not the v0.0.4 release binary alone. That release is the bootstrap seed. The pinned
-source includes the subsequent fix for K2 signing service bundles (`91bde1297`).
+Use the Blood `v0.0.19` toolchain pinned in `blood/vendor.lock.json`. The official
+release archive ships the prebuilt `blood` compiler and its matching `std-store/`.
 
-With a checkout containing the pinned commit and the official Linux x86-64 or macOS
-ARM64 v0.0.4 archive, install from the Thermite repository root:
+To install from public `anomalyco/blood` (or offline with a local checkout and archive),
+run from the Thermite repository root:
 
 ```sh
-export BLOOD_REPO=/path/to/blood
-bash blood/scripts/ci-install.sh /path/to/blood-0.0.4-linux-x86_64.tar.gz
+bash blood/scripts/ci-install.sh
+# Or offline:
+# BLOOD_REPO=/path/to/blood bash blood/scripts/ci-install.sh /path/to/blood-0.0.19-linux-x86_64.tar.gz
 export PATH="$PWD/target/toolchains/$(node -p 'require("./blood/vendor.lock.json").blood.commit'):$PATH"
 blood --version
 ```
 
-The installer checks the seed archive, builds the compiler, seals its matching
-`std-store` under `target/toolchains/`, and restores six pinned library packages.
-It leaves other Blood installations alone. Without local inputs the installer needs
-the source commit and seed release to be available from public upstream.
+The installer verifies the release archive's SHA-256 checksum, extracts `blood` and
+`std-store/` under `target/toolchains/`, and restores the seven pinned library packages.
+It leaves other Blood installations alone.
 
 - From `blood/`: `blood check`, `blood test` (or `blood test -k <text>` for focused tests).
 - `./scripts/build.sh` builds `blood/out/thermite`. `./scripts/check.sh` runs local checks.

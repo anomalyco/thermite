@@ -39,7 +39,7 @@ priv fn sc_io_text(kind: std.sys.IoKind) -> str {
 priv const SC_MAX_DESCRIPTION: u64 = 268435456
 
 /// The description, from a file or a URL.
-priv fn sc_description(dir: str, from: str) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+priv fn sc_description(dir: str, from: str) -> jv.Json needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let path: str = thermite.join(dir, from)
     let text: str = if from.starts_with("https://") || from.starts_with("http://") {
         let body: Vec<u8> = try { thermite.download(from, ["accept: application/json\r\n"], "thermite/${thermite.VERSION}", SC_MAX_DESCRIPTION)? } catch {
@@ -153,7 +153,7 @@ priv fn sc_type_args(resource: thermite.Resource) -> jv.Json {
 }
 
 /// thermite plugin new: writes the folder plugins/<name> under a directory, from a description.
-pub fn thermite.Stack.new_plugin(target: thermite.Stack, name: str, from: str, only: Vec<str>) -> jv.Json needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+pub fn thermite.Stack.new_plugin(target: thermite.Stack, name: str, from: str, only: Vec<str>) -> jv.Json needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let dir = target.dir
     let fine: bool = name.len > 0 && name.byte(0) >= 'a' && name.byte(0) <= 'z'
     for i in 0..name.len {

@@ -28,7 +28,8 @@ priv fn ucd_point(s: [u8], mut at: u64, end: u64) -> u64 fails { std.Malformed }
 
 /// One `CaseFolding.txt` simple mapping: `plain` and `folded` are one letter in either case, and
 /// `folded` is the lowercase form both fold to.
-copy struct regex.ucd.Fold { plain: u64, folded: u64 }
+@derive(Copy)
+struct regex.ucd.Fold { plain: u64, folded: u64 }
 
 /// Parse the `C` and `S` records of `CaseFolding.txt`, the simple foldings that map one scalar to
 /// one scalar. `F` (a full mapping, like `ß` to `ss`, or a second scalar like `0069 0307`) and `T`
@@ -88,7 +89,7 @@ fn regex.ucd.ranges(s: [u8]) -> std.Vec<regex.ucd.Range> fails { std.Malformed }
             at = i + 1;
         };
         if at == start { fail std.Malformed { at } };
-        let property: str = std.bytes.to_str_view(s[start..at])?;
+        let property: str = std.bytes.to_str(s[start..at])?;
         at = ucd_spaces(s, at, end);
         if at < end && s[at] != 35 { fail std.Malformed { at } };
         rows.push(regex.ucd.Range { lo, hi, property });

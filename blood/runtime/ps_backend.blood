@@ -9,7 +9,7 @@ namespace rt;
 
 /// psychoscript's Blood runtime, in this process. Provided at the root, where the network and TLS are.
 /// Workers rebind only the host-facing services and inherit the command's synchronized code store.
-layer rt.PsBackend: rt.Engine needs { std.sys.Host, http.HostLookup, tls.Aes } {
+layer rt.PsBackend: rt.Engine needs { std.sys.Host, http.HostLookup } {
     fn kind() -> rt.BackendKind { rt.BackendKind.Psychoscript }
     fn load(runs: Vec<rt.TapeRun>) { () }
     fn take(key: str, want: str) -> Option<rt.TapeRun> { .None }
@@ -57,14 +57,14 @@ priv fn rt_ps_script(script: rt.Script) -> ps.Script {
     ps.Script { name: script.name.clone(), code }
 }
 
-priv fn rt_ps_run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Clock, std.sys.Time } {
+priv fn rt_ps_run_pure(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Clock } {
     let o: ps.Outcome = provide { rt.PsHostOf, rt.PsSecretsOf } {
         ps.run_pure_cached(rt.ps_spec_in(spec), rt_ps_script(script))
     }
     rt.ps_outcome_out(o)
 }
 
-priv fn rt_ps_run_driver(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+priv fn rt_ps_run_driver(spec: rt.RunSpec, script: rt.Script) -> rt.Outcome needs { rt.Host, rt.Secrets, rt.Backend, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let o: ps.Outcome = provide { rt.PsHostOf, rt.PsSecretsOf } {
         ps.run_direct_cached(rt.ps_spec_in(spec), rt_ps_script(script))
     }
@@ -97,7 +97,7 @@ priv fn rt_ps_headers(headers: Vec<ps.FetchHeader>) -> str {
 }
 
 /// A request over https, through pkg/http and pkg/tls; plain http is left to the runtime.
-fn rt.ps_fetch(req: ps.FetchRequest) -> ps.FetchResponse needs { std.sys.Host, http.HostLookup, tls.Aes } {
+fn rt.ps_fetch(req: ps.FetchRequest) -> ps.FetchResponse needs { std.sys.Host, http.HostLookup } {
     if !req.url.starts_with("https://") { return ps.FetchResponse.Unhandled }
     let method: http.Method = match rt_ps_method(req.method) {
         .Some(m) => m,
@@ -110,7 +110,7 @@ fn rt.ps_fetch(req: ps.FetchRequest) -> ps.FetchResponse needs { std.sys.Host, h
     }
     // Redirects are the runtime's: it follows them as the fetch standard says.
     let r = http.FetchRequest { url: req.url.clone(), method, headers: lines, body, max_bytes: rt.FETCH_MAX_BYTES, timeout_ms: 600000, max_redirects: 0, allow_http: false, allow_private_ips: true }
-    let reply: http.FetchReply = try { http.fetch(r, roots)? } catch {
+    let reply: http.FetchReply = try { ps_http_fetch(r, roots)? } catch {
         e => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: ${std.text.show(e)}" },
     }
     let headers: Vec<ps.FetchHeader> = []
@@ -122,4 +122,18 @@ fn rt.ps_fetch(req: ps.FetchRequest) -> ps.FetchResponse needs { std.sys.Host, h
         }
     }
     ps.FetchResponse.Ok { status: reply.status.to_u32(), status_text: "", headers, body: reply.body.clone() }
+}
+
+priv fn ps_http_fetch(req: http.FetchRequest, roots: tls.TrustStore) -> http.FetchReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
+    fails { http.FetchError } {
+    let pool = http.Pool.new(0, 0)
+    let reply = try { http.Pool.send(mut pool, req, roots)? } catch {
+        e => {
+            pool.close()
+            fail e
+        },
+    }
+    pool.close()
+    reply
 }

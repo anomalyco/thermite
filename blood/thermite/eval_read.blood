@@ -17,7 +17,7 @@ priv fn thermite_read_answer(value: jv.Json, shape: jv.Json) -> jv.Json {
     out
 }
 
-fn thermite.h_read(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.h_read(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 3))
     let type_name: str = thermite.eval_text(thermite.eval_arg(args, 1))
     let index: u64 = match thermite.PassState.instance(w.state, thermite.eval_text(thermite.eval_arg(args, 0))) {
@@ -91,7 +91,7 @@ fn thermite.h_read(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs {
 }
 
 /// Runs one read through the plugin's driver and gives its secret fields their handle IDs (Rust: `run_read`).
-fn thermite.run_read(plugin: thermite.Plugin, cwd: str, instance: str, config: jv.Json, target: jv.Json, type_name: str, args: jv.Json, at: str) -> thermite.ReadResult needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.run_read(plugin: thermite.Plugin, cwd: str, instance: str, config: jv.Json, target: jv.Json, type_name: str, args: jv.Json, at: str) -> thermite.ReadResult needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     thermite.Plugin.ensure(plugin, type_name)?
     let def: thermite.ReadDef = match thermite.Plugin.read(plugin, type_name) {
         .Some(d) => d,
@@ -229,7 +229,7 @@ priv fn thermite_read_rename(v: jv.Json, olds: Vec<str>, news: Vec<str>) -> jv.J
 
 /// Fetches the reads a pass asked for, and returns their results by ID (Rust: `fetch_reads`, one at a time here: the
 /// tape keys a read's run by its bindings, not its order).
-fn thermite.fetch_reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.fetch_reads(requests: Vec<thermite.ReadRequest>, instances: Vec<thermite.Instance>) -> Vec<thermite.FetchedRead> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     let out: Vec<thermite.FetchedRead> = []
     for request in requests {
         let w: thermite.World = thermite.EvalBox.take()

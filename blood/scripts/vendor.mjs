@@ -23,7 +23,7 @@ const assets = join(root, "blood/scripts/vendor")
 const lockfile = join(root, "blood/vendor.lock.json")
 const lock = JSON.parse(readFileSync(lockfile))
 const sources = {
-  blood: { http: "pkg/http", tls: "pkg/tls", tlsio: "pkg/tlsio", xml: "pkg/xml", tar: "pkg/tar", zip: "pkg/zip" },
+  blood: { http: "pkg/http", schedule: "pkg/schedule", tls: "pkg/tls", "tls.io": "pkg/tls/io", xml: "pkg/xml", tar: "pkg/tar", zip: "pkg/zip" },
   psychoscript: { psychoscript: "blood/psychoscript", regex: "blood/pkg/regex" },
 }
 
@@ -77,7 +77,7 @@ function reproduce(source, stage, rev, checkout) {
     }
   }
   notice("LICENSE")
-  if (source === "blood") notice("pkg/regex/UNICODE-LICENSE.txt")
+  if (source === "blood") notice("UNICODE-LICENSE.txt")
 
   for (const [name, from] of Object.entries(sources[source])) {
     const dir = join(root, stage, name)
@@ -85,7 +85,9 @@ function reproduce(source, stage, rev, checkout) {
     const entries = git("ls-tree", "-rz", commit, "--", `${from}/`).toString().split("\0").filter(Boolean)
     for (const entry of entries) {
       const [info, path] = entry.split("\t")
-      if (!info.startsWith("100644 blob ") || !path.startsWith(`${from}/`)) throw Error(`unexpected entry: ${entry}`)
+      if (!path.startsWith(`${from}/`) || !(info.startsWith("100644 blob ") || info.startsWith("100755 blob "))) {
+        throw Error(`unexpected entry: ${entry}`)
+      }
       const rel = path.slice(from.length + 1)
       if (rel.startsWith("/") || rel.split("/").includes("..")) throw Error(`unsafe entry path: ${entry}`)
       // Older main.blood calls tests_thermite_host's tth_gen_hostile_js in fuzz mode.
@@ -93,12 +95,18 @@ function reproduce(source, stage, rev, checkout) {
         if (!needsHost || rel !== "src/tests_thermite_host.blood") continue
       }
       if (rel.startsWith("refusals/") || rel.startsWith("testdata/") || (source === "blood" && rel.startsWith("c/"))) continue
+      if (source === "blood" && ((name === "http" && (rel.startsWith("h3/") || rel.startsWith("tls/"))) || (name === "tls" && rel.startsWith("io/")))) continue
+      if (!info.startsWith("100644 blob ")) throw Error(`unexpected entry: ${entry}`)
       const dest = join(dir, rel)
       mkdirSync(dirname(dest), { recursive: true })
       let data = blob(path)
-      if (source === "blood" && rel === "package.blood" && (name === "tls" || name === "tlsio")) {
-        // The test batch cannot be empty after dropping *_tests.blood.
-        data = data.toString().replace(/    batches: \[[\s\S]*?\n    \]\n/, "")
+      if (source === "blood" && rel === "package.blood") {
+        // Drop test-only batches, test_deps and unloaded refusals after stripping tests.
+        data = data.toString()
+          .replace(/    batches: \[[\s\S]*?\n    \]\n/, "")
+          .replace(/    test_deps: \[[^\n]*\]\n/, "")
+          .replace(/    test_deps: \[[\s\S]*?\n    \]\n/, "")
+          .replace(/    unloaded: \[[^\n]*\]\n/, "")
       }
       writeFileSync(dest, data)
     }

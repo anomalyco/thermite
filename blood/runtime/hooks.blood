@@ -1,7 +1,8 @@
 namespace rt;
 
 /// What decides control flow (psychoscript's `DecisionKind`, #322; rust/LABELS.md, "What asks the hook").
-copy enum rt.DecisionKind {
+@derive(Copy)
+enum rt.DecisionKind {
     /// `if`, `?:`, a loop test, a `switch` case, a fused comparison and jump; a callback's result that decides what
     /// `filter` keeps (`detail` names the built-in).
     Branch,

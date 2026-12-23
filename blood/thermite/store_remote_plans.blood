@@ -4,7 +4,7 @@ namespace thermite;
 // recreated stage with the same serial, even if cleanup was interrupted.
 priv fn thermite_remote_plans(r: thermite.RemoteStage) -> str { "plans/${r.state.generation}/" }
 
-priv fn thermite_remote_save_plan(cfg: thermite.Remote, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_save_plan(cfg: thermite.Remote, stack: str, stage: str, id: str, plan: jv.Json) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let r = thermite_remote_meta(cfg, stack, stage)?
     if jv.Json.dig(plan, ["base", "generation"]).text() != r.state.generation {
         fail thermite.StoreError { text: "${r.path}: stage was recreated while planning" }
@@ -29,7 +29,7 @@ priv fn thermite_remote_save_plan(cfg: thermite.Remote, stack: str, stage: str, 
     }
 }
 
-priv fn thermite_remote_load_plan(cfg: thermite.Remote, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_load_plan(cfg: thermite.Remote, stack: str, stage: str, id: str) -> Option<jv.Json> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let stage_head = thermite_remote_meta(cfg, stack, stage)?
     let prefix = thermite_remote_plans(stage_head)
     let wanted = id.replace(":", "-")
@@ -64,7 +64,7 @@ priv fn thermite_remote_load_plan(cfg: thermite.Remote, stack: str, stage: str, 
 
 // The ETag belongs to the exact snapshot checked for resources and a live
 // lease by stage rm. Only after deleting it may we clean up that generation.
-priv fn thermite_remote_remove(cfg: thermite.Remote, r: thermite.RemoteStage) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_remove(cfg: thermite.Remote, r: thermite.RemoteStage) needs { std.sys.Host } fails { thermite.StoreError } {
     if r.lock is .Some(h) {
         if h.expires > thermite.now_ms() { fail thermite.StoreError { text: "${r.path}: stage locked by ${h.holder}" } }
     }

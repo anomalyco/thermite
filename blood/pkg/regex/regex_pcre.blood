@@ -8,7 +8,8 @@
 namespace regex;
 
 /// Raised when a backtracking `-P` search exceeds `PCRE_STEP_BUDGET` choice steps.
-copy struct MatchLimitExceeded {}
+@derive(Copy)
+struct MatchLimitExceeded {}
 
 /// Maximum backtracking choice steps permitted across ALL start offsets of one search call.
 ///
@@ -39,7 +40,8 @@ priv const PCRE_UNSET: u64 = std.u64.MAX;
 priv const PCRE_NO_TARGET: u64 = std.u64.MAX;
 
 /// Lookaround assertion kind.
-priv copy enum PcreLookKind {
+@derive(Copy)
+priv enum PcreLookKind {
     PosAhead,
     NegAhead,
     PosBehind,
@@ -47,7 +49,8 @@ priv copy enum PcreLookKind {
 }
 
 /// Zero-width anchor kind.
-priv copy enum PcreAnchor {
+@derive(Copy)
+priv enum PcreAnchor {
     StartText,
     StartSearch,
     EndText,
@@ -83,14 +86,16 @@ priv struct PcreSet {
 }
 
 /// One top-level alternative branch of a variable-width lookbehind assertion.
-priv copy struct PcreLookArm {
+@derive(Copy)
+priv struct PcreLookArm {
     entry: u32,
     min_width: u16,
     max_width: u16,
 }
 
 /// Compiled lookaround sub-program entry inside `PcreMatcher.ops`.
-priv copy struct PcreSub {
+@derive(Copy)
+priv struct PcreSub {
     kind: PcreLookKind,
     entry: u32,
     min_width: u64,
@@ -100,7 +105,8 @@ priv copy struct PcreSub {
 }
 
 /// One instruction of the bounded-backtracking PCRE VM.
-priv copy enum PcreOp {
+@derive(Copy)
+priv enum PcreOp {
     Byte { b: u8 },
     Bytes { off: u32, len: u16 },
     Char { ch: u32 },
@@ -451,7 +457,8 @@ priv fn needs_pcre_scan(pattern: str, explicit_pcre: bool) -> bool {
 }
 
 /// Compile-time flags for `compile_pcre_with`.
-copy struct PcreOptions {
+@derive(Copy)
+struct PcreOptions {
     case_insensitive: bool = false,
     multi_line: bool = false,
     dot_all: bool = false,
@@ -615,7 +622,8 @@ fn compile_pcre_with(pattern: str, opts: PcreOptions) -> PcreMatcher fails { Ref
 }
 
 /// Open group frame kind on the parser stack.
-priv copy enum PcreFrameKind {
+@derive(Copy)
+priv enum PcreFrameKind {
     Plain,
     BranchReset { base_caps: u64, max_caps: u64 },
     Capture { idx: u32 },
@@ -1209,7 +1217,8 @@ priv fn pcre_validate_refs(p: Parser, mut ast: PcreAst) fails { Refused } {
 }
 
 /// Scalar width bounds of an AST subtree for lookbehind validation and execution.
-priv copy struct WidthBounds {
+@derive(Copy)
+priv struct WidthBounds {
     min: u64,
     max: u64,
     bounded: bool,
@@ -1414,7 +1423,8 @@ priv fn pcre_single_scalar(s: Set) -> Option<u64> {
 }
 
 /// Deferred lookaround sub-program queued for lowering after the main program.
-priv copy struct PendingSub {
+@derive(Copy)
+priv struct PendingSub {
     sub_idx: u16,
     kind: PcreLookKind,
     body: u32,
@@ -1539,7 +1549,8 @@ priv fn pcre_unwrap_sym(ast: PcreAst, keep_cap: [bool], node_id: u32, depth: u64
 }
 
 /// What must immediately follow a node in the current continuation, for sound auto-possessification.
-priv copy enum FollowInfo {
+@derive(Copy)
+priv enum FollowInfo {
     Any,
     MustSet { set_id: u32, icase: bool, unicode: bool },
     EndText,
@@ -3047,14 +3058,16 @@ priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: Pcr
 }
 
 /// Result of running one VM program or lookaround sub-program.
-priv copy enum ExecOutcome {
+@derive(Copy)
+priv enum ExecOutcome {
     Matched,
     NoMatch,
     BudgetExceeded,
 }
 
 /// Backtrack choice frame (`back_min != PCRE_UNSET` marks a greedy `RepSet`/`RepBytes` backtrack cursor).
-priv copy struct PcreChoice {
+@derive(Copy)
+priv struct PcreChoice {
     pc: u32,
     trail_len: u32,
     back_step: u32,
@@ -3063,14 +3076,16 @@ priv copy struct PcreChoice {
 }
 
 /// Which slot table a trail undo record restores.
-priv copy enum PcreTrailKind {
+@derive(Copy)
+priv enum PcreTrailKind {
     Cap,
     OpenCap,
     Loop,
 }
 
 /// One undo record on the backtracking trail.
-priv copy struct PcreTrail {
+@derive(Copy)
+priv struct PcreTrail {
     kind: PcreTrailKind,
     slot: u16,
     prev: u64,

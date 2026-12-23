@@ -132,7 +132,7 @@ priv fn thermite_declared_of(live: jv.Json, props: jv.Json) -> jv.Json {
 
 /// Reads the live resources the adoptions of a pass name, and keeps what each read found for the rest of the command
 /// (Rust: `fetch_adoptions`).
-fn thermite.fetch_adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.fetch_adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec<thermite.Instance>) needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     for request in requests {
         let w: thermite.World = thermite.EvalBox.take()
         let found: Option<thermite.Instance> = .None
@@ -162,7 +162,7 @@ fn thermite.fetch_adoptions(requests: Vec<thermite.AdoptRequest>, instances: Vec
 }
 
 /// Reads the live resource an adopt names. A secret among its outputs is the adopted resource's from here on.
-priv fn thermite_read_adoption(plugin: thermite.Plugin, cwd: str, instance: thermite.Instance, request: thermite.AdoptRequest) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+priv fn thermite_read_adoption(plugin: thermite.Plugin, cwd: str, instance: thermite.Instance, request: thermite.AdoptRequest) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let input = jv.obj()
     jv.Json.set(mut input, "type", jv.s(request.type_name))
     jv.Json.set(mut input, "def", thermite.Plugin.raw_type(plugin, request.type_name))
@@ -188,7 +188,7 @@ priv fn thermite_read_adoption(plugin: thermite.Plugin, cwd: str, instance: ther
     live
 }
 
-fn thermite.h_declare(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.h_declare(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     // Loops often declare many resources at the same call site. Match the
     // entire stack, including outer component frames, before reusing a location.
     let stack = thermite.eval_text(thermite.eval_arg(args, 5))

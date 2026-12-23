@@ -230,13 +230,15 @@ fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
         let body = if compressed { move packed } else { raw.to_vec() }
         total += 30 + entry.name.len + body.len()
         if total > 0xffff_ffff { return .Err(ZIP_LIMIT) }
+        let unix_mode: u16 = (entry.mode & 65535).to_u16()
         let member = zip.Entry {
             path: entry.name.clone(),
-            unix_mode: (entry.mode & 65535).to_u16(),
             method: if compressed { .Deflated } else { .Stored },
             crc32: std.hash.crc32(raw),
             uncompressed_size: raw.len,
             raw_compressed: move body,
+            version_made_by: if unix_mode == 0u16 { 0u16 } else { 0x0314u16 },
+            external_attrs: unix_mode.to_u32() << 16u32,
         }
         try { archive.put_entry(move member)? } catch { e => return .Err(zip_failure(e)) }
     }
@@ -261,7 +263,8 @@ fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
             zip.Error.CrcMismatch => return .Err("the entry ${entry.path} doesn't match its checksum"),
             e => return .Err(zip_failure(e)),
         }
-        let mode = if entry.unix_mode != 0 { entry.unix_mode.to_u32() }
+        let unix_mode = if (entry.version_made_by >> 8u16) == 3u16 { entry.external_attrs >> 16u32 } else { 0u32 }
+        let mode = if unix_mode != 0 { unix_mode }
             else if entry.path.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
         result.push(ZipEntry { name: entry.path.clone(), data: move bytes, mode })
     }
@@ -272,7 +275,7 @@ fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
 // JS bindings: `zip.create(entries)` and `zip.read(data)`
 // ---------------------------------------------------------------------------
 
-fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let entries: Vec<ZipEntry> = []
     let any_secret: bool = false
     if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
@@ -343,7 +346,7 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     }
 }
 
-fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", "")
     }

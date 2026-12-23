@@ -165,7 +165,7 @@ priv fn plugin_read_range(p: thermite.Plugin, r: thermite.TypeRange) -> jv.Json 
     if got != r.size || thermite.sha256_hex(bytes.view_of()) != r.digest {
         fail thermite.plugin_schema_error(path, r.name, "does not match the pinned catalog")
     }
-    let text = std.bytes.to_str_view(bytes.view_of()) ?? { fail thermite.plugin_read_error(path, "invalid UTF-8") }
+    let text = std.bytes.to_str(bytes.view_of()) ?? { fail thermite.plugin_read_error(path, "invalid UTF-8") }
     jv.parse(text) ?? { fail thermite.plugin_schema_error(path, r.name, "is not valid JSON") }
 }
 

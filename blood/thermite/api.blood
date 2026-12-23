@@ -1,7 +1,7 @@
 namespace thermite;
 
 /// Default DNS and TLS implementations for the native host.
-pub layer thermite.Native = { http.DnsLookup, tls.NativeAes }
+pub layer thermite.Native = { http.DnsLookup, std.tasks.PoolTasks }
 
 /// A directory and runtime policy, not a snapshot of the project's lock or state.
 pub struct thermite.Stack {
@@ -25,7 +25,7 @@ pub fn thermite.Stack.stage(stack: thermite.Stack, name: str) -> thermite.Stage 
 
 /// Resolve the target anew for every operation. The saved plan ID binds approval
 /// to its inputs even when the lock or stage changes between plan and apply.
-fn resolve_stage(target: thermite.Stage) -> thermite.Opened needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn resolve_stage(target: thermite.Stage) -> thermite.Opened needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     thermite.open_stack(target.stack.dir, target.name)?
 }
 

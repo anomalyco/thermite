@@ -88,7 +88,7 @@ priv fn pt_binding(spec: rt.RunSpec, name: str) -> Option<rt.Value> {
 
 /// Answers the fake's runs that wait at the front of the tape, in its order. True when one of them was the write a
 /// crash comes after: the run that made it dies.
-fn thermite.pt_pump() -> bool needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+fn thermite.pt_pump() -> bool needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     if !thermite.FakeBox.present() { return false }
     // A request the fake answered on the runtime (thermite.PtFakeBackend) may have been the write to die after.
     let killed: bool = thermite.FakeBox.take_killed()
@@ -115,13 +115,13 @@ fn thermite.pt_pump() -> bool needs { thermite.FakeBox, rt.Backend, std.sys.Host
 }
 
 /// The fake as it was before its first request: nothing held, nothing counted, nothing armed (Rust: `Fake::reset`).
-fn thermite.pt_fake_reset() needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+fn thermite.pt_fake_reset() needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let _ = thermite.pt_pump()
     thermite.FakeBox.put(thermite.fake_held())
 }
 
 /// What the fake holds from now on (Rust: `Fake::set_state`).
-fn thermite.pt_fake_set_state(s: jv.Json) needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+fn thermite.pt_fake_set_state(s: jv.Json) needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let _ = thermite.pt_pump()
     let held: thermite.FakeHeld = thermite.FakeBox.take()
     held.state = s.clone()
@@ -129,13 +129,13 @@ fn thermite.pt_fake_set_state(s: jv.Json) needs { thermite.FakeBox, rt.Backend, 
 }
 
 /// The writes the API carried out since the last reset (Rust: `Fake::writes`).
-fn thermite.pt_fake_writes() -> u64 needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+fn thermite.pt_fake_writes() -> u64 needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let _ = thermite.pt_pump()
     thermite.FakeBox.take().writes
 }
 
 /// Kills the run that makes the write of this number, counted since the last reset (Rust: `Fake::crash_after`).
-fn thermite.pt_fake_crash_after(write: u64) needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+fn thermite.pt_fake_crash_after(write: u64) needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let _ = thermite.pt_pump()
     let held: thermite.FakeHeld = thermite.FakeBox.take()
     held.point = .Some(write)
@@ -144,7 +144,7 @@ fn thermite.pt_fake_crash_after(write: u64) needs { thermite.FakeBox, rt.Backend
 }
 
 /// Whether the crash came: the state right after its write, and the write. Disarms it either way.
-fn thermite.pt_fake_crashed() -> Option<(jv.Json, str)> needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+fn thermite.pt_fake_crashed() -> Option<(jv.Json, str)> needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let _ = thermite.pt_pump()
     let held: thermite.FakeHeld = thermite.FakeBox.take()
     let hit: Option<(jv.Json, str)> = held.hit.clone()
@@ -156,7 +156,7 @@ fn thermite.pt_fake_crashed() -> Option<(jv.Json, str)> needs { thermite.FakeBox
 
 /// The switch plugin test kills its runs with (crash.blood's `CrashSwitch`), which pumps the fake first: a write the
 /// Rust fake killed a run after has to have killed it here by the moment the run asks.
-layer thermite.PtCrash: thermite.Crash needs { thermite.FakeBox, rt.Backend, std.sys.Host } {
+layer thermite.PtCrash: thermite.Crash needs { thermite.FakeBox, rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let state: std.sync.Shared<std.sync.Mutex<thermite.CrashState>> = std.sync.Shared.new_mutex<thermite.CrashState>(thermite.crash_new())
     fn dead() -> bool {
         let killed: bool = thermite.pt_pump()
@@ -270,7 +270,18 @@ layer thermite.PtEnv: std.sys.Env needs { thermite.PtEnvBox, thermite.MachineEnv
     }
     // A run of plugin test reads no argument and no host name: none reaches a worker's thread (std.os.Argv isn't
     // shareable).
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match thermite.PtEnvBox.var(name) {
+            .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+            .None => match thermite.MachineEnv.var(name) {
+                .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+                .None => .None,
+            },
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
     fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
@@ -371,7 +382,7 @@ fn thermite.pt_fake_response_of(status: u64, headers: Option<jv.Json>, body: jv.
 /// it as a proxy) is answered by tests/fake.js in this process, as the Rust harness answers it on its port, and any other
 /// request of a run against the fake is refused, so that nothing of a fake's case leaves the machine. The fake's own run
 /// is a run of the runtime under it.
-layer thermite.PtFakeBackend: rt.Engine needs { std.sys.ProcSys, ps.CodeStore, thermite.FakeBox, std.sys.Host, http.HostLookup, tls.Aes } {
+layer thermite.PtFakeBackend: rt.Engine needs { std.sys.ProcSys, ps.CodeStore, thermite.FakeBox, std.sys.Host, std.tasks.Tasks, http.HostLookup } {
     fn kind() -> rt.BackendKind { rt.BackendKind.Psychoscript }
     fn load(runs: Vec<rt.TapeRun>) { () }
     fn take(key: str, want: str) -> Option<rt.TapeRun> { .None }

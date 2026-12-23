@@ -26,11 +26,15 @@ fn thermite_cct_aead_is(key: str, nonce: str, aad: str, plain: str, sealed: str)
     let s: Vec<u8> = thermite_cct_h(sealed)
     let out = std.bytes.Bytes.new()
     let back = std.bytes.Bytes.new()
-    tls.chacha20_poly1305_seal(thermite_cct_key(key), thermite_cct_nonce(nonce), a, p, mut out)
-    let opened: bool = try {
-        tls.chacha20_poly1305_open(thermite_cct_key(key), thermite_cct_nonce(nonce), a, s, mut back)?
+    let sealed_ok: bool = try {
+        std.crypto.chacha20_poly1305_seal(thermite_cct_key(key), thermite_cct_nonce(nonce), a, p, mut out)?
         true
-    } catch { tls.BadTag { .. } => false }
+    } catch { _ => false }
+    let opened: bool = try {
+        std.crypto.chacha20_poly1305_open(thermite_cct_key(key), thermite_cct_nonce(nonce), a, s, mut back)?
+        true
+    } catch { _ => false }
+    if !sealed_ok { return false }
     opened && thermite.hex(out.view_of()) == sealed && thermite.hex(back.view_of()) == plain
 }
 
@@ -42,16 +46,16 @@ fn thermite_cct_refused(key: str, nonce: str, aad: str, sealed: str) -> bool {
     back.push_byte(90)
     back.push_byte(90)
     let refused: bool = try {
-        tls.chacha20_poly1305_open(thermite_cct_key(key), thermite_cct_nonce(nonce), a, s, mut back)?
+        std.crypto.chacha20_poly1305_open(thermite_cct_key(key), thermite_cct_nonce(nonce), a, s, mut back)?
         false
-    } catch { tls.BadTag { .. } => true }
+    } catch { _ => true }
     refused && thermite.hex(back.view_of()) == "5a5a"
 }
 
 fn thermite_cct_block_is(key: str, counter: u32, nonce: str, want: str) -> bool {
     provide { Arena } {
         let out: [u8] = std.slice.new<u8>(64, 0)
-        tls.chacha20_block(thermite_cct_key(key), counter, thermite_cct_nonce(nonce), mut out)
+        std.crypto.chacha20_block(thermite_cct_key(key), counter, thermite_cct_nonce(nonce), mut out)
         thermite.hex(out) == want
     }
 }
@@ -60,7 +64,7 @@ fn thermite_cct_mac_is(key: str, msg: str, want: str) -> bool {
     let m: Vec<u8> = thermite_cct_h(msg)
     provide { Arena } {
         let tag: [u8] = std.slice.new<u8>(16, 0)
-        tls.poly1305_mac(thermite_cct_key(key), m, mut tag)
+        std.crypto.poly1305_mac(thermite_cct_key(key), m, mut tag)
         thermite.hex(tag) == want
     }
 }

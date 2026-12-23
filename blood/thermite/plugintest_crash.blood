@@ -59,7 +59,7 @@ fn thermite.PtFound.step(f: thermite.PtFound, name: str, note: str, fix: str) ->
 
 /// Crash (Rust: `crash`): against the fake, the case's first apply is killed right after each write the API carried
 /// out, one write a run; the next apply has to converge on the resources a run without a crash makes.
-fn thermite.pt_crash(ctx: thermite.PtCtx, scratch: str, program: str, like: thermite.PtProject, reference: thermite.State, points: Vec<(u64, str)>) -> thermite.Step needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+fn thermite.pt_crash(ctx: thermite.PtCtx, scratch: str, program: str, like: thermite.PtProject, reference: thermite.State, points: Vec<(u64, str)>) -> thermite.Step needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup } {
     let name: str = "crash"
     let fix: str = "make a create find what an interrupted run made: when the engine says recovering, look for the resource first, by the physical name the engine passes or by what the program declares, and take it over; or make the create idempotent. A create that has several requests has to finish one that stopped half way"
     if ctx.fake.is_none() {
@@ -152,7 +152,7 @@ struct thermite.PtChain {
 
 /// Runs a command again and again, each run killed right after the first call it makes that no run was killed after
 /// yet, until a run gets through (Rust: `chain`).
-fn thermite.pt_chain(ctx: thermite.PtCtx, project: thermite.PtProject, destroy: bool, phase: str, mut found: thermite.PtFound) -> thermite.PtChain needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+fn thermite.pt_chain(ctx: thermite.PtCtx, project: thermite.PtProject, destroy: bool, phase: str, mut found: thermite.PtFound) -> thermite.PtChain needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, rt.Backend, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup } {
     let chain = thermite.PtChain { again: thermite.Past { calls: [], types: [] }, made: [], converged: false }
     for round in 0..thermite.PT_MAX_ROUNDS {
         thermite.Crash.revive()
@@ -211,7 +211,7 @@ fn thermite.pt_chain(ctx: thermite.PtCtx, project: thermite.PtProject, destroy: 
 }
 
 /// Twice (Rust: `twice`): every create, update and delete of the case is made twice in a row (D28).
-fn thermite.pt_twice(ctx: thermite.PtCtx, scratch: str, program: str, update: Option<str>, like: thermite.PtProject) -> thermite.Step needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+fn thermite.pt_twice(ctx: thermite.PtCtx, scratch: str, program: str, update: Option<str>, like: thermite.PtProject) -> thermite.Step needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup } {
     let name: str = "twice"
     let fix: str = "make every call safe to make twice: a create that is recovering finds what the first one made and takes it over, an update makes the resource what the props say however often it runs, and a delete of what is already gone succeeds (or throws E_RESOURCE_GONE)"
     if ctx.fake.is_some() { thermite.pt_fake_reset() }

@@ -71,7 +71,7 @@ struct thermite.Verified {
 }
 
 /// What a row's driver says is live, or null when the resource is gone; a failure is (code, message) in a RowRead.
-priv fn thermite_read_live(mut ctx: thermite.EvalCtx, all: thermite.State, row: thermite.Row, mut verified: Vec<thermite.Verified>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.RowRead } {
+priv fn thermite_read_live(mut ctx: thermite.EvalCtx, all: thermite.State, row: thermite.Row, mut verified: Vec<thermite.Verified>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.RowRead } {
     let failed = thermite_refresh_read(row.key, "failed", row.deferred)
     let pi: u64 = match thermite.ctx_plugin_by_hash(ctx, row.plugin.hash) {
         .Some(i) => i,
@@ -241,7 +241,7 @@ priv fn thermite_refresh_head(o: thermite.Opened, state: thermite.State) -> jv.J
 }
 
 /// A refresh of a stage's state (Rust: `Engine::refresh_state`).
-fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move state: thermite.State, write: bool, holder: str) -> thermite.Refreshed needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move state: thermite.State, write: bool, holder: str) -> thermite.Refreshed needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     // A run that never recorded how it ended was stopped mid-apply, and a delete's intent only survives a stopped
     // destroy: calls were in flight, and nobody knows what exists until the command is run again.
     let stopped: bool = match state.run { .Some(r) => r.outcome == "running", .None => false }
@@ -375,7 +375,7 @@ fn thermite.refresh_state(o: thermite.Opened, mut ctx: thermite.EvalCtx, move st
 }
 
 /// thermite refresh --stage <stage> [--write].
-pub fn thermite.Stage.refresh(target: thermite.Stage, write: bool) -> thermite.Refreshed needs { std.sys.Host, thermite.JournalCache, tls.Aes, rt.Backend } fails { thermite.Diag } {
+pub fn thermite.Stage.refresh(target: thermite.Stage, write: bool) -> thermite.Refreshed needs { std.sys.Host, std.tasks.Tasks, thermite.JournalCache, rt.Backend } fails { thermite.Diag } {
     let opened = resolve_stage(target)?
     let m = target.stack.machine
     let seed: Vec<u8> = thermite.handle_seed()?
@@ -393,9 +393,8 @@ pub fn thermite.Stage.refresh(target: thermite.Stage, write: bool) -> thermite.R
         let stack = opened.stack.clone()
         let name = opened.stage.clone()
         let stop = std.sync.WaitFlag.new()
-        let result: Result<thermite.Refreshed, thermite.Diag> = provide { std.tasks.Tasks = std.tasks.BlockingTasks } {
-            scope {
-                let renewer = provide { thermite.LeaseEnv, thermite.WorkerProcess, thermite.WorkerTty, thermite.WorkerZone, std.sys.SystemSignals } {
+        let result: Result<thermite.Refreshed, thermite.Diag> = scope {
+                let renewer = provide { thermite.LeaseEnv, thermite.WorkerProcess, thermite.WorkerTty, std.sys.Signals.Live } {
                     fork { thermite_renew(store, stack, name, lease, run_id, stop) }
                 }
                 let read: Result<thermite.Refreshed, thermite.Diag> = try {
@@ -407,7 +406,6 @@ pub fn thermite.Stage.refresh(target: thermite.Stage, write: bool) -> thermite.R
                     .Ok(ok) => if ok { read } else { .Err(thermite_lost_lock(run_id)) },
                     .Err(_) => .Err(thermite_lost_lock(run_id)),
                 }
-            }
         }
         stop.close()
         match result {

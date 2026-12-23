@@ -105,7 +105,7 @@ priv fn backend_origin(cfg: thermite.S3, service: str) -> str fails { thermite.S
     endpoint.clone()
 }
 
-priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
     let origin: str = backend_origin(cfg, req.service)?
     let clear: bool = origin.starts_with("http://")
     let start: u64 = if clear { 7 } else { 8 }
@@ -116,14 +116,14 @@ priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.FetchReply n
         try { tls.TrustStore.system()? } catch { _ => fail thermite.StoreError { text: "cannot load system TLS roots for AWS" } }
     }
     let creds = thermite.backend_credentials(cfg)?
-    let headers = backend_sign(req, host, cfg.r#region, creds, std.sys.Time.now())?
+    let headers = backend_sign(req, host, cfg.r#region, creds, std.sys.Clock.wall())?
     let body: http.FetchBody = if req.body == "" { http.FetchBody.Empty } else { http.FetchBody.Text { value: req.body.clone() } }
     let request = http.FetchRequest {
         url, method: req.method, headers, body, max_bytes: BACKEND_MAX_BYTES,
         timeout_ms: BACKEND_TIMEOUT_MS, max_redirects: 0, allow_http: clear, allow_private_ips: true,
     }
     provide { http.DnsLookup } {
-        try { http.fetch(request, roots)? } catch {
+        try { thermite.http_fetch(request, roots)? } catch {
             http.FetchError.Timeout {} => fail thermite.StoreError { text: "AWS ${req.service} request timed out" },
             http.FetchError.Tls { .. } => fail thermite.StoreError { text: "AWS ${req.service} TLS failure; check certificates and region" },
             _ => fail thermite.StoreError { text: "AWS ${req.service} request failed; check endpoint and connectivity" },
@@ -152,7 +152,7 @@ priv fn backend_kms_code(text: str) -> str {
     raw[(i + 1)..raw.len].clone()
 }
 
-priv fn thermite_kms_send(cfg: thermite.S3, action: str, body: jv.Json) -> KmsReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_kms_send(cfg: thermite.S3, action: str, body: jv.Json) -> KmsReply needs { std.sys.Host } fails { thermite.StoreError } {
     let reply = backend_send(cfg, BackendRequest {
         service: "kms", method: http.Method.Post, path: "/", query: "", condition: "",
         action: action.clone(), body: jv.Json.canonical(body),
@@ -167,7 +167,7 @@ priv fn thermite_kms_send(cfg: thermite.S3, action: str, body: jv.Json) -> KmsRe
     .Ok(value)
 }
 
-fn thermite.kms_call(cfg: thermite.S3, action: str, body: jv.Json) -> jv.Json needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.kms_call(cfg: thermite.S3, action: str, body: jv.Json) -> jv.Json needs { std.sys.Host } fails { thermite.StoreError } {
     match thermite_kms_send(cfg, action, body)? {
         .Ok(value) => value,
         .Err(status, _) => fail backend_status("KMS $action", status),

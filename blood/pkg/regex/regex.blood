@@ -60,7 +60,8 @@ namespace regex;
 /// Ordered Thompson programs over a caller-supplied partition of the scalar alphabet.
 /// Node addresses are continuations: build from the end back to the start. Bit `k` in a
 /// mask names input class `k`; the last class is the distinct end-of-input symbol.
-priv copy enum Node {
+@derive(Copy)
+priv enum Node {
     Take { mask: u64, to: u64 },
     Fork { first: u64, second: u64 },
     Ahead { mask: u64, to: u64, inv: bool },
@@ -103,7 +104,8 @@ priv fn ahead_inv(mut n: Nfa, mask: u64, to: u64) -> u64 { add(mut n, Node.Ahead
 
 /// Build a greedy repeat of a whole subexpression back to front: emit its body
 /// with `head` as its continuation, then tie the back edge with `close_repeat`.
-priv copy struct Repeat { head: u64, exit: u64 }
+@derive(Copy)
+priv struct Repeat { head: u64, exit: u64 }
 
 priv fn open_repeat(mut n: Nfa, exit: u64) -> Repeat {
     Repeat { head: alt(mut n, exit, exit), exit }
@@ -190,7 +192,8 @@ priv fn intern(mut states: buf<buf<u64>>, mut index: buf<u64>, move list: buf<u6
 /// the second; revisiting a node at the same position cannot improve its priority.
 /// At Match, higher-priority continuations already in `next` survive, lower ones do not.
 /// `visits` counts the nodes the stack popped, the work the compile budget charges.
-priv copy struct Step { save: u64, visits: u64 }
+@derive(Copy)
+priv struct Step { save: u64, visits: u64 }
 
 priv fn step(n: Nfa, threads: buf<u64>, k: u64, eof: u64, mut next: buf<u64>, mut seen: buf<u64>, mut queued: buf<u64>, gen: u64) -> Step {
     let stack: buf<u64> = std.buf.new<u64>();
@@ -268,7 +271,7 @@ priv fn subsets(n: Nfa, root: u64, classes: u64, alphabet: buf<u32>) -> Build {
             if id >= 256 { break };
             edges.push((id * 2 + st.save).to_u16());
         };
-        if blow || states.len() > 256 { break true }; recur(s + 1)
+        if blow || states.len() > 256 { break true }; continue(s + 1)
     };
     if blow { Build.Refused { reason: "the pattern asks for more compile work than the budget allows" } } else if refused { Build.Refused { reason: "257 ordered subsets exceed the limit of 256" } } else {
         finish(Table { states: states.len(), stride: classes, columns, edges },alphabet)
@@ -381,10 +384,10 @@ priv fn transitions(t: Table, input: buf<u8>) -> u64 {
             let k: u64 = if p == input.len() { t.columns.len() - 1 } else { input.get(p).to_u64() };
             let e: u64 = edge(t,s,k); steps = steps + 1;
             let last: u64 = if (e & 1) == 1 { p } else { saved };
-            if e < 2 { break last }; recur(e >> 1, p + 1, last)
+            if e < 2 { break last }; continue(e >> 1, p + 1, last)
         };
         if end <= start { steps = std.u64.MAX; break () };
-        recur(end)
+        continue(end)
     }; steps
 }
 
@@ -397,13 +400,14 @@ priv fn finish(raw: Table, alphabet: buf<u32>) -> Build {
 }
 
 /// Each discovery records one edge, not a copy of the word that reached its parent.
-priv copy struct PathEdge { parent: u64, symbol: u64 }
+@derive(Copy)
+priv struct PathEdge { parent: u64, symbol: u64 }
 
 priv fn reverse_path(via: buf<PathEdge>, start: u64, end: u64) -> buf<u64> {
     let word = std.buf.new<u64>();
     loop (s: u64 = end) {
         if s == start || via.get(s).parent == std.u64.MAX { break };
-        word.push(via.get(s).symbol); recur(via.get(s).parent)
+        word.push(via.get(s).symbol); continue(via.get(s).parent)
     }; word
 }
 
@@ -472,16 +476,19 @@ priv fn work_check(t: Table, alphabet: buf<u32>) -> str {
 /// a deduplicated two-stage map (256 scalars per page). Both maps hold class IDs. An empty `pages`
 /// means the pattern split nothing beyond ASCII, so every wide scalar is the one class `cells[0]`.
 struct Alphabet { ascii: [u8; 128], pages: buf<u16>, cells: buf<u8> }
-copy struct Run { lo: u64, hi: u64 }
+@derive(Copy)
+struct Run { lo: u64, hi: u64 }
 /// A scanner edge: the next row (shifted up 8, 0 to stop), whether taking it saves the cut,
 /// and whether it loops its row over the row's ASCII run.
-copy struct Edge { raw: u16 }
+@derive(Copy)
+struct Edge { raw: u16 }
 fn Edge.next(e: Edge) -> u64 { e.raw.to_u64() & 0xff00 }
 fn Edge.saves(e: Edge) -> bool { (e.raw & 1u16) != 0u16 }
 fn Edge.runs(e: Edge) -> bool { (e.raw & 2u16) != 0u16 }
 
 struct Scanner { first: [u16; 128], eof: u64, edges: buf<Edge>, pages: buf<u16>, cells: buf<u8>, runs: buf<Run> }
-copy enum Cut { At { end: u64 }, Pending }
+@derive(Copy)
+enum Cut { At { end: u64 }, Pending }
 
 /// Construct a `Scanner` from serialized tables after validating every cross-table index, row
 /// alignment, class bound, and SWAR run invariant needed so `end` and `end_open` never trap.
@@ -632,14 +639,14 @@ priv fn walk(s: Scanner, d: [u8], i: u64, open: bool) -> u64 {
             let bulk: u64 = loop (q: u64 = p + 1) {
                 if d.len - q < 8 { break q }; let w: u64 = std.bytes.load_u64_le(d,q);
                 let outside: u64 = w | w.wrapping_sub(r.lo) | r.hi.wrapping_sub(w);
-                if (outside & 0x8080808080808080) != 0 { break q }; recur(q + 8)
+                if (outside & 0x8080808080808080) != 0 { break q }; continue(q + 8)
             };
             let lo: u8 = (r.lo & 255).to_u8(); let span: u8 = ((r.hi - r.lo) & 255).to_u8();
             let stop: u64 = loop (q: u64 = bulk) {
-                if q >= d.len || d[q].wrapping_sub(lo) > span { break q }; recur(q + 1)
+                if q >= d.len || d[q].wrapping_sub(lo) > span { break q }; continue(q + 1)
             };
-            recur(stop,row,if e.saves() { stop - 1 } else { last })
-        } else { recur(p + width,next,last) }
+            continue(stop,row,if e.saves() { stop - 1 } else { last })
+        } else { continue(p + width,next,last) }
     }
 }
 

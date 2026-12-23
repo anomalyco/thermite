@@ -74,7 +74,7 @@ fn thermite.run_event(name: str, fields: jv.Json) needs { thermite.Events } {
 }
 
 /// Writes the journal (Rust: `Run::save`). A run that was killed writes nothing more.
-fn thermite.run_save(mut run: thermite.Run) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.run_save(mut run: thermite.Run) needs { thermite.Crash, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if thermite.Crash.dead() { fail thermite.crashed() }
     // Remote save checks ownership against the very ETag it replaces.
     if run.o.store.remote.is_none() && run.plan.len > 0 {
@@ -99,7 +99,7 @@ fn thermite.run_save(mut run: thermite.Run) needs { thermite.Crash, std.sys.Host
 }
 
 /// Makes sure the host holds the bytes of a handle a call is about to use (Rust: `Run::ensure_secret`).
-fn thermite.run_ensure_secret(run: thermite.Run, id: str) -> bool needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.run_ensure_secret(run: thermite.Run, id: str) -> bool needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     if thermite.HandleStore.has_value(id) { return true }
     let w: thermite.World = thermite.EvalBox.take()
     let ok: bool = false
@@ -120,7 +120,7 @@ fn thermite.run_ensure_secret(run: thermite.Run, id: str) -> bool needs { thermi
 }
 
 /// The config a row's driver gets when the row is deleted (Rust: `Run::row_config`).
-fn thermite.run_row_config(run: thermite.Run, plugin: thermite.PluginRef) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.run_row_config(run: thermite.Run, plugin: thermite.PluginRef) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     let all: bool = true
     for id in thermite.refs_of(plugin.config).secrets { if !thermite.HandleStore.has_value(id) { all = false } }
     if all { return thermite.driver_config(plugin.config, plugin.target) }
@@ -150,7 +150,7 @@ fn thermite.run_plugin(hash: str) -> Option<thermite.Plugin> needs { thermite.Ev
 fn thermite.run_cwd(run: thermite.Run) -> str { run.o.stack_dir.clone() }
 
 /// A row as a driver gets it: its inputs, and its outputs with every sealed one as its handle.
-fn thermite.row_for_driver(run: thermite.Run, key: str, inputs: jv.Json, outputs: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.row_for_driver(run: thermite.Run, key: str, inputs: jv.Json, outputs: jv.Json) -> jv.Json needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     for id in thermite.refs_of(inputs).secrets { let _ = thermite.run_ensure_secret(run, id) }
     let shown: jv.Json = outputs.clone()
     if jv.Json.is_obj(outputs) {
@@ -237,7 +237,7 @@ fn thermite.driver_input(plugin: thermite.Plugin, type_name: str, fields: jv.Jso
 }
 
 /// Deletes one physical resource through its plugin, within the delete's timeout (Rust: `destroy_physical`).
-priv fn thermite_prepare_delete(run: thermite.Run, key: str, type_name: str, plugin_ref: thermite.PluginRef, physical: str, row: jv.Json, timeouts: thermite.StoreTimeouts) -> thermite.DeleteCall needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_prepare_delete(run: thermite.Run, key: str, type_name: str, plugin_ref: thermite.PluginRef, physical: str, row: jv.Json, timeouts: thermite.StoreTimeouts) -> thermite.DeleteCall needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let plugin: thermite.Plugin = match thermite.run_plugin(plugin_ref.hash) {
         .Some(p) => p,
         .None => fail thermite.failed_of(key, "E_PLUGIN_MISSING", "the pack of plugin ${plugin_ref.name} (${plugin_ref.hash}) is not in the store", false),
@@ -254,7 +254,7 @@ priv fn thermite_prepare_delete(run: thermite.Run, key: str, type_name: str, plu
     thermite.DeleteCall { plugin, input, def, bound, note: thermite.run_credential_note(run, plugin_ref), type_name: type_name.clone() }
 }
 
-priv fn thermite_execute_delete(key: str, cwd: str, call: thermite.DeleteCall) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_execute_delete(key: str, cwd: str, call: thermite.DeleteCall) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let ms: Option<u64> = match call.bound { .Some(b) => .Some(b.ms), .None => .None }
     try { let _ = thermite_bounded_call(call.plugin, cwd, "destroy", call.input, ms)? } catch {
         e => match e {
@@ -277,7 +277,7 @@ priv fn thermite_execute_delete(key: str, cwd: str, call: thermite.DeleteCall) n
 
 /// Deletes one row's resource, and the old ones of its earlier replaces (Rust: `run_delete`). With `cleanup` only the
 /// old ones go, and the row stays.
-fn thermite.run_delete(mut run: thermite.Run, key: str, cleanup: bool) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Failed } {
+fn thermite.run_delete(mut run: thermite.Run, key: str, cleanup: bool) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Failed } {
     let batch = thermite_immediate()
     let row: Option<thermite.Row> = thermite.run_delete_start(mut run, mut batch, key, cleanup)?
     match row {
@@ -288,7 +288,7 @@ fn thermite.run_delete(mut run: thermite.Run, key: str, cleanup: bool) needs { t
 
 /// The first step of a delete: a retained row dropped, or the intent written. The row to delete, when there is one
 /// left to delete.
-fn thermite.run_delete_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool) -> Option<thermite.Row> needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+fn thermite.run_delete_start(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool) -> Option<thermite.Row> needs { thermite.Crash, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let row: thermite.Row = match thermite.rows_get(run.state.rows, key) { .Some(r) => r, .None => return .None }
     if !cleanup && row.retain {
         // Retained: the row is dropped and the resource is left alone (D16).
@@ -312,7 +312,7 @@ fn thermite.run_delete_start(mut run: thermite.Run, mut batch: thermite.Checkpoi
 }
 
 /// The second step of a delete: the plugin calls, and the row's removal.
-fn thermite.run_delete_finish(mut run: thermite.Run, key: str, cleanup: bool, row: thermite.Row) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes, thermite.Events } fails { thermite.Failed } {
+fn thermite.run_delete_finish(mut run: thermite.Run, key: str, cleanup: bool, row: thermite.Row) needs { thermite.EvalBox, thermite.Crash, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, thermite.Events } fails { thermite.Failed } {
     let failure: Option<thermite.Failed> = try {
         let calls = thermite_prepare_deletes(run, key, cleanup, row)?
         for call in calls { thermite_execute_delete(key, run.o.stack_dir, call)? }
@@ -322,7 +322,7 @@ fn thermite.run_delete_finish(mut run: thermite.Run, key: str, cleanup: bool, ro
     thermite_commit_delete(mut run, mut batch, key, cleanup, failure)?
 }
 
-priv fn thermite_prepare_deletes(run: thermite.Run, key: str, cleanup: bool, row: thermite.Row) -> Vec<thermite.DeleteCall> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_prepare_deletes(run: thermite.Run, key: str, cleanup: bool, row: thermite.Row) -> Vec<thermite.DeleteCall> needs { thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     let calls: Vec<thermite.DeleteCall> = []
     let shown: jv.Json = thermite.row_for_driver(run, key, row.inputs, row.outputs)
     for old in row.replaced {
@@ -340,7 +340,7 @@ priv fn thermite_prepare_deletes(run: thermite.Run, key: str, cleanup: bool, row
     calls
 }
 
-priv fn thermite_commit_delete(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool, failure: Option<thermite.Failed>) needs { thermite.Crash, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Failed } {
+priv fn thermite_commit_delete(mut run: thermite.Run, mut batch: thermite.Checkpoint, key: str, cleanup: bool, failure: Option<thermite.Failed>) needs { thermite.Crash, std.sys.Host, thermite.JournalCache } fails { thermite.Failed } {
     if failure.is_none() && !cleanup && thermite.Crash.after(key, "delete", jv.null()) {
         fail thermite.failed_store(key, thermite.crashed())
     }

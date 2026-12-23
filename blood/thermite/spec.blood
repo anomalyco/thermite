@@ -15,7 +15,8 @@ namespace thermite;
 // Rust: spec.rs. The checks of a value against a spec are in spec_check.blood.
 
 /// Whether a prop or a field takes a secret handle.
-copy enum thermite.SecretRule {
+@derive(Copy)
+enum thermite.SecretRule {
     /// It rejects handles.
     No
     /// It requires a handle and rejects a literal.
@@ -25,10 +26,12 @@ copy enum thermite.SecretRule {
 }
 
 /// What kind of type a spec is. A spec is a struct and not an enum so that a tree of them can be built in place.
-copy enum thermite.SpecKind { Any, Str, Num, Bool, Enum, List, Map, Object, Union }
+@derive(Copy)
+enum thermite.SpecKind { Any, Str, Num, Bool, Enum, List, Map, Object, Union }
 
 /// What says which form of a union a value has.
-copy enum thermite.TagKind {
+@derive(Copy)
+enum thermite.TagKind {
     /// Nothing: a value has to fit one of the forms.
     Fits
     /// A field of the value itself ("by").

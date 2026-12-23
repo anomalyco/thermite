@@ -28,7 +28,7 @@ priv fn thermite_remote_id() -> str needs { std.sys.Host } fails { thermite.Stor
     thermite.hex(bytes)
 }
 
-priv fn thermite_remote_stage(cfg: thermite.Remote, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_stage(cfg: thermite.Remote, stack: str, stage: str) -> thermite.RemoteStage needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     match thermite_remote_read(cfg, thermite_remote_path(stack, stage))? {
         .Some(r) => r,
         .None => fail thermite.StoreError { text: "$stack@$stage: stage no longer exists" },
@@ -84,7 +84,7 @@ priv fn thermite_remote_transition(mut r: thermite.RemoteStage, holder: str, now
 
 // Retry only a definite precondition failure. A transport error may mean
 // that the write landed; the next command must observe the authoritative head.
-priv fn thermite_remote_change(cfg: thermite.Remote, stack: str, stage: str, holder: str, change: thermite.RemoteChange) -> Option<thermite.LockRecord> needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_change(cfg: thermite.Remote, stack: str, stage: str, holder: str, change: thermite.RemoteChange) -> Option<thermite.LockRecord> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let head = thermite_remote_require(cfg, stack, stage)?
     if change is thermite.RemoteChange.Save { .. } { fail thermite.StoreError { text: "a checkpoint requires journal data" } }
     let generation = head.stage.state.generation.clone()
@@ -121,7 +121,7 @@ priv fn thermite_remote_metadata(state: thermite.State) -> thermite.State {
 
 // Pack at the serial that will be published. Store.save advances its caller's
 // serial only after the conditional write succeeds.
-fn thermite.journal_pack(objects: thermite.Objects, mut state: thermite.State, generation: str) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+fn thermite.journal_pack(objects: thermite.Objects, mut state: thermite.State, generation: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let previous = state.generation.clone()
     state.generation = generation.clone()
     state.serial += 1
@@ -132,7 +132,7 @@ fn thermite.journal_pack(objects: thermite.Objects, mut state: thermite.State, g
     thermite.pack_state(objects, state)?
 }
 
-priv fn thermite_remote_save(cfg: thermite.Remote, mut state: thermite.State, holder: str) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_save(cfg: thermite.Remote, mut state: thermite.State, holder: str) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if state.project != remote_project(cfg) { fail thermite.StoreError { text: "state belongs to a different project" } }
     let path = thermite_remote_path(state.stack, state.stage)
     let meta = thermite_remote_metadata(state)
@@ -180,7 +180,7 @@ priv fn thermite_remote_save(cfg: thermite.Remote, mut state: thermite.State, ho
     fail thermite.StoreError { text: "$path: too many concurrent stage updates" }
 }
 
-priv fn thermite_remote_stages(cfg: thermite.Remote, stack: str) -> Vec<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_remote_stages(cfg: thermite.Remote, stack: str) -> Vec<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let prefix = thermite_remote_prefix(stack)
     let names: Vec<str> = []
     for path in remote_list(cfg, prefix)? {
@@ -208,7 +208,7 @@ fn thermite.commit_uses(mut state: thermite.State, pass: thermite.PassOutput, us
 // Remote consumer records are the reverse index of the committed uses maps.
 // This costs a project listing, but a crash, stage removal or lease takeover
 // cannot leave an orphaned edge, or edit a different writer's journal.
-priv fn thermite_remote_consumers(s: thermite.Store, stack: str, stage: str) -> jv.Json needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_remote_consumers(s: thermite.Store, stack: str, stage: str) -> jv.Json needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let out = jv.obj()
     if s.remote is .Some(cfg) {
         let producer = thermite_remote_path(stack, stage)

@@ -6,7 +6,8 @@
 namespace regex;
 
 /// Left-associative binary set operator inside a bracketed character class.
-priv copy enum SetOp {
+@derive(Copy)
+priv enum SetOp {
     None,
     And,
     Diff,
@@ -620,7 +621,7 @@ priv fn lead_lits_walk(parts: buf<Part>, sets: buf<Set>, id: u64, mut cur: std.V
                     let sub: std.Vec<LeadEntry> = [LeadEntry { text: cur[i].text.clone(), open: true }];
                     lead_lits_walk(parts, sets, kids.get(k), mut sub, depth + 1);
                     if next.len() + sub.len() > 64 { lead_close(mut cur); return };
-                    next.append(sub);
+                    for item in sub { next.push(item.clone()) };
                 };
             };
             cur = move next;
@@ -694,7 +695,8 @@ priv fn pat_front(parts: buf<Part>, i: u64, front: bool) -> bool {
 }
 
 /// Where `^` sits in a part: nowhere, at the front of every way through it, or in only some.
-priv copy enum Front {
+@derive(Copy)
+priv enum Front {
     None,
     All,
     Some,

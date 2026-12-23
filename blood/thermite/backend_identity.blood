@@ -12,7 +12,7 @@ fn thermite.identity_inputs() -> Map<str, str> needs { std.sys.Host } {
     env
 }
 
-fn thermite.backend_credentials(cfg: thermite.S3) -> thermite.AwsCredentials needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.backend_credentials(cfg: thermite.S3) -> thermite.AwsCredentials needs { std.sys.Host } fails { thermite.StoreError } {
     // The command resolves once before forking. Long runs can outlive a role.
     if cfg.credentials is .Some(keys) {
         let now = thermite.now_ms()
@@ -21,7 +21,7 @@ fn thermite.backend_credentials(cfg: thermite.S3) -> thermite.AwsCredentials nee
     identity_resolve(cfg)?
 }
 
-priv fn identity_resolve(cfg: thermite.S3) -> thermite.AwsCredentials needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn identity_resolve(cfg: thermite.S3) -> thermite.AwsCredentials needs { std.sys.Host } fails { thermite.StoreError } {
     let env = cfg.identity
     let custom = cfg.endpoint.len > 0 || cfg.kms_endpoint.len > 0
     if identity_environment(env, custom)? is .Some(keys) { return keys.clone() }

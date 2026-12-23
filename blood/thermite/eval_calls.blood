@@ -38,7 +38,7 @@ priv fn thermite_rsplit_at(s: str) -> Option<(str, str)> {
     }
 }
 
-fn thermite.h_outputs(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.h_outputs(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 2))
     let path: str = match thermite.eval_arg(args, 0).as_str() {
         .Some(p) => p,
@@ -123,7 +123,7 @@ fn thermite.h_outputs(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json need
     result
 }
 
-fn thermite.h_output_used(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.h_output_used(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     let producer = thermite.eval_text(thermite.eval_arg(args, 0))
     let name = thermite.eval_text(thermite.eval_arg(args, 1))
     let id = "stack:$producer.$name"
@@ -140,7 +140,7 @@ fn thermite.h_output_used(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json 
     jv.null()
 }
 
-fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.h_secret(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     let at: Option<str> = thermite.at_of(thermite.eval_arg(args, 1))
     let name: str = thermite.eval_text(thermite.eval_arg(args, 0))
     let handle: str = "local:$name"
@@ -394,7 +394,7 @@ fn thermite.h_plugin(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json needs
 }
 
 /// Resolves an instance's target the first time it is used (D12).
-fn thermite.resolve_instance(mut w: thermite.World, index: u64) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Raise } {
+fn thermite.resolve_instance(mut w: thermite.World, index: u64) needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Raise } {
     if w.state.instances[index].resolved { return }
     let instance: thermite.Instance = w.state.instances[index].clone()
     let plugin: thermite.Plugin = thermite.ctx_plugin(w.ctx, instance.plugin)

@@ -128,7 +128,7 @@ priv fn fetch_is_loopback(url: str) -> bool {
     false
 }
 
-fn thermite.download(url: str, headers: Vec<str>, agent: str, limit: u64) -> Vec<u8> needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.DownloadError } {
+fn thermite.download(url: str, headers: Vec<str>, agent: str, limit: u64) -> Vec<u8> needs { std.sys.Host, http.HostLookup } fails { thermite.DownloadError } {
     let at: str = url.clone()
     let started_local: bool = fetch_is_loopback(url)
     let hops: u8 = 0
@@ -152,7 +152,7 @@ fn thermite.download(url: str, headers: Vec<str>, agent: str, limit: u64) -> Vec
         let roots: tls.TrustStore = if at.starts_with("https://") {
             try { tls.TrustStore.system()? } catch { e => fail thermite.DownloadError.Transport { text: "tls: no root certificates: ${std.text.show(e)}" } }
         } else { tls.TrustStore.new() }
-        let reply: http.FetchReply = try { http.fetch(req, roots)? } catch {
+        let reply: http.FetchReply = try { thermite.http_fetch(req, roots)? } catch {
             http.FetchError.TooLarge { .. } => fail thermite.DownloadError.TooLarge { limit },
             e => fail thermite.DownloadError.Transport { text: "${fetch_transport_text(e)}${fetch_proxy_note(e)}" },
         }
@@ -180,7 +180,7 @@ priv fn fetch_failed(source: str, url: str, why: str, fix: str) -> thermite.Diag
     thermite.diag("E_LOCK_FETCH", "$source can't be fetched from $url: $why", fix)
 }
 
-priv fn fetch_get(source: str, url: str, headers: Vec<str>, fix: str) -> Vec<u8> needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+priv fn fetch_get(source: str, url: str, headers: Vec<str>, fix: str) -> Vec<u8> needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     try { thermite.download(url, headers, "thermite/${thermite.VERSION}", thermite.MAX_ARCHIVE)? } catch {
         thermite.DownloadError.Status { code } => {
             if code == 404 { fail fetch_failed(source, url, "there is nothing there (404)", fix) }
@@ -209,7 +209,7 @@ priv fn fetch_env(name: str) -> Option<str> needs { std.sys.Env } {
 }
 
 /// Fetches a folder of a GitHub repository at a ref: a branch, a tag or a commit.
-fn thermite.fetch_git(source: str, repository: str, subdir: str, reference: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+fn thermite.fetch_git(source: str, repository: str, subdir: str, reference: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let token: Option<str> = match fetch_env("GITHUB_TOKEN") { .Some(t) => .Some(t.clone()), .None => fetch_env("GH_TOKEN") }
     let headers: Vec<str> = []
     match token { .Some(t) => headers.push("authorization: Bearer $t\r\n"), .None => () }
@@ -252,7 +252,7 @@ fn thermite.fetch_git(source: str, repository: str, subdir: str, reference: str)
 }
 
 /// Fetches an archive at a URL, and the folder of it a plugin is in.
-fn thermite.fetch_url(source: str, url: str, subdir: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup, tls.Aes } fails { thermite.Diag } {
+fn thermite.fetch_url(source: str, url: str, subdir: str) -> thermite.Fetched needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     // Plain HTTP is for a server on this machine. Anything further away could be anyone.
     if url.starts_with("http://") && !fetch_is_loopback(url) {
         fail thermite.diag("E_PLUGIN_SOURCE", "$source is fetched over plain HTTP, which anyone on the way could answer", "use an https:// URL")
@@ -268,4 +268,19 @@ fn thermite.fetch_url(source: str, url: str, subdir: str) -> thermite.Fetched ne
         fail fetch_failed(source, url, what, fix)
     }
     thermite.Fetched { files, commit: .None }
+}
+
+/// One-shot HTTP/HTTPS fetch over a non-retaining `http.Pool`.
+pub fn thermite.http_fetch(req: http.FetchRequest, roots: tls.TrustStore) -> http.FetchReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
+    fails { http.FetchError } {
+    let pool = http.Pool.new(0, 0)
+    let reply = try { http.Pool.send(mut pool, req, roots)? } catch {
+        e => {
+            pool.close()
+            fail e
+        },
+    }
+    pool.close()
+    reply
 }

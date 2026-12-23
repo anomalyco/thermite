@@ -5,7 +5,7 @@ priv fn backend_root(cfg: thermite.S3) -> str {
     "${cfg.prefix}/${cfg.project}/"
 }
 
-priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
     // A regional wildcard certificate cannot cover a multi-label bucket.
     let base: str = if cfg.endpoint != "" || cfg.bucket.contains(".") { "/${cfg.bucket}/" } else { "/" }
     let key: str = if query == "" { backend_component("${backend_root(cfg)}$path").replace("%2F", "/") } else { "" }
@@ -28,7 +28,7 @@ priv fn backend_s3_etag(headers: str) -> str fails { thermite.StoreError } {
     etag
 }
 
-fn thermite.s3_get(cfg: thermite.S3, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.s3_get(cfg: thermite.S3, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host } fails { thermite.StoreError } {
     let reply = backend_s3(cfg, http.Method.Get, path, "", "", "")?
     backend_get_response(reply)?
 }
@@ -42,14 +42,14 @@ priv fn backend_get_response(reply: http.FetchReply) -> Option<thermite.RemoteOb
     .Some(thermite.RemoteObject { content: backend_body(reply)?, etag: backend_s3_etag(reply.headers)? })
 }
 
-fn thermite.s3_put(cfg: thermite.S3, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.s3_put(cfg: thermite.S3, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let reply = backend_s3(cfg, http.Method.Put, path, "", content, condition)?
     if reply.status == 412 && condition != "" { return .None }
     if reply.status != 200 { fail backend_status("S3 PutObject", reply.status) }
     .Some(backend_s3_etag(reply.headers)?)
 }
 
-fn thermite.s3_delete(cfg: thermite.S3, path: str, etag: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+fn thermite.s3_delete(cfg: thermite.S3, path: str, etag: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     let reply = backend_s3(cfg, http.Method.Delete, path, "", "", etag)?
     if reply.status == 412 { return false }
     if reply.status != 204 && reply.status != 200 { fail backend_status("S3 DeleteObject", reply.status) }
@@ -214,7 +214,7 @@ priv fn backend_list_entries(text: str, root: str, prefix: str, mut entries: Vec
     page.next_token.clone()
 }
 
-priv fn backend_s3_entries(cfg: thermite.S3, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn backend_s3_entries(cfg: thermite.S3, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host } fails { thermite.StoreError } {
     let root = backend_root(cfg)
     let full: str = "$root$prefix"
     let params: str = "encoding-type=url&list-type=2&prefix=${backend_component(full)}"
@@ -249,7 +249,7 @@ test "S3 listing keeps strong validators with their own keys across pages" {
     }
 }
 
-priv fn backend_s3_head(cfg: thermite.S3, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn backend_s3_head(cfg: thermite.S3, path: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let reply = backend_s3(cfg, http.Method.Head, path, "", "", "")?
     if reply.status == 404 { return .None }
     if reply.status != 200 { fail backend_status("S3 HeadObject", reply.status) }

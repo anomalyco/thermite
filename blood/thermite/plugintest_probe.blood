@@ -66,7 +66,7 @@ fn thermite.pt_tidy(path: str) -> str {
 }
 
 /// What plan.js and the files it imports reach for that a plan doesn't have: "plan.js:12 fetch".
-fn thermite.pt_reaches(folder: str) -> Vec<str> needs { std.sys.Host } {
+fn thermite.pt_reaches(folder: str) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } {
     let found: Vec<str> = []
     let seen: Vec<str> = []
     let queue: Vec<str> = ["plan.js"]
@@ -189,7 +189,7 @@ fn thermite.pt_record(what: str, of: str, declared: Vec<thermite.PtDeclared>, gi
 }
 
 /// The world the last `pt_engine` opened: its ctx, taken out and put back around `f`'s work by the caller.
-fn thermite.pt_read_live(state: thermite.State, row: thermite.Row, mut verified: Vec<thermite.Verified>) -> Result<jv.Json, (str, str)> needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pt_read_live(state: thermite.State, row: thermite.Row, mut verified: Vec<thermite.Verified>) -> Result<jv.Json, (str, str)> needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let w: thermite.World = thermite.EvalBox.take()
     let got: Result<jv.Json, (str, str)> = try { .Ok(thermite_read_live(mut w.ctx, state, row, mut verified)?) } catch {
         thermite.RowRead { code, message, .. } => .Err((code.clone(), message.clone())),
@@ -200,7 +200,7 @@ fn thermite.pt_read_live(state: thermite.State, row: thermite.Row, mut verified:
 
 /// Schema: everything the driver returned fits types.json (D30). The outputs of every row; with the plan of the
 /// case's first apply, what each read of it returned; and what the driver's read of each resource says is live.
-fn thermite.pt_schema(ctx: thermite.PtCtx, project: thermite.PtProject, plan: Option<jv.Json>, name: str) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pt_schema(ctx: thermite.PtCtx, project: thermite.PtProject, plan: Option<jv.Json>, name: str) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let fix: str = "make the driver return what types.json declares for the type, or declare what the API really returns: a program reads outputs by the schema, and a field it doesn't declare is E_NO_SUCH_ATTR"
     match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
         .Ok(_) => (),
@@ -262,7 +262,7 @@ fn thermite.pt_answered(answer: Result<jv.Json, thermite.DriverError>) -> str {
 }
 
 /// plan() of a plugin, as Rust's `call_plan_with` answers it.
-fn thermite.pt_ask_plan(plugin: thermite.Plugin, type_name: str, prior: jv.Json, props: jv.Json) -> Result<jv.Json, thermite.DriverError> needs { thermite.PtPlugins, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pt_ask_plan(plugin: thermite.Plugin, type_name: str, prior: jv.Json, props: jv.Json) -> Result<jv.Json, thermite.DriverError> needs { thermite.PtPlugins, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let input = jv.obj()
     jv.Json.set(mut input, "type", jv.s(type_name))
     jv.Json.set(mut input, "prior", prior.clone())
@@ -282,7 +282,7 @@ fn thermite.pt_plugin_of(row: thermite.Row) -> Option<thermite.Plugin> needs { t
 }
 
 /// Plan purity: plan() is a function of its input (Rust: `purity`).
-fn thermite.pt_purity(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pt_purity(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let name: str = "plan purity"
     match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
         .Ok(_) => (),
@@ -480,7 +480,7 @@ fn thermite.pt_meets(a: Vec<str>, b: Vec<str>) -> bool {
 }
 
 /// Whether plan() lets a resource whose props are "changed" go back to what its row says.
-fn thermite.pt_reversible(row: thermite.Row, changed: jv.Json) -> bool needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pt_reversible(row: thermite.Row, changed: jv.Json) -> bool needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let plugin: thermite.Plugin = match thermite.pt_plugin_of(row) { .Some(p) => p, .None => return false }
     if !thermite.Plugin.has_module(plugin, "plan.js") { return true }
     let prior = jv.obj()
@@ -501,7 +501,7 @@ enum thermite.PtPlanned {
 }
 
 /// One evaluation with "props" in the program's place for "key", in the world `pt_engine` opened (Rust: `plan_with`).
-fn thermite.pt_plan_with(o: thermite.Opened, mut reads: Vec<thermite.ReadEntry>, key: str, props: jv.Json) -> thermite.PtPlanned needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache, tls.Aes } {
+fn thermite.pt_plan_with(o: thermite.Opened, mut reads: Vec<thermite.ReadEntry>, key: str, props: jv.Json) -> thermite.PtPlanned needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let w: thermite.World = thermite.EvalBox.take()
     let over = jv.obj()
     jv.Json.set(mut over, key, props.clone())
@@ -530,7 +530,7 @@ fn thermite.pt_appliable(ctx: thermite.PtCtx, current: Option<jv.Json>, names: V
 }
 
 /// Replace: a change of each prop of the first resource of each type plans what types.json says (Rust: `replace`).
-fn thermite.pt_replace(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+fn thermite.pt_replace(ctx: thermite.PtCtx, project: thermite.PtProject) -> thermite.Step needs { thermite.PtPlugins, thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, rt.Backend, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup } {
     let name: str = "replace"
     let o: thermite.Opened = match (try thermite.pt_engine(project, jv.obj(), jv.obj())) {
         .Ok(o) => o,

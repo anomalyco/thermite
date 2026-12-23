@@ -34,7 +34,7 @@ priv fn thermite_delta_test_cfg() -> thermite.Objects {
 }
 
 test "journal shares nested Worker strings across plans and state and escapes literal tag objects" {
-    provide { std.sys.Host, tls.NativeAes, thermite.JournalMemory } {
+    provide { std.sys.Host, thermite.JournalMemory } {
         let cfg = thermite_delta_test_cfg()
         let generation = std.text.repeat("a", 32)
         let source = jv.s(std.text.repeat("x", 65534))
@@ -69,7 +69,7 @@ test "journal shares nested Worker strings across plans and state and escapes li
 }
 
 test "journal isolates aggregate outputs and rejects nested tree references" {
-    provide { std.sys.Host, tls.NativeAes, thermite.JournalMemory } {
+    provide { std.sys.Host, thermite.JournalMemory } {
         let cfg = thermite_delta_test_cfg()
         let generation = std.text.repeat("a", 32)
         let state = thermite.State.new("p", ".", "dev")

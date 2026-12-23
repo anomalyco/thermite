@@ -50,6 +50,7 @@ fn thermite.io_message(kind: std.sys.IoKind) -> str {
         .NotEmpty => 39, .Invalid => 22, .BrokenPipe => 32,
         .TimedOut => { return "Connection timed out (os error 110)" },
         .UnexpectedEof => { return kind.message() },
+        .WouldBlock => 11,
         .Other { code } => code,
     }
     "${kind.message()} (os error $number)"

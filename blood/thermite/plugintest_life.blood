@@ -8,7 +8,7 @@ namespace thermite;
 
 /// The address the fake of this run is at. On a tape it is the Rust run's, as the driver's config and environment
 /// carry it into what the Rust runs were given; else a port of this machine.
-fn thermite.pt_fake_address() -> str needs { std.sys.Host } {
+fn thermite.pt_fake_address() -> str needs { std.sys.Host, std.tasks.Tasks } {
     match thermite.env("THERMITE_RUNTIME_TAPE") {
         .Some(tape) => match (thermite.store_read_text(tape) ?? .None) {
             .Some(text) => match thermite.find_from(text, "http://127.0.0.1:", 0) {
@@ -34,7 +34,7 @@ fn thermite.pt_fake_address() -> str needs { std.sys.Host } {
 }
 
 /// Runs one case, in a scratch folder of its own (Rust: `run_case`).
-fn thermite.pt_run_case(ctx: thermite.PtCtx, program: str, scratch: str) -> Vec<thermite.Step> needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, thermite.JournalCache, http.HostLookup, tls.Aes } {
+fn thermite.pt_run_case(ctx: thermite.PtCtx, program: str, scratch: str) -> Vec<thermite.Step> needs { thermite.EvalBox, thermite.HandleStore, thermite.PluginBox, thermite.Crash, thermite.Schedule, thermite.Events, thermite.PtLog, thermite.FakeBox, rt.Backend, thermite.PtPlugins, std.sys.Host, std.tasks.Tasks, thermite.JournalCache, http.HostLookup } {
     let steps: Vec<thermite.Step> = []
     // Every case starts from a fake that holds nothing, so that its runs can be compared with each other.
     if ctx.fake.is_some() { thermite.pt_fake_reset() }

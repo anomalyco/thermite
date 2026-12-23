@@ -10,7 +10,7 @@ priv fn plan_test_plugin(hash: str) -> thermite.Plugin {
 }
 
 test "pure plan results respect pack, ordered input and run isolation" {
-    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
         let p = plan_test_plugin("first")
         let input = jv.parse("{\"type\":\"fixture.T\",\"prior\":null,\"props\":{\"a\":1,\"b\":2}}")?
         thermite.PluginBox.keep("first|plan.js", "let n = 0; return { plan(x) { return { n: ++n, keys: Object.keys(x.props), prior: x.prior } } }")
@@ -42,7 +42,7 @@ priv fn driver_test_reveal_secret(marker: jv.Json) -> str needs { thermite.Handl
 }
 
 test "driver secret transforms encode real bytes on host via btoa, Buffer, and TextEncoder" {
-    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
         thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("driver-seed"))
         let pin = jv.obj()
         let _ = thermite.HandleStore.put("local:auth", thermite_vt_text("tskey-auth-k123\"\\n"), pin)
@@ -63,7 +63,7 @@ test "driver secret transforms encode real bytes on host via btoa, Buffer, and T
 }
 
 test "driver secret labels fail closed on slicing, indexing, iteration, comparison, and bad encodings" {
-    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
         thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("driver-fail-seed"))
         let _ = thermite.HandleStore.put("local:tok", thermite_vt_text("hunter2"), jv.obj())
         let input = jv.parse("{\"props\":{\"secret\":{\"$$secret\":\"local:tok\"}}}")?
@@ -93,7 +93,7 @@ test "driver secret labels fail closed on slicing, indexing, iteration, comparis
 }
 
 test "driver secret labels allow safe presence checks, Headers, URLSearchParams, and nested JSON.stringify" {
-    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, tls.NativeAes, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
+    provide { std.sys.ProcSys, std.sys.Host, thermite.JournalMemory, http.DnsLookup, rt.PsBackend, ps.CodeStoreMem, thermite.PluginBoxMem, thermite.HandleStoreMem } {
         thermite.HandleStore.start(thermite_vt_bytes(32, 7), thermite_vt_text("driver-safe-seed"))
         let _ = thermite.HandleStore.put("local:k", thermite_vt_text("a\"b"), jv.obj())
         let p = driver_test_plugin("sec-safe")

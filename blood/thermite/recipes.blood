@@ -135,7 +135,7 @@ fn thermite.credential_note(ctx: thermite.EvalCtx, recipes: Vec<thermite.RecipeE
 }
 
 /// Takes the stack's lock for a run that writes (Rust: `Engine::take_lock`).
-fn thermite.take_lock(o: thermite.Opened, holder: str, now: u64, lease: u64) needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.take_lock(o: thermite.Opened, holder: str, now: u64, lease: u64) needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let held: Option<thermite.LockRecord> = try { thermite.Store.lock(o.store, o.stack, o.stage, holder, now, lease)? } catch {
         e => fail thermite.store_failed(e),
     }

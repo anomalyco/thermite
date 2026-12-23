@@ -13,7 +13,7 @@ fn thermite.key_scope(o: thermite.Opened) -> thermite.KeyScope {
 }
 
 // Pin the incarnation once, including for deferred plan keys and secret reads.
-fn thermite.pin_vault(mut store: thermite.Store, stack: str, stage: str) needs { std.sys.Host, tls.Aes } fails { thermite.Diag } {
+fn thermite.pin_vault(mut store: thermite.Store, stack: str, stage: str) needs { std.sys.Host } fails { thermite.Diag } {
     if store.remote is .Some(cfg) {
         let found = try { thermite_remote_head(cfg, thermite_remote_path(stack, stage))? } catch { e => fail thermite.store_failed(e) }
         if found is .Some(r) {
@@ -24,7 +24,7 @@ fn thermite.pin_vault(mut store: thermite.Store, stack: str, stage: str) needs {
     fail thermite.stage_unknown(store, stack, stage)?
 }
 
-priv fn thermite_vault_stage(cfg: thermite.Remote, stack: str, stage: str, generation: str) -> thermite.RemoteStage needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_vault_stage(cfg: thermite.Remote, stack: str, stage: str, generation: str) -> thermite.RemoteStage needs { std.sys.Host } fails { thermite.StoreError } {
     let r = thermite_remote_meta(cfg, stack, stage)?
     if r.state.generation != generation {
         fail thermite.StoreError { text: "$stack@$stage: stage was recreated; retry against the current stage" }
@@ -34,7 +34,7 @@ priv fn thermite_vault_stage(cfg: thermite.Remote, stack: str, stage: str, gener
 
 // A delayed PUT can land after stage rm swept this generation. Remove only
 // our own version, and only on a confirmed removal or replacement.
-priv fn thermite_vault_put(cfg: thermite.Remote, state: thermite.State, path: str, content: str, condition: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_vault_put(cfg: thermite.Remote, state: thermite.State, path: str, content: str, condition: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     let etag = remote_put(cfg, path, content, condition)? ?? { return false }
     if thermite_remote_head(cfg, thermite_remote_path(state.stack, state.stage))? is .Some(current) {
         if current.state.generation == state.generation { return true }
@@ -75,7 +75,7 @@ priv fn thermite_key_check_text(path: str, text: str) fails { thermite.StoreErro
     if thermite_key_bound(doc) { fail thermite.StoreError { text: "the encryption key is missing but $path still references it" } }
 }
 
-priv fn thermite_key_check_local(scope: thermite.KeyScope) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.StoreError } {
+priv fn thermite_key_check_local(scope: thermite.KeyScope) needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     let path = thermite.Store.state_path(scope.store, scope.stack, scope.stage)
     for file in [path.clone(), "$path.bak"] {
         let text = thermite.store_read_text(file)? ?? { continue }
@@ -98,7 +98,7 @@ priv fn thermite_key_check_local(scope: thermite.KeyScope) needs { std.sys.Host,
     }
 }
 
-priv fn thermite_key_obtain(scope: thermite.KeyScope, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.StoreError } {
+priv fn thermite_key_obtain(scope: thermite.KeyScope, create: bool) -> Option<Vec<u8>> needs { std.sys.Host, thermite.JournalCache } fails { thermite.StoreError } {
     if scope.store.remote is .Some(cfg) {
         let generation = scope.store.vault_generation.clone()
         // Lookup is scoped by the pinned incarnation, including when reading
@@ -148,11 +148,11 @@ priv fn thermite_key_obtain(scope: thermite.KeyScope, create: bool) -> Option<Ve
     .Some(thermite.Store.key(local)?)
 }
 
-fn thermite.existing_key(scope: thermite.KeyScope) -> Option<Vec<u8>> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.existing_key(scope: thermite.KeyScope) -> Option<Vec<u8>> needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     try { thermite_key_obtain(scope, false)? } catch { e => fail thermite_key_error(e) }
 }
 
-fn thermite.project_key(scope: thermite.KeyScope) -> Vec<u8> needs { std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.project_key(scope: thermite.KeyScope) -> Vec<u8> needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let result = try { thermite_key_obtain(scope, true)? } catch { e => fail thermite_key_error(e) }
     match result {
         .Some(key) => key,
@@ -161,12 +161,12 @@ fn thermite.project_key(scope: thermite.KeyScope) -> Vec<u8> needs { std.sys.Hos
 }
 
 /// Fails E_STATE_KEY if a local stage has no key file yet still holds sealed values or fingerprints.
-fn thermite.check_local_key_present(scope: thermite.KeyScope) needs { std.sys.Host, tls.Aes, thermite.JournalCache } fails { thermite.Diag } {
+fn thermite.check_local_key_present(scope: thermite.KeyScope) needs { std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     try { thermite_key_check_local(scope)? } catch { e => fail thermite_key_error(e) }
 }
 
 /// Initializes HandleStore with an already-available key, or lazily so keyless commands never create/fetch one.
-fn thermite.start_handles(opened: thermite.Opened, seed: Vec<u8>) needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.start_handles(opened: thermite.Opened, seed: Vec<u8>) needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     let scope = thermite.key_scope(opened)
     match thermite.existing_key(scope.clone())? {
         .Some(key) => {
@@ -178,7 +178,7 @@ fn thermite.start_handles(opened: thermite.Opened, seed: Vec<u8>) needs { thermi
 }
 
 /// Loads (or creates, when supported) the stage encryption key into HandleStore if still running lazily.
-fn thermite.ensure_key() needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.ensure_key() needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if thermite.HandleStore.key_scope() is .Some(scope) {
         let key = thermite.project_key(scope)?
         defer std.crypto.Wipe.wipe_in_place(mut key)
@@ -187,7 +187,7 @@ fn thermite.ensure_key() needs { thermite.HandleStore, std.sys.Host, thermite.Jo
 }
 
 /// Loads an already-existing stage encryption key into HandleStore without minting a new one.
-fn thermite.ensure_existing_key() needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.Diag } {
+fn thermite.ensure_existing_key() needs { thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.Diag } {
     if thermite.HandleStore.key_scope() is .Some(scope) {
         match thermite.existing_key(scope.clone())? {
             .Some(key) => {

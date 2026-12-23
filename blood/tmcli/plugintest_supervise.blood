@@ -22,7 +22,7 @@ fn tmcli.pt_parent() -> Option<u64> needs { std.sys.Env } {
 
 /// Non-blocking check for whether child `pid` has ended, returning its exit status when reaped directly.
 /// On hosts without /proc (such as macOS), `kill(pid, 0)` stays Ok for unreaped zombies, so waitpid(WNOHANG) is used.
-fn tmcli.pt_poll(pid: u32) -> Option<Option<std.sys.Exit>> needs { std.sys.Host, std.sys.ProcSys } {
+fn tmcli.pt_poll(pid: u32) -> Option<Option<std.sys.Exit>> needs { std.sys.Host, std.tasks.Tasks, std.sys.ProcSys } {
     let stat: Option<str> = thermite.store_read_text("/proc/$pid/stat") ?? .None
     match stat {
         .Some(text) => {
@@ -48,7 +48,7 @@ fn tmcli.pt_poll(pid: u32) -> Option<Option<std.sys.Exit>> needs { std.sys.Host,
 }
 
 /// thermite plugin test as a supervisor: the exit code the command ends with.
-fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.sys.ProcSys } fails { thermite.Diag } {
+fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.sys.ProcSys } fails { thermite.Diag } {
     let fix: str = "check that the thermite binary can start itself, and run the command again"
     let scratch: str = thermite.pt_scratch(std.sys.Process.pid().to_u64())
     let exe: str = try { std.sys.Process.self_path()? } catch {
@@ -100,7 +100,7 @@ fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.sys.ProcSys
             reaped = exit
             break
         }
-        std.sys.Sleep.sleep(20000000u64)
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000i64 })
     }
     let closed: std.sys.Exit = match (try std.sys.PipeChild.close(move child)) { .Ok(out) => out.status, .Err(_) => std.sys.Exit.Unknown }
     let status: std.sys.Exit = reaped ?? closed
@@ -117,7 +117,7 @@ fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.sys.ProcSys
 }
 
 /// Writes what the worker wrote to one of its streams to this process's, and removes the file it went to.
-priv fn pt_pass_on(file: str, err: bool) needs { std.sys.Host } {
+priv fn pt_pass_on(file: str, err: bool) needs { std.sys.Host, std.tasks.Tasks } {
     let bytes: Vec<u8> = try { std.sys.Fs.read(file)? } catch { _ => [] }
     if bytes.len() > 0 {
         let text: str = std.text.from_utf8_lossy(bytes.view_of())

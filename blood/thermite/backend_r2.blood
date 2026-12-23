@@ -23,7 +23,7 @@ priv fn r2_token() -> str needs { std.sys.Host } {
     jv.Json.get(config, "oauth_token").text()
 }
 
-priv fn r2_connect(config: thermite.R2) -> thermite.R2 needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_connect(config: thermite.R2) -> thermite.R2 needs { std.sys.Host } fails { thermite.StoreError } {
     let r = config.clone()
     r.token = r2_token()
     if r.token == "" || !backend_header_value(r.token) {
@@ -68,7 +68,7 @@ priv fn r2_bad() -> thermite.StoreError {
     thermite.StoreError { text: "invalid Cloudflare R2 response or revision; check the bucket and lock policy" }
 }
 
-priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
     let put = content != ""
     let request = http.FetchRequest {
         url: "https://api.cloudflare.com/client/v4/accounts/${cfg.account}/r2/buckets/${cfg.bucket}$suffix",
@@ -80,12 +80,12 @@ priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.FetchReply 
     }
     let roots = tls.TrustStore.system() ?? fail thermite.StoreError { text: "cannot load TLS roots for R2" }
     let reply = provide { http.DnsLookup } {
-        http.fetch(request, roots) ?? fail thermite.StoreError { text: "Cloudflare R2 request failed; check TLS and connectivity" }
+        thermite.http_fetch(request, roots) ?? fail thermite.StoreError { text: "Cloudflare R2 request failed; check TLS and connectivity" }
     }
     reply
 }
 
-priv fn r2_http(cfg: thermite.R2, suffix: str) -> http.FetchReply needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_http(cfg: thermite.R2, suffix: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
     for attempt in 0..3 {
         let reply = r2_send(cfg, suffix, "")?
         if reply.status == 200 { return reply }
@@ -121,7 +121,7 @@ priv fn r2_locked(doc: jv.Json) -> bool {
 
 // Verify once when opening the store, outside the checkpoint hot path. Lock management
 // is a trusted administrative boundary: never disable it while clients run.
-priv fn r2_require_lock(cfg: thermite.R2) needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_require_lock(cfg: thermite.R2) needs { std.sys.Host } fails { thermite.StoreError } {
     if !r2_locked(r2_json(r2_http(cfg, "/lock")?)?) {
         fail thermite.StoreError { text: "R2 requires an enabled indefinite bucket lock on exactly thermite-v1/; stop writers and verify the revision history before resuming" }
     }
@@ -155,7 +155,7 @@ priv fn r2_prefix(cfg: thermite.R2, path: str) -> str fails { thermite.StoreErro
     prefix
 }
 
-priv fn r2_latest(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_latest(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let prefix = r2_prefix(cfg, path)?
     let doc = r2_json(r2_http(cfg, "/objects?prefix=${backend_component(prefix)}&per_page=1")?)?
     let objects = jv.Json.get(doc, "result")
@@ -171,7 +171,7 @@ priv fn r2_latest(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Ho
     .Some(slot)
 }
 
-priv fn r2_read(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_read(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host } fails { thermite.StoreError } {
     let slot = r2_latest(cfg, path)? ?? { return .None }
     let key = "${r2_prefix(cfg, path)?}$slot"
     let reply = r2_http(cfg, "/objects/${backend_component(key)}")?
@@ -187,7 +187,7 @@ priv fn r2_conflict(doc: jv.Json) -> bool {
 
 // A stale writer addresses the *same* successor as the winner. Never
 // advance to another slot on conflict. Retry 5xx only with identical bytes.
-priv fn r2_write(cfg: thermite.R2, path: str, value: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_write(cfg: thermite.R2, path: str, value: str, condition: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let slot = r2_next(condition)?
     let key = "${r2_prefix(cfg, path)?}$slot"
     let body = r2_encode(value)?
@@ -215,7 +215,7 @@ priv fn r2_write(cfg: thermite.R2, path: str, value: str, condition: str) -> Opt
     fail r2_bad()
 }
 
-priv fn r2_head(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_head(cfg: thermite.R2, path: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     let object = r2_get(cfg, path)? ?? { return .None }
     .Some(object.etag)
 }
@@ -249,7 +249,7 @@ priv fn r2_delimited_page(doc: jv.Json) -> (Vec<str>, Option<str>) fails { therm
 }
 
 // Group by logical path so historical revisions do not multiply list work.
-priv fn r2_entries(cfg: thermite.R2, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_entries(cfg: thermite.R2, prefix: str) -> Vec<BackendEntry> needs { std.sys.Host } fails { thermite.StoreError } {
     let root = r2_root(cfg)
     let full = "$root$prefix"
     let params = "/objects?prefix=${backend_component(full)}&delimiter=%21&per_page=500"
@@ -302,14 +302,14 @@ priv fn r2_decode(body: str) -> str fails { thermite.StoreError } {
     body[min..body.len].clone()
 }
 
-priv fn r2_get(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_get(cfg: thermite.R2, path: str) -> Option<thermite.RemoteObject> needs { std.sys.Host } fails { thermite.StoreError } {
     let object = r2_read(cfg, path)? ?? { return .None }
     if object.content == "deleted" { return .None }
     if !object.content.starts_with("value:") { fail r2_invalid() }
     .Some(thermite.RemoteObject { content: object.content[6..object.content.len].clone(), etag: object.etag })
 }
 
-priv fn r2_put(cfg: thermite.R2, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_put(cfg: thermite.R2, path: str, content: str, condition: str) -> Option<str> needs { std.sys.Host } fails { thermite.StoreError } {
     if condition != "*" && !backend_etag(condition) { fail r2_invalid() }
     let body = "value:$content"
     let result = r2_write(cfg, path, body, condition)?
@@ -322,7 +322,7 @@ priv fn r2_put(cfg: thermite.R2, path: str, content: str, condition: str) -> Opt
 }
 
 // A deletion appends an authenticated tombstone; all revisions are immutable.
-priv fn r2_delete(cfg: thermite.R2, path: str, etag: str) -> bool needs { std.sys.Host, tls.Aes } fails { thermite.StoreError } {
+priv fn r2_delete(cfg: thermite.R2, path: str, etag: str) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     if !backend_etag(etag) { fail r2_invalid() }
     let body = "deleted"
     r2_write(cfg, path, body, etag)?.is_some()

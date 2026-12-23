@@ -24,7 +24,7 @@ def compiler():
     except (OSError, subprocess.CalledProcessError) as error:
         emit("E_COMPILER", str(binary), str(error), setup)
         return
-    if not version.startswith("blood 0.0.4 (#193c10fb,"):
+    if not version.startswith("blood 0.0.19 (#5e13f0cd,"):
         emit("E_VERSION", str(binary), f"Expected the pinned Blood compiler; got {version}.", setup)
         return
     store = Path(os.environ.get("BLOOD_STD_STORE", binary.resolve().parent / "std-store")).absolute()

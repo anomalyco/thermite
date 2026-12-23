@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 [[ $(uname -sm) == "Linux x86_64" ]] || { echo "expected Linux x86_64" >&2; exit 1; }
-[[ $(blood --version) == "blood 0.0.4 (#193c10fb,"* ]] || { echo "expected Blood 0.0.4" >&2; exit 1; }
+[[ $(blood --version) == "blood 0.0.19 (#5e13f0cd,"* ]] || { echo "expected Blood 0.0.19" >&2; exit 1; }
 
 mkdir -p release/target
 export TMPDIR

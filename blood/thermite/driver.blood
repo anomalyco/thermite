@@ -307,7 +307,7 @@ fn thermite.no_limits() -> rt.Limits {
 fn thermite.plan_mode() -> rt.Mode { rt.Mode.Plan { no_clock: thermite.NO_CLOCK, no_random: thermite.NO_RANDOM } }
 
 /// Calls one export of a plugin's file in a run of its own. None when the file exports no such function.
-fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) -> Option<jv.Json> needs { rt.Backend, rt.Secrets, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) -> Option<jv.Json> needs { rt.Backend, rt.Secrets, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
     thermite.PluginBox.set(thermite.PluginRun { name: plugin.name.clone(), hash: plugin.hash.clone(), folder: plugin.folder.clone() })
     let script = rt.Script { name: "<program>", code: thermite.CALL }
     let outcome: rt.Outcome = if spec.labels {
@@ -355,12 +355,12 @@ fn thermite.plugin_call(plugin: thermite.Plugin, spec: rt.RunSpec, file: str) ->
 /// Calls one function of a plugin's driver (Rust: `call_driver`): apply, read, destroy, a read function or the identity
 /// check. The input is in plan form and reaches the driver with its handles as tokens; what comes back is in plan form
 /// again. `cwd` is the stack's directory.
-fn thermite.call_driver(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+fn thermite.call_driver(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
     thermite.call_driver_within(plugin, cwd, function, fallback, input, .None)?
 }
 
 /// call_driver for an operation with a timeout of its own (D40), in milliseconds.
-fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json, timeout_ms: Option<u64>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json, timeout_ms: Option<u64>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
     if !thermite.Plugin.has_module(plugin, "driver.js") {
         fail thermite.DriverError.Bug { message: "plugin ${plugin.name} has no driver.js" }
     }
@@ -400,7 +400,7 @@ fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str,
 
 /// Calls a plugin's pure plan() (Rust: `call_plan`): no standard library, no I/O, and in plan mode no clock and no
 /// random numbers. Null when the plugin has no plan.js.
-fn thermite.call_plan(plugin: thermite.Plugin, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache, tls.Aes } fails { thermite.DriverError } {
+fn thermite.call_plan(plugin: thermite.Plugin, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
     if !thermite.Plugin.has_module(plugin, "plan.js") { return jv.null() }
     // Only this fixed, unlabeled, pure call is a function of the pinned pack and its JSON input.
     // Keep object order and signed zero (observable in JS). Tape replay must consume every call.

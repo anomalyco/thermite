@@ -1,6 +1,6 @@
 # Thermite, Linux x86-64
 
-From the checkout root, with [Blood 0.0.4 and its matching std-store](../CONTRIBUTING.md),
+From the checkout root, with [Blood 0.0.19 and its matching std-store](../CONTRIBUTING.md),
 Clang, LLD, glibc development files **including the static archives**, Bash and GNU binutils:
 
 ```sh
@@ -21,7 +21,7 @@ the compiler, std-store, linker or system archives.
 
 Blood's ordinary `build` is already optimized. It does section GC, safe identical-code folding
 with LLD, relative relocation packing and symbol stripping. `BLOOD_DIRECT_LD=0` routes the final
-link through the `BLOOD_CC` driver, which adds `-static-pie` only to Blood 0.0.4's response-file
+link through the `BLOOD_CC` driver, which adds `-static-pie` only to Blood's response-file
 link. The package manifest doesn't accept this linker flag. `BLOOD_CPU=x86-64` targets the baseline
 ISA instead of the compiler's default x86-64-v3. Arithmetic traps, bounds checks, crypto
 dispatch and runtime limits stay enabled.

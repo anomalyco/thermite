@@ -7,12 +7,12 @@ Package {
     name: "runtime"
     deps: [
         Dep { name: "jv", caps: [] },
-        Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
-        Dep { name: "http", caps: [.Net] },
-        Dep { name: "tls", caps: [], allow_ffi: true },
+        Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process], allow_ffi: true },
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", caps: [.Fs] },
     ]
-    caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
-    test_caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Scheduler]
     // Driver entry only: provide the standard library's worker-safe process pipes.
     ffi: .Some { value: Ffi {} }
 }

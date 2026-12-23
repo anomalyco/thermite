@@ -2,11 +2,11 @@ Package {
     name: "embedding"
     deps: [
         Dep { name: "jv" },
-        Dep { name: "thermite", caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Process, .Net, .Random, .Sleep], allow_ffi: true },
-        Dep { name: "runtime", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
-        Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process], allow_ffi: true },
+        Dep { name: "thermite", caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Process, .Net, .Random, .Scheduler], allow_ffi: true },
+        Dep { name: "runtime", caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Scheduler], allow_ffi: true },
+        Dep { name: "psychoscript", caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process], allow_ffi: true },
     ]
-    caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Process, .Net, .Random, .Sleep]
-    test_caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Time, .Zone, .Process, .Net, .Random, .Sleep]
+    caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Process, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Process, .Net, .Random, .Scheduler]
     ffi: .Some { value: Ffi {} }
 }

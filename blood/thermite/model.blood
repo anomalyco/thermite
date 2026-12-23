@@ -4,7 +4,8 @@ namespace thermite;
 // model.rs).
 
 /// What happens to a resource (design.md, section 2.3), in the order Rust's derive compares them.
-copy enum thermite.Action { Create, Update, Replace, Delete, Rename, Adopt }
+@derive(Copy)
+enum thermite.Action { Create, Update, Replace, Delete, Rename, Adopt }
 
 fn thermite.Action.name(a: thermite.Action) -> str {
     match a {
