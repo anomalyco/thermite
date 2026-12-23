@@ -9,7 +9,7 @@ case "$host" in
   "Linux x86_64" | "Linux aarch64" | "Darwin arm64") ;;
   *) echo "unsupported host: $host (expected Linux x86_64, Linux aarch64, or Darwin arm64)" >&2; exit 1 ;;
 esac
-[[ $(blood --version) == "blood 0.0.19 (#5e13f0cd,"* ]] || { echo "expected Blood 0.0.19" >&2; exit 1; }
+[[ $(blood --version) == "blood 0.0.19 ("* ]] || { echo "expected Blood 0.0.19" >&2; exit 1; }
 
 mkdir -p release/target
 export TMPDIR
