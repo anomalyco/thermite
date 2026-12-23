@@ -6,8 +6,10 @@ class Thermite < Formula
 
   on_macos do
     depends_on arch: :arm64
-    url "@URL_MACOS_ARM64@"
-    sha256 "@SHA256_MACOS_ARM64@"
+    on_arm do
+      url "@URL_MACOS_ARM64@"
+      sha256 "@SHA256_MACOS_ARM64@"
+    end
   end
 
   on_linux do
