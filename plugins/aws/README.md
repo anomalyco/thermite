@@ -64,7 +64,9 @@ The credential chain is the plugin's own JavaScript (`lib/credentials.js`), in t
 - **The protocols are `lib/smithy.js`**: AWS's six, as its Smithy models describe them: awsJson1_0 and awsJson1_1,
   restJson1, restXml (S3, Route 53, CloudFront), awsQuery (IAM, STS, SNS: asked to answer in JSON) and ec2Query
   (answered in XML, `lib/xml.js`). An operation's input and output are encoded from its compiled shapes, which the
-  factory puts into each type's data.
+  factory puts into each type's data. For restXml, CloudFront's wrapper-list structures (`Quantity`/`Items` plus
+  optional `Enabled`/`CachedMethods`) are normalized from Pulumi's flattened lists before serialization, filling
+  the count and moving flattened siblings such as `cachedMethods` under their `AllowedMethods` wrapper.
 - **`lib/client.js`** finds the endpoint (global services sign in us-east-1; S3 addresses a bucket by its host; an
   operation whose model gives its host a prefix is sent there, S3 Control's to `<account>.s3-control.<region>`, IoT
   SiteWise's to `api.` and `data.`, from `smithy.api#endpoint`'s `hostPrefix` and the input's host labels, unless
