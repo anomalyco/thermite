@@ -41,6 +41,56 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      BLOOD_JOBS: "1"
+      BLOOD_THREADS: "2"
+    steps:
+      - name: Configure Git LF line endings and long paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Install toolchain, check, build, test, and smoke-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = Join-Path $env:RUNNER_TEMP 'thermite-blood-cache'
+          .\scripts\build-windows.ps1 -InstallToolchain -CacheDir $cache -Check -Test -Smoke
+      - name: Run CLI semantics, concurrency, and worker suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'blood\out\thermite.exe'
+          $scratch = Join-Path $env:RUNNER_TEMP 'thermite-cli-tmp'
+          New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+          $env:THERMITE_SCRATCH = $scratch
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          $env:TMPDIR = $scratch
+          node blood/semantics/run.mjs --blood $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node blood/concurrency/test.mjs $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node blood/workers/scheduler-test.mjs $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node blood/workers/exec-test.mjs $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   suites:
     name: ${{ matrix.suite }} ${{ matrix.shard }}
     needs: build
@@ -88,7 +138,7 @@ jobs:
   # Required by the dev ruleset. A skipped dependency must not count as a pass.
   check:
     name: check
-    needs: [build, suites]
+    needs: [build, suites, windows]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
