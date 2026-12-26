@@ -44,7 +44,7 @@
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
-#define PS_HIDDEN PS_HIDDEN
+#define PS_HIDDEN __attribute__((visibility("hidden")))
 #define PS_TLS _Thread_local
 #define PS_SETJMP(jb) _setjmp(jb)
 #endif
