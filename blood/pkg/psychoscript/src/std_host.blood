@@ -384,6 +384,11 @@ fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
 // ---------------------------------------------------------------------------
 
 fn std_normalize_path(raw: str) -> str {
+    if std.os.target() is .Windows {
+        let norm: str = std.path.normalize_in(std.path.PathFlavor.Windows, raw)
+        if std.path.win_is_verbatim_path(norm) { return norm }
+        return norm.replace("\\", "/")
+    }
     let bs: [u8] = raw
     let is_abs: bool = bs.len > 0u64 && bs[0u64] == 47u8
     let parts: Vec<str> = []
@@ -422,6 +427,23 @@ fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
     let rb: [u8] = raw
     for i in 0..rb.len {
         if rb[i] == 0u8 { return .Err("${raw}: outside the run's file system scope") }
+    }
+    if std.os.target() is .Windows {
+        let flavor: std.path.PathFlavor = std.path.PathFlavor.Windows
+        let joined_w: str = if std.path.is_abs_in(flavor, raw) || cfg.cwd.len == 0u64 {
+            raw.clone()
+        } else {
+            std.path.join_in(flavor, cfg.cwd, raw)
+        }
+        let norm_w: str = std_normalize_path(joined_w)
+        if !cfg.fs_restricted { return .Ok(norm_w) }
+        for i in 0..cfg.fs_roots.len() {
+            let root_w: str = std_normalize_path(cfg.fs_roots[i])
+            if norm_w.eq_ignore_ascii_case(root_w) || std.path.is_under_in(flavor, norm_w, root_w) {
+                return .Ok(norm_w)
+            }
+        }
+        return .Err("${raw}: outside the run's file system scope")
     }
     let joined: str = if rb[0u64] == 47u8 || cfg.cwd.len == 0u64 {
         raw.clone()

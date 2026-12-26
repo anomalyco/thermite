@@ -114,6 +114,20 @@ priv fn sc_make_dir_all(path: str) needs { std.sys.Host } fails { std.sys.IoErro
     try { std.sys.Fs.make_dir_all(path)? } catch {
         std.sys.IoError { kind, path: at } => {
             if kind is std.sys.IoKind.Exists {
+                if std.os.target() is .Windows {
+                    let cur: str = thermite.parent(path)
+                    while cur.len > 0 && !std.path.is_root_in(std.path.PathFlavor.Windows, cur) {
+                        let blocks: bool = try {
+                            let found = std.sys.Fs.stat(cur)?
+                            found.kind is std.sys.FileKind.File || found.kind is std.sys.FileKind.Other
+                        } catch { std.sys.IoError { .. } => false }
+                        if blocks { fail std.sys.io(std.sys.IoKind.NotDir, at) }
+                        let next: str = thermite.parent(cur)
+                        if next == cur { break }
+                        cur = next
+                    }
+                    fail std.sys.io(kind, at)
+                }
                 let steps: Vec<str> = []
                 for step in path.split("/") { if step.len > 0 { steps.push(step.clone()) } }
                 let prefix: str = if path.starts_with("/") { "" } else { "." }

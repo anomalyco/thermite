@@ -17,8 +17,21 @@ priv const R2_MAX: u64 = 9999999999999999
 priv fn r2_token() -> str needs { std.sys.Host } {
     if thermite.env("THERMITE_R2_TOKEN") is .Some(value) { return value.clone() }
     if thermite.env("CLOUDFLARE_API_TOKEN") is .Some(value) { return value.clone() }
-    let home = thermite.env("HOME") ?? { return "" }
-    let text = std.sys.Fs.read_text("$home/.config/cloudflare/config/default.json") ?? { return "" }
+    let text = if std.os.target() is .Windows {
+        let found: str = ""
+        if std.sys.config_dir() is .Some(cfg_dir) {
+            found = std.sys.Fs.read_text(thermite.join(cfg_dir, "cloudflare/config/default.json")) ?? ""
+        }
+        if found.len == 0 {
+            let home = std.sys.home_dir() ?? { return "" }
+            found = std.sys.Fs.read_text(thermite.join(home, ".config/cloudflare/config/default.json")) ?? ""
+        }
+        if found.len == 0 { return "" }
+        found
+    } else {
+        let home = thermite.env("HOME") ?? { return "" }
+        std.sys.Fs.read_text("$home/.config/cloudflare/config/default.json") ?? { return "" }
+    }
     let config = jv.parse(text) ?? { return "" }
     jv.Json.get(config, "oauth_token").text()
 }

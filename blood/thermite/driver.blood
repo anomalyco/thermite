@@ -99,6 +99,7 @@ priv fn thermite_has_nul(s: str) -> bool {
 /// Resolves `path` strictly inside `base_dir`, rejecting absolute paths, traversal, NULs and escaping symlinks.
 fn thermite.confined_path(base_dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
     if path.len == 0 || thermite_has_nul(path) || path.starts_with("/") || path.contains("\\") { return .None }
+    if std.os.target() is .Windows && path.contains(":") { return .None }
     let clean: str = thermite.tidy(path)
     if clean.len == 0 || clean == ".." || clean.starts_with("../") || clean.starts_with("/") { return .None }
     let full: str = thermite.join(base_dir, clean)
@@ -112,6 +113,7 @@ fn thermite.confined_path(base_dir: str, path: str) -> Option<str> needs { std.s
 /// folder (Rust: `plugin::load_modules`, the code it keeps as `sources`). None when the folder has no such file.
 fn thermite.plugin_module_code(run: thermite.PluginRun, path: str) -> Option<str> needs { thermite.PluginBox, std.sys.Host } {
     if path.len == 0 || thermite_has_nul(path) || path.starts_with("/") || path.contains("\\") { return .None }
+    if std.os.target() is .Windows && path.contains(":") { return .None }
     let clean: str = thermite.tidy(path)
     if clean.len == 0 || clean == "." || clean == ".." || clean.starts_with("../") || clean.starts_with("/") { return .None }
     let key: str = "${run.hash}|$clean"

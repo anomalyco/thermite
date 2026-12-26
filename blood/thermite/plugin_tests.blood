@@ -13,24 +13,24 @@ priv fn pt_json(path: str) -> jv.Json needs { std.sys.Fs } {
 }
 
 /// Writes what a test found wrong where `blood test` can't cut it short, then says how many.
-priv fn pt_report(name: str, problems: Vec<str>) -> u64 needs { std.sys.Fs } {
+priv fn pt_report(name: str, problems: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Env } {
     if problems.len() == 0 { return 0 }
     let text: str = std.text.join(problems, "\n")
-    try { std.sys.Fs.write("/tmp/thermite-plugin-test-${name}.txt", std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+    let out: str = thermite.join(std.sys.temp_dir(), "thermite-plugin-test-${name}.txt")
+    try { std.sys.Fs.write(out, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
     problems.len()
 }
 
-const pt_SCRATCH: str = "/tmp/thermite-blood-plugin-tests"
-
 test "a malformed plugin folder fails to load as Rust says it does" {
     provide { std.sys.Host } {
+        let scratch: str = thermite.join(std.sys.temp_dir(), "thermite-blood-plugin-tests")
         let cases: jv.Json = pt_json("thermite/testdata/plugin-errors.json")
         assert cases.items.len() > 100
         let problems: Vec<str> = []
-        try { std.sys.Fs.remove_tree(pt_SCRATCH)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.remove_tree(scratch)? } catch { std.sys.IoError { .. } => () }
         for i in 0..cases.items.len() {
             let c: jv.Json = cases.items[i].clone()
-            let dir: str = "${pt_SCRATCH}/case$i"
+            let dir: str = "${scratch}/case$i"
             std.sys.Fs.make_dir_all(dir)?
             let files: jv.Json = jv.Json.get(c, "files")
             for k in 0..files.keys.len() {
@@ -45,7 +45,7 @@ test "a malformed plugin folder fails to load as Rust says it does" {
             let want: str = jv.Json.get(c, "result").text()
             if got != want { problems.push("${jv.Json.get(c, "name").text()}\n  got:  $got\n  want: $want") }
         }
-        try { std.sys.Fs.remove_tree(pt_SCRATCH)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.remove_tree(scratch)? } catch { std.sys.IoError { .. } => () }
         assert pt_report("errors", problems) == 0
     }
 }
@@ -148,14 +148,14 @@ test "a built-in plugin is in the binary as it is in its folder" {
 
 test "a pack unpacks to the folder it was made from" {
     provide { std.sys.Host } {
-        let to: str = "/tmp/thermite-blood-builtin-unpack"
+        let to: str = thermite.join(std.sys.temp_dir(), "thermite-blood-builtin-unpack")
         try { std.sys.Fs.remove_tree(to)? } catch { std.sys.IoError { .. } => () }
         let random: thermite.EmbeddedPlugin = thermite.builtin_find("random").get()?
         thermite.EmbeddedPlugin.unpack(random, to)?
         assert thermite.hash_folder_raw(to)? == thermite.EmbeddedPlugin.hash(random)
         let found: thermite.EmbeddedPlugin = thermite.builtin_by_hash(thermite.EmbeddedPlugin.hash(random)).get()?
         assert found.name == "random"
-        let copy: str = "/tmp/thermite-blood-builtin-copy"
+        let copy: str = thermite.join(std.sys.temp_dir(), "thermite-blood-builtin-copy")
         try { std.sys.Fs.remove_tree(copy)? } catch { std.sys.IoError { .. } => () }
         thermite.copy_folder(to, copy)?
         assert thermite.hash_folder_raw(copy)? == thermite.EmbeddedPlugin.hash(random)
@@ -175,7 +175,7 @@ test "a plugin's ctx prints its target and what isn't known yet" {
     }
 }
 priv fn pt_loads(types: str) -> str needs { std.sys.Host } {
-    let dir: str = "/tmp/thermite-blood-plugin-schema-test"
+    let dir: str = thermite.join(std.sys.temp_dir(), "thermite-blood-plugin-schema-test")
     try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
     let out: str = ""
     try {

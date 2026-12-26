@@ -9,5 +9,6 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["ps_*"]
         common: Link { c_sources: ["c/host_trampoline.c"] }
+        windows: Link { c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"] }
     } }
 }

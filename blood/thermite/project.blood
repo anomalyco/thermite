@@ -169,19 +169,20 @@ priv fn thermite_project_boundary(folder: str) -> bool needs { std.sys.Host } {
 
 /// The project root above a directory: the nearest one with a thermite.lock.
 fn thermite.find_project(dir: str) -> Option<str> needs { std.sys.Host } {
-    let at: str = dir.clone()
-    if !at.starts_with("/") && (at == ".." || at.starts_with("../")) {
+    let flavor = std.path.host_flavor()
+    let at: str = thermite.slash_path(dir)
+    if !std.path.is_abs_in(flavor, at) && (at == ".." || at.starts_with("../")) {
         if (try std.sys.Fs.resolve(".")) is .Ok(cwd) {
             at = thermite.tidy(thermite.join(cwd, at))
         }
     }
     loop {
         if thermite.store_is_file(thermite.join(at, thermite.LOCK_FILE)) { return .Some(at) }
-        if at.len == 0 || thermite_project_boundary(at) { return .None }
+        if at.len == 0 || std.path.is_root_in(flavor, at) || thermite_project_boundary(at) { return .None }
         let up: str = thermite.parent(at)
         if up == at { return .None }
         // A relative path's last ancestor is the empty path: the working directory, as Rust's ancestors end.
-        if up.len == 0 && at.starts_with("/") { return .None }
+        if up.len == 0 && std.path.is_abs_in(flavor, at) { return .None }
         at = up
     }
 }
@@ -514,7 +515,7 @@ priv fn thermite_project_find(s: str, sep: str) -> Option<u64> {
 }
 
 fn thermite.project_parse_source(source: str) -> thermite.ProjectSource {
-    if source.starts_with("./") || source.starts_with("../") || source.starts_with("/") { return thermite_project_form("folder") }
+    if source.starts_with("./") || source.starts_with("../") || source.starts_with("/") || std.path.is_abs_in(std.path.host_flavor(), source) { return thermite_project_form("folder") }
     if source.starts_with("thermite:") {
         let rest: str = source[9..source.len].clone()
         let form = thermite_project_form("registry")
@@ -610,7 +611,7 @@ fn thermite.project_parse_source(source: str) -> thermite.ProjectSource {
 /// file that names it, and its key is the folder's path from the project root. "dir" is that file's directory, from
 /// the root. Any other source is its own key.
 fn thermite.source_key(dir: str, source: str) -> str {
-    if source.starts_with("/") || thermite.project_parse_source(source).kind != "folder" { return source.clone() }
+    if source.starts_with("/") || std.path.is_abs_in(std.path.host_flavor(), source) || thermite.project_parse_source(source).kind != "folder" { return source.clone() }
     thermite_project_from_root(thermite.tidy(thermite.join(dir, source)))
 }
 

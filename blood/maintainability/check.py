@@ -24,10 +24,15 @@ def compiler():
     except (OSError, subprocess.CalledProcessError) as error:
         emit("E_COMPILER", str(binary), str(error), setup)
         return
-    if not version.startswith("blood 0.0.19 ("):
+    if not version.startswith("blood 0.0.23 ("):
         emit("E_VERSION", str(binary), f"Expected the pinned Blood compiler; got {version}.", setup)
         return
-    store = Path(os.environ.get("BLOOD_STD_STORE", binary.resolve().parent / "std-store")).absolute()
+    default_store = binary.resolve().parent / "std-store"
+    if not (default_store / "sysroot.k2").is_file():
+        win_store = binary.resolve().parent.parent / "share" / "blood" / "std-store"
+        if (win_store / "sysroot.k2").is_file():
+            default_store = win_store
+    store = Path(os.environ.get("BLOOD_STD_STORE", default_store)).absolute()
     if not (store / "sysroot.k2").is_file():
         emit("E_STD_STORE", str(store), "Missing Blood standard library (sysroot.k2).", setup)
         return

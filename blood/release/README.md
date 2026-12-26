@@ -1,6 +1,6 @@
 # Thermite, Linux x86-64
 
-From the checkout root, with [Blood 0.0.19 and its matching std-store](../CONTRIBUTING.md),
+From the checkout root, with [Blood 0.0.23 and its matching std-store](../CONTRIBUTING.md),
 Clang, LLD, glibc development files **including the static archives**, Bash and GNU binutils:
 
 ```sh

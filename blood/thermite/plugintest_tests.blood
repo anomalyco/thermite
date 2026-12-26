@@ -11,7 +11,7 @@ test "plugin test's variables are what its runs read, over the machine's" {
                 thermite.PtEnvBox.set(vars)
                 assert thermite.env("THERMITE_PT_TEST_VAR") == .Some("planted")
                 assert pt_test_env_through_host("THERMITE_PT_TEST_VAR") == .Some("planted")
-                assert thermite.env("HOME").is_some()
+                assert std.sys.home_dir().is_some()
             }
         }
     }

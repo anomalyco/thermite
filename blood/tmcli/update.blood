@@ -48,6 +48,9 @@ struct tmcli.ManifestCache {
 }
 
 priv fn tmcli_strip_trailing_slash(path: str) -> str {
+    if std.os.target() is .Windows {
+        return thermite.slash_path(std.path.trim_dir_in(std.path.PathFlavor.Windows, path))
+    }
     let out: str = path.clone()
     while out.len > 1 && out.ends_with("/") {
         out = out[0..(out.len - 1)].clone()
@@ -189,7 +192,8 @@ fn tmcli.detect_install(exe: str, thorn_home: Option<str>, receipt_text: Option<
     }
 
     // 5. Direct install (valid install.json next to thermite)
-    if thermite.file_name(clean_exe) == "thermite" {
+    let exe_name: str = thermite.file_name(clean_exe)
+    if exe_name == "thermite" || (std.os.target() is .Windows && exe_name.eq_ignore_ascii_case("thermite.exe")) {
         match receipt_text {
             .Some(text) => {
                 let parsed: Option<jv.Json> = try { .Some(jv.parse(text)?) } catch { _ => .None }
@@ -204,7 +208,7 @@ fn tmcli.detect_install(exe: str, thorn_home: Option<str>, receipt_text: Option<
                             && artifact == "cli"
                             && method == "direct"
                             && (ch == "stable" || ch == "dev")
-                            && receipt_root == root {
+                            && (if std.os.target() is .Windows { receipt_root.eq_ignore_ascii_case(root) } else { receipt_root == root }) {
                             return tmcli.InstallInfo {
                                 method: "direct",
                                 channel: ch,
@@ -326,6 +330,9 @@ fn tmcli.validate_manifest(doc: jv.Json, channel: str, target_name: str, cached_
 
 /// Detects the current platform target string: linux-x64, linux-arm64, or macos-arm64.
 priv fn tmcli_detect_target() -> str needs { std.sys.Process } fails { thermite.Diag } {
+    if std.os.target() is .Windows {
+        fail thermite.diag("E_UPDATE_PLATFORM", "unsupported platform for thermite update", "Thermite ships prebuilt releases for linux-x64, linux-arm64, and macos-arm64; build from source on Windows with scripts/build-windows.ps1")
+    }
     let arch: str = ""
     let cmd = std.sys.command("uname")
     std.sys.arg(mut cmd, "-m")
@@ -354,12 +361,19 @@ priv fn tmcli_cache_path(channel: str, install: tmcli.InstallInfo) -> str needs 
         },
         .None => (),
     }
-    match thermite.env("HOME") {
-        .Some(h) => {
-            let trimmed: str = tmcli_strip_trailing_slash(h.trim())
-            if trimmed.len > 0 { return "$trimmed/.cache/thermite/release-$channel.json" }
-        },
-        .None => (),
+    if std.os.target() is .Windows {
+        if std.sys.cache_dir() is .Some(c) {
+            let trimmed: str = tmcli_strip_trailing_slash(c.trim())
+            if trimmed.len > 0 { return thermite.join(trimmed, "thermite/release-$channel.json") }
+        }
+    } else {
+        match thermite.env("HOME") {
+            .Some(h) => {
+                let trimmed: str = tmcli_strip_trailing_slash(h.trim())
+                if trimmed.len > 0 { return "$trimmed/.cache/thermite/release-$channel.json" }
+            },
+            .None => (),
+        }
     }
     if install.method == "direct" && install.root.len > 0 {
         return "${install.root}/release.json"

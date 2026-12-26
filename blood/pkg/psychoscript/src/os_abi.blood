@@ -190,6 +190,7 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
     } catch {
         std.NotFound { .. } => ".",
     }
+    if dir.len == 0u64 { dir = "." }
     let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
     let is_real_host: bool = (seed.0 != 0i32 || seed.1 != 0u64) && std.os.target_os() != 3u8
     let is_windows: bool = std.os.target_os() == 2u8
@@ -271,6 +272,13 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
 }
 
 priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let parent: str = std.path.parent_in(std.path.PathFlavor.Windows, path) ?? ""
+        if parent.len > 0u64 {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        }
+        return
+    }
     let bs: [u8] = path
     let last_slash: i64 = -1i64
     for i in 0..bs.len {
@@ -313,6 +321,8 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
 
 /// Opens a close-on-exec POSIX pipe (`pipe2(O_CLOEXEC)` on Linux, `pipe` + `fcntl(FD_CLOEXEC)` on macOS).
 priv fn os_open_cloexec_pipe() -> Result<std.sys.PipePair, i32> needs { std.os.Libc, std.sys.ProcSys } {
+    if std.os.target() is .Windows { return .Err(std.os.ENOSYS) }
+    if std.os.target() is .Wasm { return .Err(std.os.ENOSYS) }
     let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
     if std.os.linux() {
         let rc: Result<i32, i32> = try {
@@ -362,6 +372,8 @@ priv fn os_pipe_drain_nb(
     store_cap: u64,
     mut total: u64,
 ) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return true }
+    if std.os.target() is .Wasm { return true }
     loop {
         let step: Result<i64, i32> = try {
             .Ok(std.os.Libc.read(fd, mut scratch)?)
@@ -390,6 +402,8 @@ priv fn os_pipe_drain_nb(
 
 /// Reaps `pid` with blocking `waitpid`, retrying `EINTR`.
 priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return }
+    if std.os.target() is .Wasm { return }
     loop {
         let step: Result<i32, i32> = try {
             .Ok(std.sys.ProcSys.wait(pid, mut st, 0i32)?)
@@ -405,6 +419,8 @@ priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std
 
 /// Non-blocking `waitpid(WNOHANG)` probe, returning `true` when `pid` has exited and been reaped.
 priv fn os_wait_try_reap(pid: i32, mut st: std.sys.SpawnStatus) -> bool needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return true }
+    if std.os.target() is .Wasm { return true }
     loop {
         let step: Result<i32, i32> = try {
             .Ok(std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)?)
@@ -441,7 +457,12 @@ priv fn os_exec_posix_pipe(
 ) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
     if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
     for i in 0..24u64 { out_buf[i] = 0u8 }
-    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
+    if std.os.target() is .Windows {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
+        return 24i64
+    }
+    if std.os.target() is .Wasm {
         out_buf[0u64] = 2u8
         os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
         return 24i64
@@ -561,7 +582,11 @@ priv fn os_exec_posix_pipe(
         if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32) }
         if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2i32) }
         if spawn_rc == 0i32 && cwd_s.len > 0u64 {
-            spawn_rc = try { std.sys.ProcSys.actions_dir(mut actions, cwd_s)? } catch { std.os.Errno { code } => code }
+            if std.os.target() is .MacOs {
+                spawn_rc = try { std.sys.ProcSys.actions_dir(mut actions, cwd_s)? } catch { std.os.Errno { code } => code }
+            } else {
+                spawn_rc = std.os.ENOSYS
+            }
         }
         if spawn_rc == 0i32 {
             spawn_rc = std.sys.ProcSys.attrs_init(mut attrs)
@@ -1194,7 +1219,299 @@ layer ps.StdSysOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sy
 //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
 // ---------------------------------------------------------------------------
 
-layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+priv fn os_env_has_key_ci(entries: Vec<str>, name: str) -> bool {
+    for i in 0..entries.len() {
+        let entry: str = entries[i]
+        let eq: u64 = std.text.find_byte_in(entry, 0u64, entry.len, '=')
+        if eq < entry.len && entry[0u64..eq].eq_ignore_ascii_case(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn os_append_capped(mut dst: std.bytes.Bytes, chunk: [u8], keep_limit: u64, mut total: u64) {
+    total += chunk.len
+    if dst.len() < keep_limit {
+        let room: u64 = keep_limit - dst.len()
+        let take: u64 = if chunk.len < room { chunk.len } else { room }
+        dst.push_bytes(chunk[0u64..take])
+    }
+}
+
+/// Worker-shareable `process.exec` backed by `std.sys.spawn_io` (IOCP pipes and a
+/// kill-on-close Job Object on Windows; `posix_spawnp` with async-signal-safe `fork`+`chdir`
+/// fallback for static-PIE builds on Linux, avoiding `std.sys.actions_dir`'s `@indirect` reach).
+priv fn os_exec_std_io(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8],
+    stdin_buf: [u8], has_stdin: i32,
+    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
+    for i in 0..24u64 { out_buf[i] = 0u8 }
+    let argv: Vec<str> = os_split_nul(argv_buf, argv_count)
+    if argv.len() == 0u64 { return -1i64 }
+    if argv[0u64].len == 0u64 {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, 2u32)
+        return 24i64
+    }
+    for i in 0..argv.len() {
+        if os_str_has_nul(argv[i]) {
+            out_buf[0u64] = 2u8
+            os_store_u32_le(mut out_buf, 12u64, 22u32)
+            return 24i64
+        }
+    }
+    let cwd_s: str = std.text.from_utf8_lossy(cwd)
+    if os_str_has_nul(cwd_s) {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, 22u32)
+        return 24i64
+    }
+    if cwd_s.len > 0u64 {
+        let target_cwd: str = try { std.sys.Fs.resolve(cwd_s)? } catch { e => {
+            out_buf[0u64] = 2u8
+            os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
+            return 24i64
+        } }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(target_cwd)?) } catch { e => .Err(e) }
+        match st_res {
+            .Err(e) => {
+                out_buf[0u64] = 2u8
+                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
+                return 24i64
+            }
+            .Ok(st) => {
+                if !(st.kind is std.sys.FileKind.Dir) {
+                    out_buf[0u64] = 2u8
+                    os_store_u32_le(mut out_buf, 12u64, 20u32)
+                    return 24i64
+                }
+            }
+        }
+    }
+    let env_opt: Option<Vec<str>> = if env_count > 0u32 {
+        let el: Vec<str> = os_split_nul(env_buf, env_count)
+        for i in 0..el.len() {
+            if os_str_has_nul(el[i]) {
+                out_buf[0u64] = 2u8
+                os_store_u32_le(mut out_buf, 12u64, 22u32)
+                return 24i64
+            }
+        }
+        if std.os.target() is .Windows {
+            // Windows runtimes (Winsock, CRT, Node) require SystemRoot in an explicit environment block.
+            if !os_env_has_key_ci(el, "SystemRoot") {
+                if std.sys.Env.var("SystemRoot") is .Some(sr) {
+                    if sr.len > 0u64 { el.push("SystemRoot=$sr") }
+                }
+            }
+        }
+        .Some(move el)
+    } else {
+        .None
+    }
+    let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
+        timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    let prog: str = argv[0u64].clone()
+    let cmd_args: Vec<str> = []
+    for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
+    let cmd: std.sys.Command = std.sys.Command {
+        program: move prog,
+        args: move cmd_args,
+        cwd: move cwd_s,
+        env: move env_opt,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns,
+    }
+    let use_stdin: bool = has_stdin != 0i32
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: if use_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: !(std.os.target() is .Windows),
+    }
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = if timeout_ns > 0u64 { start_ns.saturating_add(timeout_ns) } else { 0u64 }
+    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    provide { std.sys.SystemProcess } {
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            e => .Err(e),
+        }
+        let child: std.sys.IoChild = match move spawned {
+            .Ok(c) => move c,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.TimedOut {
+                    out_buf[0u64] = 1u8
+                    return 24i64
+                }
+                out_buf[0u64] = 2u8
+                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
+                return 24i64
+            }
+        }
+        let timed_out: bool = false
+        if use_stdin {
+            if stdin_buf.len > 0u64 {
+                let w_err: Option<std.sys.IoError> = try {
+                    std.sys.IoChild.write_all(mut child, stdin_buf)?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                if w_err is .Some(e) {
+                    if e.kind is std.sys.IoKind.TimedOut {
+                        timed_out = true
+                    }
+                }
+            }
+            if !timed_out {
+                std.sys.IoChild.close_stdin(mut child)
+            }
+        }
+        let so_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let se_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let so_total: u64 = 0u64
+        let se_total: u64 = 0u64
+        let out_open: bool = true
+        let err_open: bool = true
+        let slice_ns: u64 = 10_000_000u64
+        while !timed_out && (out_open || err_open) {
+            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                timed_out = true
+                break
+            }
+            if out_open {
+                chunk.clear()
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, slice_ns)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match r {
+                    .Ok(n) => {
+                        if n == 0u64 { out_open = false }
+                        else { os_append_capped(mut so_buf, chunk.view_of(), keep_limit, mut so_total) }
+                    }
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.TimedOut {
+                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                                timed_out = true
+                                break
+                            }
+                        } else {
+                            out_open = false
+                        }
+                    }
+                }
+            }
+            if err_open {
+                chunk.clear()
+                let wait_ns: u64 = if out_open { 0u64 } else { slice_ns }
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_ns)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match r {
+                    .Ok(n) => {
+                        if n == 0u64 { err_open = false }
+                        else { os_append_capped(mut se_buf, chunk.view_of(), keep_limit, mut se_total) }
+                    }
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.TimedOut {
+                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                                timed_out = true
+                                break
+                            }
+                        } else {
+                            err_open = false
+                        }
+                    }
+                }
+            }
+        }
+        let exited: Option<std.sys.Exit> = .None
+        while !timed_out && exited.is_none() {
+            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                timed_out = true
+                break
+            }
+            let wr: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.wait_within(mut child, slice_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match wr {
+                .Ok(got) => { exited = got }
+                .Err(e) => {
+                    if e.kind is std.sys.IoKind.TimedOut {
+                        timed_out = true
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        if timed_out {
+            std.sys.IoChild.abort(move child)
+            out_buf[0u64] = 1u8
+            return 24i64
+        }
+        let closed_st: std.sys.Exit = try {
+            std.sys.IoChild.close_exit(move child)?
+        } catch {
+            e => {
+                if e.kind is std.sys.IoKind.TimedOut {
+                    out_buf[0u64] = 1u8
+                    return 24i64
+                }
+                std.sys.Exit.Unknown
+            }
+        }
+        let status: std.sys.Exit = exited ?? closed_st
+        out_buf[0u64] = 0u8
+        out_buf[1u64] = if so_total <= cap_bytes { 0u8 } else if so_total <= keep_limit { 1u8 } else { 2u8 }
+        out_buf[2u64] = if se_total <= cap_bytes { 0u8 } else if se_total <= keep_limit { 1u8 } else { 2u8 }
+        match status {
+            std.sys.Exit.Code { code } => {
+                out_buf[3u64] = 1u8
+                os_store_u32_le(mut out_buf, 4u64, code.to_u32())
+            }
+            std.sys.Exit.Signal { number } => {
+                out_buf[3u64] = 2u8
+                os_store_u32_le(mut out_buf, 8u64, number.to_u32())
+            }
+            std.sys.Exit.Unknown => {
+                out_buf[3u64] = 0u8
+            }
+        }
+        let so: [u8] = so_buf.view_of()
+        let se: [u8] = se_buf.view_of()
+        let max_payload: u64 = out_buf.len - 24u64
+        let so_take: u64 = if so.len < max_payload { so.len } else { max_payload }
+        let se_take: u64 = if se.len < max_payload - so_take { se.len } else { max_payload - so_take }
+        os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
+        os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
+        for i in 0..so_take { out_buf[24u64 + i] = so[i] }
+        for i in 0..se_take { out_buf[24u64 + so_take + i] = se[i] }
+        (24u64 + so_take + se_take).to_i64()
+    }
+}
+
+layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
@@ -1222,6 +1539,12 @@ layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sy
         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
         mut out_buf: [u8],
     ) -> i64 {
+        if std.os.target() is .Windows {
+            return os_exec_std_io(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+        }
+        if std.os.target() is .Linux {
+            return os_exec_std_io(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+        }
         os_exec_posix_pipe(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
     }
     fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }

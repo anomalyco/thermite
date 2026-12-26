@@ -4,7 +4,7 @@
 
 ## Toolchain
 
-Use the Blood `v0.0.19` toolchain pinned in `blood/vendor.lock.json`. The official
+Use the Blood `v0.0.23` toolchain pinned in `blood/vendor.lock.json`. The official
 release archive ships the prebuilt `blood` compiler and its matching `std-store/`.
 
 To install from public `anomalyco/blood` (or offline with a local checkout and archive),
@@ -13,23 +13,52 @@ run from the Thermite repository root:
 ```sh
 bash blood/scripts/ci-install.sh
 # Or offline:
-# BLOOD_REPO=/path/to/blood bash blood/scripts/ci-install.sh /path/to/blood-0.0.19-linux-x86_64.tar.gz
+# BLOOD_REPO=/path/to/blood bash blood/scripts/ci-install.sh /path/to/blood-0.0.23-linux-x86_64.tar.gz
 export PATH="$PWD/target/toolchains/$(node -p 'require("./blood/vendor.lock.json").blood.commit'):$PATH"
 blood --version
 ```
 
 The installer verifies the release archive's SHA-256 checksum, extracts `blood` and
-`std-store/` under `target/toolchains/`, and restores the seven pinned library packages.
+`std-store/` under `target/toolchains/`, and restores the eight pinned library packages.
 It leaves other Blood installations alone.
 
 - From `blood/`: `blood check`, `blood test` (or `blood test -k <text>` for focused tests).
 - `./scripts/build.sh` builds `blood/out/thermite`. `./scripts/check.sh` runs local checks.
 - `node blood/scripts/vendor.mjs --check` verifies pins offline. `--verify` reproduces
   them from the Blood and PsychoScript source checkouts.
-- `blood/scripts/vendor/blood.patch` drops HTTP test dependencies, avoids duplicate
-  User-Agent headers, exposes the shared PAX record reader, and preserves Unix modes in
-  ZIP files. `psychoscript.patch` adapts host services, regex test selection and ZIP.
-  Retire those changes when equivalent revisions are available upstream.
+- `blood/scripts/vendor/blood.patch` exposes the shared tar header and PAX record reader
+  helpers. `psychoscript.patch` adapts host services, regex test selection, ZIP, and
+  Windows x64 support for the embedded runtime. Retire those changes when equivalent
+  revisions are available upstream.
+
+### Windows x64 (source build)
+
+Prebuilt Windows binaries are not published yet; build `blood\out\thermite.exe` from
+source with Node.js, Git, LLVM 16+ (`clang` and `lld-link`), MSVC C++ Build Tools, and
+the Windows SDK (works in Windows PowerShell 5.1 and PowerShell 7):
+
+```powershell
+.\scripts\build-windows.ps1 -InstallToolchain -Check -Test -Smoke
+```
+
+The script verifies the `blood-0.0.23-windows-x86_64.zip` SHA-256 checksum, restores the
+pinned Blood packages, keeps Blood's cache and store outside the checkout (override with
+`-CacheDir`), and writes `blood\out\thermite.exe`. Pass `-Blood <path>` to reuse an
+existing Blood `0.0.23` installation.
+
+Windows notes:
+
+- Local store locking uses a stable `.thermite-guard.lock` sentinel file inside the
+  guarded directory (or `.thermite\.thermite-guard.lock` for `thermite.lock`) because
+  `LockFileEx` cannot lock directory handles.
+- Windows relies on NTFS ACLs instead of POSIX `0600`/`0700` mode bits, so key-file and
+  store-file checks verify regular-file kind rather than `0600`, and `file.File` resources
+  that specify a POSIX `mode` such as `0600` report `0644` (or `0444` when read-only) on
+  `refresh`.
+- `process.exec` runs native `.exe`/`.com` binaries through Blood's `std.sys.spawn_io`
+  (not `.cmd`/`.bat` or POSIX shell scripts) and preserves `SystemRoot` when an explicit
+  environment block omits it.
+- `thermite update` reports `E_UPDATE_PLATFORM` on Windows until release archives ship.
 
 ## Library first
 

@@ -3,8 +3,9 @@
 // Run it after changing any of them; CI checks that the file is current (node blood/scripts/embed.mjs --check).
 import { readFileSync, writeFileSync, readdirSync, statSync } from "node:fs"
 import { join, relative } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const root = new URL("../..", import.meta.url).pathname
+const root = fileURLToPath(new URL("../..", import.meta.url))
 const out = join(root, "blood/thermite/embedded.blood")
 
 // A Blood string literal: escapes for the quote, the backslash, a dollar (Blood interpolates "$x"), and control

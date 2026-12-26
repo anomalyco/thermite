@@ -243,7 +243,9 @@ fn thermite.store_list_names(dir: str) -> Vec<str> needs { std.sys.Host } {
     let out: Vec<str> = []
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     for e in entries {
-        if e.name != "." && e.name != ".." { out.push(e.name.clone()) }
+        if e.name == "." || e.name == ".." { continue }
+        if std.os.target() is .Windows && e.name == GUARD_FILE { continue }
+        out.push(e.name.clone())
     }
     out
 }

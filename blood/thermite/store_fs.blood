@@ -1,15 +1,42 @@
 namespace thermite;
 
+// Windows LockFileEx cannot lock directory handles, so thermite_store_guard locks
+// this stable sentinel file instead (never unlinked while cooperating writers run).
+priv const GUARD_FILE: str = ".thermite-guard.lock"
+
 // Sync each new directory entry too: syncing just the leaf does not publish
 // a newly created .thermite/state/<stack> to its ancestors.
 priv fn thermite_store_mkdir(dir: str, durable: bool) needs { std.sys.Host } fails { std.sys.IoError } {
-    if dir.len == 0 || dir == "/" || std.sys.Fs.exists(dir)? { return }
+    if dir.len == 0 || std.path.is_root_in(std.path.host_flavor(), dir) || std.sys.Fs.exists(dir)? { return }
     let parent = thermite.parent(dir)
-    thermite_store_mkdir(parent, durable)?
+    if parent != dir { thermite_store_mkdir(parent, durable)? }
     try { std.sys.Fs.create_dir_mode(dir, 448)? } catch {
         e => if !(e.kind is std.sys.IoKind.Exists) { fail e },
     }
     if durable { thermite_store_sync(if parent.len == 0 { "." } else { parent })? }
+}
+
+priv fn thermite_store_open_guard(path: str, dir: str) -> std.os.Fd needs { std.sys.Host } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let base = if dir.len == 0 { "." } else { dir.clone() }
+        // Keep the user's project root free of lock files when guarding thermite.lock.
+        let guard_dir = if thermite.file_name(path) == thermite.LOCK_FILE {
+            let dot = thermite.join(base, ".thermite")
+            thermite_store_mkdir(dot, false)?
+            dot
+        } else {
+            base
+        }
+        let sentinel = thermite.join(guard_dir, GUARD_FILE)
+        let fd = std.sys.Fs.open(sentinel, .ReadWriteCreateNoFollow)?
+        errdefer std.sys.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is std.sys.FileKind.File) {
+            fail std.sys.io(std.sys.IoKind.Invalid, sentinel)
+        }
+        return fd
+    }
+    std.sys.Fs.open(dir, .Read)?
 }
 
 // Lock the stable parent, never a record that gets replaced or unlinked.
@@ -18,7 +45,7 @@ priv fn thermite_store_guard(path: str) -> std.os.Fd needs { std.sys.Host } fail
     let dir = thermite.parent(path)
     try {
         thermite_store_mkdir(dir, true)?
-        let fd = std.sys.Fs.open(dir, .Read)?
+        let fd = thermite_store_open_guard(path, dir)?
         errdefer std.sys.close_quiet(move fd)
         // Bound the wait even if a process is stopped inside the critical section.
         for attempt in 0..1000 {
@@ -48,6 +75,15 @@ priv fn thermite_store_temp(path: str) -> str needs { std.sys.Host } {
 }
 
 priv fn thermite_store_sync(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is std.sys.FileKind.Dir { return }
+        // FlushFileBuffers requires write access on Windows; read-only handles fail with ACCESS_DENIED.
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+        return
+    }
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.close_quiet(move fd)
     std.sys.Fs.sync(fd, .Stable)?
@@ -77,6 +113,8 @@ priv fn thermite_store_fill(temp: str, bytes: [u8], sync: bool) needs { std.sys.
 }
 
 priv fn thermite_store_private(st: std.sys.Stat) -> bool {
+    // Windows enforces access via NTFS ACLs rather than POSIX 0600 mode bits.
+    if std.os.target() is .Windows { return st.kind is std.sys.FileKind.File }
     st.kind is std.sys.FileKind.File && (st.mode & 511u16) == 384u16
 }
 
@@ -110,6 +148,20 @@ fn thermite.store_write_whole(path: str, content: str) needs { std.sys.Host } fa
 priv fn thermite_store_publish(path: str, content: [u8]) -> bool needs { std.sys.Host } fails { thermite.StoreError } {
     let dir = thermite_store_temp(path)
     try {
+        if std.os.target() is .Windows {
+            // Flush on the writable staging handle, then publish without clobbering via CreateHardLinkW.
+            thermite_store_stage(dir, content, true)?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/data"), std.path.OsPath.from_str(path))?
+            } catch {
+                e => {
+                    if e.kind is std.sys.IoKind.Exists { return false }
+                    fail e
+                },
+            }
+            return true
+        }
         thermite_store_stage(dir, content, false)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let opts = std.sys.CopyOptions { overwrite: .FailIfExists }

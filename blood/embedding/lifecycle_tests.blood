@@ -7,7 +7,7 @@ layer Progress: thermite.Events {
 test "a host deploys an approved plan and observes the same stage without a CLI" {
     provide { std.sys.Host, thermite.Native, thermite.JournalMemory } {
         provide { std.sys.ProcSys, rt.Https, rt.CommandBackend, ps.CodeStoreMem, Progress } {
-            let root = "${std.sys.temp_dir()}/embed-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+            let root = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "embed-${std.enc.hex_str(std.sys.Random.bytes(12)?)}")
             std.sys.Fs.create_dir_mode(root, 448)?
             defer { let _ = try std.sys.Fs.remove_tree(root) }
             std.sys.Fs.write("$root/.thermiteignore", [])?

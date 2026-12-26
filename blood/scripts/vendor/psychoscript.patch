@@ -1,8 +1,415 @@
+diff --git a/psychoscript/c/host_trampoline.c b/psychoscript/c/host_trampoline.c
+index 95b3242..0784f1a 100644
+--- a/psychoscript/c/host_trampoline.c
++++ b/psychoscript/c/host_trampoline.c
+@@ -1,3 +1,19 @@
++#if defined(_WIN32)
++#include <errno.h>
++#include <setjmp.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define PS_HIDDEN
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
++#define PS_TLS thread_local
++#else
++#define PS_TLS _Thread_local
++#endif
++#define PS_SETJMP(jb) setjmp(jb)
++#else
+ #define _POSIX_C_SOURCE 200809L
+ #if defined(__APPLE__)
+ #define _DARWIN_C_SOURCE 1
+@@ -28,6 +44,10 @@
+ #if defined(__linux__)
+ #include <sys/random.h>
+ #endif
++#define PS_HIDDEN PS_HIDDEN
++#define PS_TLS _Thread_local
++#define PS_SETJMP(jb) _setjmp(jb)
++#endif
+ 
+ // ---------------------------------------------------------------------------
+ // Host function, namespace, label-hook, and fetch-hook indirect trampolines
+@@ -52,7 +72,7 @@ typedef int64_t (*ps_label_hook_t)(
+     const uint8_t *json_ptr, size_t json_len,
+     uint8_t *out_ptr, size_t out_len);
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_invoke_host(
+     uint64_t fp,
+     uint64_t user_data,
+@@ -72,7 +92,7 @@ int64_t ps_c_invoke_host(
+         out_ptr, out_len);
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_invoke_ns_keys(
+     uint64_t fp,
+     uint64_t user_data,
+@@ -85,7 +105,7 @@ int64_t ps_c_invoke_ns_keys(
+         out_ptr, out_len);
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_invoke_label_decide(
+     uint64_t fp,
+     uint64_t user_data,
+@@ -96,7 +116,7 @@ int64_t ps_c_invoke_label_decide(
+         user_data, json_ptr, json_len, out_ptr, out_len);
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_invoke_label_derive(
+     uint64_t fp,
+     uint64_t user_data,
+@@ -107,7 +127,7 @@ int64_t ps_c_invoke_label_derive(
+         user_data, json_ptr, json_len, out_ptr, out_len);
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_invoke_fetch(
+     uint64_t fp,
+     uint64_t user_data,
+@@ -118,7 +138,7 @@ int64_t ps_c_invoke_fetch(
+         user_data, req_ptr, req_len, out_ptr, out_len);
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_invoke_module(
+     uint64_t fp,
+     uint64_t user_data,
+@@ -132,8 +152,8 @@ int64_t ps_c_invoke_module(
+ // Single-call >64 KiB host reply buffer (thread-local): a C callback with a large answer may call
+ // ps_host_write_reply(ptr, len) and return its result (-102 = PS_CB_TLS_REPLY) so the VM reads
+ // the full answer without invoking a non-idempotent callback a second time.
+-static _Thread_local uint8_t *g_ps_tls_reply = NULL;
+-static _Thread_local size_t g_ps_tls_reply_len = 0;
++static PS_TLS uint8_t *g_ps_tls_reply = NULL;
++static PS_TLS size_t g_ps_tls_reply_len = 0;
+ 
+ int64_t ps_host_write_reply(const uint8_t *ptr, size_t len) {
+     free(g_ps_tls_reply);
+@@ -148,12 +168,12 @@ int64_t ps_host_write_reply(const uint8_t *ptr, size_t len) {
+     return -102; // PS_CB_TLS_REPLY
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_reply_len(void) {
+     return (int64_t)g_ps_tls_reply_len;
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
+     size_t n = g_ps_tls_reply_len;
+     size_t cp = n < out_len ? n : out_len;
+@@ -170,6 +190,120 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
+ // POSIX OS leaves for psychoscript-std (random, env, bounded fs, process, net)
+ // ---------------------------------------------------------------------------
+ 
++#if defined(_WIN32)
++// Thermite runs PsychoScript through ps.DirectOs / ps.NoOs over Blood's std.sys
++// rather than the C-ABI ps.CAbiOs leaves below. Provide explicit ENOSYS / error
++// stubs here so the vendored package compiles cleanly on Windows until an
++// upstream psychoscript revision with full Windows C-ABI OS leaves is vendored.
++static void ps_store_u32_le(uint8_t *p, uint32_t v) {
++    p[0] = (uint8_t)(v & 0xFFU);
++    p[1] = (uint8_t)((v >> 8) & 0xFFU);
++    p[2] = (uint8_t)((v >> 16) & 0xFFU);
++    p[3] = (uint8_t)((v >> 24) & 0xFFU);
++}
++
++PS_HIDDEN
++int64_t ps_sys_random(uint8_t *out_ptr, size_t out_len) {
++    (void)out_ptr;
++    (void)out_len;
++    return -1;
++}
++
++PS_HIDDEN
++int64_t ps_sys_env_get(
++    const uint8_t *name_ptr, size_t name_len,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)name_ptr; (void)name_len; (void)out_ptr; (void)out_len;
++    return -1;
++}
++
++PS_HIDDEN
++int64_t ps_sys_fs_read_bounded(
++    const uint8_t *path_ptr, size_t path_len,
++    uint64_t max_bytes,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)path_ptr; (void)path_len; (void)max_bytes; (void)out_ptr; (void)out_len;
++    return -(1000 + ENOSYS);
++}
++
++PS_HIDDEN
++int64_t ps_sys_fs_write_atomic(
++    const uint8_t *path_ptr, size_t path_len,
++    const uint8_t *data_ptr, size_t data_len,
++    int32_t mode) {
++    (void)path_ptr; (void)path_len; (void)data_ptr; (void)data_len; (void)mode;
++    return ENOSYS;
++}
++
++PS_HIDDEN
++int64_t ps_sys_fs_stat(
++    const uint8_t *path_ptr, size_t path_len,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)path_ptr; (void)path_len; (void)out_ptr; (void)out_len;
++    return -(1000 + ENOSYS);
++}
++
++PS_HIDDEN
++int64_t ps_sys_fs_list(
++    const uint8_t *path_ptr, size_t path_len,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)path_ptr; (void)path_len; (void)out_ptr; (void)out_len;
++    return -(1000 + ENOSYS);
++}
++
++PS_HIDDEN
++int64_t ps_sys_fs_remove(
++    const uint8_t *path_ptr, size_t path_len,
++    int32_t recursive) {
++    (void)path_ptr; (void)path_len; (void)recursive;
++    return -(1000 + ENOSYS);
++}
++
++PS_HIDDEN
++int64_t ps_sys_proc_exec(
++    const uint8_t *argv_buf, size_t argv_len, uint32_t argv_count,
++    const uint8_t *env_buf, size_t env_len, uint32_t env_count,
++    const uint8_t *cwd_ptr, size_t cwd_len,
++    const uint8_t *stdin_ptr, size_t stdin_len, int32_t has_stdin,
++    uint64_t timeout_ms,
++    uint64_t cap_bytes,
++    uint64_t lookahead_bytes,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)argv_buf; (void)argv_len;
++    (void)env_buf; (void)env_len; (void)env_count;
++    (void)cwd_ptr; (void)cwd_len;
++    (void)stdin_ptr; (void)stdin_len; (void)has_stdin;
++    (void)timeout_ms; (void)cap_bytes; (void)lookahead_bytes;
++    if (out_len < 24 || !out_ptr || argv_count == 0) return -1;
++    memset(out_ptr, 0, 24);
++    out_ptr[0] = 2;
++    ps_store_u32_le(out_ptr + 12, (uint32_t)ENOSYS);
++    return 24;
++}
++
++PS_HIDDEN
++int64_t ps_sys_dns_resolve(
++    const uint8_t *host_ptr, size_t host_len,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)host_ptr; (void)host_len; (void)out_ptr; (void)out_len;
++    return -1;
++}
++
++PS_HIDDEN
++int64_t ps_sys_http_exchange(
++    const uint8_t *ip_ptr, size_t ip_len,
++    uint32_t port,
++    int32_t is_ipv6,
++    const uint8_t *req_ptr, size_t req_len,
++    uint32_t timeout_ms,
++    uint64_t max_resp,
++    uint8_t *out_ptr, size_t out_len) {
++    (void)ip_ptr; (void)ip_len; (void)port; (void)is_ipv6;
++    (void)req_ptr; (void)req_len; (void)timeout_ms; (void)max_resp;
++    (void)out_ptr; (void)out_len;
++    return -1;
++}
++#else
+ static char *ps_dup_cstr(const uint8_t *p, size_t n) {
+     if (memchr(p, 0, n) != NULL) return NULL;
+     char *s = (char *)malloc(n + 1);
+@@ -932,6 +1066,8 @@ int64_t ps_sys_http_exchange(
+     return (int64_t)total;
+ }
+ 
++#endif // defined(_WIN32)
++
+ // ---------------------------------------------------------------------------
+ // --cdylib Trap Isolation Boundary (thread-local __blood_export_jmp guard)
+ // ---------------------------------------------------------------------------
+@@ -940,6 +1076,53 @@ int64_t ps_sys_http_exchange(
+ // definitions at link time. In CLI / `blood test` (`RtMode.Program`), these weak
+ // definitions satisfy the linker cleanly.
+ 
++#if defined(_WIN32)
++PS_TLS void *ps__fallback_blood_export_jmp = NULL;
++PS_TLS char ps__fallback_blood_export_err[1024] = {0};
++extern PS_TLS void *__blood_export_jmp;
++extern PS_TLS char __blood_export_err[1024];
++#pragma comment(linker, "/alternatename:__blood_export_jmp=ps__fallback_blood_export_jmp")
++#pragma comment(linker, "/alternatename:__blood_export_err=ps__fallback_blood_export_err")
++
++static PS_TLS char g_ps_last_trap[1024];
++static PS_TLS size_t g_ps_last_trap_len = 0;
++
++int64_t ps__fb_inner_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_compile(uint64_t rt, const uint8_t *src, size_t src_len) { (void)rt; (void)src; (void)src_len; return -999999; }
++int64_t ps__fb_inner_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len) { (void)rt; (void)prog_id; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len) { (void)rt; (void)call_id; (void)is_err; (void)ek; (void)ek_len; (void)vj; (void)vj_len; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) { (void)rt; (void)out; (void)out_len; return -999999; }
++int32_t ps__fb_inner_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) { (void)rt; (void)snap; (void)snap_len; return -999999; }
++int64_t ps__fb_inner_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)aj; (void)aj_len; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
++int64_t ps__fb_inner_trap_self_test(uint32_t kind) { (void)kind; return -999999; }
++
++extern int64_t ps__inner_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_compile(uint64_t rt, const uint8_t *src, size_t src_len);
++extern int64_t ps__inner_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len);
++extern int32_t ps__inner_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len);
++extern int64_t ps__inner_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
++extern int64_t ps__inner_trap_self_test(uint32_t kind);
++
++#pragma comment(linker, "/alternatename:ps__inner_eval=ps__fb_inner_eval")
++#pragma comment(linker, "/alternatename:ps__inner_compile=ps__fb_inner_compile")
++#pragma comment(linker, "/alternatename:ps__inner_eval_compiled=ps__fb_inner_eval_compiled")
++#pragma comment(linker, "/alternatename:ps__inner_eval_resumable=ps__fb_inner_eval_resumable")
++#pragma comment(linker, "/alternatename:ps__inner_resume_call=ps__fb_inner_resume_call")
++#pragma comment(linker, "/alternatename:ps__inner_snapshot_to_bytes=ps__fb_inner_snapshot_to_bytes")
++#pragma comment(linker, "/alternatename:ps__inner_snapshot_from_bytes=ps__fb_inner_snapshot_from_bytes")
++#pragma comment(linker, "/alternatename:ps__inner_session_start=ps__fb_inner_session_start")
++#pragma comment(linker, "/alternatename:ps__inner_session_call=ps__fb_inner_session_call")
++#pragma comment(linker, "/alternatename:ps__inner_session_eval_module=ps__fb_inner_session_eval_module")
++#pragma comment(linker, "/alternatename:ps__inner_trap_self_test=ps__fb_inner_trap_self_test")
++#else
+ __attribute__((weak, visibility("hidden"))) _Thread_local void *__blood_export_jmp = NULL;
+ __attribute__((weak, visibility("hidden"))) _Thread_local char __blood_export_err[1024] = {0};
+ 
+@@ -957,6 +1140,7 @@ __attribute__((weak)) int64_t ps__inner_session_start(uint64_t rt, const uint8_t
+ __attribute__((weak)) int64_t ps__inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)aj; (void)aj_len; (void)out; (void)out_len; return -999999; }
+ __attribute__((weak)) int64_t ps__inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
+ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)kind; return -999999; }
++#endif // defined(_WIN32)
+ 
+ #define PS_GUARD_RECORD_TRAP() do { \
+     size_t _n = strnlen(__blood_export_err, sizeof(g_ps_last_trap) - 1); \
+@@ -975,7 +1159,7 @@ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)ki
+     jmp_buf _jb; \
+     void *_prev = __blood_export_jmp; \
+     __blood_export_err[0] = '\0'; \
+-    if (_setjmp(_jb) == 0) { \
++    if (PS_SETJMP(_jb) == 0) { \
+         __blood_export_jmp = (void *)&_jb; \
+         int64_t _r = (call_expr); \
+         __blood_export_jmp = _prev; \
+@@ -987,7 +1171,7 @@ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)ki
+     } \
+ } while (0)
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
+     size_t n = g_ps_last_trap_len;
+     if (n == 0) return 0;
+@@ -996,43 +1180,45 @@ int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
+     return (int64_t)n;
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
++#if !defined(_WIN32)
+     if (!ps__inner_eval) return -6;
++#endif
+     PS_GUARD_I64(ps__inner_eval(rt, src, src_len, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_compile(uint64_t rt, const uint8_t *src, size_t src_len) {
+     PS_GUARD_I64(ps__inner_compile(rt, src, src_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_eval_compiled(rt, prog_id, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_eval_resumable(rt, src, src_len, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_resume_call(rt, call_id, is_err, ek, ek_len, vj, vj_len, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_snapshot_to_bytes(rt, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int32_t ps_c_guard_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) {
+     jmp_buf _jb;
+     void *_prev = __blood_export_jmp;
+     __blood_export_err[0] = '\0';
+-    if (_setjmp(_jb) == 0) {
++    if (PS_SETJMP(_jb) == 0) {
+         __blood_export_jmp = (void *)&_jb;
+         int32_t _r = ps__inner_snapshot_from_bytes(rt, snap, snap_len);
+         __blood_export_jmp = _prev;
+@@ -1044,22 +1230,22 @@ int32_t ps_c_guard_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t
+     }
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_session_start(rt, src, src_len, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_session_call(rt, nm, nm_len, aj, aj_len, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
+     PS_GUARD_I64(ps__inner_session_eval_module(rt, nm, nm_len, src, src_len, out, out_len));
+ }
+ 
+-__attribute__((visibility("hidden")))
++PS_HIDDEN
+ int64_t ps_c_guard_trap_self_test(uint32_t kind) {
+     PS_GUARD_I64(ps__inner_trap_self_test(kind));
+ }
+\ No newline at end of file
 diff --git a/psychoscript/package.blood b/psychoscript/package.blood
-index 762116d..11e0a96 100644
+index 762116d..e297c3f 100644
 --- a/psychoscript/package.blood
 +++ b/psychoscript/package.blood
-@@ -3,9 +3,9 @@ Package {
+@@ -3,11 +3,12 @@ Package {
      name: "psychoscript"
      src: "src"
      entry: "ps.main"
@@ -15,6 +422,10 @@ index 762116d..11e0a96 100644
      ffi: .Some { value: Ffi {
          symbols: ["ps_*"]
          common: Link { c_sources: ["c/host_trampoline.c"] }
++        windows: Link { c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"] }
+     } }
+ }
+\ No newline at end of file
 diff --git a/psychoscript/src/abi.blood b/psychoscript/src/abi.blood
 index d3b6e4e..38056b9 100644
 --- a/psychoscript/src/abi.blood
@@ -358,7 +769,7 @@ index d3b6e4e..38056b9 100644
  }
  
 diff --git a/psychoscript/src/api.blood b/psychoscript/src/api.blood
-index 7dd8d3a..4565278 100644
+index 7dd8d3a..0fd21f6 100644
 --- a/psychoscript/src/api.blood
 +++ b/psychoscript/src/api.blood
 @@ -109,7 +109,8 @@ fn ps.Value.text(v: ps.Value) -> Option<str> {
@@ -443,26 +854,26 @@ index 7dd8d3a..4565278 100644
  /// on stock Blood 0.0.2 with zero `WinEnvRawSys`, zero `WorkerProcess` serialization, zero `/tmp`,
  /// and zero `/bin/sh`.
 -fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
-+fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
++fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
      provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
  }
  
  /// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
 -fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
-+fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
++fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
      provide { ps.DirectOs } { api_run_inner(spec, script, .None, true) }
  }
  
  /// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
 -fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
-+fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
++fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
      let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
      provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
  }
  
  /// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
 -fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
-+fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
++fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
      let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
      provide { ps.DirectOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
  }
@@ -4012,7 +4423,7 @@ index f86dff1..4febc89 100644
          .Some(value) => value,
          .None => return cli_fail("psychoscript: cannot read ${path}"),
 diff --git a/psychoscript/src/os_abi.blood b/psychoscript/src/os_abi.blood
-index c57f73e..22049c5 100644
+index c57f73e..549cec0 100644
 --- a/psychoscript/src/os_abi.blood
 +++ b/psychoscript/src/os_abi.blood
 @@ -142,6 +142,8 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
@@ -4033,7 +4444,65 @@ index c57f73e..22049c5 100644
      if p.len == 0u64 { return 2i64 }
      if std.text.find_byte_in(p, 0u64, p.len, 0u8) < p.len { return 22i64 }
      os_mkdir_parents(p)
-@@ -421,7 +423,7 @@ priv fn os_str_has_nul(s: str) -> bool {
+@@ -188,6 +190,7 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
+     } catch {
+         std.NotFound { .. } => ".",
+     }
++    if dir.len == 0u64 { dir = "." }
+     let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+     let is_real_host: bool = (seed.0 != 0i32 || seed.1 != 0u64) && std.os.target_os() != 3u8
+     let is_windows: bool = std.os.target_os() == 2u8
+@@ -269,6 +272,13 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
+ }
+ 
+ priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
++    if std.os.target() is .Windows {
++        let parent: str = std.path.parent_in(std.path.PathFlavor.Windows, path) ?? ""
++        if parent.len > 0u64 {
++            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
++        }
++        return
++    }
+     let bs: [u8] = path
+     let last_slash: i64 = -1i64
+     for i in 0..bs.len {
+@@ -311,6 +321,8 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
+ 
+ /// Opens a close-on-exec POSIX pipe (`pipe2(O_CLOEXEC)` on Linux, `pipe` + `fcntl(FD_CLOEXEC)` on macOS).
+ priv fn os_open_cloexec_pipe() -> Result<std.sys.PipePair, i32> needs { std.os.Libc, std.sys.ProcSys } {
++    if std.os.target() is .Windows { return .Err(std.os.ENOSYS) }
++    if std.os.target() is .Wasm { return .Err(std.os.ENOSYS) }
+     let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+     if std.os.linux() {
+         let rc: Result<i32, i32> = try {
+@@ -360,6 +372,8 @@ priv fn os_pipe_drain_nb(
+     store_cap: u64,
+     mut total: u64,
+ ) -> bool needs { std.os.Libc } {
++    if std.os.target() is .Windows { return true }
++    if std.os.target() is .Wasm { return true }
+     loop {
+         let step: Result<i64, i32> = try {
+             .Ok(std.os.Libc.read(fd, mut scratch)?)
+@@ -388,6 +402,8 @@ priv fn os_pipe_drain_nb(
+ 
+ /// Reaps `pid` with blocking `waitpid`, retrying `EINTR`.
+ priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std.sys.ProcSys } {
++    if std.os.target() is .Windows { return }
++    if std.os.target() is .Wasm { return }
+     loop {
+         let step: Result<i32, i32> = try {
+             .Ok(std.sys.ProcSys.wait(pid, mut st, 0i32)?)
+@@ -403,6 +419,8 @@ priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std
+ 
+ /// Non-blocking `waitpid(WNOHANG)` probe, returning `true` when `pid` has exited and been reaped.
+ priv fn os_wait_try_reap(pid: i32, mut st: std.sys.SpawnStatus) -> bool needs { std.sys.ProcSys } {
++    if std.os.target() is .Windows { return true }
++    if std.os.target() is .Wasm { return true }
+     loop {
+         let step: Result<i32, i32> = try {
+             .Ok(std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)?)
+@@ -421,7 +439,7 @@ priv fn os_str_has_nul(s: str) -> bool {
  }
  
  /// Direct, 100% worker-shareable POSIX OS-pipe process executor built strictly on shareable
@@ -4042,7 +4511,34 @@ index c57f73e..22049c5 100644
  /// `std.sys.inherited_env`). Never touches `WinEnvRawSys`, `std.sys.Process`, `/tmp`, or `/bin/sh`:
  /// - Handles BOTH commands with stdin (`has_stdin != 0`) and commands without stdin (`has_stdin == 0`,
  ///   binding fd `0` to `/dev/null`).
-@@ -634,7 +636,7 @@ priv fn os_exec_posix_pipe(
+@@ -439,7 +457,12 @@ priv fn os_exec_posix_pipe(
+ ) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
+     if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
+     for i in 0..24u64 { out_buf[i] = 0u8 }
+-    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
++    if std.os.target() is .Windows {
++        out_buf[0u64] = 2u8
++        os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
++        return 24i64
++    }
++    if std.os.target() is .Wasm {
+         out_buf[0u64] = 2u8
+         os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
+         return 24i64
+@@ -559,7 +582,11 @@ priv fn os_exec_posix_pipe(
+         if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32) }
+         if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2i32) }
+         if spawn_rc == 0i32 && cwd_s.len > 0u64 {
+-            spawn_rc = try { std.sys.ProcSys.actions_dir(mut actions, cwd_s)? } catch { std.os.Errno { code } => code }
++            if std.os.target() is .MacOs {
++                spawn_rc = try { std.sys.ProcSys.actions_dir(mut actions, cwd_s)? } catch { std.os.Errno { code } => code }
++            } else {
++                spawn_rc = std.os.ENOSYS
++            }
+         }
+         if spawn_rc == 0i32 {
+             spawn_rc = std.sys.ProcSys.attrs_init(mut attrs)
+@@ -634,7 +661,7 @@ priv fn os_exec_posix_pipe(
          let scratch_b: std.bytes.Bytes = std.bytes.Bytes.zeroed(8192u64)
          let scratch: [u8] = scratch_b.slice_mut(0u64, 8192u64)
  
@@ -4051,7 +4547,7 @@ index c57f73e..22049c5 100644
              let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
              let poller: std.sys.Poller = match poller_res {
                  .Ok(p) => p,
-@@ -652,10 +654,10 @@ priv fn os_exec_posix_pipe(
+@@ -652,10 +679,10 @@ priv fn os_exec_posix_pipe(
              }
              let reg_ok: bool = try {
                  if in_w >= 0i32 {
@@ -4065,7 +4561,7 @@ index c57f73e..22049c5 100644
                  true
              } catch {
                  std.sys.IoError { .. } => false,
-@@ -784,7 +786,7 @@ priv fn os_exec_posix_pipe(
+@@ -784,7 +811,7 @@ priv fn os_exec_posix_pipe(
          }
          if !reaped {
              if timeout_ns > 0u64 {
@@ -4074,7 +4570,7 @@ index c57f73e..22049c5 100644
                      let wp_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
                      match wp_res {
                          .Err(std.sys.IoError { .. }) => {
-@@ -1009,7 +1011,7 @@ priv fn os_sys_http_exchange_impl(
+@@ -1009,7 +1036,7 @@ priv fn os_sys_http_exchange_impl(
          .None
      }
      let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
@@ -4083,7 +4579,7 @@ index c57f73e..22049c5 100644
      } catch {
          e => .Err(e),
      }
-@@ -1065,7 +1067,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
+@@ -1065,7 +1092,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
      out
  }
  
@@ -4092,15 +4588,320 @@ index c57f73e..22049c5 100644
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
      fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
-@@ -1192,7 +1194,7 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+@@ -1192,7 +1219,299 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
  //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
  // ---------------------------------------------------------------------------
  
 -layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
-+layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
++priv fn os_env_has_key_ci(entries: Vec<str>, name: str) -> bool {
++    for i in 0..entries.len() {
++        let entry: str = entries[i]
++        let eq: u64 = std.text.find_byte_in(entry, 0u64, entry.len, '=')
++        if eq < entry.len && entry[0u64..eq].eq_ignore_ascii_case(name) {
++            return true
++        }
++    }
++    false
++}
++
++priv fn os_append_capped(mut dst: std.bytes.Bytes, chunk: [u8], keep_limit: u64, mut total: u64) {
++    total += chunk.len
++    if dst.len() < keep_limit {
++        let room: u64 = keep_limit - dst.len()
++        let take: u64 = if chunk.len < room { chunk.len } else { room }
++        dst.push_bytes(chunk[0u64..take])
++    }
++}
++
++/// Worker-shareable `process.exec` backed by `std.sys.spawn_io` (IOCP pipes and a
++/// kill-on-close Job Object on Windows; `posix_spawnp` with async-signal-safe `fork`+`chdir`
++/// fallback for static-PIE builds on Linux, avoiding `std.sys.actions_dir`'s `@indirect` reach).
++priv fn os_exec_std_io(
++    argv_buf: [u8], argv_count: u32,
++    env_buf: [u8], env_count: u32,
++    cwd: [u8],
++    stdin_buf: [u8], has_stdin: i32,
++    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
++    mut out_buf: [u8],
++) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
++    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
++    for i in 0..24u64 { out_buf[i] = 0u8 }
++    let argv: Vec<str> = os_split_nul(argv_buf, argv_count)
++    if argv.len() == 0u64 { return -1i64 }
++    if argv[0u64].len == 0u64 {
++        out_buf[0u64] = 2u8
++        os_store_u32_le(mut out_buf, 12u64, 2u32)
++        return 24i64
++    }
++    for i in 0..argv.len() {
++        if os_str_has_nul(argv[i]) {
++            out_buf[0u64] = 2u8
++            os_store_u32_le(mut out_buf, 12u64, 22u32)
++            return 24i64
++        }
++    }
++    let cwd_s: str = std.text.from_utf8_lossy(cwd)
++    if os_str_has_nul(cwd_s) {
++        out_buf[0u64] = 2u8
++        os_store_u32_le(mut out_buf, 12u64, 22u32)
++        return 24i64
++    }
++    if cwd_s.len > 0u64 {
++        let target_cwd: str = try { std.sys.Fs.resolve(cwd_s)? } catch { e => {
++            out_buf[0u64] = 2u8
++            os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
++            return 24i64
++        } }
++        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(target_cwd)?) } catch { e => .Err(e) }
++        match st_res {
++            .Err(e) => {
++                out_buf[0u64] = 2u8
++                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
++                return 24i64
++            }
++            .Ok(st) => {
++                if !(st.kind is std.sys.FileKind.Dir) {
++                    out_buf[0u64] = 2u8
++                    os_store_u32_le(mut out_buf, 12u64, 20u32)
++                    return 24i64
++                }
++            }
++        }
++    }
++    let env_opt: Option<Vec<str>> = if env_count > 0u32 {
++        let el: Vec<str> = os_split_nul(env_buf, env_count)
++        for i in 0..el.len() {
++            if os_str_has_nul(el[i]) {
++                out_buf[0u64] = 2u8
++                os_store_u32_le(mut out_buf, 12u64, 22u32)
++                return 24i64
++            }
++        }
++        if std.os.target() is .Windows {
++            // Windows runtimes (Winsock, CRT, Node) require SystemRoot in an explicit environment block.
++            if !os_env_has_key_ci(el, "SystemRoot") {
++                if std.sys.Env.var("SystemRoot") is .Some(sr) {
++                    if sr.len > 0u64 { el.push("SystemRoot=$sr") }
++                }
++            }
++        }
++        .Some(move el)
++    } else {
++        .None
++    }
++    let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
++        timeout_ms * 1_000_000u64
++    } else {
++        0u64
++    }
++    let prog: str = argv[0u64].clone()
++    let cmd_args: Vec<str> = []
++    for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
++    let cmd: std.sys.Command = std.sys.Command {
++        program: move prog,
++        args: move cmd_args,
++        cwd: move cwd_s,
++        env: move env_opt,
++        stdout: std.sys.Stream.Capture,
++        stderr: std.sys.Stream.Capture,
++        timeout_ns,
++    }
++    let use_stdin: bool = has_stdin != 0i32
++    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
++        stdin: if use_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
++        stdout: std.sys.Stream.Capture,
++        stderr: std.sys.Stream.Capture,
++        own_group: true,
++        reset_sigpipe: !(std.os.target() is .Windows),
++    }
++    let start_ns: u64 = std.sys.Clock.now()
++    let deadline_ns: u64 = if timeout_ns > 0u64 { start_ns.saturating_add(timeout_ns) } else { 0u64 }
++    let keep_limit: u64 = cap_bytes + lookahead_bytes
++    provide { std.sys.SystemProcess } {
++        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
++            .Ok(std.sys.spawn_io(cmd, opts)?)
++        } catch {
++            e => .Err(e),
++        }
++        let child: std.sys.IoChild = match move spawned {
++            .Ok(c) => move c,
++            .Err(e) => {
++                if e.kind is std.sys.IoKind.TimedOut {
++                    out_buf[0u64] = 1u8
++                    return 24i64
++                }
++                out_buf[0u64] = 2u8
++                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
++                return 24i64
++            }
++        }
++        let timed_out: bool = false
++        if use_stdin {
++            if stdin_buf.len > 0u64 {
++                let w_err: Option<std.sys.IoError> = try {
++                    std.sys.IoChild.write_all(mut child, stdin_buf)?
++                    .None
++                } catch {
++                    e => .Some(e),
++                }
++                if w_err is .Some(e) {
++                    if e.kind is std.sys.IoKind.TimedOut {
++                        timed_out = true
++                    }
++                }
++            }
++            if !timed_out {
++                std.sys.IoChild.close_stdin(mut child)
++            }
++        }
++        let so_buf: std.bytes.Bytes = std.bytes.Bytes.new()
++        let se_buf: std.bytes.Bytes = std.bytes.Bytes.new()
++        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
++        let so_total: u64 = 0u64
++        let se_total: u64 = 0u64
++        let out_open: bool = true
++        let err_open: bool = true
++        let slice_ns: u64 = 10_000_000u64
++        while !timed_out && (out_open || err_open) {
++            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                timed_out = true
++                break
++            }
++            if out_open {
++                chunk.clear()
++                let r: Result<u64, std.sys.IoError> = try {
++                    .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, slice_ns)?)
++                } catch {
++                    e => .Err(e),
++                }
++                match r {
++                    .Ok(n) => {
++                        if n == 0u64 { out_open = false }
++                        else { os_append_capped(mut so_buf, chunk.view_of(), keep_limit, mut so_total) }
++                    }
++                    .Err(e) => {
++                        if e.kind is std.sys.IoKind.TimedOut {
++                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                                timed_out = true
++                                break
++                            }
++                        } else {
++                            out_open = false
++                        }
++                    }
++                }
++            }
++            if err_open {
++                chunk.clear()
++                let wait_ns: u64 = if out_open { 0u64 } else { slice_ns }
++                let r: Result<u64, std.sys.IoError> = try {
++                    .Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_ns)?)
++                } catch {
++                    e => .Err(e),
++                }
++                match r {
++                    .Ok(n) => {
++                        if n == 0u64 { err_open = false }
++                        else { os_append_capped(mut se_buf, chunk.view_of(), keep_limit, mut se_total) }
++                    }
++                    .Err(e) => {
++                        if e.kind is std.sys.IoKind.TimedOut {
++                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                                timed_out = true
++                                break
++                            }
++                        } else {
++                            err_open = false
++                        }
++                    }
++                }
++            }
++        }
++        let exited: Option<std.sys.Exit> = .None
++        while !timed_out && exited.is_none() {
++            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                timed_out = true
++                break
++            }
++            let wr: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
++                .Ok(std.sys.IoChild.wait_within(mut child, slice_ns)?)
++            } catch {
++                e => .Err(e),
++            }
++            match wr {
++                .Ok(got) => { exited = got }
++                .Err(e) => {
++                    if e.kind is std.sys.IoKind.TimedOut {
++                        timed_out = true
++                    } else {
++                        break
++                    }
++                }
++            }
++        }
++        if timed_out {
++            std.sys.IoChild.abort(move child)
++            out_buf[0u64] = 1u8
++            return 24i64
++        }
++        let closed_st: std.sys.Exit = try {
++            std.sys.IoChild.close_exit(move child)?
++        } catch {
++            e => {
++                if e.kind is std.sys.IoKind.TimedOut {
++                    out_buf[0u64] = 1u8
++                    return 24i64
++                }
++                std.sys.Exit.Unknown
++            }
++        }
++        let status: std.sys.Exit = exited ?? closed_st
++        out_buf[0u64] = 0u8
++        out_buf[1u64] = if so_total <= cap_bytes { 0u8 } else if so_total <= keep_limit { 1u8 } else { 2u8 }
++        out_buf[2u64] = if se_total <= cap_bytes { 0u8 } else if se_total <= keep_limit { 1u8 } else { 2u8 }
++        match status {
++            std.sys.Exit.Code { code } => {
++                out_buf[3u64] = 1u8
++                os_store_u32_le(mut out_buf, 4u64, code.to_u32())
++            }
++            std.sys.Exit.Signal { number } => {
++                out_buf[3u64] = 2u8
++                os_store_u32_le(mut out_buf, 8u64, number.to_u32())
++            }
++            std.sys.Exit.Unknown => {
++                out_buf[3u64] = 0u8
++            }
++        }
++        let so: [u8] = so_buf.view_of()
++        let se: [u8] = se_buf.view_of()
++        let max_payload: u64 = out_buf.len - 24u64
++        let so_take: u64 = if so.len < max_payload { so.len } else { max_payload }
++        let se_take: u64 = if se.len < max_payload - so_take { se.len } else { max_payload - so_take }
++        os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
++        os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
++        for i in 0..so_take { out_buf[24u64 + i] = so[i] }
++        for i in 0..se_take { out_buf[24u64 + so_take + i] = se[i] }
++        (24u64 + so_take + se_take).to_i64()
++    }
++}
++
++layer ps.DirectOs: ps.OsAbi needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
      fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+@@ -1220,6 +1539,12 @@ layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+         mut out_buf: [u8],
+     ) -> i64 {
++        if std.os.target() is .Windows {
++            return os_exec_std_io(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
++        }
++        if std.os.target() is .Linux {
++            return os_exec_std_io(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
++        }
+         os_exec_posix_pipe(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+     }
+     fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }
 diff --git a/psychoscript/src/promise.blood b/psychoscript/src/promise.blood
 index 58ef0e6..ed76d34 100644
 --- a/psychoscript/src/promise.blood
@@ -4519,7 +5320,7 @@ index 36e8f64..5bb4eb3 100644
          return .Err("Snapshot bytes are too short.")
      }
 diff --git a/psychoscript/src/std_host.blood b/psychoscript/src/std_host.blood
-index 35dccfe..929b954 100644
+index 35dccfe..b821aa2 100644
 --- a/psychoscript/src/std_host.blood
 +++ b/psychoscript/src/std_host.blood
 @@ -198,7 +198,7 @@ fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
@@ -4615,7 +5416,43 @@ index 35dccfe..929b954 100644
      if val_is_str(s) {
          let text: str = str_get_utf8(vm.strs, val_as_id(s))
          let bs: [u8] = text
-@@ -728,7 +800,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
+@@ -312,6 +384,11 @@ fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
+ // ---------------------------------------------------------------------------
+ 
+ fn std_normalize_path(raw: str) -> str {
++    if std.os.target() is .Windows {
++        let norm: str = std.path.normalize_in(std.path.PathFlavor.Windows, raw)
++        if std.path.win_is_verbatim_path(norm) { return norm }
++        return norm.replace("\\", "/")
++    }
+     let bs: [u8] = raw
+     let is_abs: bool = bs.len > 0u64 && bs[0u64] == 47u8
+     let parts: Vec<str> = []
+@@ -351,6 +428,23 @@ fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+     for i in 0..rb.len {
+         if rb[i] == 0u8 { return .Err("${raw}: outside the run's file system scope") }
+     }
++    if std.os.target() is .Windows {
++        let flavor: std.path.PathFlavor = std.path.PathFlavor.Windows
++        let joined_w: str = if std.path.is_abs_in(flavor, raw) || cfg.cwd.len == 0u64 {
++            raw.clone()
++        } else {
++            std.path.join_in(flavor, cfg.cwd, raw)
++        }
++        let norm_w: str = std_normalize_path(joined_w)
++        if !cfg.fs_restricted { return .Ok(norm_w) }
++        for i in 0..cfg.fs_roots.len() {
++            let root_w: str = std_normalize_path(cfg.fs_roots[i])
++            if norm_w.eq_ignore_ascii_case(root_w) || std.path.is_under_in(flavor, norm_w, root_w) {
++                return .Ok(norm_w)
++            }
++        }
++        return .Err("${raw}: outside the run's file system scope")
++    }
+     let joined: str = if rb[0u64] == 47u8 || cfg.cwd.len == 0u64 {
+         raw.clone()
+     } else {
+@@ -728,7 +822,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
  // Native dispatch (800..839)
  // ---------------------------------------------------------------------------
  
@@ -4624,7 +5461,7 @@ index 35dccfe..929b954 100644
      let _ = data
      let _ = is_ctor
      std_ensure_init(mut vm)
-@@ -793,7 +865,7 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
+@@ -793,7 +887,7 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
  /// Sleeps for `ms` milliseconds (capped at 1 hour, respecting VM timeout limits) and resolves to
  /// `undefined`. Matches `rust/crates/psychoscript-std/src/time.rs`: negative, NaN, infinite, or
  /// non-number arguments sleep for 0 ms.
@@ -4633,7 +5470,7 @@ index 35dccfe..929b954 100644
      if !vm_check_clock(mut vm) { return SLOT_UNDEF }
      let wait_ms: u64 = 0u64
      if args.len() > 0u64 {
-@@ -935,7 +1007,8 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -935,7 +1029,8 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      if is_secret {
          let vb: [u8] = val_str_v
          let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, vb)
@@ -4643,7 +5480,7 @@ index 35dccfe..929b954 100644
      }
      val_str(str_alloc(mut vm.strs, val_str_v))
  }
-@@ -944,7 +1017,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -944,7 +1039,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
  // fs.read / fs.write / fs.list / fs.stat / fs.remove
  // ---------------------------------------------------------------------------
  
@@ -4652,7 +5489,7 @@ index 35dccfe..929b954 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
          return std_reject_promise(mut vm, e)
-@@ -1068,12 +1141,33 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1068,12 +1163,33 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
              return std_reject_promise(mut vm, e)
          }
          let sid: u32 = str_alloc(mut vm.strs, sealed.text)
@@ -4688,7 +5525,7 @@ index 35dccfe..929b954 100644
      }
      if !has_encoding {
          let vec: Vec<u8> = []
-@@ -1090,7 +1184,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1090,7 +1206,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      std_reject_promise(mut vm, e)
  }
  
@@ -4697,7 +5534,7 @@ index 35dccfe..929b954 100644
      if args.len() < 2u64 || !val_is_str(args[0u64]) {
          let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
          return std_reject_promise(mut vm, e)
-@@ -1133,7 +1227,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
+@@ -1133,7 +1249,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -4706,7 +5543,7 @@ index 35dccfe..929b954 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
          return std_reject_promise(mut vm, e)
-@@ -1182,7 +1276,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1182,7 +1298,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      std_resolve_promise(mut vm, val_obj(oid))
  }
  
@@ -4715,7 +5552,7 @@ index 35dccfe..929b954 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
      }
-@@ -1249,7 +1343,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1249,7 +1365,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      std_resolve_promise(mut vm, val_obj(arr_id))
  }
  
@@ -4724,7 +5561,7 @@ index 35dccfe..929b954 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
      }
-@@ -1281,7 +1375,7 @@ fn std_bytes_has_nul(b: [u8]) -> bool {
+@@ -1281,7 +1397,7 @@ fn std_bytes_has_nul(b: [u8]) -> bool {
      false
  }
  
@@ -4733,7 +5570,7 @@ index 35dccfe..929b954 100644
      if args.len() == 0u64 || val_is_lbl(args[0u64]) || !val_is_obj(args[0u64]) {
          return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
      }
-@@ -1351,11 +1445,12 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+@@ -1351,11 +1467,12 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
                      if ename.len == 0u64 || ename.contains("=") || std_bytes_has_nul(ename) {
                          return std_reject_coded(mut vm, "TypeError", "an environment variable name is non-empty and has no '=' or NUL", "")
                      }
@@ -4748,7 +5585,7 @@ index 35dccfe..929b954 100644
                  }
              }
              let in_s: Slot = std_opt_field(mut vm, opt, "stdin")
-@@ -1380,7 +1475,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+@@ -1380,7 +1497,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
      let argv_b: std.bytes.Bytes = std.bytes.Bytes.new()
      let prog_raw_bytes: Vec<u8> = []
      for i in 0..argc {
@@ -4757,7 +5594,7 @@ index 35dccfe..929b954 100644
          if !val_is_str(item) {
              return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
          }
-@@ -1605,12 +1700,12 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
+@@ -1605,12 +1722,12 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
      if do_seal {
          let h: str = secret_seal_vm(mut vm.std_state.secrets, made)
          let sid: u32 = str_alloc(mut vm.strs, h)
@@ -4772,7 +5609,7 @@ index 35dccfe..929b954 100644
      if args.len() < 2u64 {
          return std_reject_coded(mut vm, "TypeError", "digest requires an algorithm and data", "")
      }
-@@ -1653,7 +1748,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
+@@ -1653,7 +1770,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
      std_resolve_promise(mut vm, out)
  }
  
@@ -4781,7 +5618,7 @@ index 35dccfe..929b954 100644
      if args.len() < 3u64 {
          return std_reject_coded(mut vm, "TypeError", "importKey requires format, keyData, and algorithm", "")
      }
-@@ -1708,7 +1803,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
+@@ -1708,7 +1825,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
      std_resolve_promise(mut vm, val_obj(oid))
  }
  
@@ -4790,7 +5627,7 @@ index 35dccfe..929b954 100644
      if args.len() < 3u64 {
          return std_reject_coded(mut vm, "TypeError", "sign requires algorithm, key, and data", "")
      }
-@@ -1750,7 +1845,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
+@@ -1750,7 +1867,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
      std_resolve_promise(mut vm, out)
  }
  
@@ -4799,7 +5636,7 @@ index 35dccfe..929b954 100644
      if args.len() < 4u64 {
          return std_reject_coded(mut vm, "TypeError", "verify requires algorithm, key, signature, and data", "")
      }
-@@ -1888,10 +1983,11 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
+@@ -1888,10 +2005,11 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
          }
      }
      let handle: str = secret_seal_vm(mut vm.std_state.secrets, out)
@@ -4813,7 +5650,7 @@ index 35dccfe..929b954 100644
      if !vm_check_random(mut vm) {
          let e: Slot = vm.exception
          vm.has_exception = false
-@@ -2073,7 +2169,7 @@ priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
+@@ -2073,7 +2191,7 @@ priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
      eoid < vm.heap.objs.len() && vm.heap.objs[eoid].kind == KIND_ARRAY
  }
  
@@ -4822,7 +5659,7 @@ index 35dccfe..929b954 100644
      let proto: i32 = if has_file_name { std_file_proto_id(vm) } else { std_blob_proto_id(vm) }
      let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
      let sz: u64 = data.len()
-@@ -2098,11 +2194,11 @@ priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has
+@@ -2098,11 +2216,11 @@ priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has
      val_obj(oid)
  }
  
@@ -4836,7 +5673,7 @@ index 35dccfe..929b954 100644
      let out: Vec<u8> = []
      if val_is_undef(parts_slot) { return .Some(out) }
      let it_opt: Option<Slot> = iter_get_ctx(mut vm, parts_slot, 0u32)
-@@ -2111,7 +2207,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+@@ -2111,7 +2229,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
          let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
          let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
          if pair.1 { break }
@@ -4845,7 +5682,7 @@ index 35dccfe..929b954 100644
          if std_is_blob_obj(mut vm, part) {
              let bs: Slot = std_opt_field(mut vm, part, "_bytes")
              let chunk: Vec<u8> = std_extract_bytes(vm, bs) ?? []
-@@ -2144,7 +2240,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+@@ -2144,7 +2262,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
      .Some(out)
  }
  
@@ -4854,7 +5691,7 @@ index 35dccfe..929b954 100644
      if !is_ctor {
          vm_throw_type(mut vm, "Blob is not callable without new")
          return SLOT_UNDEF
-@@ -2168,7 +2264,7 @@ priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
+@@ -2168,7 +2286,7 @@ priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
      std_make_blob_obj(mut vm, move data, mime, false, "")
  }
  
@@ -4863,7 +5700,7 @@ index 35dccfe..929b954 100644
      if !is_ctor {
          vm_throw_type(mut vm, "File is not callable without new")
          return SLOT_UNDEF
-@@ -2210,7 +2306,7 @@ priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
+@@ -2210,7 +2328,7 @@ priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
      std_make_blob_obj_lm(mut vm, move data, mime, true, fname, has_lm, lm_ms)
  }
  
@@ -4872,7 +5709,7 @@ index 35dccfe..929b954 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let len_i: i64 = data.len().to_i64()
-@@ -2305,7 +2401,7 @@ priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
+@@ -2305,7 +2423,7 @@ priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
  
  /// Serializes a `FormData` object as `multipart/form-data`, returning `(bytes, content_type)`.
  @overflow(wrap)
@@ -4881,7 +5718,7 @@ index 35dccfe..929b954 100644
      let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(12u64)
      let rsl: [u8] = rbuf.slice_mut(0u64, 12u64)
      let rrc: i64 = OsAbi.sys_random(mut rsl)
-@@ -2328,7 +2424,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+@@ -2328,7 +2446,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
          for i in 0..n {
              if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
                  let ename: str = std_multipart_escape_name(pair.0)
@@ -4890,7 +5727,7 @@ index 35dccfe..929b954 100644
                  out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${ename}\"")
                  if std_is_blob_obj(mut vm, val_s) {
                      let fn_slot: Slot = std_opt_field(mut vm, val_s, "name")
-@@ -2358,7 +2454,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+@@ -2358,7 +2476,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
      (vec, "multipart/form-data; boundary=${boundary}")
  }
  
@@ -4899,7 +5736,7 @@ index 35dccfe..929b954 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let txt: str = std.text.from_utf8_lossy(data.view_of())
-@@ -2366,14 +2462,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2366,14 +2484,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, val_str(sid))
  }
  
@@ -4916,7 +5753,7 @@ index 35dccfe..929b954 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let ab: Slot = std_make_array_buffer(mut vm, move data)
-@@ -2413,7 +2509,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
+@@ -2413,7 +2531,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
      val_obj(oid)
  }
  
@@ -4925,7 +5762,7 @@ index 35dccfe..929b954 100644
      let es: Slot = std_opt_field(mut vm, this_val, "_entries")
      if !val_is_obj(es) { return .None }
      let oid: u64 = val_as_id(es).to_u64()
-@@ -2432,7 +2528,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
+@@ -2432,7 +2550,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
      .Some((kstr, vm.heap.arrays[pp][1u64]))
  }
  
@@ -4934,7 +5771,7 @@ index 35dccfe..929b954 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2447,7 +2543,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
+@@ -2447,7 +2565,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
      SLOT_NULL
  }
  
@@ -4943,7 +5780,7 @@ index 35dccfe..929b954 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2465,7 +2561,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
+@@ -2465,7 +2583,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
      val_obj(out_id)
  }
  
@@ -4952,7 +5789,7 @@ index 35dccfe..929b954 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2480,7 +2576,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
+@@ -2480,7 +2598,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
      SLOT_FALSE
  }
  
@@ -4961,7 +5798,7 @@ index 35dccfe..929b954 100644
      if args.len() < 2u64 {
          vm_throw_type(mut vm, "FormData requires name and value arguments")
          return SLOT_UNDEF
-@@ -2508,8 +2604,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+@@ -2508,8 +2626,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
              std_make_blob_obj_lm(mut vm, move raw_b, mime, true, named, has_lm, lm_ms)
          }
      } else {
@@ -4972,7 +5809,7 @@ index 35dccfe..929b954 100644
      }
      let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
      let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
-@@ -2542,7 +2639,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+@@ -2542,7 +2661,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
      SLOT_UNDEF
  }
  
@@ -4981,7 +5818,7 @@ index 35dccfe..929b954 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2560,7 +2657,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
+@@ -2560,7 +2679,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
      SLOT_UNDEF
  }
  
@@ -4990,7 +5827,7 @@ index 35dccfe..929b954 100644
      if args.len() == 0u64 || !ops_is_callable(vm, args[0u64]) {
          vm_throw_type(mut vm, "FormData.forEach expects a callback function")
          return SLOT_UNDEF
-@@ -2583,7 +2680,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot
+@@ -2583,7 +2702,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot
      SLOT_UNDEF
  }
  
@@ -4999,7 +5836,7 @@ index 35dccfe..929b954 100644
      let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
      let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
      if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
-@@ -2729,7 +2826,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
+@@ -2729,7 +2848,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
      .None
  }
  
@@ -5008,7 +5845,7 @@ index 35dccfe..929b954 100644
      if !val_is_obj(this_val) { return "" }
      let hs: Slot = std_opt_field(mut vm, this_val, "headers")
      if !val_is_obj(hs) { return "" }
-@@ -2747,7 +2844,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str
+@@ -2747,7 +2866,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str
      out
  }
  
@@ -5017,7 +5854,7 @@ index 35dccfe..929b954 100644
      if !val_is_obj(this_val) {
          return .Err(std_reject_coded(mut vm, "TypeError", "Invalid Response receiver", ""))
      }
-@@ -2821,7 +2918,7 @@ priv fn std_make_response_obj(
+@@ -2821,7 +2940,7 @@ priv fn std_make_response_obj(
      val_obj(oid)
  }
  
@@ -5026,7 +5863,7 @@ index 35dccfe..929b954 100644
      if val_is_obj(this_val) {
          let soid: u32 = val_as_id(this_val)
          std_set_own_prop(mut vm, soid, "_disturbed", SLOT_TRUE, PROP_HIDDEN)
-@@ -2833,7 +2930,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
+@@ -2833,7 +2952,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -5035,7 +5872,7 @@ index 35dccfe..929b954 100644
      if !val_is_obj(this_val) {
          vm_throw_type(mut vm, "Invalid ReadableStream receiver")
          return SLOT_UNDEF
-@@ -2856,7 +2953,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs {
+@@ -2856,7 +2975,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs {
      val_obj(roid)
  }
  
@@ -5044,7 +5881,7 @@ index 35dccfe..929b954 100644
      let done_s: Slot = std_opt_field(mut vm, this_val, "_done")
      let already_done: bool = val_is_bool(done_s) && val_as_bool(done_s)
      let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
-@@ -2892,7 +2989,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
+@@ -2892,7 +3011,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
      std_resolve_promise(mut vm, val_obj(res_oid))
  }
  
@@ -5053,7 +5890,7 @@ index 35dccfe..929b954 100644
      if val_is_obj(this_val) {
          std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
      }
-@@ -2907,7 +3004,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
+@@ -2907,7 +3026,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -5062,7 +5899,7 @@ index 35dccfe..929b954 100644
      let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
      if val_is_obj(stream_s) {
          std_set_own_prop(mut vm, val_as_id(stream_s), "locked", SLOT_FALSE, PROP_DEFAULT)
-@@ -2915,24 +3012,38 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
+@@ -2915,24 +3034,38 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
      SLOT_UNDEF
  }
  
@@ -5105,7 +5942,7 @@ index 35dccfe..929b954 100644
          .None => {
              if vm.has_exception {
                  let e: Slot = vm.exception
-@@ -2944,7 +3055,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2944,7 +3077,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      }
  }
  
@@ -5114,7 +5951,7 @@ index 35dccfe..929b954 100644
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
          .Err(rej) => return rej,
-@@ -2953,7 +3064,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
+@@ -2953,7 +3086,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
      std_resolve_promise(mut vm, u)
  }
  
@@ -5123,7 +5960,7 @@ index 35dccfe..929b954 100644
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
          .Err(rej) => return rej,
-@@ -2962,7 +3073,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
+@@ -2962,7 +3095,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
      std_resolve_promise(mut vm, b)
  }
  
@@ -5132,7 +5969,7 @@ index 35dccfe..929b954 100644
      let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
-@@ -2972,7 +3083,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2972,7 +3105,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, blob)
  }
  
@@ -5141,7 +5978,7 @@ index 35dccfe..929b954 100644
      let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
-@@ -3118,11 +3229,12 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
+@@ -3118,11 +3251,12 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
      std_resolve_promise(mut vm, fd)
  }
  
@@ -5157,7 +5994,7 @@ index 35dccfe..929b954 100644
      let method: str = "GET"
      let redirect_mode: str = "follow"
      let seal_opt: Option<SealSpec> = .None
-@@ -3155,7 +3267,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3155,7 +3289,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          }
          let rs: Slot = std_opt_field(mut vm, init, "redirect")
          if val_is_str(rs) { redirect_mode = str_get_utf8(vm.strs, val_as_id(rs)) }
@@ -5166,7 +6003,7 @@ index 35dccfe..929b954 100644
          if val_is_obj(hs) {
              let hoid: u32 = val_as_id(hs)
              let hk: u8 = vm.heap.objs[hoid.to_u64()].kind
-@@ -3173,17 +3285,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3173,17 +3307,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                      let pr: Prop = vm.heap.objs[hoid.to_u64()].props[i]
                      if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
                      let k: str = str_get_utf8(vm.strs, pr.key)
@@ -5188,7 +6025,7 @@ index 35dccfe..929b954 100644
          if !val_is_nullish(bs_slot) {
              if method == "GET" || method == "HEAD" {
                  return std_reject_coded(mut vm, "TypeError", "A ${method} request has no body.", "")
-@@ -3543,12 +3656,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3543,12 +3678,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          let out_hkeys: Vec<str> = resp.header_keys
          let out_hvals: Vec<str> = resp.header_vals
          let out_body: Vec<u8> = resp.body
@@ -5215,7 +6052,7 @@ index 35dccfe..929b954 100644
              let new_body: Vec<u8> = []
              for i in 0..sb.len { new_body.push(sb[i]) }
              out_body = move new_body
-@@ -3566,6 +3693,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3566,6 +3715,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          let resp_obj: Slot = std_make_response_obj(
              mut vm, resp.status, resp.status_text, final_url, redirected, out_hkeys, out_hvals, move out_body,
          )
