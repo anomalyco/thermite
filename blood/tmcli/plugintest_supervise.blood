@@ -23,6 +23,8 @@ fn tmcli.pt_parent() -> Option<u64> needs { std.sys.Env } {
 /// Non-blocking check for whether child `pid` has ended, returning its exit status when reaped directly.
 /// On hosts without /proc (such as macOS), `kill(pid, 0)` stays Ok for unreaped zombies, so waitpid(WNOHANG) is used.
 fn tmcli.pt_poll(pid: u32) -> Option<Option<std.sys.Exit>> needs { std.sys.Host, std.tasks.Tasks, std.sys.ProcSys } {
+    if std.os.target() is .Windows { return .Some(.Some(std.sys.Exit.Unknown)) }
+    if std.os.target() is .Wasm { return .Some(.Some(std.sys.Exit.Unknown)) }
     let stat: Option<str> = thermite.store_read_text("/proc/$pid/stat") ?? .None
     match stat {
         .Some(text) => {
@@ -47,8 +49,98 @@ fn tmcli.pt_poll(pid: u32) -> Option<Option<std.sys.Exit>> needs { std.sys.Host,
     }
 }
 
+/// Inherits the current environment on Windows, replacing THERMITE_PLUGIN_TEST_PARENT.
+priv fn pt_worker_env(parent_pid: u32) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key: str = std.text.from_utf8_lossy(entry.key.view_of())
+        if key.len == 0 || key.eq_ignore_ascii_case(tmcli.PLUGIN_TEST_PARENT) { continue }
+        let val: str = std.text.from_utf8_lossy(entry.value.view_of())
+        out.push("$key=$val")
+    }
+    out.push("${tmcli.PLUGIN_TEST_PARENT}=$parent_pid")
+    out
+}
+
+/// Windows supervisor for `thermite plugin test`: spawns this binary directly inside a
+/// kill-on-close Job Object (`own_group: true`) without relying on `/usr/bin/env`, `/proc`,
+/// `waitpid`, or `/bin/kill`.
+priv fn pt_supervise_windows(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { thermite.Diag } {
+    let fix: str = "check that the thermite binary can start itself, and run the command again"
+    let self_pid: u32 = std.sys.Process.pid()
+    let scratch: str = thermite.pt_scratch(self_pid.to_u64())
+    let exe: str = try { std.sys.Process.self_path()? } catch {
+        e => fail thermite.diag("E_PLUGIN_TEST", "plugin test can't find its own binary: ${thermite.io_text(e)}", fix),
+    }
+    let w: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+        e => fail thermite.diag("E_PLUGIN_TEST", "plugin test can't watch for SIGINT and SIGTERM: ${thermite.io_text(e)}", fix),
+    }
+    let cmd: std.sys.Command = std.sys.command(exe)
+    for a in raw { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(pt_worker_env(self_pid))
+    let out_file: str = "$scratch.stdout"
+    let err_file: str = "$scratch.stderr"
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: out_file.clone() },
+        stderr: std.sys.Stream.File { path: err_file.clone() },
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => .Err(e),
+    }
+    let child: std.sys.IoChild = match move started {
+        .Ok(c) => move c,
+        .Err(e) => {
+            std.sys.Fs.remove(out_file) ?? ()
+            std.sys.Fs.remove(err_file) ?? ()
+            std.sys.Signals.close(move w) ?? ()
+            fail thermite.diag("E_PLUGIN_TEST", "plugin test can't start its worker: ${thermite.io_text(e)}", fix)
+        },
+    }
+    let stopped: i32 = 0i32
+    let reaped: Option<std.sys.Exit> = .None
+    loop {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { std.sys.IoError { .. } => .None }
+        if got is .Some(s) {
+            stopped = std.sys.Signal.number(s)
+            break
+        }
+        let polled: Option<std.sys.Exit> = try { std.sys.IoChild.try_wait(mut child)? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if polled is .Some(exit) {
+            reaped = .Some(exit)
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000i64 })
+    }
+    let status: std.sys.Exit = if stopped != 0i32 {
+        std.sys.IoChild.abort(move child)
+        std.sys.Exit.Unknown
+    } else {
+        let closed: std.sys.Exit = match (try std.sys.IoChild.close_exit(move child)) {
+            .Ok(st) => st,
+            .Err(_) => std.sys.Exit.Unknown,
+        }
+        reaped ?? closed
+    }
+    std.sys.Signals.close(move w) ?? ()
+    thermite.pt_remove_scratch(scratch)
+    pt_pass_on(out_file, false)
+    pt_pass_on(err_file, true)
+    if stopped != 0i32 { std.sys.Process.exit((128i32 + stopped).to_u8()) }
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => if number < 128u8 { 128u8 + number } else { tmcli.EXIT_FAILED },
+        std.sys.Exit.Unknown => tmcli.EXIT_FAILED,
+    }
+}
+
 /// thermite plugin test as a supervisor: the exit code the command ends with.
 fn tmcli.pt_supervise(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.sys.ProcSys } fails { thermite.Diag } {
+    if std.os.target() is .Windows { return pt_supervise_windows(raw)? }
     let fix: str = "check that the thermite binary can start itself, and run the command again"
     let scratch: str = thermite.pt_scratch(std.sys.Process.pid().to_u64())
     let exe: str = try { std.sys.Process.self_path()? } catch {

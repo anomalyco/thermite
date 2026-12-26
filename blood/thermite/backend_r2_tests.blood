@@ -58,7 +58,7 @@ test "R2 keys load lazily, support THERMITE_ENCRYPTION_KEY and files, and fail c
         thermite_store_fill(key_file, std.bytes.of_str(key_hex), false)?
         let world_file = thermite.join(root, "world.key")
         std.sys.Fs.write(world_file, std.bytes.of_str(key_hex))?
-        {
+        if !(std.os.target() is .Windows) {
             let wfd = std.sys.Fs.open(world_file, .Read)?
             defer std.sys.close_quiet(move wfd)
             provide { std.os.Libc } { std.os.fchmod(wfd.borrow().raw_fd(), 420)? }
@@ -106,11 +106,13 @@ test "R2 keys load lazily, support THERMITE_ENCRYPTION_KEY and files, and fail c
             thermite.PtEnvBox.set(file_env)
             assert thermite.project_key(pinned_scope)? == dev_key
 
-            // Non-0600 THERMITE_R2_KEY_FILE is rejected.
-            let bad_mode = jv.obj()
-            jv.Json.set(mut bad_mode, "THERMITE_R2_KEY_FILE", jv.s(world_file))
-            thermite.PtEnvBox.set(bad_mode)
-            assert try { let _ = thermite.project_key(pinned_scope)?; false } catch { d => d.code == "E_STATE_KEY" }
+            if !(std.os.target() is .Windows) {
+                // Non-0600 THERMITE_R2_KEY_FILE is rejected on POSIX (Windows uses NTFS ACLs).
+                let bad_mode = jv.obj()
+                jv.Json.set(mut bad_mode, "THERMITE_R2_KEY_FILE", jv.s(world_file))
+                thermite.PtEnvBox.set(bad_mode)
+                assert try { let _ = thermite.project_key(pinned_scope)?; false } catch { d => d.code == "E_STATE_KEY" }
+            }
 
             // Legacy THERMITE_R2_KEY_FILE alias works.
             let legacy_env = jv.obj()

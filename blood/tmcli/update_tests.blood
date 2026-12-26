@@ -38,6 +38,14 @@ test "install method detection covers direct, npm, brew, thorn, aur, system and 
     // source build (no receipt)
     let src2 = tmcli.detect_install("/home/u/dev/thermite/blood/out/thermite", .None, .None)
     assert src2.method == "source" && src2.guide == tmcli.INSTALL_CMD
+
+    if std.os.target() is .Windows {
+        let win_npm = tmcli.detect_install("C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@anomaly\\thermite\\bin\\thermite.exe", .None, .None)
+        assert win_npm.method == "npm"
+        let win_receipt = "{\"app\":\"thermite\",\"artifact\":\"cli\",\"channel\":\"stable\",\"method\":\"direct\",\"root\":\"C:\\\\tools\\\\thermite\"}"
+        let win_direct = tmcli.detect_install("C:\\tools\\thermite\\thermite.exe", .None, .Some(win_receipt))
+        assert win_direct.method == "direct" && win_direct.channel == "stable"
+    }
 }
 
 test "release origin override allows only loopback 127.0.0.1" {

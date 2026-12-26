@@ -1,7 +1,7 @@
 namespace thermite;
 
 priv fn thermite_store_test_root() -> str needs { std.sys.Host } {
-    thermite.join(std.sys.Env.var("TMPDIR") ?? ".", "thermite-store-${thermite.hex(std.sys.Random.bytes(12) ?? [])}")
+    thermite.join(std.sys.temp_dir(), "thermite-store-${thermite.hex(std.sys.Random.bytes(12) ?? [])}")
 }
 
 test "the store writes state with its backup, stages, locks, consumers and the key" {
@@ -271,7 +271,9 @@ test "store reuses only byte-identical private plans, including the pinned reads
         thermite.Store.save_plan(store, ".", "dev", id, plan)?
         let first = std.sys.Fs.stat(path)?
         assert thermite_store_private(first)
-        assert (std.sys.Fs.stat(thermite.parent(path))?.mode & 511u16) == 448u16
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.stat(thermite.parent(path))?.mode & 511u16) == 448u16
+        }
         thermite.Store.save_plan(store, ".", "dev", id, plan)?
         assert std.sys.Fs.stat(path)?.inode == first.inode
 
@@ -282,12 +284,14 @@ test "store reuses only byte-identical private plans, including the pinned reads
         let loaded = thermite.Store.load_plan(store, ".", "dev", "abc")? ?? jv.null()
         assert jv.Json.eq(loaded, plan)
 
-        // Identical contents in a legacy mode must be republished privately.
-        let fd = std.sys.Fs.open(path, .Read)?
-        defer std.sys.close_quiet(move fd)
-        provide { std.os.Libc } { std.os.fchmod(fd.borrow().raw_fd(), 420)? }
-        thermite.Store.save_plan(store, ".", "dev", id, plan)?
-        assert thermite_store_private(std.sys.Fs.stat(path)?)
+        if !(std.os.target() is .Windows) {
+            // Identical contents in a legacy mode must be republished privately.
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.close_quiet(move fd)
+            provide { std.os.Libc } { std.os.fchmod(fd.borrow().raw_fd(), 420)? }
+            thermite.Store.save_plan(store, ".", "dev", id, plan)?
+            assert thermite_store_private(std.sys.Fs.stat(path)?)
+        }
         assert std.sys.Fs.read_text(path)? == jv.Json.pretty(plan)
         assert thermite.store_list_names(thermite.parent(path)).len() == 1
     }

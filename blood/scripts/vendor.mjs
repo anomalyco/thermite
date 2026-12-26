@@ -23,7 +23,7 @@ const assets = join(root, "blood/scripts/vendor")
 const lockfile = join(root, "blood/vendor.lock.json")
 const lock = JSON.parse(readFileSync(lockfile))
 const sources = {
-  blood: { http: "pkg/http", schedule: "pkg/schedule", tls: "pkg/tls", "tls.io": "pkg/tls/io", xml: "pkg/xml", tar: "pkg/tar", zip: "pkg/zip" },
+  blood: { html: "pkg/html", http: "pkg/http", schedule: "pkg/schedule", tls: "pkg/tls", "tls.io": "pkg/tls/io", xml: "pkg/xml", tar: "pkg/tar", zip: "pkg/zip" },
   psychoscript: { psychoscript: "blood/psychoscript", regex: "blood/pkg/regex" },
 }
 
@@ -120,7 +120,7 @@ function reproduce(source, stage, rev, checkout) {
     }
   }
   const patch = readFileSync(join(assets, `${source}.patch`), "utf8")
-  execFileSync("git", ["apply", "--no-index", `--directory=${stage}`, "-"], { cwd: root, input: patch })
+  execFileSync("git", ["-c", "core.autocrlf=false", "apply", "--no-index", `--directory=${stage}`, "-"], { cwd: root, input: patch })
   return commit
 }
 

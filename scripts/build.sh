@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source blood/scripts/toolchain.sh
-[[ $(blood --version) == "blood 0.0.19 ("* ]] || { echo "Install pinned Blood per blood/CONTRIBUTING.md" >&2; exit 1; }
+[[ $(blood --version) == "blood 0.0.23 ("* ]] || { echo "Install pinned Blood per blood/CONTRIBUTING.md" >&2; exit 1; }
 # Limit concurrent code generation on a cold build, especially in CI.
 export BLOOD_JOBS="${BLOOD_JOBS:-1}" BLOOD_THREADS="${BLOOD_THREADS:-2}"
 export TMPDIR="${TMPDIR:-$PWD/blood/out/tmp}"

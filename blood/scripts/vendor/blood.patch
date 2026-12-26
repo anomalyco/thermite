@@ -1,21 +1,3 @@
---- a/http/client/client.blood
-+++ b/http/client/client.blood
-@@ -345,12 +345,12 @@
-         out.push(":")
-         out.push_u64(port.to_u64())
-     }
-+    out.push("\r\n")
-+    if !http.headers_have(headers, "user-agent") { out.push("User-Agent: blood\r\n") }
-     if (hflags & REQ_HDR_ACCEPT) == 0u8 {
--        out.push("\r\nUser-Agent: blood\r\nAccept: ")
-+        out.push("Accept: ")
-         out.push(accept)
-         out.push("\r\n")
--    } else {
--        out.push("\r\nUser-Agent: blood\r\n")
-     }
-     if (hflags & REQ_HDR_CONN) == 0u8 {
-         out.push(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
 --- a/tar/header.blood
 +++ b/tar/header.blood
 @@ -186,10 +186,10 @@
@@ -23,10 +5,11 @@
  /// decoded. The owning reader resolves text from the same block before advancing.
  @derive(Copy)
 -priv struct RawHeader {
-+pub struct RawHeader {
-     priv layout: Layout
+-    priv layout: Layout
 -    priv kind_flag: u8
 -    priv size: u64
++pub struct RawHeader {
++    pub layout: Layout
 +    pub kind_flag: u8
 +    pub size: u64
      priv mode: u32

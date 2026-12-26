@@ -4,8 +4,9 @@
 // Run it after changing one of them (node blood/scripts/embed_scaffold.mjs --check says whether the file is current).
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const root = new URL("../..", import.meta.url).pathname
+const root = fileURLToPath(new URL("../..", import.meta.url))
 const out = join(root, "blood/thermite/scaffold_templates.blood")
 
 // A Blood string literal, as embed.mjs writes one.

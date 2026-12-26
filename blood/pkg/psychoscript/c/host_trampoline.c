@@ -1,3 +1,19 @@
+#if defined(_WIN32)
+#include <errno.h>
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define PS_HIDDEN
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define PS_TLS thread_local
+#else
+#define PS_TLS _Thread_local
+#endif
+#define PS_SETJMP(jb) setjmp(jb)
+#else
 #define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
@@ -28,6 +44,10 @@
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
+#define PS_HIDDEN __attribute__((visibility("hidden")))
+#define PS_TLS _Thread_local
+#define PS_SETJMP(jb) _setjmp(jb)
+#endif
 
 // ---------------------------------------------------------------------------
 // Host function, namespace, label-hook, and fetch-hook indirect trampolines
@@ -52,7 +72,7 @@ typedef int64_t (*ps_label_hook_t)(
     const uint8_t *json_ptr, size_t json_len,
     uint8_t *out_ptr, size_t out_len);
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_host(
     uint64_t fp,
     uint64_t user_data,
@@ -72,7 +92,7 @@ int64_t ps_c_invoke_host(
         out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_ns_keys(
     uint64_t fp,
     uint64_t user_data,
@@ -85,7 +105,7 @@ int64_t ps_c_invoke_ns_keys(
         out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_label_decide(
     uint64_t fp,
     uint64_t user_data,
@@ -96,7 +116,7 @@ int64_t ps_c_invoke_label_decide(
         user_data, json_ptr, json_len, out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_label_derive(
     uint64_t fp,
     uint64_t user_data,
@@ -107,7 +127,7 @@ int64_t ps_c_invoke_label_derive(
         user_data, json_ptr, json_len, out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_fetch(
     uint64_t fp,
     uint64_t user_data,
@@ -118,7 +138,7 @@ int64_t ps_c_invoke_fetch(
         user_data, req_ptr, req_len, out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_module(
     uint64_t fp,
     uint64_t user_data,
@@ -132,8 +152,8 @@ int64_t ps_c_invoke_module(
 // Single-call >64 KiB host reply buffer (thread-local): a C callback with a large answer may call
 // ps_host_write_reply(ptr, len) and return its result (-102 = PS_CB_TLS_REPLY) so the VM reads
 // the full answer without invoking a non-idempotent callback a second time.
-static _Thread_local uint8_t *g_ps_tls_reply = NULL;
-static _Thread_local size_t g_ps_tls_reply_len = 0;
+static PS_TLS uint8_t *g_ps_tls_reply = NULL;
+static PS_TLS size_t g_ps_tls_reply_len = 0;
 
 int64_t ps_host_write_reply(const uint8_t *ptr, size_t len) {
     free(g_ps_tls_reply);
@@ -148,12 +168,12 @@ int64_t ps_host_write_reply(const uint8_t *ptr, size_t len) {
     return -102; // PS_CB_TLS_REPLY
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_reply_len(void) {
     return (int64_t)g_ps_tls_reply_len;
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
     size_t n = g_ps_tls_reply_len;
     size_t cp = n < out_len ? n : out_len;
@@ -170,6 +190,120 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
 // POSIX OS leaves for psychoscript-std (random, env, bounded fs, process, net)
 // ---------------------------------------------------------------------------
 
+#if defined(_WIN32)
+// Thermite runs PsychoScript through ps.DirectOs / ps.NoOs over Blood's std.sys
+// rather than the C-ABI ps.CAbiOs leaves below. Provide explicit ENOSYS / error
+// stubs here so the vendored package compiles cleanly on Windows until an
+// upstream psychoscript revision with full Windows C-ABI OS leaves is vendored.
+static void ps_store_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+PS_HIDDEN
+int64_t ps_sys_random(uint8_t *out_ptr, size_t out_len) {
+    (void)out_ptr;
+    (void)out_len;
+    return -1;
+}
+
+PS_HIDDEN
+int64_t ps_sys_env_get(
+    const uint8_t *name_ptr, size_t name_len,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)name_ptr; (void)name_len; (void)out_ptr; (void)out_len;
+    return -1;
+}
+
+PS_HIDDEN
+int64_t ps_sys_fs_read_bounded(
+    const uint8_t *path_ptr, size_t path_len,
+    uint64_t max_bytes,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)path_ptr; (void)path_len; (void)max_bytes; (void)out_ptr; (void)out_len;
+    return -(1000 + ENOSYS);
+}
+
+PS_HIDDEN
+int64_t ps_sys_fs_write_atomic(
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *data_ptr, size_t data_len,
+    int32_t mode) {
+    (void)path_ptr; (void)path_len; (void)data_ptr; (void)data_len; (void)mode;
+    return ENOSYS;
+}
+
+PS_HIDDEN
+int64_t ps_sys_fs_stat(
+    const uint8_t *path_ptr, size_t path_len,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)path_ptr; (void)path_len; (void)out_ptr; (void)out_len;
+    return -(1000 + ENOSYS);
+}
+
+PS_HIDDEN
+int64_t ps_sys_fs_list(
+    const uint8_t *path_ptr, size_t path_len,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)path_ptr; (void)path_len; (void)out_ptr; (void)out_len;
+    return -(1000 + ENOSYS);
+}
+
+PS_HIDDEN
+int64_t ps_sys_fs_remove(
+    const uint8_t *path_ptr, size_t path_len,
+    int32_t recursive) {
+    (void)path_ptr; (void)path_len; (void)recursive;
+    return -(1000 + ENOSYS);
+}
+
+PS_HIDDEN
+int64_t ps_sys_proc_exec(
+    const uint8_t *argv_buf, size_t argv_len, uint32_t argv_count,
+    const uint8_t *env_buf, size_t env_len, uint32_t env_count,
+    const uint8_t *cwd_ptr, size_t cwd_len,
+    const uint8_t *stdin_ptr, size_t stdin_len, int32_t has_stdin,
+    uint64_t timeout_ms,
+    uint64_t cap_bytes,
+    uint64_t lookahead_bytes,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)argv_buf; (void)argv_len;
+    (void)env_buf; (void)env_len; (void)env_count;
+    (void)cwd_ptr; (void)cwd_len;
+    (void)stdin_ptr; (void)stdin_len; (void)has_stdin;
+    (void)timeout_ms; (void)cap_bytes; (void)lookahead_bytes;
+    if (out_len < 24 || !out_ptr || argv_count == 0) return -1;
+    memset(out_ptr, 0, 24);
+    out_ptr[0] = 2;
+    ps_store_u32_le(out_ptr + 12, (uint32_t)ENOSYS);
+    return 24;
+}
+
+PS_HIDDEN
+int64_t ps_sys_dns_resolve(
+    const uint8_t *host_ptr, size_t host_len,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)host_ptr; (void)host_len; (void)out_ptr; (void)out_len;
+    return -1;
+}
+
+PS_HIDDEN
+int64_t ps_sys_http_exchange(
+    const uint8_t *ip_ptr, size_t ip_len,
+    uint32_t port,
+    int32_t is_ipv6,
+    const uint8_t *req_ptr, size_t req_len,
+    uint32_t timeout_ms,
+    uint64_t max_resp,
+    uint8_t *out_ptr, size_t out_len) {
+    (void)ip_ptr; (void)ip_len; (void)port; (void)is_ipv6;
+    (void)req_ptr; (void)req_len; (void)timeout_ms; (void)max_resp;
+    (void)out_ptr; (void)out_len;
+    return -1;
+}
+#else
 static char *ps_dup_cstr(const uint8_t *p, size_t n) {
     if (memchr(p, 0, n) != NULL) return NULL;
     char *s = (char *)malloc(n + 1);
@@ -932,6 +1066,8 @@ int64_t ps_sys_http_exchange(
     return (int64_t)total;
 }
 
+#endif // defined(_WIN32)
+
 // ---------------------------------------------------------------------------
 // --cdylib Trap Isolation Boundary (thread-local __blood_export_jmp guard)
 // ---------------------------------------------------------------------------
@@ -940,6 +1076,53 @@ int64_t ps_sys_http_exchange(
 // definitions at link time. In CLI / `blood test` (`RtMode.Program`), these weak
 // definitions satisfy the linker cleanly.
 
+#if defined(_WIN32)
+PS_TLS void *ps__fallback_blood_export_jmp = NULL;
+PS_TLS char ps__fallback_blood_export_err[1024] = {0};
+extern PS_TLS void *__blood_export_jmp;
+extern PS_TLS char __blood_export_err[1024];
+#pragma comment(linker, "/alternatename:__blood_export_jmp=ps__fallback_blood_export_jmp")
+#pragma comment(linker, "/alternatename:__blood_export_err=ps__fallback_blood_export_err")
+
+static PS_TLS char g_ps_last_trap[1024];
+static PS_TLS size_t g_ps_last_trap_len = 0;
+
+int64_t ps__fb_inner_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_compile(uint64_t rt, const uint8_t *src, size_t src_len) { (void)rt; (void)src; (void)src_len; return -999999; }
+int64_t ps__fb_inner_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len) { (void)rt; (void)prog_id; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len) { (void)rt; (void)call_id; (void)is_err; (void)ek; (void)ek_len; (void)vj; (void)vj_len; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) { (void)rt; (void)out; (void)out_len; return -999999; }
+int32_t ps__fb_inner_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) { (void)rt; (void)snap; (void)snap_len; return -999999; }
+int64_t ps__fb_inner_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)aj; (void)aj_len; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
+int64_t ps__fb_inner_trap_self_test(uint32_t kind) { (void)kind; return -999999; }
+
+extern int64_t ps__inner_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_compile(uint64_t rt, const uint8_t *src, size_t src_len);
+extern int64_t ps__inner_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len);
+extern int32_t ps__inner_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len);
+extern int64_t ps__inner_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len);
+extern int64_t ps__inner_trap_self_test(uint32_t kind);
+
+#pragma comment(linker, "/alternatename:ps__inner_eval=ps__fb_inner_eval")
+#pragma comment(linker, "/alternatename:ps__inner_compile=ps__fb_inner_compile")
+#pragma comment(linker, "/alternatename:ps__inner_eval_compiled=ps__fb_inner_eval_compiled")
+#pragma comment(linker, "/alternatename:ps__inner_eval_resumable=ps__fb_inner_eval_resumable")
+#pragma comment(linker, "/alternatename:ps__inner_resume_call=ps__fb_inner_resume_call")
+#pragma comment(linker, "/alternatename:ps__inner_snapshot_to_bytes=ps__fb_inner_snapshot_to_bytes")
+#pragma comment(linker, "/alternatename:ps__inner_snapshot_from_bytes=ps__fb_inner_snapshot_from_bytes")
+#pragma comment(linker, "/alternatename:ps__inner_session_start=ps__fb_inner_session_start")
+#pragma comment(linker, "/alternatename:ps__inner_session_call=ps__fb_inner_session_call")
+#pragma comment(linker, "/alternatename:ps__inner_session_eval_module=ps__fb_inner_session_eval_module")
+#pragma comment(linker, "/alternatename:ps__inner_trap_self_test=ps__fb_inner_trap_self_test")
+#else
 __attribute__((weak, visibility("hidden"))) _Thread_local void *__blood_export_jmp = NULL;
 __attribute__((weak, visibility("hidden"))) _Thread_local char __blood_export_err[1024] = {0};
 
@@ -957,6 +1140,7 @@ __attribute__((weak)) int64_t ps__inner_session_start(uint64_t rt, const uint8_t
 __attribute__((weak)) int64_t ps__inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)aj; (void)aj_len; (void)out; (void)out_len; return -999999; }
 __attribute__((weak)) int64_t ps__inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
 __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)kind; return -999999; }
+#endif // defined(_WIN32)
 
 #define PS_GUARD_RECORD_TRAP() do { \
     size_t _n = strnlen(__blood_export_err, sizeof(g_ps_last_trap) - 1); \
@@ -975,7 +1159,7 @@ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)ki
     jmp_buf _jb; \
     void *_prev = __blood_export_jmp; \
     __blood_export_err[0] = '\0'; \
-    if (_setjmp(_jb) == 0) { \
+    if (PS_SETJMP(_jb) == 0) { \
         __blood_export_jmp = (void *)&_jb; \
         int64_t _r = (call_expr); \
         __blood_export_jmp = _prev; \
@@ -987,7 +1171,7 @@ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)ki
     } \
 } while (0)
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
     size_t n = g_ps_last_trap_len;
     if (n == 0) return 0;
@@ -996,43 +1180,45 @@ int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
     return (int64_t)n;
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
+#if !defined(_WIN32)
     if (!ps__inner_eval) return -6;
+#endif
     PS_GUARD_I64(ps__inner_eval(rt, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_compile(uint64_t rt, const uint8_t *src, size_t src_len) {
     PS_GUARD_I64(ps__inner_compile(rt, src, src_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_eval_compiled(rt, prog_id, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_eval_resumable(rt, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_resume_call(rt, call_id, is_err, ek, ek_len, vj, vj_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_snapshot_to_bytes(rt, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int32_t ps_c_guard_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) {
     jmp_buf _jb;
     void *_prev = __blood_export_jmp;
     __blood_export_err[0] = '\0';
-    if (_setjmp(_jb) == 0) {
+    if (PS_SETJMP(_jb) == 0) {
         __blood_export_jmp = (void *)&_jb;
         int32_t _r = ps__inner_snapshot_from_bytes(rt, snap, snap_len);
         __blood_export_jmp = _prev;
@@ -1044,22 +1230,22 @@ int32_t ps_c_guard_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t 
     }
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_session_start(rt, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_session_call(rt, nm, nm_len, aj, aj_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_session_eval_module(rt, nm, nm_len, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_trap_self_test(uint32_t kind) {
     PS_GUARD_I64(ps__inner_trap_self_test(kind));
 }

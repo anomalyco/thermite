@@ -10,8 +10,8 @@ pub struct thermite.Stack {
 }
 
 pub fn thermite.open(directory: str) -> thermite.Stack needs { std.sys.Fs, std.sys.Env } {
-    let dir = if std.sys.Fs.exists(directory) ?? false { std.sys.Fs.resolve(directory) ?? directory.clone() } else { directory.clone() }
-    thermite.Stack { dir, machine: thermite.machine() }
+    let raw = if std.sys.Fs.exists(directory) ?? false { std.sys.Fs.resolve(directory) ?? directory.clone() } else { directory.clone() }
+    thermite.Stack { dir: thermite.slash_path(raw), machine: thermite.machine() }
 }
 
 pub struct thermite.Stage {

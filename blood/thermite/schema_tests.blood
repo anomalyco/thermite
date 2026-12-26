@@ -19,7 +19,7 @@ test "thermite schema prints what the Rust host printed in the parity cases" {
     provide { std.sys.Host } {
         let fixture: jv.Json = jv.parse(std.sys.Fs.read_text("parity/fixtures/schema.json")?)?
         let files: jv.Json = jv.Json.get(fixture, "files")
-        let scratch: str = "/tmp/thermite-blood-schema-test"
+        let scratch: str = thermite.join(std.sys.temp_dir(), "thermite-blood-schema-test")
         try { std.sys.Fs.remove_tree(scratch)? } catch { std.sys.IoError { .. } => () }
         for k in 0..files.keys.len() {
             if files.keys[k].starts_with("plugins/demo/") {

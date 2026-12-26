@@ -83,19 +83,61 @@ fn thermite.top_level(path: str) -> str {
     path.clone()
 }
 
-fn thermite.tidy(path: str) -> str { std.path.normalize(path) }
+/// Converts Windows directory separators to `/` on non-verbatim paths so internal
+/// paths, stack names, lockfile keys and pack hashes stay portable. No-op on POSIX.
+pub fn thermite.slash_path(path: str) -> str {
+    if std.os.target() is .Windows {
+        if !std.path.win_is_verbatim_path(path) && path.contains("\\") {
+            return path.replace("\\", "/")
+        }
+    }
+    path.clone()
+}
+
+fn thermite.tidy(path: str) -> str {
+    if std.os.target() is .Windows {
+        return thermite.slash_path(std.path.normalize_in(std.path.PathFlavor.Windows, path))
+    }
+    std.path.normalize(path)
+}
 
 // Like Path::join, an empty child adds a trailing slash.
 fn thermite.join(a: str, b: str) -> str {
+    if std.os.target() is .Windows {
+        let flavor = std.path.PathFlavor.Windows
+        if b.len == 0 && a.len != 0 && !std.path.is_sep_in(flavor, a.byte(a.len - 1)) {
+            return "${thermite.slash_path(a)}/"
+        }
+        return thermite.slash_path(std.path.join_in(flavor, a, b))
+    }
     if b.len == 0 && a.len != 0 && !a.ends_with("/") { return "$a/" }
     std.path.join(a, b)
 }
 
 fn thermite.parent(path: str) -> str {
+    if std.os.target() is .Windows {
+        let flavor = std.path.PathFlavor.Windows
+        return match try std.path.parent_in(flavor, path) {
+            .Ok(p) => thermite.slash_path(p),
+            .Err(_) => if std.path.is_root_in(flavor, path) { thermite.slash_path(path) } else { "" },
+        }
+    }
     std.path.parent(path) ?? (if path.starts_with("/") { "/" } else { "" })
 }
 
 fn thermite.file_name(path: str) -> str {
+    if std.os.target() is .Windows {
+        let flavor = std.path.PathFlavor.Windows
+        return std.path.file_name_in(flavor, path) ?? {
+            if path != "." && std.path.is_root_in(flavor, path) { return "" }
+            let s = thermite.slash_path(path)
+            let end = std.path.trim_slashes(s)
+            if end == 0 { return "" }
+            if end >= 2 && s[(end - 2)..end] == ".." { return ".." }
+            if s.byte(end - 1) == '.' { return "." }
+            ""
+        }
+    }
     // std.path treats final dot components as absent; the lock records them literally.
     std.path.file_name(path) ?? {
         let end = std.path.trim_slashes(path)
@@ -107,6 +149,17 @@ fn thermite.file_name(path: str) -> str {
 
 /// `path` relative to `base` when it is under it: the steps after `base`, or None.
 fn thermite.strip_prefix(path: str, base: str) -> Option<str> {
+    if std.os.target() is .Windows {
+        let p = thermite.slash_path(path)
+        let b0 = thermite.slash_path(base)
+        if p.eq_ignore_ascii_case(b0) { return .Some("") }
+        if b0.len == 0 { return .Some(p) }
+        let b: str = if b0.ends_with("/") { b0 } else { "$b0/" }
+        if p.len >= b.len && p.byte(b.len - 1) == '/' && p[0..b.len].eq_ignore_ascii_case(b) {
+            return .Some(p[b.len..p.len].clone())
+        }
+        return .None
+    }
     if path == base { return .Some("") }
     // Rust's Path::strip_prefix of an empty path strips nothing.
     if base.len == 0 { return .Some(path.clone()) }
@@ -135,6 +188,23 @@ test "paths tidy as Rust's do" {
     assert thermite.file_name("/x/y/") == "y"
     assert thermite.join("/root", "a") == "/root/a"
     assert thermite.strip_prefix("/r/a/b", "/r") == .Some("a/b")
+    if std.os.target() is .Windows {
+        assert thermite.tidy("C:\\work\\a\\..\\b") == "C:/work/b"
+        assert thermite.join("C:\\root", "a") == "C:/root/a"
+        assert thermite.join("C:\\root", "D:\\other") == "D:/other"
+        assert thermite.join("C:\\root", "") == "C:/root/"
+        assert thermite.parent("C:\\a\\b\\c.js") == "C:/a/b"
+        assert thermite.parent("C:\\a") == "C:/"
+        assert thermite.parent("C:\\") == "C:/"
+        assert thermite.file_name("C:\\x\\y\\") == "y"
+        assert thermite.file_name("C:\\") == ""
+        assert thermite.file_name(".") == "."
+        assert thermite.file_name("..") == ".."
+        assert thermite.parent(".") == ""
+        assert thermite.strip_prefix("c:\\r\\a\\b", "C:/r") == .Some("a/b")
+        assert thermite.strip_prefix("C:\\r", "C:/r") == .Some("")
+        assert thermite.strip_prefix("C:\\other\\a", "C:/r") == .None
+    }
 }
 
 test "a diff names the leaves that differ" {

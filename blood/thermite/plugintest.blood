@@ -408,7 +408,7 @@ pub fn thermite.Stack.test_plugin(target: thermite.Stack, path: str, options: th
         // Independent hosts in the same process must never share a test project.
         let scratch = match options.supervisor {
             .Some(pid) => thermite.pt_scratch(pid),
-            .None => "${std.sys.temp_dir()}/thermite-plugin-test-${thermite.hex(seed)}",
+            .None => thermite.join(std.sys.temp_dir(), "thermite-plugin-test-${thermite.hex(seed)}"),
         }
         defer { thermite.pt_remove_scratch(scratch) }
         provide { thermite.MachineEnvOf } {
@@ -445,9 +445,7 @@ fn thermite.pt_remove_scratch(scratch: str) needs { std.sys.Host } {
 /// Where the cases of this run make their projects: a folder of this process's own under TMPDIR, or under the
 /// system's temporary directory when TMPDIR isn't set (Rust: `plugintest::scratch`).
 fn thermite.pt_scratch(owner: u64) -> str needs { std.sys.Host } {
-    let tmp: str = thermite.env("TMPDIR") ?? "/tmp"
-    if tmp.len == 0 { tmp = "/tmp" }
-    thermite.join(tmp, "thermite-plugin-test-$owner")
+    thermite.join(std.sys.temp_dir(), "thermite-plugin-test-$owner")
 }
 
 

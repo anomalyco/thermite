@@ -9,6 +9,11 @@ fn thermite.identity_inputs() -> Map<str, str> needs { std.sys.Host } {
     for name in ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HOME", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"] {
         if std.sys.Env.var(name) is .Some(value) { env.insert(name.clone(), value.clone()) }
     }
+    if std.os.target() is .Windows {
+        if std.sys.home_dir() is .Some(home) {
+            if (env.lookup_str("HOME") ?? "").len == 0 { env.insert("HOME", home) }
+        }
+    }
     env
 }
 

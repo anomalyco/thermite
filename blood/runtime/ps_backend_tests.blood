@@ -41,3 +41,75 @@ test "driver zip preserves binary bytes, order and executable mode through the s
         assert rt_tt_done(rt.run(rt_tt_driver_spec("zip"), script)) == "true"
     }
 }
+
+test "psychoscript FsScope preserves cwd drive and confines Windows paths" {
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let open_cfg: ps.StdConfig = ps.std_config_default()
+    open_cfg.cwd = "D:\\proj"
+    assert ps.std_fs_resolve_in(open_cfg, "\\foo", win) == .Ok("D:/foo")
+    assert ps.std_fs_resolve_in(open_cfg, "/foo/bar", win) == .Ok("D:/foo/bar")
+    assert ps.std_fs_resolve_in(open_cfg, "C:\\other", win) == .Ok("C:/other")
+
+    let wcfg: ps.StdConfig = ps.std_config_default()
+    wcfg.fs_restricted = true
+    wcfg.cwd = "D:\\sandbox\\root"
+    wcfg.fs_roots = ["D:\\sandbox\\root\\"]
+
+    assert ps.std_fs_resolve_in(wcfg, ".", win) is .Ok(_)
+    assert ps.std_fs_resolve_in(wcfg, "creds.json", win) is .Ok(_)
+    assert ps.std_fs_resolve_in(wcfg, "sub/file.txt", win) is .Ok(_)
+    assert ps.std_fs_resolve_in(wcfg, "sub\\file.txt", win) is .Ok(_)
+    assert ps.std_fs_resolve_in(wcfg, "sub\\..\\ok.txt", win) is .Ok(_)
+    assert ps.std_fs_resolve_in(wcfg, "d:/SANDBOX/root/ok.txt", win) is .Ok(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\sandbox\\root\\ok.txt", win) == .Ok("D:/sandbox/root/ok.txt")
+
+    assert ps.std_fs_resolve_in(wcfg, "..\\secret.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "../secret.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "D:\\sandbox\\root2\\a.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "C:\\sandbox\\root\\a.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\foo", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "/etc/passwd", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "D:rel.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\\\?\\D:\\sandbox\\root\\a.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\\\.\\pipe\\ps", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "//./pipe/ps", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "//?/D:/sandbox/root/a.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\\\server", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\\\", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "\\\\server\\share\\a.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "creds.json:stream", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "sub\\.. \\secret.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "file.", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "file ", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "NUL", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "sub\\con.txt", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "PRN", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "AUX.log", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "COM1", win) is .Err(_)
+    assert ps.std_fs_resolve_in(wcfg, "LPT9.dat", win) is .Err(_)
+
+    // Unanchored rooted path with empty cwd must fail closed on Windows.
+    let wempty: ps.StdConfig = ps.std_config_default()
+    wempty.fs_restricted = true
+    wempty.fs_roots = ["D:\\sandbox\\root"]
+    assert ps.std_fs_resolve_in(wempty, "\\sandbox\\root\\a.txt", win) is .Err(_)
+
+    // Incomplete UNC and non-DriveAbs roots are ignored when restricted.
+    let wbad_root: ps.StdConfig = ps.std_config_default()
+    wbad_root.fs_restricted = true
+    wbad_root.cwd = "D:\\sandbox\\root"
+    wbad_root.fs_roots = ["\\\\server", "D:rel", "\\\\?\\D:\\sandbox\\root"]
+    assert ps.std_fs_resolve_in(wbad_root, "ok.txt", win) is .Err(_)
+
+    // POSIX flavor keeps backslash as a literal filename character and stays case-sensitive.
+    if !(std.os.target() is .Windows) {
+        let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+        let pcfg: ps.StdConfig = ps.std_config_default()
+        pcfg.fs_restricted = true
+        pcfg.cwd = "/srv/root"
+        pcfg.fs_roots = ["/srv/root"]
+        assert ps.std_fs_resolve_in(pcfg, "a\\b", posix) is .Ok(_)
+        assert ps.std_fs_resolve_in(pcfg, "../etc/passwd", posix) is .Err(_)
+        assert ps.std_fs_resolve_in(pcfg, "/srv/ROOT/a", posix) is .Err(_)
+    }
+}
