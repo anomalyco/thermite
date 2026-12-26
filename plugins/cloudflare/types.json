@@ -665,6 +665,36 @@
                   "scriptName": "string"
                 }
               },
+              "federated_credential": {
+                "object": {
+                  "provider": {
+                    "type": {
+                      "enum": [
+                        "aws",
+                        "gcp",
+                        "anthropic",
+                        "openai"
+                      ]
+                    },
+                    "required": true
+                  },
+                  "audience": "string",
+                  "roleArn": "string",
+                  "region": "string",
+                  "workloadIdentityProvider": "string",
+                  "serviceAccount": "string",
+                  "scopes": {
+                    "list": "string"
+                  },
+                  "subject": "string",
+                  "targetUrl": "string",
+                  "organizationId": "string",
+                  "federationRuleId": "string",
+                  "serviceAccountId": "string",
+                  "workspaceId": "string",
+                  "identityProviderId": "string"
+                }
+              },
               "hyperdrive": {
                 "object": {
                   "id": {
@@ -708,6 +738,26 @@
                   "certificateId": {
                     "type": "string",
                     "required": true
+                  }
+                }
+              },
+              "oidc_token": {
+                "object": {
+                  "audience": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "alg": {
+                    "enum": [
+                      "ES256",
+                      "RS256"
+                    ]
+                  },
+                  "typ": {
+                    "enum": [
+                      "JWT",
+                      "oauth-wag+jwt"
+                    ]
                   }
                 }
               },
