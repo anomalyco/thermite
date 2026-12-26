@@ -4423,7 +4423,7 @@ index f86dff1..4febc89 100644
          .Some(value) => value,
          .None => return cli_fail("psychoscript: cannot read ${path}"),
 diff --git a/psychoscript/src/os_abi.blood b/psychoscript/src/os_abi.blood
-index c57f73e..549cec0 100644
+index c57f73e..7874d91 100644
 --- a/psychoscript/src/os_abi.blood
 +++ b/psychoscript/src/os_abi.blood
 @@ -142,6 +142,8 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
@@ -4588,7 +4588,7 @@ index c57f73e..549cec0 100644
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
      fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
-@@ -1192,7 +1219,299 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+@@ -1192,7 +1219,483 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
  //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
  // ---------------------------------------------------------------------------
  
@@ -4605,12 +4605,114 @@ index c57f73e..549cec0 100644
 +}
 +
 +priv fn os_append_capped(mut dst: std.bytes.Bytes, chunk: [u8], keep_limit: u64, mut total: u64) {
-+    total += chunk.len
++    total = total.saturating_add(chunk.len)
 +    if dst.len() < keep_limit {
 +        let room: u64 = keep_limit - dst.len()
 +        let take: u64 = if chunk.len < room { chunk.len } else { room }
 +        dst.push_bytes(chunk[0u64..take])
 +    }
++}
++
++priv fn os_is_efbig(e: std.sys.IoError) -> bool {
++    if e.kind is std.sys.IoKind.Other { code } {
++        return code == 27i32 || code == std.os.EFBIG
++    }
++    false
++}
++
++@derive(Copy)
++priv enum OsReadStep {
++    Data,
++    Eof,
++    Idle,
++    Overflow,
++    Failed,
++}
++
++priv fn os_read_io_once(
++    mut child: std.sys.IoChild,
++    is_err: bool,
++    wait_ns: u64,
++    mut chunk: std.bytes.Bytes,
++    mut dst: std.bytes.Bytes,
++    keep_limit: u64,
++    mut total: u64,
++) -> OsReadStep {
++    chunk.clear()
++    let r: Result<u64, std.sys.IoError> = if is_err {
++        try { .Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_ns)?) } catch { e => .Err(e) }
++    } else {
++        try { .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns)?) } catch { e => .Err(e) }
++    }
++    match r {
++        .Ok(n) => {
++            if n == 0u64 { return .Eof }
++            os_append_capped(mut dst, chunk.view_of(), keep_limit, mut total)
++            .Data
++        }
++        .Err(e) => {
++            if e.kind is std.sys.IoKind.TimedOut { .Idle }
++            else if os_is_efbig(e) { .Overflow }
++            else { .Failed }
++        }
++    }
++}
++
++/// Non-blocking drain of buffered and ready bytes from both streams so `IoChild`'s
++/// internal capture buffers stay bounded. Returns `false` on a fatal read error.
++priv fn os_drain_ready_io(
++    mut child: std.sys.IoChild,
++    mut out_open: bool,
++    mut err_open: bool,
++    mut chunk: std.bytes.Bytes,
++    mut so_buf: std.bytes.Bytes,
++    mut se_buf: std.bytes.Bytes,
++    keep_limit: u64,
++    mut so_total: u64,
++    mut se_total: u64,
++    max_steps: u64,
++    stop_past_cap: bool,
++) -> bool {
++    for _step in 0..max_steps {
++        if stop_past_cap && (!out_open || so_total > keep_limit) && (!err_open || se_total > keep_limit) {
++            break
++        }
++        let progressed: bool = false
++        if out_open && (!stop_past_cap || so_total <= keep_limit) {
++            match os_read_io_once(mut child, false, 0u64, mut chunk, mut so_buf, keep_limit, mut so_total) {
++                .Data => { progressed = true }
++                .Eof => { out_open = false }
++                .Idle => ()
++                .Overflow => {
++                    if !err_open { return false }
++                    if se_total <= keep_limit { se_total = keep_limit.saturating_add(1u64) }
++                    if !(os_read_io_once(mut child, true, 0u64, mut chunk, mut se_buf, keep_limit, mut se_total) is .Data) {
++                        return false
++                    }
++                    progressed = true
++                }
++                .Failed => return false,
++            }
++        }
++        if err_open && (!stop_past_cap || se_total <= keep_limit) {
++            match os_read_io_once(mut child, true, 0u64, mut chunk, mut se_buf, keep_limit, mut se_total) {
++                .Data => { progressed = true }
++                .Eof => { err_open = false }
++                .Idle => ()
++                .Overflow => {
++                    if !out_open { return false }
++                    if so_total <= keep_limit { so_total = keep_limit.saturating_add(1u64) }
++                    if !(os_read_io_once(mut child, false, 0u64, mut chunk, mut so_buf, keep_limit, mut so_total) is .Data) {
++                        return false
++                    }
++                    progressed = true
++                }
++                .Failed => return false,
++            }
++        }
++        if !progressed { break }
++    }
++    true
 +}
 +
 +/// Worker-shareable `process.exec` backed by `std.sys.spawn_io` (IOCP pipes and a
@@ -4716,7 +4818,7 @@ index c57f73e..549cec0 100644
 +    }
 +    let start_ns: u64 = std.sys.Clock.now()
 +    let deadline_ns: u64 = if timeout_ns > 0u64 { start_ns.saturating_add(timeout_ns) } else { 0u64 }
-+    let keep_limit: u64 = cap_bytes + lookahead_bytes
++    let keep_limit: u64 = cap_bytes.saturating_add(lookahead_bytes)
 +    provide { std.sys.SystemProcess } {
 +        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
 +            .Ok(std.sys.spawn_io(cmd, opts)?)
@@ -4736,24 +4838,8 @@ index c57f73e..549cec0 100644
 +            }
 +        }
 +        let timed_out: bool = false
-+        if use_stdin {
-+            if stdin_buf.len > 0u64 {
-+                let w_err: Option<std.sys.IoError> = try {
-+                    std.sys.IoChild.write_all(mut child, stdin_buf)?
-+                    .None
-+                } catch {
-+                    e => .Some(e),
-+                }
-+                if w_err is .Some(e) {
-+                    if e.kind is std.sys.IoKind.TimedOut {
-+                        timed_out = true
-+                    }
-+                }
-+            }
-+            if !timed_out {
-+                std.sys.IoChild.close_stdin(mut child)
-+            }
-+        }
++        let io_failed: bool = false
++        let exited: Option<std.sys.Exit> = .None
 +        let so_buf: std.bytes.Bytes = std.bytes.Bytes.new()
 +        let se_buf: std.bytes.Bytes = std.bytes.Bytes.new()
 +        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -4762,78 +4848,168 @@ index c57f73e..549cec0 100644
 +        let out_open: bool = true
 +        let err_open: bool = true
 +        let slice_ns: u64 = 10_000_000u64
-+        while !timed_out && (out_open || err_open) {
++        let in_off: u64 = 0u64
++        let in_open: bool = use_stdin
++        if in_open && stdin_buf.len == 0u64 {
++            std.sys.IoChild.close_stdin(mut child)
++            in_open = false
++        }
++        // Write stdin in bounded 64 KiB chunks, draining stdout/stderr between chunks so
++        // IoChild's internal buffers never grow to MAX_CAPTURE_BYTES and hit EFBIG.
++        while !timed_out && !io_failed && in_open {
 +            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
 +                timed_out = true
 +                break
 +            }
-+            if out_open {
-+                chunk.clear()
-+                let r: Result<u64, std.sys.IoError> = try {
-+                    .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, slice_ns)?)
++            let rem_in: u64 = stdin_buf.len - in_off
++            let step_in: u64 = if rem_in > 65536u64 { 65536u64 } else { rem_in }
++            let wr_in: Result<u64, std.sys.IoError> = try {
++                .Ok(std.sys.IoChild.write_some(mut child, stdin_buf[in_off..(in_off + step_in)])?)
++            } catch {
++                e => .Err(e),
++            }
++            let blocked: bool = false
++            match wr_in {
++                .Ok(n) => {
++                    in_off += n
++                    if in_off >= stdin_buf.len {
++                        std.sys.IoChild.close_stdin(mut child)
++                        in_open = false
++                    }
++                }
++                .Err(e) => {
++                    if e.kind is std.sys.IoKind.WouldBlock {
++                        blocked = true
++                    } else if e.kind is std.sys.IoKind.BrokenPipe {
++                        std.sys.IoChild.close_stdin(mut child)
++                        in_open = false
++                    } else if e.kind is std.sys.IoKind.TimedOut {
++                        timed_out = true
++                        break
++                    } else {
++                        // Do not silently swallow EFBIG or other write errors as truncated stdin.
++                        io_failed = true
++                        break
++                    }
++                }
++            }
++            if !os_drain_ready_io(mut child, mut out_open, mut err_open, mut chunk, mut so_buf, mut se_buf, keep_limit, mut so_total, mut se_total, 64u64, false) {
++                io_failed = true
++                break
++            }
++            if blocked {
++                let tw: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
++                    .Ok(std.sys.IoChild.try_wait(mut child)?)
 +                } catch {
 +                    e => .Err(e),
 +                }
-+                match r {
-+                    .Ok(n) => {
-+                        if n == 0u64 { out_open = false }
-+                        else { os_append_capped(mut so_buf, chunk.view_of(), keep_limit, mut so_total) }
-+                    }
-+                    .Err(e) => {
-+                        if e.kind is std.sys.IoKind.TimedOut {
-+                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
-+                                timed_out = true
-+                                break
-+                            }
-+                        } else {
-+                            out_open = false
++                match tw {
++                    .Ok(got) => {
++                        if got is .Some(st_exit) {
++                            exited = .Some(st_exit)
++                            std.sys.IoChild.close_stdin(mut child)
++                            in_open = false
++                            break
 +                        }
++                    }
++                    .Err(_) => {
++                        io_failed = true
++                        break
++                    }
++                }
++                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
++            }
++        }
++        while !timed_out && !io_failed && (out_open || err_open) {
++            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                timed_out = true
++                break
++            }
++            if exited.is_none() {
++                let tw: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
++                    .Ok(std.sys.IoChild.try_wait(mut child)?)
++                } catch {
++                    e => .Err(e),
++                }
++                match tw {
++                    .Ok(got) => { exited = got }
++                    .Err(_) => {
++                        io_failed = true
++                        break
++                    }
++                }
++            }
++            if exited.is_some() {
++                // Direct child already exited: drain buffered/ready bytes without waiting for a
++                // background grandchild that still holds stdout or stderr open.
++                if !os_drain_ready_io(mut child, mut out_open, mut err_open, mut chunk, mut so_buf, mut se_buf, keep_limit, mut so_total, mut se_total, 1024u64, true) {
++                    io_failed = true
++                }
++                break
++            }
++            let wait_ns: u64 = if deadline_ns > 0u64 {
++                let now_ns: u64 = std.sys.Clock.now()
++                if now_ns >= deadline_ns {
++                    timed_out = true
++                    break
++                }
++                let left: u64 = deadline_ns - now_ns
++                if left < slice_ns { left } else { slice_ns }
++            } else {
++                slice_ns
++            }
++            if out_open {
++                match os_read_io_once(mut child, false, wait_ns, mut chunk, mut so_buf, keep_limit, mut so_total) {
++                    .Data => ()
++                    .Eof => { out_open = false }
++                    .Idle => {
++                        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                            timed_out = true
++                            break
++                        }
++                    }
++                    .Overflow => {
++                        // Sibling (stderr) hit IoChild's internal cap; flush it instead of closing stdout.
++                        if !err_open {
++                            io_failed = true
++                            break
++                        }
++                        if se_total <= keep_limit { se_total = keep_limit.saturating_add(1u64) }
++                        if !(os_read_io_once(mut child, true, 0u64, mut chunk, mut se_buf, keep_limit, mut se_total) is .Data) {
++                            io_failed = true
++                            break
++                        }
++                    }
++                    .Failed => {
++                        io_failed = true
++                        break
 +                    }
 +                }
 +            }
 +            if err_open {
-+                chunk.clear()
-+                let wait_ns: u64 = if out_open { 0u64 } else { slice_ns }
-+                let r: Result<u64, std.sys.IoError> = try {
-+                    .Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_ns)?)
-+                } catch {
-+                    e => .Err(e),
-+                }
-+                match r {
-+                    .Ok(n) => {
-+                        if n == 0u64 { err_open = false }
-+                        else { os_append_capped(mut se_buf, chunk.view_of(), keep_limit, mut se_total) }
-+                    }
-+                    .Err(e) => {
-+                        if e.kind is std.sys.IoKind.TimedOut {
-+                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
-+                                timed_out = true
-+                                break
-+                            }
-+                        } else {
-+                            err_open = false
++                let err_wait: u64 = if out_open { 0u64 } else { wait_ns }
++                match os_read_io_once(mut child, true, err_wait, mut chunk, mut se_buf, keep_limit, mut se_total) {
++                    .Data => ()
++                    .Eof => { err_open = false }
++                    .Idle => {
++                        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
++                            timed_out = true
++                            break
 +                        }
 +                    }
-+                }
-+            }
-+        }
-+        let exited: Option<std.sys.Exit> = .None
-+        while !timed_out && exited.is_none() {
-+            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
-+                timed_out = true
-+                break
-+            }
-+            let wr: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
-+                .Ok(std.sys.IoChild.wait_within(mut child, slice_ns)?)
-+            } catch {
-+                e => .Err(e),
-+            }
-+            match wr {
-+                .Ok(got) => { exited = got }
-+                .Err(e) => {
-+                    if e.kind is std.sys.IoKind.TimedOut {
-+                        timed_out = true
-+                    } else {
++                    .Overflow => {
++                        if !out_open {
++                            io_failed = true
++                            break
++                        }
++                        if so_total <= keep_limit { so_total = keep_limit.saturating_add(1u64) }
++                        if !(os_read_io_once(mut child, false, 0u64, mut chunk, mut so_buf, keep_limit, mut so_total) is .Data) {
++                            io_failed = true
++                            break
++                        }
++                    }
++                    .Failed => {
++                        io_failed = true
 +                        break
 +                    }
 +                }
@@ -4844,18 +5020,26 @@ index c57f73e..549cec0 100644
 +            out_buf[0u64] = 1u8
 +            return 24i64
 +        }
-+        let closed_st: std.sys.Exit = try {
-+            std.sys.IoChild.close_exit(move child)?
++        if io_failed {
++            std.sys.IoChild.abort(move child)
++            return -1i64
++        }
++        // Use IoChild.wait rather than close_exit: when `exited` is already Some, wait returns
++        // the cached exit status immediately and closes/cancels open pipes without blocking on a
++        // background grandchild holding stdout/stderr (unlike pipe_close_posix_status). When both
++        // pipes already reached EOF, wait reaps under cmd.timeout_ns.
++        let waited_st: std.sys.Exit = try {
++            std.sys.IoChild.wait(move child)?
 +        } catch {
 +            e => {
 +                if e.kind is std.sys.IoKind.TimedOut {
 +                    out_buf[0u64] = 1u8
 +                    return 24i64
 +                }
-+                std.sys.Exit.Unknown
++                return -1i64
 +            }
 +        }
-+        let status: std.sys.Exit = exited ?? closed_st
++        let status: std.sys.Exit = exited ?? waited_st
 +        out_buf[0u64] = 0u8
 +        out_buf[1u64] = if so_total <= cap_bytes { 0u8 } else if so_total <= keep_limit { 1u8 } else { 2u8 }
 +        out_buf[2u64] = if se_total <= cap_bytes { 0u8 } else if se_total <= keep_limit { 1u8 } else { 2u8 }
@@ -4889,7 +5073,7 @@ index c57f73e..549cec0 100644
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
      fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
-@@ -1220,6 +1539,12 @@ layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+@@ -1220,6 +1723,12 @@ layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
          timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
          mut out_buf: [u8],
      ) -> i64 {
@@ -5320,7 +5504,7 @@ index 36e8f64..5bb4eb3 100644
          return .Err("Snapshot bytes are too short.")
      }
 diff --git a/psychoscript/src/std_host.blood b/psychoscript/src/std_host.blood
-index 35dccfe..b821aa2 100644
+index 35dccfe..e5ef64c 100644
 --- a/psychoscript/src/std_host.blood
 +++ b/psychoscript/src/std_host.blood
 @@ -198,7 +198,7 @@ fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
@@ -5428,23 +5612,111 @@ index 35dccfe..b821aa2 100644
      let bs: [u8] = raw
      let is_abs: bool = bs.len > 0u64 && bs[0u64] == 47u8
      let parts: Vec<str> = []
-@@ -351,6 +428,23 @@ fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+@@ -345,12 +422,110 @@ fn std_normalize_path(raw: str) -> str {
+     if res.len == 0u64 { if is_abs { "/" } else { "." } } else { res }
+ }
+ 
+-fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
++priv fn std_win_is_reserved_device(seg: [u8]) -> bool {
++    let dot: u64 = 0u64
++    while dot < seg.len && seg[dot] != '.' { dot += 1u64 }
++    if dot == 3u64 {
++        return std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "CON")
++            || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "PRN")
++            || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "AUX")
++            || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "NUL")
++    }
++    if dot == 4u64 {
++        let d: u8 = seg[3u64]
++        if d >= '1' && d <= '9' {
++            return std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "COM")
++                || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "LPT")
++        }
++    }
++    false
++}
++
++/// Rejects Windows path spellings that bypass or diverge from lexical `FsScope` checks:
++/// drive-relative (`C:foo`), verbatim (`\\?\...`), device (`\\.\...`, `//./...`, `//?/...`),
++/// incomplete UNC/rooted prefixes, NTFS alternate data streams (`:` after the volume prefix),
++/// trailing dots/spaces stripped by Win32, and reserved DOS device names
++/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
++priv fn std_win_has_bad_restricted_syntax(rb: [u8]) -> bool {
++    let wp: std.path.WinPrefix = std.path.parse_win_prefix(rb)
++    match wp.kind {
++        std.path.WinPrefixKind.Relative
++        | std.path.WinPrefixKind.DriveAbs => ()
++        std.path.WinPrefixKind.Rooted
++        | std.path.WinPrefixKind.Unc => {
++            if !std.path.win_prefix_is_complete(rb, wp) { return true }
++        }
++        std.path.WinPrefixKind.DriveRel
++        | std.path.WinPrefixKind.VerbatimDrive
++        | std.path.WinPrefixKind.VerbatimUnc
++        | std.path.WinPrefixKind.Verbatim
++        | std.path.WinPrefixKind.Device => return true
++    }
++    let pos: u64 = wp.root_end
++    while pos < rb.len {
++        while pos < rb.len && (rb[pos] == '/' || rb[pos] == '\\') { pos += 1u64 }
++        let start: u64 = pos
++        while pos < rb.len && rb[pos] != '/' && rb[pos] != '\\' {
++            if rb[pos] == ':' { return true }
++            pos += 1u64
++        }
++        if pos > start {
++            let slen: u64 = pos - start
++            let is_dot: bool = slen == 1u64 && rb[start] == '.'
++            let is_dotdot: bool = slen == 2u64 && rb[start] == '.' && rb[start + 1u64] == '.'
++            if !is_dot && !is_dotdot {
++                let last: u8 = rb[pos - 1u64]
++                if last == '.' || last == ' ' { return true }
++                if std_win_is_reserved_device(rb[start..pos]) { return true }
++            }
++        }
++    }
++    false
++}
++
++priv fn std_win_prefix_allowed_root(b: [u8], wp: std.path.WinPrefix) -> bool {
++    match wp.kind {
++        std.path.WinPrefixKind.DriveAbs => true,
++        std.path.WinPrefixKind.Unc => std.path.win_prefix_is_complete(b, wp),
++        _ => false,
++    }
++}
++
++pub fn std_fs_resolve_in(cfg: StdConfig, raw: str, flavor: std.path.PathFlavor) -> Result<str, str> {
+     if raw.len == 0u64 { return .Err("a path is a non-empty string") }
+     let rb: [u8] = raw
      for i in 0..rb.len {
          if rb[i] == 0u8 { return .Err("${raw}: outside the run's file system scope") }
      }
-+    if std.os.target() is .Windows {
-+        let flavor: std.path.PathFlavor = std.path.PathFlavor.Windows
-+        let joined_w: str = if std.path.is_abs_in(flavor, raw) || cfg.cwd.len == 0u64 {
++    if flavor is std.path.PathFlavor.Windows {
++        if cfg.fs_restricted && std_win_has_bad_restricted_syntax(rb) {
++            return .Err("${raw}: outside the run's file system scope")
++        }
++        // Always delegate to join_in when cwd is set so rooted paths like `\foo` keep cwd's drive.
++        let joined_w: str = if cfg.cwd.len == 0u64 {
 +            raw.clone()
 +        } else {
 +            std.path.join_in(flavor, cfg.cwd, raw)
 +        }
-+        let norm_w: str = std_normalize_path(joined_w)
-+        if !cfg.fs_restricted { return .Ok(norm_w) }
++        let norm_w: str = std.path.normalize_in(flavor, joined_w)
++        let out_w: str = if std.path.win_is_verbatim_path(norm_w) { norm_w.clone() } else { norm_w.replace("\\", "/") }
++        if !cfg.fs_restricted { return .Ok(out_w) }
++        let nb: [u8] = norm_w
++        let nwp: std.path.WinPrefix = std.path.parse_win_prefix(nb)
++        if !std_win_prefix_allowed_root(nb, nwp) {
++            return .Err("${raw}: outside the run's file system scope")
++        }
 +        for i in 0..cfg.fs_roots.len() {
-+            let root_w: str = std_normalize_path(cfg.fs_roots[i])
-+            if norm_w.eq_ignore_ascii_case(root_w) || std.path.is_under_in(flavor, norm_w, root_w) {
-+                return .Ok(norm_w)
++            let root_w: str = std.path.normalize_in(flavor, cfg.fs_roots[i])
++            let rtb: [u8] = root_w
++            let rwp: std.path.WinPrefix = std.path.parse_win_prefix(rtb)
++            if !std_win_prefix_allowed_root(rtb, rwp) { continue }
++            if std.text.eq_ignore_ascii_case(norm_w, root_w) || std.path.is_under_in(flavor, norm_w, root_w) {
++                return .Ok(out_w)
 +            }
 +        }
 +        return .Err("${raw}: outside the run's file system scope")
@@ -5452,7 +5724,18 @@ index 35dccfe..b821aa2 100644
      let joined: str = if rb[0u64] == 47u8 || cfg.cwd.len == 0u64 {
          raw.clone()
      } else {
-@@ -728,7 +822,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
+@@ -367,6 +542,10 @@ fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+     .Err("${raw}: outside the run's file system scope")
+ }
+ 
++fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
++    std_fs_resolve_in(cfg, raw, std.path.host_flavor())
++}
++
+ // ---------------------------------------------------------------------------
+ // HttpScope: SSRF IPv4/IPv6 private/reserved guard + wildcard host matching
+ // ---------------------------------------------------------------------------
+@@ -728,7 +907,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
  // Native dispatch (800..839)
  // ---------------------------------------------------------------------------
  
@@ -5461,7 +5744,7 @@ index 35dccfe..b821aa2 100644
      let _ = data
      let _ = is_ctor
      std_ensure_init(mut vm)
-@@ -793,7 +887,7 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
+@@ -793,7 +972,7 @@ fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args
  /// Sleeps for `ms` milliseconds (capped at 1 hour, respecting VM timeout limits) and resolves to
  /// `undefined`. Matches `rust/crates/psychoscript-std/src/time.rs`: negative, NaN, infinite, or
  /// non-number arguments sleep for 0 ms.
@@ -5470,7 +5753,7 @@ index 35dccfe..b821aa2 100644
      if !vm_check_clock(mut vm) { return SLOT_UNDEF }
      let wait_ms: u64 = 0u64
      if args.len() > 0u64 {
-@@ -935,7 +1029,8 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -935,7 +1114,8 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      if is_secret {
          let vb: [u8] = val_str_v
          let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, vb)
@@ -5480,7 +5763,7 @@ index 35dccfe..b821aa2 100644
      }
      val_str(str_alloc(mut vm.strs, val_str_v))
  }
-@@ -944,7 +1039,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -944,7 +1124,7 @@ priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
  // fs.read / fs.write / fs.list / fs.stat / fs.remove
  // ---------------------------------------------------------------------------
  
@@ -5489,7 +5772,7 @@ index 35dccfe..b821aa2 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
          return std_reject_promise(mut vm, e)
-@@ -1068,12 +1163,33 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1068,12 +1248,33 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
              return std_reject_promise(mut vm, e)
          }
          let sid: u32 = str_alloc(mut vm.strs, sealed.text)
@@ -5525,7 +5808,7 @@ index 35dccfe..b821aa2 100644
      }
      if !has_encoding {
          let vec: Vec<u8> = []
-@@ -1090,7 +1206,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1090,7 +1291,7 @@ priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      std_reject_promise(mut vm, e)
  }
  
@@ -5534,7 +5817,7 @@ index 35dccfe..b821aa2 100644
      if args.len() < 2u64 || !val_is_str(args[0u64]) {
          let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
          return std_reject_promise(mut vm, e)
-@@ -1133,7 +1249,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
+@@ -1133,7 +1334,7 @@ priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -5543,7 +5826,7 @@ index 35dccfe..b821aa2 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
          return std_reject_promise(mut vm, e)
-@@ -1182,7 +1298,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1182,7 +1383,7 @@ priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      std_resolve_promise(mut vm, val_obj(oid))
  }
  
@@ -5552,7 +5835,7 @@ index 35dccfe..b821aa2 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
      }
-@@ -1249,7 +1365,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
+@@ -1249,7 +1450,7 @@ priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.
      std_resolve_promise(mut vm, val_obj(arr_id))
  }
  
@@ -5561,7 +5844,7 @@ index 35dccfe..b821aa2 100644
      if args.len() == 0u64 || !val_is_str(args[0u64]) {
          return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
      }
-@@ -1281,7 +1397,7 @@ fn std_bytes_has_nul(b: [u8]) -> bool {
+@@ -1281,7 +1482,7 @@ fn std_bytes_has_nul(b: [u8]) -> bool {
      false
  }
  
@@ -5570,7 +5853,7 @@ index 35dccfe..b821aa2 100644
      if args.len() == 0u64 || val_is_lbl(args[0u64]) || !val_is_obj(args[0u64]) {
          return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
      }
-@@ -1351,11 +1467,12 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+@@ -1351,11 +1552,12 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
                      if ename.len == 0u64 || ename.contains("=") || std_bytes_has_nul(ename) {
                          return std_reject_coded(mut vm, "TypeError", "an environment variable name is non-empty and has no '=' or NUL", "")
                      }
@@ -5585,7 +5868,7 @@ index 35dccfe..b821aa2 100644
                  }
              }
              let in_s: Slot = std_opt_field(mut vm, opt, "stdin")
-@@ -1380,7 +1497,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+@@ -1380,7 +1582,7 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
      let argv_b: std.bytes.Bytes = std.bytes.Bytes.new()
      let prog_raw_bytes: Vec<u8> = []
      for i in 0..argc {
@@ -5594,7 +5877,7 @@ index 35dccfe..b821aa2 100644
          if !val_is_str(item) {
              return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
          }
-@@ -1605,12 +1722,12 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
+@@ -1605,12 +1807,12 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
      if do_seal {
          let h: str = secret_seal_vm(mut vm.std_state.secrets, made)
          let sid: u32 = str_alloc(mut vm.strs, h)
@@ -5609,7 +5892,7 @@ index 35dccfe..b821aa2 100644
      if args.len() < 2u64 {
          return std_reject_coded(mut vm, "TypeError", "digest requires an algorithm and data", "")
      }
-@@ -1653,7 +1770,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
+@@ -1653,7 +1855,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
      std_resolve_promise(mut vm, out)
  }
  
@@ -5618,7 +5901,7 @@ index 35dccfe..b821aa2 100644
      if args.len() < 3u64 {
          return std_reject_coded(mut vm, "TypeError", "importKey requires format, keyData, and algorithm", "")
      }
-@@ -1708,7 +1825,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
+@@ -1708,7 +1910,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
      std_resolve_promise(mut vm, val_obj(oid))
  }
  
@@ -5627,7 +5910,7 @@ index 35dccfe..b821aa2 100644
      if args.len() < 3u64 {
          return std_reject_coded(mut vm, "TypeError", "sign requires algorithm, key, and data", "")
      }
-@@ -1750,7 +1867,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
+@@ -1750,7 +1952,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
      std_resolve_promise(mut vm, out)
  }
  
@@ -5636,7 +5919,7 @@ index 35dccfe..b821aa2 100644
      if args.len() < 4u64 {
          return std_reject_coded(mut vm, "TypeError", "verify requires algorithm, key, signature, and data", "")
      }
-@@ -1888,10 +2005,11 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
+@@ -1888,10 +2090,11 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
          }
      }
      let handle: str = secret_seal_vm(mut vm.std_state.secrets, out)
@@ -5650,7 +5933,7 @@ index 35dccfe..b821aa2 100644
      if !vm_check_random(mut vm) {
          let e: Slot = vm.exception
          vm.has_exception = false
-@@ -2073,7 +2191,7 @@ priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
+@@ -2073,7 +2276,7 @@ priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
      eoid < vm.heap.objs.len() && vm.heap.objs[eoid].kind == KIND_ARRAY
  }
  
@@ -5659,7 +5942,7 @@ index 35dccfe..b821aa2 100644
      let proto: i32 = if has_file_name { std_file_proto_id(vm) } else { std_blob_proto_id(vm) }
      let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
      let sz: u64 = data.len()
-@@ -2098,11 +2216,11 @@ priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has
+@@ -2098,11 +2301,11 @@ priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has
      val_obj(oid)
  }
  
@@ -5673,7 +5956,7 @@ index 35dccfe..b821aa2 100644
      let out: Vec<u8> = []
      if val_is_undef(parts_slot) { return .Some(out) }
      let it_opt: Option<Slot> = iter_get_ctx(mut vm, parts_slot, 0u32)
-@@ -2111,7 +2229,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+@@ -2111,7 +2314,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
          let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
          let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
          if pair.1 { break }
@@ -5682,7 +5965,7 @@ index 35dccfe..b821aa2 100644
          if std_is_blob_obj(mut vm, part) {
              let bs: Slot = std_opt_field(mut vm, part, "_bytes")
              let chunk: Vec<u8> = std_extract_bytes(vm, bs) ?? []
-@@ -2144,7 +2262,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+@@ -2144,7 +2347,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
      .Some(out)
  }
  
@@ -5691,7 +5974,7 @@ index 35dccfe..b821aa2 100644
      if !is_ctor {
          vm_throw_type(mut vm, "Blob is not callable without new")
          return SLOT_UNDEF
-@@ -2168,7 +2286,7 @@ priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
+@@ -2168,7 +2371,7 @@ priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
      std_make_blob_obj(mut vm, move data, mime, false, "")
  }
  
@@ -5700,7 +5983,7 @@ index 35dccfe..b821aa2 100644
      if !is_ctor {
          vm_throw_type(mut vm, "File is not callable without new")
          return SLOT_UNDEF
-@@ -2210,7 +2328,7 @@ priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
+@@ -2210,7 +2413,7 @@ priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
      std_make_blob_obj_lm(mut vm, move data, mime, true, fname, has_lm, lm_ms)
  }
  
@@ -5709,7 +5992,7 @@ index 35dccfe..b821aa2 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let len_i: i64 = data.len().to_i64()
-@@ -2305,7 +2423,7 @@ priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
+@@ -2305,7 +2508,7 @@ priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
  
  /// Serializes a `FormData` object as `multipart/form-data`, returning `(bytes, content_type)`.
  @overflow(wrap)
@@ -5718,7 +6001,7 @@ index 35dccfe..b821aa2 100644
      let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(12u64)
      let rsl: [u8] = rbuf.slice_mut(0u64, 12u64)
      let rrc: i64 = OsAbi.sys_random(mut rsl)
-@@ -2328,7 +2446,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+@@ -2328,7 +2531,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
          for i in 0..n {
              if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
                  let ename: str = std_multipart_escape_name(pair.0)
@@ -5727,7 +6010,7 @@ index 35dccfe..b821aa2 100644
                  out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${ename}\"")
                  if std_is_blob_obj(mut vm, val_s) {
                      let fn_slot: Slot = std_opt_field(mut vm, val_s, "name")
-@@ -2358,7 +2476,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+@@ -2358,7 +2561,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
      (vec, "multipart/form-data; boundary=${boundary}")
  }
  
@@ -5736,7 +6019,7 @@ index 35dccfe..b821aa2 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let txt: str = std.text.from_utf8_lossy(data.view_of())
-@@ -2366,14 +2484,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2366,14 +2569,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, val_str(sid))
  }
  
@@ -5753,7 +6036,7 @@ index 35dccfe..b821aa2 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let ab: Slot = std_make_array_buffer(mut vm, move data)
-@@ -2413,7 +2531,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
+@@ -2413,7 +2616,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
      val_obj(oid)
  }
  
@@ -5762,7 +6045,7 @@ index 35dccfe..b821aa2 100644
      let es: Slot = std_opt_field(mut vm, this_val, "_entries")
      if !val_is_obj(es) { return .None }
      let oid: u64 = val_as_id(es).to_u64()
-@@ -2432,7 +2550,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
+@@ -2432,7 +2635,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
      .Some((kstr, vm.heap.arrays[pp][1u64]))
  }
  
@@ -5771,7 +6054,7 @@ index 35dccfe..b821aa2 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2447,7 +2565,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
+@@ -2447,7 +2650,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
      SLOT_NULL
  }
  
@@ -5780,7 +6063,7 @@ index 35dccfe..b821aa2 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2465,7 +2583,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
+@@ -2465,7 +2668,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
      val_obj(out_id)
  }
  
@@ -5789,7 +6072,7 @@ index 35dccfe..b821aa2 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2480,7 +2598,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
+@@ -2480,7 +2683,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
      SLOT_FALSE
  }
  
@@ -5798,7 +6081,7 @@ index 35dccfe..b821aa2 100644
      if args.len() < 2u64 {
          vm_throw_type(mut vm, "FormData requires name and value arguments")
          return SLOT_UNDEF
-@@ -2508,8 +2626,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+@@ -2508,8 +2711,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
              std_make_blob_obj_lm(mut vm, move raw_b, mime, true, named, has_lm, lm_ms)
          }
      } else {
@@ -5809,7 +6092,7 @@ index 35dccfe..b821aa2 100644
      }
      let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
      let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
-@@ -2542,7 +2661,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+@@ -2542,7 +2746,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
      SLOT_UNDEF
  }
  
@@ -5818,7 +6101,7 @@ index 35dccfe..b821aa2 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2560,7 +2679,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
+@@ -2560,7 +2764,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
      SLOT_UNDEF
  }
  
@@ -5827,7 +6110,7 @@ index 35dccfe..b821aa2 100644
      if args.len() == 0u64 || !ops_is_callable(vm, args[0u64]) {
          vm_throw_type(mut vm, "FormData.forEach expects a callback function")
          return SLOT_UNDEF
-@@ -2583,7 +2702,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot
+@@ -2583,7 +2787,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot
      SLOT_UNDEF
  }
  
@@ -5836,7 +6119,7 @@ index 35dccfe..b821aa2 100644
      let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
      let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
      if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
-@@ -2729,7 +2848,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
+@@ -2729,7 +2933,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
      .None
  }
  
@@ -5845,7 +6128,7 @@ index 35dccfe..b821aa2 100644
      if !val_is_obj(this_val) { return "" }
      let hs: Slot = std_opt_field(mut vm, this_val, "headers")
      if !val_is_obj(hs) { return "" }
-@@ -2747,7 +2866,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str
+@@ -2747,7 +2951,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str
      out
  }
  
@@ -5854,7 +6137,7 @@ index 35dccfe..b821aa2 100644
      if !val_is_obj(this_val) {
          return .Err(std_reject_coded(mut vm, "TypeError", "Invalid Response receiver", ""))
      }
-@@ -2821,7 +2940,7 @@ priv fn std_make_response_obj(
+@@ -2821,7 +3025,7 @@ priv fn std_make_response_obj(
      val_obj(oid)
  }
  
@@ -5863,7 +6146,7 @@ index 35dccfe..b821aa2 100644
      if val_is_obj(this_val) {
          let soid: u32 = val_as_id(this_val)
          std_set_own_prop(mut vm, soid, "_disturbed", SLOT_TRUE, PROP_HIDDEN)
-@@ -2833,7 +2952,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
+@@ -2833,7 +3037,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -5872,7 +6155,7 @@ index 35dccfe..b821aa2 100644
      if !val_is_obj(this_val) {
          vm_throw_type(mut vm, "Invalid ReadableStream receiver")
          return SLOT_UNDEF
-@@ -2856,7 +2975,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs {
+@@ -2856,7 +3060,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs {
      val_obj(roid)
  }
  
@@ -5881,7 +6164,7 @@ index 35dccfe..b821aa2 100644
      let done_s: Slot = std_opt_field(mut vm, this_val, "_done")
      let already_done: bool = val_is_bool(done_s) && val_as_bool(done_s)
      let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
-@@ -2892,7 +3011,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
+@@ -2892,7 +3096,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
      std_resolve_promise(mut vm, val_obj(res_oid))
  }
  
@@ -5890,7 +6173,7 @@ index 35dccfe..b821aa2 100644
      if val_is_obj(this_val) {
          std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
      }
-@@ -2907,7 +3026,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
+@@ -2907,7 +3111,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -5899,7 +6182,7 @@ index 35dccfe..b821aa2 100644
      let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
      if val_is_obj(stream_s) {
          std_set_own_prop(mut vm, val_as_id(stream_s), "locked", SLOT_FALSE, PROP_DEFAULT)
-@@ -2915,24 +3034,38 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
+@@ -2915,24 +3119,38 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
      SLOT_UNDEF
  }
  
@@ -5942,7 +6225,7 @@ index 35dccfe..b821aa2 100644
          .None => {
              if vm.has_exception {
                  let e: Slot = vm.exception
-@@ -2944,7 +3077,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2944,7 +3162,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      }
  }
  
@@ -5951,7 +6234,7 @@ index 35dccfe..b821aa2 100644
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
          .Err(rej) => return rej,
-@@ -2953,7 +3086,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
+@@ -2953,7 +3171,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
      std_resolve_promise(mut vm, u)
  }
  
@@ -5960,7 +6243,7 @@ index 35dccfe..b821aa2 100644
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
          .Err(rej) => return rej,
-@@ -2962,7 +3095,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
+@@ -2962,7 +3180,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
      std_resolve_promise(mut vm, b)
  }
  
@@ -5969,7 +6252,7 @@ index 35dccfe..b821aa2 100644
      let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
-@@ -2972,7 +3105,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2972,7 +3190,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, blob)
  }
  
@@ -5978,7 +6261,7 @@ index 35dccfe..b821aa2 100644
      let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
-@@ -3118,11 +3251,12 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
+@@ -3118,11 +3336,12 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
      std_resolve_promise(mut vm, fd)
  }
  
@@ -5994,7 +6277,7 @@ index 35dccfe..b821aa2 100644
      let method: str = "GET"
      let redirect_mode: str = "follow"
      let seal_opt: Option<SealSpec> = .None
-@@ -3155,7 +3289,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3155,7 +3374,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          }
          let rs: Slot = std_opt_field(mut vm, init, "redirect")
          if val_is_str(rs) { redirect_mode = str_get_utf8(vm.strs, val_as_id(rs)) }
@@ -6003,7 +6286,7 @@ index 35dccfe..b821aa2 100644
          if val_is_obj(hs) {
              let hoid: u32 = val_as_id(hs)
              let hk: u8 = vm.heap.objs[hoid.to_u64()].kind
-@@ -3173,17 +3307,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3173,17 +3392,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                      let pr: Prop = vm.heap.objs[hoid.to_u64()].props[i]
                      if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
                      let k: str = str_get_utf8(vm.strs, pr.key)
@@ -6025,7 +6308,7 @@ index 35dccfe..b821aa2 100644
          if !val_is_nullish(bs_slot) {
              if method == "GET" || method == "HEAD" {
                  return std_reject_coded(mut vm, "TypeError", "A ${method} request has no body.", "")
-@@ -3543,12 +3678,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3543,12 +3763,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          let out_hkeys: Vec<str> = resp.header_keys
          let out_hvals: Vec<str> = resp.header_vals
          let out_body: Vec<u8> = resp.body
@@ -6052,7 +6335,7 @@ index 35dccfe..b821aa2 100644
              let new_body: Vec<u8> = []
              for i in 0..sb.len { new_body.push(sb[i]) }
              out_body = move new_body
-@@ -3566,6 +3715,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3566,6 +3800,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          let resp_obj: Slot = std_make_response_obj(
              mut vm, resp.status, resp.status_text, final_url, redirected, out_hkeys, out_hvals, move out_body,
          )

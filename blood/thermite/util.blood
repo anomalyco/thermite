@@ -129,7 +129,7 @@ fn thermite.file_name(path: str) -> str {
     if std.os.target() is .Windows {
         let flavor = std.path.PathFlavor.Windows
         return std.path.file_name_in(flavor, path) ?? {
-            if std.path.is_root_in(flavor, path) { return "" }
+            if path != "." && std.path.is_root_in(flavor, path) { return "" }
             let s = thermite.slash_path(path)
             let end = std.path.trim_slashes(s)
             if end == 0 { return "" }
@@ -198,6 +198,9 @@ test "paths tidy as Rust's do" {
         assert thermite.parent("C:\\") == "C:/"
         assert thermite.file_name("C:\\x\\y\\") == "y"
         assert thermite.file_name("C:\\") == ""
+        assert thermite.file_name(".") == "."
+        assert thermite.file_name("..") == ".."
+        assert thermite.parent(".") == ""
         assert thermite.strip_prefix("c:\\r\\a\\b", "C:/r") == .Some("a/b")
         assert thermite.strip_prefix("C:\\r", "C:/r") == .Some("")
         assert thermite.strip_prefix("C:\\other\\a", "C:/r") == .None

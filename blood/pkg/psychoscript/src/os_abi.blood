@@ -1231,12 +1231,114 @@ priv fn os_env_has_key_ci(entries: Vec<str>, name: str) -> bool {
 }
 
 priv fn os_append_capped(mut dst: std.bytes.Bytes, chunk: [u8], keep_limit: u64, mut total: u64) {
-    total += chunk.len
+    total = total.saturating_add(chunk.len)
     if dst.len() < keep_limit {
         let room: u64 = keep_limit - dst.len()
         let take: u64 = if chunk.len < room { chunk.len } else { room }
         dst.push_bytes(chunk[0u64..take])
     }
+}
+
+priv fn os_is_efbig(e: std.sys.IoError) -> bool {
+    if e.kind is std.sys.IoKind.Other { code } {
+        return code == 27i32 || code == std.os.EFBIG
+    }
+    false
+}
+
+@derive(Copy)
+priv enum OsReadStep {
+    Data,
+    Eof,
+    Idle,
+    Overflow,
+    Failed,
+}
+
+priv fn os_read_io_once(
+    mut child: std.sys.IoChild,
+    is_err: bool,
+    wait_ns: u64,
+    mut chunk: std.bytes.Bytes,
+    mut dst: std.bytes.Bytes,
+    keep_limit: u64,
+    mut total: u64,
+) -> OsReadStep {
+    chunk.clear()
+    let r: Result<u64, std.sys.IoError> = if is_err {
+        try { .Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_ns)?) } catch { e => .Err(e) }
+    } else {
+        try { .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns)?) } catch { e => .Err(e) }
+    }
+    match r {
+        .Ok(n) => {
+            if n == 0u64 { return .Eof }
+            os_append_capped(mut dst, chunk.view_of(), keep_limit, mut total)
+            .Data
+        }
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.TimedOut { .Idle }
+            else if os_is_efbig(e) { .Overflow }
+            else { .Failed }
+        }
+    }
+}
+
+/// Non-blocking drain of buffered and ready bytes from both streams so `IoChild`'s
+/// internal capture buffers stay bounded. Returns `false` on a fatal read error.
+priv fn os_drain_ready_io(
+    mut child: std.sys.IoChild,
+    mut out_open: bool,
+    mut err_open: bool,
+    mut chunk: std.bytes.Bytes,
+    mut so_buf: std.bytes.Bytes,
+    mut se_buf: std.bytes.Bytes,
+    keep_limit: u64,
+    mut so_total: u64,
+    mut se_total: u64,
+    max_steps: u64,
+    stop_past_cap: bool,
+) -> bool {
+    for _step in 0..max_steps {
+        if stop_past_cap && (!out_open || so_total > keep_limit) && (!err_open || se_total > keep_limit) {
+            break
+        }
+        let progressed: bool = false
+        if out_open && (!stop_past_cap || so_total <= keep_limit) {
+            match os_read_io_once(mut child, false, 0u64, mut chunk, mut so_buf, keep_limit, mut so_total) {
+                .Data => { progressed = true }
+                .Eof => { out_open = false }
+                .Idle => ()
+                .Overflow => {
+                    if !err_open { return false }
+                    if se_total <= keep_limit { se_total = keep_limit.saturating_add(1u64) }
+                    if !(os_read_io_once(mut child, true, 0u64, mut chunk, mut se_buf, keep_limit, mut se_total) is .Data) {
+                        return false
+                    }
+                    progressed = true
+                }
+                .Failed => return false,
+            }
+        }
+        if err_open && (!stop_past_cap || se_total <= keep_limit) {
+            match os_read_io_once(mut child, true, 0u64, mut chunk, mut se_buf, keep_limit, mut se_total) {
+                .Data => { progressed = true }
+                .Eof => { err_open = false }
+                .Idle => ()
+                .Overflow => {
+                    if !out_open { return false }
+                    if so_total <= keep_limit { so_total = keep_limit.saturating_add(1u64) }
+                    if !(os_read_io_once(mut child, false, 0u64, mut chunk, mut so_buf, keep_limit, mut so_total) is .Data) {
+                        return false
+                    }
+                    progressed = true
+                }
+                .Failed => return false,
+            }
+        }
+        if !progressed { break }
+    }
+    true
 }
 
 /// Worker-shareable `process.exec` backed by `std.sys.spawn_io` (IOCP pipes and a
@@ -1342,7 +1444,7 @@ priv fn os_exec_std_io(
     }
     let start_ns: u64 = std.sys.Clock.now()
     let deadline_ns: u64 = if timeout_ns > 0u64 { start_ns.saturating_add(timeout_ns) } else { 0u64 }
-    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    let keep_limit: u64 = cap_bytes.saturating_add(lookahead_bytes)
     provide { std.sys.SystemProcess } {
         let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
             .Ok(std.sys.spawn_io(cmd, opts)?)
@@ -1362,24 +1464,8 @@ priv fn os_exec_std_io(
             }
         }
         let timed_out: bool = false
-        if use_stdin {
-            if stdin_buf.len > 0u64 {
-                let w_err: Option<std.sys.IoError> = try {
-                    std.sys.IoChild.write_all(mut child, stdin_buf)?
-                    .None
-                } catch {
-                    e => .Some(e),
-                }
-                if w_err is .Some(e) {
-                    if e.kind is std.sys.IoKind.TimedOut {
-                        timed_out = true
-                    }
-                }
-            }
-            if !timed_out {
-                std.sys.IoChild.close_stdin(mut child)
-            }
-        }
+        let io_failed: bool = false
+        let exited: Option<std.sys.Exit> = .None
         let so_buf: std.bytes.Bytes = std.bytes.Bytes.new()
         let se_buf: std.bytes.Bytes = std.bytes.Bytes.new()
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1388,78 +1474,168 @@ priv fn os_exec_std_io(
         let out_open: bool = true
         let err_open: bool = true
         let slice_ns: u64 = 10_000_000u64
-        while !timed_out && (out_open || err_open) {
+        let in_off: u64 = 0u64
+        let in_open: bool = use_stdin
+        if in_open && stdin_buf.len == 0u64 {
+            std.sys.IoChild.close_stdin(mut child)
+            in_open = false
+        }
+        // Write stdin in bounded 64 KiB chunks, draining stdout/stderr between chunks so
+        // IoChild's internal buffers never grow to MAX_CAPTURE_BYTES and hit EFBIG.
+        while !timed_out && !io_failed && in_open {
             if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
                 timed_out = true
                 break
             }
-            if out_open {
-                chunk.clear()
-                let r: Result<u64, std.sys.IoError> = try {
-                    .Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, slice_ns)?)
+            let rem_in: u64 = stdin_buf.len - in_off
+            let step_in: u64 = if rem_in > 65536u64 { 65536u64 } else { rem_in }
+            let wr_in: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.IoChild.write_some(mut child, stdin_buf[in_off..(in_off + step_in)])?)
+            } catch {
+                e => .Err(e),
+            }
+            let blocked: bool = false
+            match wr_in {
+                .Ok(n) => {
+                    in_off += n
+                    if in_off >= stdin_buf.len {
+                        std.sys.IoChild.close_stdin(mut child)
+                        in_open = false
+                    }
+                }
+                .Err(e) => {
+                    if e.kind is std.sys.IoKind.WouldBlock {
+                        blocked = true
+                    } else if e.kind is std.sys.IoKind.BrokenPipe {
+                        std.sys.IoChild.close_stdin(mut child)
+                        in_open = false
+                    } else if e.kind is std.sys.IoKind.TimedOut {
+                        timed_out = true
+                        break
+                    } else {
+                        // Do not silently swallow EFBIG or other write errors as truncated stdin.
+                        io_failed = true
+                        break
+                    }
+                }
+            }
+            if !os_drain_ready_io(mut child, mut out_open, mut err_open, mut chunk, mut so_buf, mut se_buf, keep_limit, mut so_total, mut se_total, 64u64, false) {
+                io_failed = true
+                break
+            }
+            if blocked {
+                let tw: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    .Ok(std.sys.IoChild.try_wait(mut child)?)
                 } catch {
                     e => .Err(e),
                 }
-                match r {
-                    .Ok(n) => {
-                        if n == 0u64 { out_open = false }
-                        else { os_append_capped(mut so_buf, chunk.view_of(), keep_limit, mut so_total) }
-                    }
-                    .Err(e) => {
-                        if e.kind is std.sys.IoKind.TimedOut {
-                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
-                                timed_out = true
-                                break
-                            }
-                        } else {
-                            out_open = false
+                match tw {
+                    .Ok(got) => {
+                        if got is .Some(st_exit) {
+                            exited = .Some(st_exit)
+                            std.sys.IoChild.close_stdin(mut child)
+                            in_open = false
+                            break
                         }
+                    }
+                    .Err(_) => {
+                        io_failed = true
+                        break
+                    }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+            }
+        }
+        while !timed_out && !io_failed && (out_open || err_open) {
+            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                timed_out = true
+                break
+            }
+            if exited.is_none() {
+                let tw: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                    .Ok(std.sys.IoChild.try_wait(mut child)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match tw {
+                    .Ok(got) => { exited = got }
+                    .Err(_) => {
+                        io_failed = true
+                        break
+                    }
+                }
+            }
+            if exited.is_some() {
+                // Direct child already exited: drain buffered/ready bytes without waiting for a
+                // background grandchild that still holds stdout or stderr open.
+                if !os_drain_ready_io(mut child, mut out_open, mut err_open, mut chunk, mut so_buf, mut se_buf, keep_limit, mut so_total, mut se_total, 1024u64, true) {
+                    io_failed = true
+                }
+                break
+            }
+            let wait_ns: u64 = if deadline_ns > 0u64 {
+                let now_ns: u64 = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    timed_out = true
+                    break
+                }
+                let left: u64 = deadline_ns - now_ns
+                if left < slice_ns { left } else { slice_ns }
+            } else {
+                slice_ns
+            }
+            if out_open {
+                match os_read_io_once(mut child, false, wait_ns, mut chunk, mut so_buf, keep_limit, mut so_total) {
+                    .Data => ()
+                    .Eof => { out_open = false }
+                    .Idle => {
+                        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                            timed_out = true
+                            break
+                        }
+                    }
+                    .Overflow => {
+                        // Sibling (stderr) hit IoChild's internal cap; flush it instead of closing stdout.
+                        if !err_open {
+                            io_failed = true
+                            break
+                        }
+                        if se_total <= keep_limit { se_total = keep_limit.saturating_add(1u64) }
+                        if !(os_read_io_once(mut child, true, 0u64, mut chunk, mut se_buf, keep_limit, mut se_total) is .Data) {
+                            io_failed = true
+                            break
+                        }
+                    }
+                    .Failed => {
+                        io_failed = true
+                        break
                     }
                 }
             }
             if err_open {
-                chunk.clear()
-                let wait_ns: u64 = if out_open { 0u64 } else { slice_ns }
-                let r: Result<u64, std.sys.IoError> = try {
-                    .Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, wait_ns)?)
-                } catch {
-                    e => .Err(e),
-                }
-                match r {
-                    .Ok(n) => {
-                        if n == 0u64 { err_open = false }
-                        else { os_append_capped(mut se_buf, chunk.view_of(), keep_limit, mut se_total) }
-                    }
-                    .Err(e) => {
-                        if e.kind is std.sys.IoKind.TimedOut {
-                            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
-                                timed_out = true
-                                break
-                            }
-                        } else {
-                            err_open = false
+                let err_wait: u64 = if out_open { 0u64 } else { wait_ns }
+                match os_read_io_once(mut child, true, err_wait, mut chunk, mut se_buf, keep_limit, mut se_total) {
+                    .Data => ()
+                    .Eof => { err_open = false }
+                    .Idle => {
+                        if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                            timed_out = true
+                            break
                         }
                     }
-                }
-            }
-        }
-        let exited: Option<std.sys.Exit> = .None
-        while !timed_out && exited.is_none() {
-            if deadline_ns > 0u64 && std.sys.Clock.now() >= deadline_ns {
-                timed_out = true
-                break
-            }
-            let wr: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
-                .Ok(std.sys.IoChild.wait_within(mut child, slice_ns)?)
-            } catch {
-                e => .Err(e),
-            }
-            match wr {
-                .Ok(got) => { exited = got }
-                .Err(e) => {
-                    if e.kind is std.sys.IoKind.TimedOut {
-                        timed_out = true
-                    } else {
+                    .Overflow => {
+                        if !out_open {
+                            io_failed = true
+                            break
+                        }
+                        if so_total <= keep_limit { so_total = keep_limit.saturating_add(1u64) }
+                        if !(os_read_io_once(mut child, false, 0u64, mut chunk, mut so_buf, keep_limit, mut so_total) is .Data) {
+                            io_failed = true
+                            break
+                        }
+                    }
+                    .Failed => {
+                        io_failed = true
                         break
                     }
                 }
@@ -1470,18 +1646,26 @@ priv fn os_exec_std_io(
             out_buf[0u64] = 1u8
             return 24i64
         }
-        let closed_st: std.sys.Exit = try {
-            std.sys.IoChild.close_exit(move child)?
+        if io_failed {
+            std.sys.IoChild.abort(move child)
+            return -1i64
+        }
+        // Use IoChild.wait rather than close_exit: when `exited` is already Some, wait returns
+        // the cached exit status immediately and closes/cancels open pipes without blocking on a
+        // background grandchild holding stdout/stderr (unlike pipe_close_posix_status). When both
+        // pipes already reached EOF, wait reaps under cmd.timeout_ns.
+        let waited_st: std.sys.Exit = try {
+            std.sys.IoChild.wait(move child)?
         } catch {
             e => {
                 if e.kind is std.sys.IoKind.TimedOut {
                     out_buf[0u64] = 1u8
                     return 24i64
                 }
-                std.sys.Exit.Unknown
+                return -1i64
             }
         }
-        let status: std.sys.Exit = exited ?? closed_st
+        let status: std.sys.Exit = exited ?? waited_st
         out_buf[0u64] = 0u8
         out_buf[1u64] = if so_total <= cap_bytes { 0u8 } else if so_total <= keep_limit { 1u8 } else { 2u8 }
         out_buf[2u64] = if se_total <= cap_bytes { 0u8 } else if se_total <= keep_limit { 1u8 } else { 2u8 }
