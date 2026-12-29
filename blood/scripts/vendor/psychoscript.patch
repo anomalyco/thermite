@@ -4338,11 +4338,17 @@ index 023a2ce..cf94e37 100644
      vm.labels.in_mode_depth = prev_depth + 1u32
      let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
 diff --git a/psychoscript/src/main.blood b/psychoscript/src/main.blood
-index f86dff1..4febc89 100644
+index f86dff1..1423e35 100644
 --- a/psychoscript/src/main.blood
 +++ b/psychoscript/src/main.blood
-@@ -10,7 +10,7 @@ fn main() -> u8 {
-     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
+@@ -6,11 +6,11 @@
+ /// `--bench-compiled <path> <iterations>` measures the same program compiled once.
+ namespace ps;
+ 
+-fn main() -> u8 {
+-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
++fn main() -> u8 needs { ps.PsHostAbi, std.sys.Host } {
++    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.CAbiOs } { cli_dispatch() }
  }
  
 -priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
@@ -4423,10 +4429,18 @@ index f86dff1..4febc89 100644
          .Some(value) => value,
          .None => return cli_fail("psychoscript: cannot read ${path}"),
 diff --git a/psychoscript/src/os_abi.blood b/psychoscript/src/os_abi.blood
-index c57f73e..7874d91 100644
+index c57f73e..5a23a46 100644
 --- a/psychoscript/src/os_abi.blood
 +++ b/psychoscript/src/os_abi.blood
-@@ -142,6 +142,8 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
+@@ -133,6 +133,7 @@ layer ps.NoOs: ps.OsAbi {
+ 
+ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
+     match e.kind {
++        std.sys.IoKind.NotPermitted => 1i64,
+         std.sys.IoKind.NotFound => 2i64,
+         std.sys.IoKind.Denied => 13i64,
+         std.sys.IoKind.Exists => 17i64,
+@@ -142,6 +143,8 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
          std.sys.IoKind.NotEmpty => 39i64,
          std.sys.IoKind.TimedOut => 110i64,
          std.sys.IoKind.BrokenPipe => 32i64,
@@ -4435,7 +4449,7 @@ index c57f73e..7874d91 100644
          std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
      }
  }
-@@ -170,7 +172,7 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
+@@ -170,7 +173,7 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
  ///   `OpenOptions::new().write(true).create_new(true)`), writes all bytes, and renames atomically.
  /// - On virtual/simulated `std.sys.Fs` layers (`temp_seed == (0, 0)`) or WASM, delegates to
  ///   `std.sys.Fs.write`.
@@ -4444,7 +4458,7 @@ index c57f73e..7874d91 100644
      if p.len == 0u64 { return 2i64 }
      if std.text.find_byte_in(p, 0u64, p.len, 0u8) < p.len { return 22i64 }
      os_mkdir_parents(p)
-@@ -188,6 +190,7 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
+@@ -188,6 +191,7 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
      } catch {
          std.NotFound { .. } => ".",
      }
@@ -4452,7 +4466,7 @@ index c57f73e..7874d91 100644
      let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
      let is_real_host: bool = (seed.0 != 0i32 || seed.1 != 0u64) && std.os.target_os() != 3u8
      let is_windows: bool = std.os.target_os() == 2u8
-@@ -269,6 +272,13 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
+@@ -269,6 +273,13 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
  }
  
  priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
@@ -4466,7 +4480,7 @@ index c57f73e..7874d91 100644
      let bs: [u8] = path
      let last_slash: i64 = -1i64
      for i in 0..bs.len {
-@@ -311,6 +321,8 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
+@@ -311,6 +322,8 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
  
  /// Opens a close-on-exec POSIX pipe (`pipe2(O_CLOEXEC)` on Linux, `pipe` + `fcntl(FD_CLOEXEC)` on macOS).
  priv fn os_open_cloexec_pipe() -> Result<std.sys.PipePair, i32> needs { std.os.Libc, std.sys.ProcSys } {
@@ -4475,7 +4489,7 @@ index c57f73e..7874d91 100644
      let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
      if std.os.linux() {
          let rc: Result<i32, i32> = try {
-@@ -360,6 +372,8 @@ priv fn os_pipe_drain_nb(
+@@ -360,6 +373,8 @@ priv fn os_pipe_drain_nb(
      store_cap: u64,
      mut total: u64,
  ) -> bool needs { std.os.Libc } {
@@ -4484,7 +4498,7 @@ index c57f73e..7874d91 100644
      loop {
          let step: Result<i64, i32> = try {
              .Ok(std.os.Libc.read(fd, mut scratch)?)
-@@ -388,6 +402,8 @@ priv fn os_pipe_drain_nb(
+@@ -388,6 +403,8 @@ priv fn os_pipe_drain_nb(
  
  /// Reaps `pid` with blocking `waitpid`, retrying `EINTR`.
  priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std.sys.ProcSys } {
@@ -4493,7 +4507,7 @@ index c57f73e..7874d91 100644
      loop {
          let step: Result<i32, i32> = try {
              .Ok(std.sys.ProcSys.wait(pid, mut st, 0i32)?)
-@@ -403,6 +419,8 @@ priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std
+@@ -403,6 +420,8 @@ priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std
  
  /// Non-blocking `waitpid(WNOHANG)` probe, returning `true` when `pid` has exited and been reaped.
  priv fn os_wait_try_reap(pid: i32, mut st: std.sys.SpawnStatus) -> bool needs { std.sys.ProcSys } {
@@ -4502,7 +4516,7 @@ index c57f73e..7874d91 100644
      loop {
          let step: Result<i32, i32> = try {
              .Ok(std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)?)
-@@ -421,7 +439,7 @@ priv fn os_str_has_nul(s: str) -> bool {
+@@ -421,7 +440,7 @@ priv fn os_str_has_nul(s: str) -> bool {
  }
  
  /// Direct, 100% worker-shareable POSIX OS-pipe process executor built strictly on shareable
@@ -4511,7 +4525,7 @@ index c57f73e..7874d91 100644
  /// `std.sys.inherited_env`). Never touches `WinEnvRawSys`, `std.sys.Process`, `/tmp`, or `/bin/sh`:
  /// - Handles BOTH commands with stdin (`has_stdin != 0`) and commands without stdin (`has_stdin == 0`,
  ///   binding fd `0` to `/dev/null`).
-@@ -439,7 +457,12 @@ priv fn os_exec_posix_pipe(
+@@ -439,7 +458,12 @@ priv fn os_exec_posix_pipe(
  ) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
      if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
      for i in 0..24u64 { out_buf[i] = 0u8 }
@@ -4525,7 +4539,7 @@ index c57f73e..7874d91 100644
          out_buf[0u64] = 2u8
          os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
          return 24i64
-@@ -559,7 +582,11 @@ priv fn os_exec_posix_pipe(
+@@ -559,7 +583,11 @@ priv fn os_exec_posix_pipe(
          if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32) }
          if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2i32) }
          if spawn_rc == 0i32 && cwd_s.len > 0u64 {
@@ -4538,7 +4552,7 @@ index c57f73e..7874d91 100644
          }
          if spawn_rc == 0i32 {
              spawn_rc = std.sys.ProcSys.attrs_init(mut attrs)
-@@ -634,7 +661,7 @@ priv fn os_exec_posix_pipe(
+@@ -634,7 +662,7 @@ priv fn os_exec_posix_pipe(
          let scratch_b: std.bytes.Bytes = std.bytes.Bytes.zeroed(8192u64)
          let scratch: [u8] = scratch_b.slice_mut(0u64, 8192u64)
  
@@ -4547,7 +4561,7 @@ index c57f73e..7874d91 100644
              let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
              let poller: std.sys.Poller = match poller_res {
                  .Ok(p) => p,
-@@ -652,10 +679,10 @@ priv fn os_exec_posix_pipe(
+@@ -652,10 +680,10 @@ priv fn os_exec_posix_pipe(
              }
              let reg_ok: bool = try {
                  if in_w >= 0i32 {
@@ -4561,7 +4575,7 @@ index c57f73e..7874d91 100644
                  true
              } catch {
                  std.sys.IoError { .. } => false,
-@@ -784,7 +811,7 @@ priv fn os_exec_posix_pipe(
+@@ -784,7 +812,7 @@ priv fn os_exec_posix_pipe(
          }
          if !reaped {
              if timeout_ns > 0u64 {
@@ -4570,7 +4584,7 @@ index c57f73e..7874d91 100644
                      let wp_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
                      match wp_res {
                          .Err(std.sys.IoError { .. }) => {
-@@ -1009,7 +1036,7 @@ priv fn os_sys_http_exchange_impl(
+@@ -1009,7 +1037,7 @@ priv fn os_sys_http_exchange_impl(
          .None
      }
      let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
@@ -4579,7 +4593,7 @@ index c57f73e..7874d91 100644
      } catch {
          e => .Err(e),
      }
-@@ -1065,7 +1092,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
+@@ -1065,7 +1093,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
      out
  }
  
@@ -4588,7 +4602,7 @@ index c57f73e..7874d91 100644
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
      fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
-@@ -1192,7 +1219,483 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+@@ -1192,7 +1220,483 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
  //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
  // ---------------------------------------------------------------------------
  
@@ -5073,7 +5087,7 @@ index c57f73e..7874d91 100644
      fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
      fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
      fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
-@@ -1220,6 +1723,12 @@ layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
+@@ -1220,6 +1724,12 @@ layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
          timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
          mut out_buf: [u8],
      ) -> i64 {

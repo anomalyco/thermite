@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline: BLOOD_REPO=/path/to/blood blood/scripts/ci-install.sh /path/to/blood-0.0.23-<host>.tar.gz
+# Offline: BLOOD_REPO=/path/to/blood blood/scripts/ci-install.sh /path/to/blood-0.0.26-<host>.tar.gz
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 rev=$(node -p 'require("./blood/vendor.lock.json").blood.commit')
@@ -12,26 +12,26 @@ if [[ ! -x "$bin/blood" || ! -d "$bin/std-store" ]]; then
   case "$(uname -sm)" in
     "Linux x86_64")
       host=linux-x86_64
-      digest=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+      digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
       ;;
     "Linux aarch64")
       host=linux-arm64
-      digest=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+      digest=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
       ;;
     "Darwin arm64")
       host=macos-arm64
-      digest=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+      digest=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
       ;;
     *)
-      echo "No Blood v0.0.23 archive for $(uname -sm)" >&2
+      echo "No Blood v0.0.26 archive for $(uname -sm)" >&2
       exit 1
       ;;
   esac
   archive=${1:-}
   if [[ -z "$archive" ]]; then
-    archive="$tmp/blood-0.0.23-$host.tar.gz"
+    archive="$tmp/blood-0.0.26-$host.tar.gz"
     curl --fail --location --retry 3 --max-time 180 \
-      "https://github.com/anomalyco/blood/releases/download/v0.0.23/${archive##*/}" -o "$archive"
+      "https://github.com/anomalyco/blood/releases/download/v0.0.26/${archive##*/}" -o "$archive"
   fi
   node -e 'const digest = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex")
     if (digest !== process.argv[2]) throw Error(`Blood archive checksum mismatch: expected ${process.argv[2]}, got ${digest}`)' "$archive" "$digest"

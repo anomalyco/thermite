@@ -133,6 +133,7 @@ layer ps.NoOs: ps.OsAbi {
 
 priv fn os_io_errno(e: std.sys.IoError) -> i64 {
     match e.kind {
+        std.sys.IoKind.NotPermitted => 1i64,
         std.sys.IoKind.NotFound => 2i64,
         std.sys.IoKind.Denied => 13i64,
         std.sys.IoKind.Exists => 17i64,

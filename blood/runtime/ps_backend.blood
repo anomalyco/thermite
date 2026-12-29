@@ -103,37 +103,41 @@ fn rt.ps_fetch(req: ps.FetchRequest) -> ps.FetchResponse needs { std.sys.Host, h
         .Some(m) => m,
         .None => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: this client has no method ${req.method}" },
     }
-    let lines: str = rt_ps_headers(req.headers)
-    let body: http.FetchBody = if req.body.len() == 0 { http.FetchBody.Empty } else { http.FetchBody.Bytes { value: req.body.clone() } }
-    let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch {
+    let req_headers = http.ClientHeaders.new()
+    for h in req.headers {
+        if h.name.eq_ignore_ascii_case("host") || h.name.eq_ignore_ascii_case("content-length") || h.name.eq_ignore_ascii_case("transfer-encoding") { continue }
+        try { req_headers.append(h.name, h.value)? } catch {
+            e => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: invalid header: ${std.text.show(e)}" },
+        }
+    }
+    let body: http.ClientBody = if req.body.len() == 0 { http.ClientBody.Empty } else { http.ClientBody.Bytes { data: req.body.clone() } }
+    let _: tls.TrustStore = try { tls.TrustStore.system()? } catch {
         e => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: tls: no root certificates: ${std.text.show(e)}" },
     }
     // Redirects are the runtime's: it follows them as the fetch standard says.
-    let r = http.FetchRequest { url: req.url.clone(), method, headers: lines, body, max_bytes: rt.FETCH_MAX_BYTES, timeout_ms: 600000, max_redirects: 0, allow_http: false, allow_private_ips: true }
-    let reply: http.FetchReply = try { ps_http_fetch(r, roots)? } catch {
+    let r = http.ClientRequest {
+        method,
+        url: req.url.clone(),
+        headers: req_headers,
+        body,
+        timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 600000, idle_ms: 0 },
+        max_response_bytes: rt.FETCH_MAX_BYTES,
+    }
+    let reply: http.ClientResponse = try { ps_http_fetch(r)? } catch {
         e => return ps.FetchResponse.Err { kind: "TypeError", message: "fetch failed: ${std.text.show(e)}" },
     }
     let headers: Vec<ps.FetchHeader> = []
-    for line in reply.headers.split("\r\n") {
-        let at: u64 = 0
-        while at < line.len && line.byte(at) != ':' { at += 1 }
-        if at < line.len {
-            headers.push(ps.FetchHeader { name: line[0..at].clone().trim(), value: line[(at + 1)..line.len].clone().trim() })
-        }
+    for e in reply.headers.entries() {
+        let value: str = std.text.from_utf8_lossy(e.value.view_of())
+        headers.push(ps.FetchHeader { name: e.name.trim().clone(), value: value.trim().clone() })
     }
     ps.FetchResponse.Ok { status: reply.status.to_u32(), status_text: "", headers, body: reply.body.clone() }
 }
 
-priv fn ps_http_fetch(req: http.FetchRequest, roots: tls.TrustStore) -> http.FetchReply
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
-    fails { http.FetchError } {
-    let pool = http.Pool.new(0, 0)
-    let reply = try { http.Pool.send(mut pool, req, roots)? } catch {
-        e => {
-            pool.close()
-            fail e
-        },
+priv fn ps_http_fetch(req: http.ClientRequest) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }) } {
+        http.Client.execute(req)?
     }
-    pool.close()
-    reply
 }

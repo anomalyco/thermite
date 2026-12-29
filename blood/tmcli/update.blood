@@ -80,19 +80,6 @@ priv fn tmcli_header_safe(s: str) -> bool {
     true
 }
 
-priv fn tmcli_find_header(head: str, name: str) -> Option<str> {
-    let at: u64 = 0
-    while at < head.len {
-        let end: u64 = std.text.find_byte_in(head, at, head.len, '\n')
-        let colon: u64 = std.text.find_byte_in(head, at, end, ':')
-        if colon < end && head[at..colon].eq_ignore_ascii_case(name) {
-            return .Some(head[(colon + 1)..end].trim().clone())
-        }
-        at = end + 1
-    }
-    .None
-}
-
 /// Validates and resolves the release origin. Only loopback `http://127.0.0.1:<port>` overrides are allowed.
 fn tmcli.release_origin(override_url: Option<str>) -> str fails { thermite.Diag } {
     let raw: str = match override_url {
@@ -420,25 +407,25 @@ priv fn tmcli_save_cache(path: str, etag: str, channel: str, sequence: u64, mani
     }
 }
 
-priv fn tmcli_http_get(url: str, headers: str, max_bytes: u64, timeout_ms: u64) -> http.FetchReply needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
+priv fn tmcli_http_get(url: str, headers: str, max_bytes: u64, timeout_ms: u64) -> http.ClientResponse needs { std.sys.Host, http.HostLookup } fails { thermite.Diag } {
     let clear: bool = url.starts_with("http://")
-    let roots: tls.TrustStore = if clear {
-        tls.TrustStore.new()
-    } else {
-        try { tls.TrustStore.system()? } catch {
+    if !clear {
+        let _ = try { tls.TrustStore.system()? } catch {
             e => fail thermite.diag("E_UPDATE_TLS", "could not load system TLS root certificates: ${std.text.show(e)}", "check your system CA bundle and try again"),
         }
     }
-    let req = http.FetchRequest {
-        url: url.clone(),
-        headers: headers.clone(),
-        max_bytes,
-        timeout_ms,
-        max_redirects: 0,
-        allow_http: clear,
-        allow_private_ips: clear,
+    let req_headers = try { thermite.http_headers(headers)? } catch {
+        e => fail thermite.diag("E_UPDATE_NETWORK", "could not build request headers for $url: ${std.text.show(e)}", "check your update settings and try again"),
     }
-    try { thermite.http_fetch(req, roots)? } catch {
+    let req = http.ClientRequest {
+        method: http.Method.Get,
+        url: url.clone(),
+        headers: req_headers,
+        timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: timeout_ms, idle_ms: 0 },
+        max_response_bytes: max_bytes,
+    }
+    let cfg = http.ClientFetchConfig { allow_http: clear, allow_private_ips: clear }
+    try { thermite.http_fetch(req, cfg)? } catch {
         e => fail thermite.diag("E_UPDATE_NETWORK", "could not fetch $url: ${std.text.show(e)}", "check your network connection and try again"),
     }
 }
@@ -542,7 +529,7 @@ fn tmcli.update(check: bool, json: bool) -> u8 needs { std.sys.Host, http.HostLo
         headers.push("If-None-Match: ${cache.etag}\r\n")
     }
 
-    let reply: http.FetchReply = tmcli_http_get(manifest_url, headers, tmcli.MAX_MANIFEST_BYTES, 30000)?
+    let reply: http.ClientResponse = tmcli_http_get(manifest_url, headers, tmcli.MAX_MANIFEST_BYTES, 30000)?
     let from_cache: bool = false
     let manifest_doc: jv.Json = jv.null()
     let etag: str = cache.etag.clone()
@@ -560,7 +547,7 @@ fn tmcli.update(check: bool, json: bool) -> u8 needs { std.sys.Host, http.HostLo
         manifest_doc = try { jv.parse(body_text)? } catch {
             _ => fail thermite.diag("E_UPDATE_MANIFEST", "release manifest is not valid JSON", "try again later"),
         }
-        etag = tmcli_find_header(reply.headers, "etag") ?? ""
+        etag = reply.headers.get("etag") ?? ""
     } else {
         fail thermite.diag("E_UPDATE", "could not check for updates: the server answered ${reply.status}", "try again later")
     }
@@ -649,11 +636,11 @@ fn tmcli.update(check: bool, json: bool) -> u8 needs { std.sys.Host, http.HostLo
 
     let archive_url: str = "$origin${manifest.target.url}"
     let dl_headers: str = "User-Agent: thermite/$channel/$current\r\n"
-    let dl_reply: http.FetchReply = tmcli_http_get(archive_url, dl_headers, manifest.target.size + 1, 180000)?
+    let dl_reply: http.ClientResponse = tmcli_http_get(archive_url, dl_headers, manifest.target.size + 1, 180000)?
     if dl_reply.status != 200 {
         fail thermite.diag("E_UPDATE_DOWNLOAD", "could not download release archive: the server answered ${dl_reply.status}", "try again later")
     }
-    let http.FetchReply { body, .. } = dl_reply
+    let http.ClientResponse { body, .. } = dl_reply
     tmcli_install_tarball(move body, manifest.target, install)?
 
     if json {

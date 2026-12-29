@@ -4,7 +4,7 @@
 
 ## Toolchain
 
-Use the Blood `v0.0.23` toolchain pinned in `blood/vendor.lock.json`. The official
+Use the Blood `v0.0.26` toolchain pinned in `blood/vendor.lock.json`. The official
 release archive ships the prebuilt `blood` compiler and its matching `std-store/`.
 
 To install from public `anomalyco/blood` (or offline with a local checkout and archive),
@@ -13,7 +13,7 @@ run from the Thermite repository root:
 ```sh
 bash blood/scripts/ci-install.sh
 # Or offline:
-# BLOOD_REPO=/path/to/blood bash blood/scripts/ci-install.sh /path/to/blood-0.0.23-linux-x86_64.tar.gz
+# BLOOD_REPO=/path/to/blood bash blood/scripts/ci-install.sh /path/to/blood-0.0.26-linux-x86_64.tar.gz
 export PATH="$PWD/target/toolchains/$(node -p 'require("./blood/vendor.lock.json").blood.commit'):$PATH"
 blood --version
 ```
@@ -41,10 +41,10 @@ the Windows SDK (works in Windows PowerShell 5.1 and PowerShell 7):
 .\scripts\build-windows.ps1 -InstallToolchain -Check -Test -Smoke
 ```
 
-The script verifies the `blood-0.0.23-windows-x86_64.zip` SHA-256 checksum, restores the
+The script verifies the `blood-0.0.26-windows-x86_64.zip` SHA-256 checksum, restores the
 pinned Blood packages, keeps Blood's cache and store outside the checkout (override with
 `-CacheDir`), and writes `blood\out\thermite.exe`. Pass `-Blood <path>` to reuse an
-existing Blood `0.0.23` installation.
+existing Blood `0.0.26` installation.
 
 Windows notes:
 

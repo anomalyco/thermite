@@ -10,7 +10,7 @@ priv fn backend_s3_base(cfg: thermite.S3) -> str {
     if cfg.endpoint != "" || cfg.bucket.contains(".") { "/${cfg.bucket}/" } else { "/" }
 }
 
-priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str, content: str, condition: str) -> http.ClientResponse needs { std.sys.Host } fails { thermite.StoreError } {
     let base: str = backend_s3_base(cfg)
     let key: str = if query == "" { backend_component("${backend_root(cfg)}$path").replace("%2F", "/") } else { "" }
     backend_send(cfg, BackendRequest {
@@ -19,14 +19,14 @@ priv fn backend_s3(cfg: thermite.S3, method: http.Method, path: str, query: str,
     })?
 }
 
-priv fn backend_s3_bucket(cfg: thermite.S3, method: http.Method, query: str, content: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn backend_s3_bucket(cfg: thermite.S3, method: http.Method, query: str, content: str) -> http.ClientResponse needs { std.sys.Host } fails { thermite.StoreError } {
     backend_send(cfg, BackendRequest {
         service: "s3", method, path: backend_s3_base(cfg), query: query.clone(),
         condition: "", action: "", body: content.clone(),
     })?
 }
 
-priv fn backend_s3_error_code(reply: http.FetchReply) -> str {
+priv fn backend_s3_error_code(reply: http.ClientResponse) -> str {
     let text: str = try { backend_body(reply)? } catch { _ => return "" }
     let err = try { backend_xml(text, "Error")? } catch { _ => return "" }
     err.code
@@ -75,12 +75,13 @@ fn thermite.s3_ensure_bucket(cfg: thermite.S3) needs { std.sys.Host } fails { th
     if enc.status != 200 && enc.status != 204 { fail backend_status("S3 PutBucketEncryption", enc.status) }
 }
 
-priv fn backend_s3_etag(headers: str) -> str fails { thermite.StoreError } {
+priv fn backend_s3_etag(headers: http.ClientHeaders) -> str fails { thermite.StoreError } {
     let etag: str = ""
-    for line in headers.split("\r\n") {
-        if line.len >= 5 && line[0..5].eq_ignore_ascii_case("etag:") {
+    for e in headers.entries() {
+        if e.name.eq_ignore_ascii_case("etag") {
             if etag != "" { fail thermite.StoreError { text: "S3 returned multiple ETags" } }
-            etag = line[5..line.len].clone().trim()
+            let raw: str = std.text.from_utf8_slice(e.value.view_of()) ?? fail thermite.StoreError { text: "S3 returned an invalid ETag" }
+            etag = raw.trim().clone()
             if !backend_etag(etag) { fail thermite.StoreError { text: "S3 returned an invalid ETag" } }
         }
     }
@@ -93,7 +94,7 @@ fn thermite.s3_get(cfg: thermite.S3, path: str) -> Option<thermite.RemoteObject>
     backend_get_response(reply)?
 }
 
-priv fn backend_get_response(reply: http.FetchReply) -> Option<thermite.RemoteObject> fails { thermite.StoreError } {
+priv fn backend_get_response(reply: http.ClientResponse) -> Option<thermite.RemoteObject> fails { thermite.StoreError } {
     if reply.status == 404 {
         let error = backend_xml(backend_body(reply)?, "Error")?
         if error.code == "NoSuchKey" { return .None }

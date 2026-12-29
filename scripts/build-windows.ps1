@@ -22,9 +22,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$BloodVersion = '0.0.23'
+$BloodVersion = '0.0.26'
 $BloodZipName = "blood-$BloodVersion-windows-x86_64.zip"
-$BloodZipSha256 = '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc'
+$BloodZipSha256 = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
 
 function Invoke-Checked {
     param(

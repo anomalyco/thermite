@@ -52,6 +52,6 @@ test "a download's errors read as psychoscript-std's do" {
 
 test "an http error reads as ureq's does" {
     assert fetch_transport_text(http.FetchError.NoAddress { host: "x" }) == "host not found"
-    assert fetch_transport_text(http.FetchError.TooManyRedirects { max: 5 }) == "too many redirects"
+    assert fetch_client_text(http.ClientError.Request { method: http.Method.Get, url: "https://x", kind: http.RequestError.TooManyRedirects { max: 5 } }) == "too many redirects"
     assert fetch_transport_text(http.FetchError.Network { err: std.sys.IoError { kind: std.sys.IoKind.Other { code: 111 }, path: "" } }) == "io: Connection refused (os error 111)"
 }

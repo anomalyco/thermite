@@ -65,7 +65,6 @@ priv fn fetch_transport_text(e: http.FetchError) -> str {
         http.FetchError.NoAddress { .. } => "host not found",
         http.FetchError.Network { err } => "io: ${fetch_io_text(err)}",
         http.FetchError.Timeout {} => "timeout: global",
-        http.FetchError.TooManyRedirects { .. } => "too many redirects",
         http.FetchError.BadUrl { url } => "bad uri: $url",
         http.FetchError.Short {} => "Peer disconnected",
         http.FetchError.Tls { err } => {
@@ -77,15 +76,47 @@ priv fn fetch_transport_text(e: http.FetchError) -> str {
     }
 }
 
+/// Maps `http.ClientFetch`'s `std.text.show(io)` detail (e.g. `"127.0.0.1:1: Connection refused"`)
+/// back to ureq's wording for the common connection errors, matching `fetch_io_text`.
+priv fn fetch_io_detail(detail: str) -> str {
+    if detail.ends_with("Connection refused") { return "Connection refused (os error 111)" }
+    if detail.ends_with("Connection reset by peer") { return "Connection reset by peer (os error 104)" }
+    if detail.ends_with("Network is unreachable") { return "Network is unreachable (os error 101)" }
+    if detail.ends_with("No route to host") { return "No route to host (os error 113)" }
+    detail.clone()
+}
+
+/// How a failed `http.Client` call reads as ureq's error does, as far as the two say the same.
+priv fn fetch_client_text(e: http.ClientError) -> str {
+    match e {
+        http.ClientError.Request { url, kind, .. } => match kind {
+            http.RequestError.Dns { .. } => "host not found",
+            http.RequestError.Connect { detail } | http.RequestError.Transport { detail } => "io: ${fetch_io_detail(detail)}",
+            http.RequestError.Timeout { .. } => "timeout: global",
+            http.RequestError.TooManyRedirects { .. } => "too many redirects",
+            http.RequestError.InvalidUrl { .. } => "bad uri: $url",
+            http.RequestError.BodyRead { .. } => "Peer disconnected",
+            http.RequestError.Tls { detail, .. } =>
+                if detail.contains("ServerHello") { "tls: $detail (this host speaks TLS 1.3 only: if the server doesn't, download the file and name it)" } else { "tls: $detail" },
+            _ => std.text.show(e),
+        },
+        http.ClientError.Response { .. } => std.text.show(e),
+    }
+}
+
 /// The variable of the environment that names a proxy, the ones psychoscript-std's download reads: this client has none,
 /// so a download that can't connect says there is one.
-priv fn fetch_proxy_note(e: http.FetchError) -> str needs { std.sys.Env } {
+priv fn fetch_proxy_note(e: http.ClientError) -> str needs { std.sys.Env } {
     let network: bool = match e {
-        http.FetchError.NoAddress { .. } => true,
-        http.FetchError.Network { .. } => true,
-        http.FetchError.Timeout {} => true,
-        http.FetchError.Tls { .. } => true,
-        _ => false,
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Dns { .. }
+                | http.RequestError.Connect { .. }
+                | http.RequestError.Transport { .. }
+                | http.RequestError.Timeout { .. }
+                | http.RequestError.Tls { .. } => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
     }
     if !network { return "" }
     for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -148,15 +179,23 @@ fn thermite.download(url: str, headers: Vec<str>, agent: str, limit: u64) -> Vec
         }
         lines.push("User-Agent: $agent\r\n")
         let allow_local: bool = local && (first || started_local)
-        let req = http.FetchRequest { url: at.clone(), headers: lines, max_bytes: limit, timeout_ms: 600000, max_redirects: 0, allow_http: allow_local, allow_private_ips: allow_local }
-        let roots: tls.TrustStore = if at.starts_with("https://") {
-            try { tls.TrustStore.system()? } catch { e => fail thermite.DownloadError.Transport { text: "tls: no root certificates: ${std.text.show(e)}" } }
-        } else { tls.TrustStore.new() }
-        let reply: http.FetchReply = try { thermite.http_fetch(req, roots)? } catch {
-            http.FetchError.TooLarge { .. } => fail thermite.DownloadError.TooLarge { limit },
-            e => fail thermite.DownloadError.Transport { text: "${fetch_transport_text(e)}${fetch_proxy_note(e)}" },
+        let req_headers = try { thermite.http_headers(lines)? } catch { e => fail thermite.DownloadError.Transport { text: "invalid header: ${std.text.show(e)}" } }
+        let req = http.ClientRequest {
+            method: http.Method.Get,
+            url: at.clone(),
+            headers: req_headers,
+            timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 600000, idle_ms: 0 },
+            max_response_bytes: limit,
         }
-        let location: Option<str> = if http.is_redirect(reply.status) { fetch_header(reply.headers, "location") } else { .None }
+        if at.starts_with("https://") {
+            let _ = try { tls.TrustStore.system()? } catch { e => fail thermite.DownloadError.Transport { text: "tls: no root certificates: ${std.text.show(e)}" } }
+        }
+        let cfg = http.ClientFetchConfig { allow_http: allow_local, allow_private_ips: allow_local }
+        let reply: http.ClientResponse = try { thermite.http_fetch(req, cfg)? } catch {
+            http.ClientError.Response { kind: http.ResponseError.BodyTooLarge { .. }, .. } => fail thermite.DownloadError.TooLarge { limit },
+            e => fail thermite.DownloadError.Transport { text: "${fetch_client_text(e)}${fetch_proxy_note(e)}" },
+        }
+        let location: Option<str> = if http.is_redirect(reply.status) { reply.headers.get("location") } else { .None }
         match location {
             .Some(l) => {
                 if hops >= thermite.MAX_REDIRECTS { fail thermite.DownloadError.Transport { text: "too many redirects" } }
@@ -168,7 +207,7 @@ fn thermite.download(url: str, headers: Vec<str>, agent: str, limit: u64) -> Vec
             },
             .None => {
                 if reply.status < 200 || reply.status > 299 { fail thermite.DownloadError.Status { code: reply.status } }
-                let http.FetchReply { body, .. } = reply
+                let http.ClientResponse { body, .. } = reply
                 return body
             },
         }
@@ -270,17 +309,25 @@ fn thermite.fetch_url(source: str, url: str, subdir: str) -> thermite.Fetched ne
     thermite.Fetched { files, commit: .None }
 }
 
-/// One-shot HTTP/HTTPS fetch over a non-retaining `http.Pool`.
-pub fn thermite.http_fetch(req: http.FetchRequest, roots: tls.TrustStore) -> http.FetchReply
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
-    fails { http.FetchError } {
-    let pool = http.Pool.new(0, 0)
-    let reply = try { http.Pool.send(mut pool, req, roots)? } catch {
-        e => {
-            pool.close()
-            fail e
-        },
+/// Parses `"Name: value\r\n"` header lines into validated `http.ClientHeaders`.
+pub fn thermite.http_headers(lines: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let out = http.ClientHeaders.new()
+    for line in lines.split("\r\n") {
+        if line.len == 0 { continue }
+        let colon: u64 = std.text.find_byte_in(line, 0, line.len, ':')
+        if colon >= line.len { fail http.InvalidHeader.EmptyName }
+        let name: str = line[0..colon].trim().clone()
+        let value: str = line[(colon + 1)..line.len].trim().clone()
+        out.append(name, value)?
     }
-    pool.close()
-    reply
+    out
+}
+
+/// One-shot HTTP/HTTPS fetch over `http.ClientFetch` (no pooling or automatic redirects).
+pub fn thermite.http_fetch(req: http.ClientRequest, config: http.ClientFetchConfig) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError } {
+    provide { http.ClientFetch(config) } {
+        http.Client.execute(req)?
+    }
 }

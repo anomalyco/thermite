@@ -105,33 +105,36 @@ priv fn backend_origin(cfg: thermite.S3, service: str) -> str fails { thermite.S
     endpoint.clone()
 }
 
-priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn backend_send(cfg: thermite.S3, req: BackendRequest) -> http.ClientResponse needs { std.sys.Host } fails { thermite.StoreError } {
     let origin: str = backend_origin(cfg, req.service)?
     let clear: bool = origin.starts_with("http://")
     let start: u64 = if clear { 7 } else { 8 }
     let host: str = origin[start..origin.len].clone()
     let query: str = if req.query == "" { "" } else { "?${req.query}" }
     let url: str = "$origin${req.path}$query"
-    let roots: tls.TrustStore = if clear { tls.TrustStore.new() } else {
-        try { tls.TrustStore.system()? } catch { _ => fail thermite.StoreError { text: "cannot load system TLS roots for AWS" } }
+    if !clear {
+        let _ = try { tls.TrustStore.system()? } catch { _ => fail thermite.StoreError { text: "cannot load system TLS roots for AWS" } }
     }
     let creds = thermite.backend_credentials(cfg)?
-    let headers = backend_sign(req, host, cfg.r#region, creds, std.sys.Clock.wall())?
-    let body: http.FetchBody = if req.body == "" { http.FetchBody.Empty } else { http.FetchBody.Text { value: req.body.clone() } }
-    let request = http.FetchRequest {
-        url, method: req.method, headers, body, max_bytes: BACKEND_MAX_BYTES,
-        timeout_ms: BACKEND_TIMEOUT_MS, max_redirects: 0, allow_http: clear, allow_private_ips: true,
+    let header_lines = backend_sign(req, host, cfg.r#region, creds, std.sys.Clock.wall())?
+    let headers = try { thermite.http_headers(header_lines)? } catch { _ => fail thermite.StoreError { text: "invalid AWS credentials or request header" } }
+    let body: http.ClientBody = if req.body == "" { http.ClientBody.Empty } else { http.ClientBody.Text { data: req.body.clone() } }
+    let request = http.ClientRequest {
+        method: req.method, url, headers, body,
+        timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: BACKEND_TIMEOUT_MS, idle_ms: 0 },
+        max_response_bytes: BACKEND_MAX_BYTES,
     }
+    let fetch_cfg = http.ClientFetchConfig { allow_http: clear, allow_private_ips: true }
     provide { http.DnsLookup } {
-        try { thermite.http_fetch(request, roots)? } catch {
-            http.FetchError.Timeout {} => fail thermite.StoreError { text: "AWS ${req.service} request timed out" },
-            http.FetchError.Tls { .. } => fail thermite.StoreError { text: "AWS ${req.service} TLS failure; check certificates and region" },
+        try { thermite.http_fetch(request, fetch_cfg)? } catch {
+            http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => fail thermite.StoreError { text: "AWS ${req.service} request timed out" },
+            http.ClientError.Request { kind: http.RequestError.Tls { .. }, .. } => fail thermite.StoreError { text: "AWS ${req.service} TLS failure; check certificates and region" },
             _ => fail thermite.StoreError { text: "AWS ${req.service} request failed; check endpoint and connectivity" },
         }
     }
 }
 
-priv fn backend_body(reply: http.FetchReply) -> str fails { thermite.StoreError } {
+priv fn backend_body(reply: http.ClientResponse) -> str fails { thermite.StoreError } {
     try { std.text.from_utf8_slice(reply.body)? } catch { _ => fail thermite.StoreError { text: "AWS returned invalid UTF-8" } }
 }
 

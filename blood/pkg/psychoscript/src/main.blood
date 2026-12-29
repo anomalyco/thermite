@@ -6,8 +6,8 @@
 /// `--bench-compiled <path> <iterations>` measures the same program compiled once.
 namespace ps;
 
-fn main() -> u8 {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
+fn main() -> u8 needs { ps.PsHostAbi, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.CAbiOs } { cli_dispatch() }
 }
 
 priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {

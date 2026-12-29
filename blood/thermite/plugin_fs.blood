@@ -46,7 +46,7 @@ fn thermite.io_text(e: std.sys.IoError) -> str {
 
 fn thermite.io_message(kind: std.sys.IoKind) -> str {
     let number: i32 = match kind {
-        .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21,
+        .NotPermitted => 1, .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21,
         .NotEmpty => 39, .Invalid => 22, .BrokenPipe => 32,
         .TimedOut => { return "Connection timed out (os error 110)" },
         .UnexpectedEof => { return kind.message() },

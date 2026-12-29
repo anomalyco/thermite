@@ -81,24 +81,26 @@ priv fn r2_bad() -> thermite.StoreError {
     thermite.StoreError { text: "invalid Cloudflare R2 response or revision; check the bucket and lock policy" }
 }
 
-priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn r2_send(cfg: thermite.R2, suffix: str, content: str) -> http.ClientResponse needs { std.sys.Host } fails { thermite.StoreError } {
     let put = content != ""
-    let request = http.FetchRequest {
-        url: "https://api.cloudflare.com/client/v4/accounts/${cfg.account}/r2/buckets/${cfg.bucket}$suffix",
+    let headers = thermite.http_headers("Authorization: Bearer ${cfg.token}\r\nUser-Agent: Thermite/1.0\r\nContent-Type: application/octet-stream\r\n")
+        ?? fail thermite.StoreError { text: "invalid Cloudflare R2 request header" }
+    let request = http.ClientRequest {
         method: if put { http.Method.Put } else { http.Method.Get },
-        headers: "Authorization: Bearer ${cfg.token}\r\nUser-Agent: Thermite/1.0\r\nContent-Type: application/octet-stream\r\n",
-        body: if put { http.FetchBody.Text { value: content.clone() } } else { http.FetchBody.Empty },
-        max_bytes: BACKEND_MAX_BYTES + 256, timeout_ms: BACKEND_TIMEOUT_MS,
-        max_redirects: 0, allow_http: false, allow_private_ips: false,
+        url: "https://api.cloudflare.com/client/v4/accounts/${cfg.account}/r2/buckets/${cfg.bucket}$suffix",
+        headers,
+        body: if put { http.ClientBody.Text { data: content.clone() } } else { http.ClientBody.Empty },
+        timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: BACKEND_TIMEOUT_MS, idle_ms: 0 },
+        max_response_bytes: BACKEND_MAX_BYTES + 256,
     }
-    let roots = tls.TrustStore.system() ?? fail thermite.StoreError { text: "cannot load TLS roots for R2" }
+    let _ = tls.TrustStore.system() ?? fail thermite.StoreError { text: "cannot load TLS roots for R2" }
     let reply = provide { http.DnsLookup } {
-        thermite.http_fetch(request, roots) ?? fail thermite.StoreError { text: "Cloudflare R2 request failed; check TLS and connectivity" }
+        thermite.http_fetch(request, http.ClientFetchConfig.default()) ?? fail thermite.StoreError { text: "Cloudflare R2 request failed; check TLS and connectivity" }
     }
     reply
 }
 
-priv fn r2_http(cfg: thermite.R2, suffix: str) -> http.FetchReply needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn r2_http(cfg: thermite.R2, suffix: str) -> http.ClientResponse needs { std.sys.Host } fails { thermite.StoreError } {
     for attempt in 0..3 {
         let reply = r2_send(cfg, suffix, "")?
         if reply.status == 200 { return reply }
@@ -114,7 +116,7 @@ priv fn r2_status(status: u16) -> thermite.StoreError {
     thermite.StoreError { text: "Cloudflare R2 returned HTTP $status; check cf auth whoami, bucket permissions and lock rules" }
 }
 
-priv fn r2_json(reply: http.FetchReply) -> jv.Json fails { thermite.StoreError } {
+priv fn r2_json(reply: http.ClientResponse) -> jv.Json fails { thermite.StoreError } {
     let text = std.text.from_utf8_slice(reply.body) ?? fail r2_bad()
     let doc = jv.parse(text) ?? fail r2_bad()
     if jv.Json.get(doc, "success").as_bool() != .Some(true) { fail r2_bad() }

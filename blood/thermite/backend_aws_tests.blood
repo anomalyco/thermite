@@ -33,7 +33,7 @@ test "backend transport restricts overrides to loopback and keeps quoted ETags" 
         let refused: bool = try { let _ = backend_origin(cfg, "kms")?; false } catch { _ => true }
         assert refused
     }
-    assert backend_s3_etag("Content-Length: 0\r\neTaG: \"abc-2\"\r\n")? == "\"abc-2\""
+    assert backend_s3_etag(thermite.http_headers("Content-Length: 0\r\neTaG: \"abc-2\"\r\n")?)? == "\"abc-2\""
     assert !backend_etag("\"one\", \"two\"")
     assert !backend_etag("\"x\r\nother: y\"")
 }
@@ -58,8 +58,8 @@ test "backend transport reads complete paginated lists and rejects misleading re
 }
 
 test "backend transport only treats a missing object as absent" {
-    let reply = http.FetchReply {
-        status: 404, headers: "", final_url: "",
+    let reply = http.ClientResponse {
+        status: 404,
         body: std.slice.to_vec<u8>("<Error><Code>NoSuchKey</Code></Error>"),
     }
     assert backend_get_response(reply)?.is_none()
