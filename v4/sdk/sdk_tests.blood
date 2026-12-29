@@ -1,0 +1,302 @@
+/// Unit tests for Thermite v4's pure Blood Guest SDK (`tm`).
+namespace tm
+
+test "Ref lit, to_wire, and typed get" {
+    provide { Plan.Test } {
+        let rs = Ref.lit<str>("hello")
+        let rs_copy = rs
+        let rs_copy2 = rs
+        assert rs_copy.id() == rs_copy2.id()
+        assert rs.id() > 0u64
+        assert rs.to_wire().encode() == "{\"$$ref\":${rs.id()}}"
+        assert rs.get()? == "hello"
+        assert rs.get_json()?.as_str() == .Some("hello")
+
+        let ru = Ref.lit<u64>(42u64)
+        assert ru.get()? == 42u64
+
+        let ri = Ref.lit<i64>(-7i64)
+        assert ri.get()? == -7i64
+
+        let rf = Ref.lit<f64>(3.5)
+        assert rf.get()? == 3.5
+
+        let rv = Ref.lit<Vec<str>>(["a", "b"])
+        assert rv.get()? == ["a", "b"]
+
+        let ro_some = Ref.lit<Option<str>>(.Some("x"))
+        assert ro_some.is_some()? == true
+        assert ro_some.get()? == .Some("x")
+
+        let ro_none = Ref.lit<Option<str>>(.None)
+        assert ro_none.is_some()? == false
+        assert ro_none.get()? == .None
+
+        let rj = Ref.lit<std.json.Value>(json_obj([("k", json_u64(1u64))]))
+        assert json_get_u64(rj.get()?, "k") == .Some(1u64)
+    }
+}
+
+test "Ref<bool>.get passes kind bool and cuts when pending" {
+    provide { Plan.Test } {
+        let rb = Ref.lit<bool>(true)
+        assert rb.get()? == true
+
+        let ro = Ref.lit<Option<u64>>(.Some(9u64))
+        assert ro.is_some()? == true
+
+        let pending_id = PlanTestControl.add_pending_ref("flag not yet known")
+        let rp = Ref.from_id<bool>(pending_id)
+        let caught = try {
+            let _ = rp.get()?
+            false
+        } catch {
+            Cut { id, .. } => id == pending_id
+        }
+        assert caught
+
+        let kinds = PlanTestControl.ref_get_kinds()
+        assert kinds == ["bool", "is_some", "bool"]
+    }
+}
+
+test "Ref tagged string interpolator" {
+    provide { Plan.Test } {
+        let domain = Ref.lit<str>("cdn.example.com")
+        let port: u64 = 8443u64
+        let url = Ref"https://${domain}:$port/v1"
+        assert url.get()? == "https://cdn.example.com:8443/v1"
+
+        let parts = PlanTestControl.last_ref_join()
+        assert parts.len() == 5u64
+        assert parts[0] == .Lit { text: "https://" }
+        assert parts[1] == .Ref { id: domain.id() }
+        assert parts[2] == .Lit { text: ":" }
+        assert parts[3] == .Lit { text: "8443" }
+        assert parts[4] == .Lit { text: "/v1" }
+    }
+}
+
+test "Secret and SecretText interpolator, multiline, seal, and transforms" {
+    provide { Plan.Test } {
+        let tok = secret("API_TOKEN")
+        assert tok.to_wire().encode() == "{\"$$secret\":${tok.id()}}"
+
+        let host = Ref.lit<str>("api.example.com")
+        let hdr = SecretText"Bearer $tok"
+        assert hdr.parts().len() == 2u64
+        let wire = hdr.to_wire().encode()
+        assert wire.contains("$$join")
+        assert wire.contains("Bearer ")
+
+        let multi = SecretText"""
+            host=${host}
+            auth=${hdr}
+            port=${443u64}
+            ok=${true}
+            """
+        let sealed = multi.seal()
+        assert sealed.id() > tok.id()
+
+        let _ = sealed.to_base64()
+        let _ = sealed.to_base64url()
+        let _ = sealed.to_hex()
+        let _ = sealed.gzip()
+        let _ = sealed.json_escape()
+        let _ = sealed.yaml_quote()
+        let _ = sealed.xml_escape()
+
+        let ops = PlanTestControl.secret_ops()
+        assert ops.len() == 8u64
+        assert ops[1].starts_with("base64(")
+        assert ops[2].starts_with("base64url(")
+        assert ops[3].starts_with("hex(")
+        assert ops[4].starts_with("gzip(")
+        assert ops[5].starts_with("json_escape(")
+        assert ops[6].starts_with("yaml_quote(")
+        assert ops[7].starts_with("xml_escape(")
+    }
+}
+
+test "Json interpolator preserves Ref and Secret and prevents injection" {
+    provide { Plan.Test } {
+        let arn = Ref.from_id<str>(77u64)
+        let tok = Secret.from_id(88u64)
+        let tricky = "hello \"world\"\n\\end"
+        let doc = Json"""
+            {"Resource": ${arn}, "Token": ${tok}, "Name": ${tricky}, "Count": ${3u64}}
+            """?
+
+        let res_val = json_get_opt(doc, "Resource") ?? json_null()
+        assert json_get_u64(res_val, "$$ref") == .Some(77u64)
+
+        let tok_val = json_get_opt(doc, "Token") ?? json_null()
+        assert json_get_u64(tok_val, "$$secret") == .Some(88u64)
+
+        assert json_get_str(doc, "Name") == .Some(tricky)
+        assert json_get_u64(doc, "Count") == .Some(3u64)
+
+        // Hole inside quotes is rejected.
+        let in_quotes = try {
+            let _ = Json"""
+                {"Resource": "${arn}"}
+                """?
+            false
+        } catch {
+            JsonError { .. } => true
+        }
+        assert in_quotes
+
+        // Malformed JSON is rejected.
+        let bad = try {
+            let _ = Json"""
+                {"Resource": }
+                """?
+            false
+        } catch {
+            JsonError { .. } => true
+        }
+        assert bad
+    }
+}
+
+test "component scopes Cut so sibling resources continue planning" {
+    provide { Plan.Test } {
+        let inst = Plan.instance("aws", json_obj([]))
+        let _ = Plan.declare(inst, "Bucket", "before", json_obj([]), Options {})
+
+        let pending = Ref.from_id<str>(PlanTestControl.add_pending_ref("db endpoint pending"))
+
+        component("db") {
+            try {
+                let _ = Plan.declare(inst, "Rds", "primary", json_obj([]), Options {})
+                let _endpoint = pending.get()?
+                let _ = Plan.declare(inst, "Rds", "after-cut", json_obj([]), Options {})
+            }
+        }
+
+        component_pure("web") {
+            let _ = Plan.declare(inst, "Service", "api", json_obj([]), Options {})
+        }
+
+        let got = component_val<u64>("maybe-cut") {
+            try {
+                let _ = pending.get()?
+                99u64
+            }
+        }
+        assert got is .None
+
+        let got_ok = component_val<u64>("ok-val") {
+            .Ok(12u64)
+        }
+        assert got_ok == .Some(12u64)
+
+        let _ = Plan.declare(inst, "Bucket", "after", json_obj([]), Options {})
+
+        let keys = PlanTestControl.declared_keys()
+        assert keys.len() == 4u64
+        assert keys[0].ends_with(":Bucket:before")
+        assert keys[1].ends_with(":Rds:primary")
+        assert keys[2].ends_with(":Service:api")
+        assert keys[3].ends_with(":Bucket:after")
+
+        let evs = PlanTestControl.component_events()
+        assert evs == [
+            "enter:db", "exit:cut",
+            "enter:web", "exit:ok",
+            "enter:maybe-cut", "exit:cut",
+            "enter:ok-val", "exit:ok",
+        ]
+    }
+}
+
+test "Options.to_json and Plan.read Wait" {
+    provide { Plan.Test } {
+        let empty = Options {}
+        assert empty.to_json().encode() == "{}"
+
+        let full = Options {
+            depends_on: ["a", "b"],
+            protect: true,
+            retain: true,
+            renamed_from: .Some("old"),
+            adopt: .Some("ext-1"),
+            retry_attempts: .Some(3u64),
+            timeout_create: .Some("5m"),
+        }
+        let j = full.to_json()
+        assert json_get_bool(j, "protect") == .Some(true)
+        assert json_get_str(j, "renamedFrom") == .Some("old")
+        assert json_get_u64(j, "retryAttempts") == .Some(3u64)
+
+        let waited = try {
+            let _ = Plan.read("aws#1", "get_ami", json_obj([]))?
+            false
+        } catch {
+            Wait { id } => id == "aws#1:get_ami",
+            PlanError { .. } => false,
+        }
+        assert waited
+
+        PlanTestControl.set_read("aws#1", "get_ami", json_str("ami-123"))
+        let ami = Plan.read("aws#1", "get_ami", json_obj([]))?
+        assert ami.as_str() == .Some("ami-123")
+    }
+}
+test "DriverTest fake layers" {
+    provide { DriverTest } {
+        DriverTestControl.set_env("REGION", "us-east-1")
+        DriverTestControl.set_env_secret("TOKEN", 42u64)
+        assert Env.get("REGION")? == .Some("us-east-1")
+        let tok = Env.get_secret("TOKEN")? ?? Secret.from_id(0u64)
+        assert tok.id() == 42u64
+
+        DriverTestControl.push_http_response(HttpResponse {
+            status: 201u16,
+            headers: [("x-ok", "1")],
+            body: json_obj([("id", json_str("r-1"))]),
+        })
+        let auth = SecretText"Bearer $tok"
+        let resp = Http.fetch(HttpRequest {
+            method: "POST",
+            url: json_str("https://api.example.com/items"),
+            headers: [header_secret_text("authorization", auth)],
+            body: .Some(json_str("{}")),
+        })?
+        assert resp.status == 201u16
+        assert DriverTestControl.recorded_http_requests().len() == 1u64
+
+        assert Crypto.sha256("abc")? == "sha256:abc"
+        let rb = Crypto.random_bytes(4u64)?
+        assert rb == [1u8, 2u8, 3u8, 4u8]
+        let rs = Crypto.random_secret(16u64)?
+        assert rs.id() >= 500u64
+        let rs_alpha = Crypto.random_secret(8u64, "abc123")?
+        assert rs_alpha.id() > rs.id()
+        assert Crypto.random_uuid()?.len == 36u64
+
+        Fs.write("/tmp/a.txt", json_str("hello"), .Some(0o600u64))?
+        assert Fs.read("/tmp/a.txt")? == "hello"
+        assert Fs.read_bytes("/tmp/a.txt")? == std.bytes.of_str("hello")
+        let st = Fs.stat("/tmp/a.txt")?
+        assert st.exists && st.kind == .File && st.size == 5u64
+        assert Fs.list("/tmp")?.len() == 1u64
+        Fs.remove("/tmp/a.txt")?
+        assert !Fs.stat("/tmp/a.txt")?.exists
+
+        let t0 = Clock.now_ms()?
+        Clock.sleep_ms(250u64)?
+        assert Clock.now_ms()? == t0 + 250u64
+
+        DriverTestControl.set_exec_result(ExecResult { code: .Some(0i32), signal: .None, stdout: "ok", stderr: "" })
+        let ex = Process.exec(ExecRequest { command: ["echo", "ok"] })?
+        assert ex.code == .Some(0i32)
+        assert ex.stdout == "ok"
+
+        let z = Zip.create(json_obj([("path", json_str("out.zip"))]))?
+        assert json_get_bool(z, "created") == .Some(true)
+        let zr = Zip.read(json_obj([("path", json_str("out.zip"))]))?
+        assert json_get_opt(zr, "entries") is .Some(_)
+    }
+}

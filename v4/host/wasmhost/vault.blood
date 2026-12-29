@@ -1,0 +1,570 @@
+/// Host-only secret vault: maps opaque `u64` handle IDs to raw bytes (or pending markers).
+/// Secret bytes are never copied into Wasm linear memory; they are rendered strictly at
+/// host-side egress boundaries (e.g. `HTTP_FETCH`).
+namespace tm.host
+
+@derive(Eq)
+pub enum SecretEntry {
+    Ready(Vec<u8>),
+    Pending { label: str },
+}
+
+@derive(Eq)
+pub enum JoinPart {
+    Lit(Vec<u8>),
+    Secret(u64),
+}
+
+@derive(Eq, Show)
+pub enum VaultError {
+    NotFound(u64),
+    Denied(u64),
+    Pending { id: u64, label: str },
+    UnknownTransform(str),
+    InvalidUtf8(u64),
+    InvalidExpr(str),
+}
+
+pub fn VaultError.code(e: VaultError) -> str {
+    match e {
+        .NotFound(_) => "E_SECRET_NOT_FOUND",
+        .Denied(_) => "E_SECRET_DENIED",
+        .Pending { .. } => "E_SECRET_PENDING",
+        .UnknownTransform(_) => "E_SECRET_TRANSFORM",
+        .InvalidUtf8(_) => "E_SECRET_UTF8",
+        .InvalidExpr(_) => "E_SECRET_EXPR",
+    }
+}
+
+pub fn VaultError.message(e: VaultError) -> str {
+    match e {
+        .NotFound(id) => "secret handle $id does not exist",
+        .Denied(id) => "secret handle $id is not in scope for this call",
+        .Pending { id, label } => "secret handle $id ($label) is pending and cannot be rendered yet",
+        .UnknownTransform(op) => "unsupported secret transform: $op",
+        .InvalidUtf8(id) => "secret handle $id is not valid UTF-8",
+        .InvalidExpr(msg) => msg.clone(),
+    }
+}
+
+/// Per-call allowlist of secret handle IDs a driver invocation was handed or minted.
+@derive(Eq)
+pub struct SecretScope {
+    priv allowed: Set<u64>
+}
+
+pub fn SecretScope.new() -> SecretScope {
+    SecretScope { allowed: Set.new<u64>() }
+}
+
+pub fn SecretScope.from_ids(ids: [u64]) -> SecretScope {
+    let s = SecretScope.new()
+    for i in 0..ids.len() {
+        let _ = s.allowed.insert(ids[i])
+    }
+    s
+}
+
+pub fn SecretScope.allow(mut s: SecretScope, id: u64) {
+    let _ = s.allowed.insert(id)
+}
+
+pub fn SecretScope.contains(s: SecretScope, id: u64) -> bool {
+    s.allowed.contains(id)
+}
+
+pub fn SecretScope.len(s: SecretScope) -> u64 {
+    s.allowed.len()
+}
+
+pub fn SecretScope.ids(s: SecretScope) -> Vec<u64> {
+    let items = s.allowed.items_view()
+    let out: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0..items.len() {
+        out.push(items[i])
+    }
+    out
+}
+
+/// Host-only table of secret values and pending secret-output markers.
+pub struct SecretVault {
+    priv next_id: u64
+    priv entries: Map<u64, SecretEntry>
+    priv named: Map<str, u64>
+}
+
+pub fn SecretVault.new() -> SecretVault {
+    SecretVault {
+        next_id: 1u64,
+        entries: Map.new<u64, SecretEntry>(),
+        named: Map.new<str, u64>(),
+    }
+}
+
+priv fn alloc_entry(mut v: SecretVault, move entry: SecretEntry) -> u64 {
+    let id: u64 = v.next_id
+    v.next_id += 1u64
+    v.entries.insert(id, move entry)
+    id
+}
+
+pub fn SecretVault.put(mut v: SecretVault, bytes: [u8]) -> u64 {
+    alloc_entry(mut v, .Ready(copy_slice(bytes)))
+}
+
+pub fn SecretVault.put_str(mut v: SecretVault, text: str) -> u64 {
+    alloc_entry(mut v, .Ready(std.bytes.of_str(text)))
+}
+
+pub fn SecretVault.put_named(mut v: SecretVault, name: str, bytes: [u8]) -> u64 {
+    let id = v.put(bytes)
+    v.named.insert(name.clone(), id)
+    id
+}
+
+pub fn SecretVault.put_named_str(mut v: SecretVault, name: str, text: str) -> u64 {
+    let id = v.put_str(text)
+    v.named.insert(name.clone(), id)
+    id
+}
+
+pub fn SecretVault.put_pending(mut v: SecretVault, label: str) -> u64 {
+    alloc_entry(mut v, .Pending { label: label.clone() })
+}
+
+pub fn SecretVault.put_named_pending(mut v: SecretVault, name: str, label: str) -> u64 {
+    let id = v.put_pending(label)
+    v.named.insert(name.clone(), id)
+    id
+}
+
+pub fn SecretVault.lookup_named(v: SecretVault, name: str) -> Option<u64> {
+    v.named.lookup(name)
+}
+
+pub fn SecretVault.contains(v: SecretVault, id: u64) -> bool {
+    v.entries.contains(id)
+}
+
+pub fn SecretVault.is_pending(v: SecretVault, id: u64) -> bool {
+    match v.entries.get_view(id) {
+        .Some(entry) => entry is .Pending { .. },
+        .None => false,
+    }
+}
+
+/// Host-only lookup of raw secret bytes. Never pass the result into Wasm memory.
+pub fn SecretVault.get_bytes(v: SecretVault, id: u64) -> Result<Vec<u8>, VaultError> {
+    let .Some(entry) = v.entries.get_view(id) else {
+        return .Err(.NotFound(id))
+    }
+    match entry {
+        .Ready(bytes) => .Ok(bytes.clone()),
+        .Pending { label } => .Err(.Pending { id: id, label: label.clone() }),
+    }
+}
+
+/// Scoped host-only lookup of raw secret bytes.
+pub fn SecretVault.get_bytes_scoped(v: SecretVault, id: u64, scope: SecretScope) -> Result<Vec<u8>, VaultError> {
+    if !scope.contains(id) {
+        return .Err(.Denied(id))
+    }
+    v.get_bytes(id)
+}
+
+/// Concatenate literal byte slices and existing secret handles into a NEW handle ID.
+/// If any referenced secret is pending, the new handle is also pending.
+pub fn SecretVault.join(mut v: SecretVault, parts: [JoinPart]) -> Result<u64, VaultError> {
+    let any_pending: bool = false
+    let pending_label: str = ""
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Lit(bs) => {
+                if !any_pending {
+                    out.push_bytes(bs)
+                }
+            },
+            .Secret(id) => {
+                let .Some(entry) = v.entries.get_view(id) else {
+                    return .Err(.NotFound(id))
+                }
+                match entry {
+                    .Ready(bs) => {
+                        if !any_pending {
+                            out.push_bytes(bs)
+                        }
+                    },
+                    .Pending { label } => {
+                        if !any_pending {
+                            any_pending = true
+                            pending_label = "join($label)"
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if any_pending {
+        return .Ok(v.put_pending(pending_label))
+    }
+    .Ok(alloc_entry(mut v, .Ready(std.bytes.Bytes.into_vec(move out))))
+}
+
+/// Scoped `join`: every referenced handle must be in `scope`; the newly minted handle is added to `scope`.
+pub fn SecretVault.join_scoped(mut v: SecretVault, parts: [JoinPart], mut scope: SecretScope) -> Result<u64, VaultError> {
+    for i in 0..parts.len() {
+        if parts[i] is .Secret(id) {
+            if !scope.contains(id) {
+                return .Err(.Denied(id))
+            }
+        }
+    }
+    let new_id = v.join(parts)?
+    scope.allow(new_id)
+    .Ok(new_id)
+}
+
+pub fn is_known_transform(op: str) -> bool {
+    op == "base64"
+        || op == "base64url"
+        || op == "hex"
+        || op == "gzip"
+        || op == "json_escape"
+        || op == "yaml_quote"
+        || op == "xml_escape"
+}
+
+priv fn escape_json_interior(text: str) -> Vec<u8> {
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, text)
+    let raw = std.bytes.Bytes.into_vec(move quoted)
+    if raw.len() <= 2u64 {
+        return []
+    }
+    copy_slice(raw[1u64..(raw.len() - 1u64)])
+}
+
+priv fn quote_yaml(text: str) -> Vec<u8> {
+    let has_ctrl: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            has_ctrl = true
+            break
+        }
+    }
+    if has_ctrl {
+        // Double-quoted JSON string is a valid single-line YAML 1.2 scalar for all UTF-8 strings.
+        let quoted = std.bytes.Bytes.new()
+        std.json.push_str(mut quoted, text)
+        return std.bytes.Bytes.into_vec(move quoted)
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte(0x27u8)
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 0x27u8 {
+            out.push_byte(0x27u8)
+            out.push_byte(0x27u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x27u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn escape_xml(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 0x26u8 {
+            out.push_str("&amp;")
+        } else if b == 0x3cu8 {
+            out.push_str("&lt;")
+        } else if b == 0x3eu8 {
+            out.push_str("&gt;")
+        } else if b == 0x22u8 {
+            out.push_str("&quot;")
+        } else if b == 0x27u8 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Apply a transform (`base64`, `base64url` [unpadded], `hex`, `gzip`, `json_escape`,
+/// `yaml_quote`, `xml_escape`) to secret `id`, returning a NEW handle ID.
+pub fn SecretVault.transform(mut v: SecretVault, id: u64, op: str) -> Result<u64, VaultError> {
+    if !is_known_transform(op) {
+        return .Err(.UnknownTransform(op.clone()))
+    }
+    let .Some(entry) = v.entries.get_view(id) else {
+        return .Err(.NotFound(id))
+    }
+    let raw: Vec<u8> = match entry {
+        .Pending { label } => {
+            let lbl = "$op($label)"
+            return .Ok(v.put_pending(lbl))
+        },
+        .Ready(bs) => bs.clone(),
+    }
+
+    let transformed: Vec<u8> = if op == "base64" {
+        std.bytes.of_str(std.enc.base64_str(raw, .Standard))
+    } else if op == "base64url" {
+        std.bytes.of_str(std.enc.base64_str(raw, .UrlNoPad))
+    } else if op == "hex" {
+        std.bytes.of_str(std.enc.hex_str(raw))
+    } else if op == "gzip" {
+        std.compress.gzip.compress(raw)
+    } else {
+        let text: str = try { std.text.from_utf8(raw)? } catch {
+            std.Malformed { .. } => return .Err(.InvalidUtf8(id)),
+        }
+        if op == "json_escape" {
+            escape_json_interior(text)
+        } else if op == "yaml_quote" {
+            quote_yaml(text)
+        } else {
+            escape_xml(text)
+        }
+    }
+    .Ok(alloc_entry(mut v, .Ready(move transformed)))
+}
+
+/// Scoped `transform`: `id` must be in `scope`; the newly minted handle is added to `scope`.
+pub fn SecretVault.transform_scoped(mut v: SecretVault, id: u64, op: str, mut scope: SecretScope) -> Result<u64, VaultError> {
+    if !scope.contains(id) {
+        return .Err(.Denied(id))
+    }
+    let new_id = v.transform(id, op)?
+    scope.allow(new_id)
+    .Ok(new_id)
+}
+
+/// Parse a JSON array of join parts (`"lit"`, `{"$secret": id}`, `{"secret": id}`, `{"lit": "..."}`).
+pub fn parse_join_parts(arr: std.json.Value) -> Result<Vec<JoinPart>, VaultError> {
+    let .List { items } = arr else {
+        return .Err(.InvalidExpr("join parts must be a JSON array"))
+    }
+    let n: u64 = std.buf.len(items)
+    let out: Vec<JoinPart> = Vec.with_capacity<JoinPart>(n)
+    for i in 0..n {
+        let item = std.buf.get(items, i)
+        if item.as_str() is .Some(s) {
+            out.push(.Lit(std.bytes.of_str(s)))
+        } else if item.is_object() {
+            if json_field_u64(item, SECRET_KEY) is .Some(id) {
+                out.push(.Secret(id))
+            } else if json_field_u64(item, "secret") is .Some(id) {
+                out.push(.Secret(id))
+            } else if json_field_str(item, "lit") is .Some(s) {
+                out.push(.Lit(std.bytes.of_str(s)))
+            } else {
+                return .Err(.InvalidExpr("invalid join part object at index $i"))
+            }
+        } else {
+            return .Err(.InvalidExpr("invalid join part at index $i"))
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fetch_bytes(v: SecretVault, id: u64, scope: Option<SecretScope>) -> Result<Vec<u8>, VaultError> {
+    if scope is .Some(sc) {
+        if !sc.contains(id) {
+            return .Err(.Denied(id))
+        }
+    }
+    v.get_bytes(id)
+}
+
+priv fn render_bytes_inner(v: SecretVault, value: std.json.Value, scope: Option<SecretScope>) -> Result<Vec<u8>, VaultError> {
+    match value {
+        .Null => .Ok([]),
+        .Str { value: s } => .Ok(std.bytes.of_str(s)),
+        .Bool { value: b } => .Ok(std.bytes.of_str(if b { "true" } else { "false" })),
+        .Number { value: num } => .Ok(std.bytes.of_str(num.text)),
+        .Object { keys, values } => {
+            if std.buf.len(keys) == 1u64 {
+                let k = std.buf.get(keys, 0u64)
+                let inner = std.buf.get(values, 0u64)
+                if k == SECRET_KEY {
+                    let .Some(id) = inner.as_u64() else {
+                        return .Err(.InvalidExpr("$$secret value must be an unsigned integer handle"))
+                    }
+                    return fetch_bytes(v, id, scope)
+                }
+                if k == JOIN_KEY {
+                    let .List { items } = inner else {
+                        return .Err(.InvalidExpr("$$join value must be a JSON array"))
+                    }
+                    let out = std.bytes.Bytes.new()
+                    let n: u64 = std.buf.len(items)
+                    for i in 0..n {
+                        let item = std.buf.get(items, i)
+                        if item.is_object() && item.len() == 1u64 {
+                            if json_field_str(item, "lit") is .Some(s) {
+                                out.push_str(s)
+                                continue
+                            }
+                            if json_field_u64(item, "secret") is .Some(id) {
+                                let raw = fetch_bytes(v, id, scope)?
+                                out.push_bytes(raw)
+                                continue
+                            }
+                        }
+                        let part = render_bytes_inner(v, item, scope)?
+                        out.push_bytes(part)
+                    }
+                    return .Ok(std.bytes.Bytes.into_vec(move out))
+                }
+                if k == JSON_KEY {
+                    let rendered = render_json_inner(v, inner, scope)?
+                    return .Ok(std.bytes.of_str(rendered.encode()))
+                }
+            }
+            let rendered = render_json_inner(v, value, scope)?
+            .Ok(std.bytes.of_str(rendered.encode()))
+        },
+        .List { .. } => {
+            let rendered = render_json_inner(v, value, scope)?
+            .Ok(std.bytes.of_str(rendered.encode()))
+        },
+    }
+}
+
+priv fn render_json_inner(v: SecretVault, value: std.json.Value, scope: Option<SecretScope>) -> Result<std.json.Value, VaultError> {
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            if n == 1u64 {
+                let k = std.buf.get(keys, 0u64)
+                let inner = std.buf.get(values, 0u64)
+                if k == SECRET_KEY {
+                    let .Some(id) = inner.as_u64() else {
+                        return .Err(.InvalidExpr("$$secret value must be an unsigned integer handle"))
+                    }
+                    let raw = fetch_bytes(v, id, scope)?
+                    let text: str = try { std.text.from_utf8(raw)? } catch {
+                        std.Malformed { .. } => return .Err(.InvalidUtf8(id)),
+                    }
+                    return .Ok(.Str { value: move text })
+                }
+                if k == JOIN_KEY {
+                    let raw = render_bytes_inner(v, value, scope)?
+                    let text: str = try { std.text.from_utf8(raw)? } catch {
+                        std.Malformed { .. } => return .Err(.InvalidUtf8(0u64)),
+                    }
+                    return .Ok(.Str { value: move text })
+                }
+                if k == JSON_KEY {
+                    let rendered = render_json_inner(v, inner, scope)?
+                    return .Ok(.Str { value: rendered.encode() })
+                }
+            }
+            let out = std.json.object()
+            for i in 0..n {
+                let k = std.buf.get(keys, i)
+                let rendered = render_json_inner(v, std.buf.get(values, i), scope)?
+                out.push(k, rendered)
+            }
+            .Ok(out.finish())
+        },
+        .List { items } => {
+            let n: u64 = std.buf.len(items)
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let rendered = render_json_inner(v, std.buf.get(items, i), scope)?
+                std.buf.push(mut out, move rendered)
+            }
+            .Ok(.List { items: move out })
+        },
+        _ => .Ok(value.clone()),
+    }
+}
+
+/// Render a JSON value containing `{"$secret": id}` and `{"$join": [...]}` into raw bytes
+/// for host-side egress (unscoped).
+pub fn SecretVault.render(v: SecretVault, value: std.json.Value) -> Result<Vec<u8>, VaultError> {
+    render_bytes_inner(v, value, .None)
+}
+
+/// Render a JSON value containing `{"$secret": id}` and `{"$join": [...]}` into raw bytes,
+/// enforcing `scope`.
+pub fn SecretVault.render_scoped(v: SecretVault, value: std.json.Value, scope: SecretScope) -> Result<Vec<u8>, VaultError> {
+    render_bytes_inner(v, value, .Some(scope.clone()))
+}
+
+/// Render a JSON value into a UTF-8 string for host-side egress (URLs, header values), enforcing `scope`.
+pub fn SecretVault.render_str_scoped(v: SecretVault, value: std.json.Value, scope: SecretScope) -> Result<str, VaultError> {
+    let raw = v.render_scoped(value, scope)?
+    let text: str = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8(0u64)),
+    }
+    .Ok(move text)
+}
+
+/// Render a JSON value by substituting `{"$secret": id}` and `{"$join": [...]}` recursively into
+/// JSON strings, enforcing `scope`.
+pub fn SecretVault.render_json_scoped(v: SecretVault, value: std.json.Value, scope: SecretScope) -> Result<std.json.Value, VaultError> {
+    render_json_inner(v, value, .Some(scope.clone()))
+}
+
+/// Handle `OP_SECRET_JOIN` for either `PlanSession` (unscoped) or `DriverSession` (scoped).
+pub fn dispatch_secret_join(mut v: SecretVault, req: std.json.Value, mut scope: Option<SecretScope>) -> Vec<u8> {
+    let .Some(parts_val) = json_field_cloned(req, "parts") else {
+        return reply_err("E_BAD_REQUEST", "SECRET_JOIN requires 'parts' array", "pass {\"parts\": [...]}")
+    }
+    let parts = match parse_join_parts(parts_val) {
+        .Ok(p) => p,
+        .Err(e) => return reply_err(e.code(), e.message(), "check join part format"),
+    }
+    let res: Result<u64, VaultError> = match scope {
+        .Some(sc) => {
+            let cur = sc.clone()
+            let r = v.join_scoped(parts, mut cur)
+            scope = .Some(move cur)
+            r
+        },
+        .None => v.join(parts),
+    }
+    match res {
+        .Ok(id) => reply_ok(json_secret_ref(id)),
+        .Err(e) => reply_err(e.code(), e.message(), "ensure all secret handles exist and are in scope"),
+    }
+}
+
+/// Handle `OP_SECRET_TRANSFORM` for either `PlanSession` (unscoped) or `DriverSession` (scoped).
+pub fn dispatch_secret_transform(mut v: SecretVault, req: std.json.Value, mut scope: Option<SecretScope>) -> Vec<u8> {
+    let id_opt: Option<u64> = match json_field_cloned(req, "id") {
+        .Some(iv) => extract_secret_handle(iv),
+        .None => match json_field_cloned(req, "secret") {
+            .Some(sv) => extract_secret_handle(sv),
+            .None => .None,
+        },
+    }
+    let .Some(id) = id_opt else {
+        return reply_err("E_BAD_REQUEST", "SECRET_TRANSFORM requires 'id' or 'secret'", "pass {\"id\": <u64>, \"op\": \"base64\"}")
+    }
+    let .Some(op) = json_field_str(req, "op") else {
+        return reply_err("E_BAD_REQUEST", "SECRET_TRANSFORM requires 'op'", "pass one of base64, base64url, hex, gzip, json_escape, yaml_quote, xml_escape")
+    }
+    let res: Result<u64, VaultError> = match scope {
+        .Some(sc) => {
+            let cur = sc.clone()
+            let r = v.transform_scoped(id, op, mut cur)
+            scope = .Some(move cur)
+            r
+        },
+        .None => v.transform(id, op),
+    }
+    match res {
+        .Ok(new_id) => reply_ok(json_secret_ref(new_id)),
+        .Err(e) => reply_err(e.code(), e.message(), "ensure the secret handle is valid and the transform is supported"),
+    }
+}

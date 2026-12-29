@@ -1,0 +1,797 @@
+/// Built-in `http` plugin: `http.Request`, `http.get`, and `http.find`.
+///
+/// `http.Request` is an effect resource. `url`, `headers`, `body`, `json`, and
+/// `config.token` may carry secret handles (`$secret` / `$join`); they are
+/// forwarded as `std.json.Value` markers so the host splices raw secret bytes
+/// as the request leaves the process, never inside Wasm memory.
+namespace http
+
+pub const SOURCE: str = "builtin:http"
+
+/// Maximum response body bytes stored in state (1 MiB, matching `driver.js`).
+priv const MAX_BODY: u64 = 1048576
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "http",
+  "contract": 1,
+  "config": {
+    "token": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    }
+  },
+  "ctx": "http",
+  "caps": ["http"],
+  "types": {
+    "http.Request": {
+      "props": {
+        "url": { "type": "string", "required": true, "secret": "allowed" },
+        "method": { "type": { "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] } },
+        "headers": { "type": { "map": "string" }, "secret": "allowed" },
+        "body": { "type": "string", "secret": "allowed" },
+        "json": { "type": "any", "secret": "allowed" },
+        "expect": {
+          "type": {
+            "object": {
+              "status": {
+                "union": {
+                  "one": "number",
+                  "several": { "list": "number" }
+                }
+              }
+            }
+          }
+        },
+        "timeoutMs": { "type": "number" },
+        "triggers": { "type": "any" },
+        "destroy": {
+          "type": {
+            "object": {
+              "url": { "type": "string", "required": true },
+              "method": { "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
+              "headers": { "map": "string" },
+              "body": "string",
+              "json": "any",
+              "expect": {
+                "object": {
+                  "status": {
+                    "union": {
+                      "one": "number",
+                      "several": { "list": "number" }
+                    }
+                  }
+                }
+              },
+              "timeoutMs": "number"
+            }
+          },
+          "secret": "allowed"
+        }
+      },
+      "outputs": {
+        "status": { "type": "number" },
+        "headers": { "type": { "map": "string" } },
+        "body": { "type": "string" }
+      },
+      "effect": true,
+      "errors": [
+        "http.Failed",
+        { "tag": "http.Unreachable", "transient": true },
+        { "tag": "http.TimedOut", "transient": true }
+      ],
+      "delete": { "kind": "delete" },
+      "recovery": "upsert",
+      "plan": true
+    },
+    "http.get": {
+      "kind": "read",
+      "args": {
+        "url": { "type": "string", "required": true },
+        "headers": { "type": { "map": "string" } }
+      },
+      "result": {
+        "object": {
+          "status": "number",
+          "headers": { "map": "string" },
+          "body": "string",
+          "json": "any"
+        }
+      }
+    },
+    "http.find": {
+      "kind": "read",
+      "args": {
+        "url": { "type": "string", "required": true },
+        "headers": { "type": { "map": "string" } }
+      },
+      "result": {
+        "object": {
+          "status": "number",
+          "headers": { "map": "string" },
+          "body": "string",
+          "json": "any"
+        }
+      }
+    }
+  }
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Http]
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn refuse(message: str, fix: str) -> std.json.Value {
+    let inner = std.json.object()
+    inner.push("message", std.json.Value.Str { value: message.clone() })
+    inner.push("fix", std.json.Value.Str { value: fix.clone() })
+    let outer = std.json.object()
+    outer.push("refuse", inner.finish())
+    outer.finish()
+}
+
+priv fn is_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn contains_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+                if contains_marker(std.buf.get(values, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if contains_marker(std.buf.get(items, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn has_http_scheme(url: str) -> bool {
+    if url.len() >= 7 {
+        let head: view str = url[0..7]
+        if std.text.eq_ignore_ascii_case(head, "http://") { return true }
+    }
+    if url.len() >= 8 {
+        let head: view str = url[0..8]
+        if std.text.eq_ignore_ascii_case(head, "https://") { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn has_header(headers: Vec<(str, std.json.Value)>, lower_name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, lower_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn display_url(url: std.json.Value) -> str {
+    match url.as_str() {
+        .Some(s) => s
+        .None => "<secret>"
+    }
+}
+
+/// Build `"Bearer " + token`, preserving secret-handle markers via `$join`.
+priv fn bearer_value(token: std.json.Value) -> std.json.Value {
+    match token.as_str() {
+        .Some(s) => std.json.Value.Str { value: "Bearer $s" }
+        .None => {
+            let parts: buf<std.json.Value> = std.buf.new()
+            std.buf.push(mut parts, std.json.Value.Str { value: "Bearer " })
+            std.buf.push(mut parts, token.clone())
+            let o = std.json.object()
+            o.push(r#"$join"#, std.json.Value.List { items: parts })
+            o.finish()
+        }
+    }
+}
+
+/// Serialize `request.json` for `tm.Http.send`.
+/// Plain JSON encodes directly to a string; JSON containing a `$secret` / `$join`
+/// marker is wrapped in `{"$json": value}` so the host serializes and escapes
+/// secret bytes on egress without ever exposing them to Wasm.
+priv fn encode_json_body(value: std.json.Value) -> std.json.Value {
+    if contains_marker(value) {
+        let o = std.json.object()
+        o.push(r#"$json"#, value.clone())
+        o.finish()
+    } else {
+        std.json.Value.Str { value: value.encode() }
+    }
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        s.clone()
+    } else {
+        let end = s.floor_char_boundary(max_bytes)
+        let head: view str = s[0..end]
+        head.to_owned()
+    }
+}
+
+priv fn said(body: str) -> str {
+    let text = body.trim()
+    if text.is_empty() {
+        return ""
+    }
+    if text.len() > 500 {
+        let head = truncate_utf8(text, 500)
+        ": $head..."
+    } else {
+        ": $text"
+    }
+}
+
+priv struct Answer {
+    method: str
+    status: u64
+    headers: Vec<(str, str)>
+    body: str
+}
+
+priv fn headers_to_json(headers: Vec<(str, str)>) -> std.json.Value {
+    let o = std.json.object()
+    for h in headers {
+        o.push(h.0, std.json.Value.Str { value: h.1.clone() })
+    }
+    o.finish()
+}
+
+priv fn answer_to_json(ans: Answer) -> std.json.Value {
+    let o = std.json.object()
+    o.push("status", std.json.Value.from_u64(ans.status))
+    o.push("headers", headers_to_json(ans.headers))
+    o.push("body", std.json.Value.Str { value: ans.body.clone() })
+    o.finish()
+}
+
+priv fn exchange(request: std.json.Value, config: std.json.Value) -> Answer needs { tm.Http } fails { tm.DriverError } {
+    let url = match request.get_view("url") {
+        .Some(v) => v.to_owned()
+        .None => fail tm.DriverError.msg("http request requires url")
+    }
+    let headers: Vec<(str, std.json.Value)> = []
+    if request.get_view("headers") is .Some(hv) {
+        if hv is .Object { keys, values } {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                headers.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+            }
+        }
+    }
+    if config.get_view("token") is .Some(tok) {
+        if !tok.is_null() && !has_header(headers, "authorization") {
+            headers.push(("authorization", bearer_value(tok)))
+        }
+    }
+    let body: Option<std.json.Value> = match request.get_view("body") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    if request.get_view("json") is .Some(jv) {
+        body = .Some(encode_json_body(jv))
+        if !has_header(headers, "content-type") {
+            headers.push(("content-type", std.json.Value.Str { value: "application/json" }))
+        }
+    }
+    let method = match request.get_view("method") {
+        .Some(v) => match v.as_str() {
+            .Some(m) => m
+            .None => if body is .None { "GET" } else { "POST" }
+        }
+        .None => if body is .None { "GET" } else { "POST" }
+    }
+    let timeout_ms: Option<u64> = match request.get_view("timeoutMs") {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    let shown_url = display_url(url)
+    let req = tm.HttpRequest {
+        method: method.clone()
+        url
+        headers
+        body
+        timeout_ms
+    }
+    let resp = try {
+        tm.Http.fetch(req)?
+    } catch {
+        e => {
+            if e.code == "timed_out" || e.code == "ETIMEDOUT" {
+                let ms = match timeout_ms {
+                    .Some(n) => "$n"
+                    .None => "unknown"
+                }
+                fail tm.DriverError.typed("http.TimedOut", "$method $shown_url got no answer in $ms ms")
+            } else if e.code == "unreachable" || e.code == "ECONNREFUSED" {
+                fail tm.DriverError.typed("http.Unreachable", "$method $shown_url got no answer: ${e.message}")
+            } else {
+                fail tm.DriverError.msg(e.message)
+            }
+        }
+    }
+    let body_text = match resp.body.as_str() {
+        .Some(s) => s
+        .None => if resp.body.is_null() { "" } else { resp.body.encode() }
+    }
+    Answer {
+        method
+        status: resp.status.to_u64()
+        headers: resp.headers
+        body: truncate_utf8(body_text, MAX_BODY)
+    }
+}
+
+priv fn send_checked(request: std.json.Value, config: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
+    let ans = exchange(request, config)?
+    let wanted: Vec<u64> = []
+    let has_wanted = false
+    if request.get_view("expect") is .Some(exp) {
+        if exp.get_view("status") is .Some(sv) {
+            has_wanted = true
+            match sv {
+                .List { items } => {
+                    let n = std.buf.len(items)
+                    for i in 0u64..n {
+                        if std.buf.get(items, i).as_u64() is .Some(code) {
+                            wanted.push(code)
+                        }
+                    }
+                }
+                _ => {
+                    if sv.as_u64() is .Some(code) {
+                        wanted.push(code)
+                    }
+                }
+            }
+        }
+    }
+    let fine = if !has_wanted {
+        ans.status >= 200 && ans.status <= 299
+    } else {
+        wanted.contains(ans.status)
+    }
+    if !fine {
+        let shown_url = match request.get_view("url") {
+            .Some(v) => display_url(v)
+            .None => ""
+        }
+        let expected = if !has_wanted {
+            ""
+        } else {
+            let labels: Vec<str> = []
+            for code in wanted {
+                labels.push("$code")
+            }
+            ", and ${std.text.join(labels, " or ")} was expected"
+        }
+        fail tm.DriverError.typed(
+            "http.Failed",
+            "${ans.method} $shown_url answered ${ans.status}$expected${said(ans.body)}",
+        )
+    }
+    answer_to_json(ans)
+}
+
+priv fn check_request(request: std.json.Value, what: str) -> Option<std.json.Value> {
+    if request.get_view("url") is .Some(uv) {
+        if uv.as_str_view() is .Some(url) {
+            if !has_http_scheme(url) {
+                return .Some(refuse(
+                    "$what goes to \"$url\", and a request goes to an http: or https: URL",
+                    "write the whole URL, with its scheme",
+                ))
+            }
+        }
+    }
+    let has_body = request.get_view("body") is .Some(_)
+    let has_json = request.get_view("json") is .Some(_)
+    let sends = has_body || has_json
+    if has_body && has_json {
+        return .Some(refuse(
+            "$what has a body and a json, and a request has one body",
+            "remove one of the two: json is sent as application/json, and body as it is",
+        ))
+    }
+    let method = match request.get_view("method") {
+        .Some(v) => v.as_str() ?? (if sends { "POST" } else { "GET" })
+        .None => if sends { "POST" } else { "GET" }
+    }
+    if sends && (method == "GET" || method == "HEAD") {
+        return .Some(refuse(
+            "$what is a $method with a body, and a $method has none",
+            "remove the body, or set method to \"POST\"",
+        ))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Driver & pure plan entry points
+// ---------------------------------------------------------------------------
+
+/// Pure plan-time validation matching `plugins/http/plan.js`.
+pub fn plan(input: std.json.Value) -> std.json.Value {
+    let .Some(props) = input.get_view("props") else { return empty_obj() }
+    if check_request(props, "the request") is .Some(wrong) {
+        return wrong
+    }
+    if props.get_view("destroy") is .Some(dest) {
+        if !dest.is_null() && !is_marker(dest) {
+            if check_request(dest, "the destroy request") is .Some(wrong) {
+                return wrong
+            }
+        }
+    }
+    empty_obj()
+}
+
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
+    let props = match input.get_view("props") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let config = match input.get_view("config") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let o = std.json.object()
+    o.push("outputs", send_checked(props, config)?)
+    o.finish()
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+    let .Some(row) = input.get_view("row") else { return std.json.Value.Null }
+    if row.is_null() { return std.json.Value.Null }
+    let inputs = match row.get_view("inputs") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let outputs = match row.get_view("outputs") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let o = std.json.object()
+    o.push("props", inputs)
+    o.push("outputs", outputs)
+    o.finish()
+}
+
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
+    let config = match input.get_view("config") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    if input.get_view("row") is .Some(row) {
+        if row.get_view("inputs") is .Some(inputs) {
+            if inputs.get_view("destroy") is .Some(dest) {
+                if !dest.is_null() {
+                    let _ = send_checked(dest, config)?
+                }
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+/// Driver handler for `http.get` and `http.find`.
+/// Returns `Null` on 404; parses `json` when `content-type` contains `"json"`.
+pub fn read_url(input: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
+    let .Some(args) = input.get_view("args") else {
+        fail tm.DriverError.msg("http read requires args")
+    }
+    let config = match input.get_view("config") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let url = match args.get_view("url") {
+        .Some(v) => v.to_owned()
+        .None => fail tm.DriverError.msg("http read requires url")
+    }
+    let req = std.json.object()
+    req.push("url", url.clone())
+    req.push("method", std.json.Value.Str { value: "GET" })
+    if args.get_view("headers") is .Some(h) {
+        req.push("headers", h.clone())
+    }
+    let ans = exchange(req.finish(), config)?
+    if ans.status == 404 {
+        return std.json.Value.Null
+    }
+    let shown_url = display_url(url)
+    if ans.status < 200 || ans.status > 299 {
+        fail tm.DriverError.typed("http.Failed", "${ans.method} $shown_url answered ${ans.status}${said(ans.body)}")
+    }
+    let content_type: str = ""
+    for h in ans.headers {
+        if std.text.eq_ignore_ascii_case(h.0, "content-type") {
+            content_type = ascii_lower_str(h.1)
+        }
+    }
+    let parsed_json = if content_type.contains("json") {
+        try {
+            std.json.Value.parse(ans.body)?
+        } catch {
+            e => fail tm.DriverError.typed(
+                "http.Failed",
+                "${ans.method} $shown_url says it answers with JSON, and its body is not: ${e.format()}",
+            )
+        }
+    } else {
+        std.json.Value.Null
+    }
+    let o = std.json.object()
+    o.push("status", std.json.Value.from_u64(ans.status))
+    o.push("headers", headers_to_json(ans.headers))
+    o.push("body", std.json.Value.Str { value: ans.body })
+    o.push("json", parsed_json)
+    o.finish()
+}
+
+/// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy"|"read_url"|"http.get"|"http.find", "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    if fn_name == "read_url" || fn_name == "http.get" || fn_name == "http.find" {
+        return read_url(input)?
+    }
+    fail tm.DriverError.new("unknown_fn", "http driver has no function '$fn_name'")
+}
+
+// ---------------------------------------------------------------------------
+// Typed program-facing API
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Head
+    Post
+    Put
+    Patch
+    Delete
+}
+
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+    }
+}
+
+pub struct Config {
+    pub token: Option<tm.Secret> = .None
+}
+
+@derive(Eq)
+pub struct Client {
+    pub instance: str
+}
+
+pub fn new(config: Config) -> Client needs { tm.Plan } {
+    let c = std.json.object()
+    if config.token is .Some(tok) {
+        c.push("token", tok.to_wire())
+    }
+    Client { instance: tm.Plan.instance(SOURCE, c.finish()) }
+}
+
+pub struct DestroySpec {
+    pub url: tm.Text
+    pub method: Option<Method> = .None
+    pub headers: Vec<(str, tm.Text)> = []
+    pub body: Option<tm.Text> = .None
+    pub json: Option<std.json.Value> = .None
+    pub expect_status: Vec<u64> = []
+    pub timeout_ms: Option<u64> = .None
+}
+
+pub struct RequestArgs {
+    pub url: tm.Text
+    pub method: Option<Method> = .None
+    pub headers: Vec<(str, tm.Text)> = []
+    pub body: Option<tm.Text> = .None
+    pub json: Option<std.json.Value> = .None
+    pub expect_status: Vec<u64> = []
+    pub timeout_ms: Option<u64> = .None
+    pub triggers: Option<std.json.Value> = .None
+    pub destroy: Option<DestroySpec> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+priv fn push_expect(mut o: std.json.ObjectBuilder, codes: Vec<u64>) {
+    if codes.is_empty() { return }
+    let exp = std.json.object()
+    if codes.len() == 1 {
+        exp.push("status", std.json.Value.from_u64(codes[0]))
+    } else {
+        let items: buf<std.json.Value> = std.buf.new()
+        for c in codes {
+            std.buf.push(mut items, std.json.Value.from_u64(c))
+        }
+        exp.push("status", std.json.Value.List { items })
+    }
+    o.push("expect", exp.finish())
+}
+
+priv fn encode_text_map(entries: Vec<(str, tm.Text)>) -> std.json.Value {
+    let o = std.json.object()
+    for e in entries {
+        o.push(e.0, e.1.to_json())
+    }
+    o.finish()
+}
+
+pub struct Request {
+    pub resource_id: str
+    pub status: tm.Ref<u64>
+    pub headers: tm.Ref<Map<str, str>>
+    pub body: tm.Ref<str>
+}
+
+pub fn request(client: Client, name: str, args: RequestArgs) -> Request needs { tm.Plan } {
+    let p = std.json.object()
+    p.push("url", args.url.to_json())
+    if args.method is .Some(m) {
+        p.push("method", std.json.Value.Str { value: m.as_str() })
+    }
+    if !args.headers.is_empty() {
+        p.push("headers", encode_text_map(args.headers))
+    }
+    if args.body is .Some(b) {
+        p.push("body", b.to_json())
+    }
+    if args.json is .Some(j) {
+        p.push("json", j.clone())
+    }
+    push_expect(mut p, args.expect_status)
+    if args.timeout_ms is .Some(ms) {
+        p.push("timeoutMs", std.json.Value.from_u64(ms))
+    }
+    if args.triggers is .Some(t) {
+        p.push("triggers", t.clone())
+    }
+    if args.destroy is .Some(d) {
+        let dobj = std.json.object()
+        dobj.push("url", d.url.to_json())
+        if d.method is .Some(m) {
+            dobj.push("method", std.json.Value.Str { value: m.as_str() })
+        }
+        if !d.headers.is_empty() {
+            dobj.push("headers", encode_text_map(d.headers))
+        }
+        if d.body is .Some(b) {
+            dobj.push("body", b.to_json())
+        }
+        if d.json is .Some(j) {
+            dobj.push("json", j.clone())
+        }
+        push_expect(mut dobj, d.expect_status)
+        if d.timeout_ms is .Some(ms) {
+            dobj.push("timeoutMs", std.json.Value.from_u64(ms))
+        }
+        p.push("destroy", dobj.finish())
+    }
+    let d = tm.Plan.declare(client.instance, "http.Request", name, p.finish(), args.options)
+    Request {
+        resource_id: d.key.clone()
+        status: d.output_ref<u64>("status")
+        headers: d.output_ref<Map<str, str>>("headers")
+        body: d.output_ref<str>("body")
+    }
+}
+
+pub struct ReadArgs {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+}
+
+pub struct Response {
+    pub status: u64
+    pub headers: Map<str, str>
+    pub body: str
+    pub json: std.json.Value
+}
+
+priv fn decode_response(v: std.json.Value) -> Option<Response> {
+    if v.is_null() { return .None }
+    let status = v.get_view("status")?.as_u64()?
+    let body = v.get_view("body")?.as_str()?
+    let headers = Map.new<str, str>()
+    if v.get_view("headers") is .Some(hv) {
+        if hv is .Object { keys, values } {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(values, i).as_str() is .Some(val) {
+                    headers.insert(std.buf.get(keys, i).clone(), val)
+                }
+            }
+        }
+    }
+    let json = match v.get_view("json") {
+        .Some(j) => j.to_owned()
+        .None => std.json.Value.Null
+    }
+    .Some(Response { status, headers, body, json })
+}
+
+priv fn encode_read_args(args: ReadArgs) -> std.json.Value {
+    let a = std.json.object()
+    a.push("url", std.json.Value.Str { value: args.url.clone() })
+    if !args.headers.is_empty() {
+        let h = std.json.object()
+        for e in args.headers {
+            h.push(e.0, std.json.Value.Str { value: e.1.clone() })
+        }
+        a.push("headers", h.finish())
+    }
+    a.finish()
+}
+
+pub fn get(client: Client, args: ReadArgs) -> Response needs { tm.Plan } fails { tm.Wait, tm.PlanError } {
+    let raw = tm.Plan.read(client.instance, "http.get", encode_read_args(args))?
+    decode_response(raw) ?? Response { status: 0, headers: Map.new(), body: "", json: std.json.Value.Null }
+}
+
+pub fn find(client: Client, args: ReadArgs) -> Option<Response> needs { tm.Plan } fails { tm.Wait, tm.PlanError } {
+    decode_response(tm.Plan.read(client.instance, "http.find", encode_read_args(args))?)
+}

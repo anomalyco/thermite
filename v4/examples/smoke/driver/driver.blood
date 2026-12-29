@@ -1,0 +1,38 @@
+/// Smoke-test Thermite v4 plugin driver exercising `tm.Env`, `tm.Http`,
+/// `tm.Crypto`, `tm.Clock`, `tm.Fs`, `tm.Process`, `tm.Zip`, and `tm.Secrets`.
+namespace smoke.driver
+
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Secrets, tm.Http, tm.Crypto, tm.Fs, tm.Env, tm.Process, tm.Clock, tm.Zip } fails { tm.DriverError } {
+    let action = tm.json_get_str(req, "action") ?? "ping"
+    if action == "fail" {
+        fail tm.DriverError {
+            code: "smoke_boom",
+            tag: "test",
+            message: "requested failure",
+            fix: .Some("pass action=ping"),
+            transient: true,
+        }
+    }
+
+    let now = tm.Clock.now_ms()?
+    let digest = tm.Crypto.sha256(action)?
+    let endpoint = tm.Env.get("API_URL")? ?? "https://api.example.com/ping"
+    let headers: Vec<(str, std.json.Value)> = []
+    if tm.Env.get_secret("API_TOKEN")? is .Some(tok) {
+        let auth = tm.SecretText"Bearer $tok"
+        headers.push(tm.header_secret_text("authorization", auth))
+    }
+
+    let resp = tm.Http.fetch(tm.HttpRequest {
+        method: "GET",
+        url: tm.json_str(endpoint),
+        headers: move headers,
+    })?
+
+    tm.json_obj([
+        ("action", tm.json_str(action)),
+        ("nowMs", tm.json_u64(now)),
+        ("digest", tm.json_str(digest)),
+        ("status", tm.json_u64(resp.status.to_u64())),
+    ])
+}

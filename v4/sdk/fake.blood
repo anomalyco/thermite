@@ -1,0 +1,547 @@
+/// In-memory fake/test layers for `tm` services so programs and drivers can be
+/// unit-tested cleanly with `blood test` and zero FFI.
+namespace tm
+
+priv struct FakePlanState {
+    stage: str
+    next_id: u64
+    next_secret_id: u64
+    refs: Map<u64, std.json.Value>
+    pending: Map<u64, str>
+    reads: Map<str, std.json.Value>
+    secrets: Map<str, u64>
+    declared: Vec<str>
+    components: Vec<str>
+    ref_get_kinds: Vec<str>
+    secret_ops: Vec<str>
+    last_ref_join: Vec<RefPart>
+    last_secret_join: Vec<SecretPart>
+    failures: Vec<PlanError>
+}
+
+priv fn fake_plan_empty() -> FakePlanState {
+    FakePlanState {
+        stage: "dev",
+        next_id: 1u64,
+        next_secret_id: 100u64,
+        refs: Map.new<u64, std.json.Value>(),
+        pending: Map.new<u64, str>(),
+        reads: Map.new<str, std.json.Value>(),
+        secrets: Map.new<str, u64>(),
+        declared: [],
+        components: [],
+        ref_get_kinds: [],
+        secret_ops: [],
+        last_ref_join: [],
+        last_secret_join: [],
+        failures: [],
+    }
+}
+
+/// Control service paired with `Plan.Test` for seeding and inspecting fake plan state.
+pub shareable service PlanTestControl {
+    fn set_stage(name: str)
+    fn add_pending_ref(why: str) -> u64
+    fn set_ref(id: u64, value: std.json.Value)
+    fn set_read(instance: str, name: str, value: std.json.Value)
+    fn declared_keys() -> Vec<str>
+    fn component_events() -> Vec<str>
+    fn ref_get_kinds() -> Vec<str>
+    fn secret_ops() -> Vec<str>
+    fn last_ref_join() -> Vec<RefPart>
+    fn last_secret_join() -> Vec<SecretPart>
+    fn failures() -> Vec<PlanError>
+}
+
+/// In-memory `Plan` + `Secrets` + `PlanTestControl` layer. Fresh state per `provide`.
+pub layer Plan.Test: Plan, Secrets, PlanTestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakePlanState>> =
+        std.sync.Shared.new_mutex<FakePlanState>(fake_plan_empty())
+
+    fn stage() -> str {
+        std.sync.Shared.with_mutex<FakePlanState, str>(state, { (mut st: FakePlanState) -> str => st.stage.clone() })
+    }
+
+    fn instance(plugin: str, _config: std.json.Value) -> str {
+        std.sync.Shared.with_mutex<FakePlanState, str>(state, { (mut st: FakePlanState) -> str =>
+            let id = st.next_id
+            st.next_id += 1u64
+            "$plugin#$id"
+        })
+    }
+
+    fn declare(instance: str, resource_type: str, id: str, _props: std.json.Value, _options: Options) -> Declared {
+        std.sync.Shared.with_mutex<FakePlanState, Declared>(state, { (mut st: FakePlanState) -> Declared =>
+            let key = "$instance:$resource_type:$id"
+            st.declared.push(key.clone())
+            let out_id = st.next_id
+            st.next_id += 1u64
+            st.pending.insert(out_id, "pending output of $key")
+            let outputs = json_obj([
+                ("id", json_obj([("$$ref", json_u64(out_id))])),
+            ])
+            Declared { key, outputs, ref_id: out_id }
+        })
+    }
+
+    fn read(instance: str, name: str, _args: std.json.Value) -> std.json.Value fails { Wait, PlanError } {
+        let lookup_key = "$instance:$name"
+        let found = std.sync.Shared.with_mutex<FakePlanState, Option<std.json.Value>>(state, { (mut st: FakePlanState) -> Option<std.json.Value> =>
+            st.reads.lookup_str(lookup_key)
+        })
+        match found {
+            .Some(v) => v,
+            .None => fail Wait { id: lookup_key },
+        }
+    }
+
+    fn ref_lit(value: std.json.Value) -> u64 {
+        std.sync.Shared.with_mutex<FakePlanState, u64>(state, { (mut st: FakePlanState) -> u64 =>
+            let id = st.next_id
+            st.next_id += 1u64
+            st.refs.insert(id, value.clone())
+            id
+        })
+    }
+
+    fn ref_join(parts: Vec<RefPart>) -> u64 {
+        std.sync.Shared.with_mutex<FakePlanState, u64>(state, { (mut st: FakePlanState) -> u64 =>
+            st.last_ref_join = parts.clone()
+            let id = st.next_id
+            st.next_id += 1u64
+            let acc = ""
+            let all_known = true
+            let pending_why = ""
+            for p in parts {
+                match p {
+                    .Lit { text } => acc.push(text),
+                    .Ref { id: rid } => match st.refs.lookup(rid) {
+                        .Some(v) => match v.as_str() {
+                            .Some(s) => acc.push(s),
+                            .None => acc.push(v.encode()),
+                        },
+                        .None => {
+                            all_known = false
+                            pending_why = "joined ref $rid pending"
+                        }
+                    },
+                }
+            }
+            if all_known {
+                st.refs.insert(id, json_str(acc))
+            } else {
+                st.pending.insert(id, pending_why)
+            }
+            id
+        })
+    }
+
+    fn ref_get(id: u64, kind: str) -> std.json.Value fails { Cut } {
+        let res = std.sync.Shared.with_mutex<FakePlanState, Result<std.json.Value, Cut>>(state, { (mut st: FakePlanState) -> Result<std.json.Value, Cut> =>
+            st.ref_get_kinds.push(kind.clone())
+            match st.refs.lookup(id) {
+                .Some(v) => {
+                    if kind == "is_some" {
+                        .Ok(json_bool(!v.is_null()))
+                    } else {
+                        .Ok(v)
+                    }
+                }
+                .None => {
+                    let why = match st.pending.lookup(id) {
+                        .Some(w) => w,
+                        .None => "unknown pending ref $id",
+                    }
+                    .Err(Cut { id, why })
+                }
+            }
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(c) => fail c,
+        }
+    }
+
+    fn component_enter(id: str, renamed_from: Option<str>) {
+        std.sync.Shared.with_mutex<FakePlanState, ()>(state, { (mut st: FakePlanState) -> () =>
+            match renamed_from {
+                .Some(old) => st.components.push("enter:$id(from:$old)"),
+                .None => st.components.push("enter:$id"),
+            }
+        })
+    }
+
+    fn component_exit(cut: bool) {
+        std.sync.Shared.with_mutex<FakePlanState, ()>(state, { (mut st: FakePlanState) -> () =>
+            if cut {
+                st.components.push("exit:cut")
+            } else {
+                st.components.push("exit:ok")
+            }
+        })
+    }
+
+    fn secret_get(name: str) -> u64 {
+        std.sync.Shared.with_mutex<FakePlanState, u64>(state, { (mut st: FakePlanState) -> u64 =>
+            match st.secrets.lookup_str(name) {
+                .Some(id) => id,
+                .None => {
+                    let id = st.next_secret_id
+                    st.next_secret_id += 1u64
+                    st.secrets.insert(name.clone(), id)
+                    id
+                }
+            }
+        })
+    }
+
+    fn asset(path: str) -> Asset {
+        Asset { path: path.clone(), hash: "fake-sha256:$path" }
+    }
+
+    fn stack_outputs(_path: str, _stage: str) -> std.json.Value {
+        json_obj([])
+    }
+
+    fn fail_with(code: str, message: str, fix: str) fails { PlanError } {
+        let err = PlanError {
+            code: code.clone(),
+            message: message.clone(),
+            fix: if fix.is_empty() { .None } else { .Some(fix.clone()) },
+        }
+        std.sync.Shared.with_mutex<FakePlanState, ()>(state, { (mut st: FakePlanState) -> () =>
+            st.failures.push(err.clone())
+        })
+        fail err
+    }
+
+    fn join(parts: Vec<SecretPart>) -> u64 {
+        std.sync.Shared.with_mutex<FakePlanState, u64>(state, { (mut st: FakePlanState) -> u64 =>
+            st.last_secret_join = parts.clone()
+            let id = st.next_secret_id
+            st.next_secret_id += 1u64
+            st.secret_ops.push("join->$id")
+            id
+        })
+    }
+
+    fn transform(id: u64, op: str) -> u64 {
+        std.sync.Shared.with_mutex<FakePlanState, u64>(state, { (mut st: FakePlanState) -> u64 =>
+            let out = st.next_secret_id
+            st.next_secret_id += 1u64
+            st.secret_ops.push("$op($id)->$out")
+            out
+        })
+    }
+
+    fn set_stage(name: str) {
+        std.sync.Shared.with_mutex<FakePlanState, ()>(state, { (mut st: FakePlanState) -> () =>
+            st.stage = name.clone()
+        })
+    }
+
+    fn add_pending_ref(why: str) -> u64 {
+        std.sync.Shared.with_mutex<FakePlanState, u64>(state, { (mut st: FakePlanState) -> u64 =>
+            let id = st.next_id
+            st.next_id += 1u64
+            st.pending.insert(id, why.clone())
+            id
+        })
+    }
+
+    fn set_ref(id: u64, value: std.json.Value) {
+        std.sync.Shared.with_mutex<FakePlanState, ()>(state, { (mut st: FakePlanState) -> () =>
+            let _ = st.pending.remove(id)
+            st.refs.insert(id, value.clone())
+        })
+    }
+
+    fn set_read(instance: str, name: str, value: std.json.Value) {
+        std.sync.Shared.with_mutex<FakePlanState, ()>(state, { (mut st: FakePlanState) -> () =>
+            st.reads.insert("$instance:$name", value.clone())
+        })
+    }
+
+    fn declared_keys() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<str>>(state, { (mut st: FakePlanState) -> Vec<str> =>
+            st.declared.clone()
+        })
+    }
+
+    fn component_events() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<str>>(state, { (mut st: FakePlanState) -> Vec<str> =>
+            st.components.clone()
+        })
+    }
+
+    fn ref_get_kinds() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<str>>(state, { (mut st: FakePlanState) -> Vec<str> =>
+            st.ref_get_kinds.clone()
+        })
+    }
+
+    fn secret_ops() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<str>>(state, { (mut st: FakePlanState) -> Vec<str> =>
+            st.secret_ops.clone()
+        })
+    }
+
+    fn last_ref_join() -> Vec<RefPart> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<RefPart>>(state, { (mut st: FakePlanState) -> Vec<RefPart> =>
+            st.last_ref_join.clone()
+        })
+    }
+
+    fn last_secret_join() -> Vec<SecretPart> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<SecretPart>>(state, { (mut st: FakePlanState) -> Vec<SecretPart> =>
+            st.last_secret_join.clone()
+        })
+    }
+
+    fn failures() -> Vec<PlanError> {
+        std.sync.Shared.with_mutex<FakePlanState, Vec<PlanError>>(state, { (mut st: FakePlanState) -> Vec<PlanError> =>
+            st.failures.clone()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver fake layers
+// ---------------------------------------------------------------------------
+
+priv struct FakeDriverState {
+    next_secret_id: u64
+    now_ms: u64
+    files: Map<str, str>
+    env: Map<str, str>
+    env_secrets: Map<str, u64>
+    http_responses: Vec<HttpResponse>
+    http_index: u64
+    http_requests: Vec<std.json.Value>
+    exec_result: ExecResult
+}
+
+priv fn fake_driver_empty() -> FakeDriverState {
+    FakeDriverState {
+        next_secret_id: 500u64,
+        now_ms: 1_700_000_000_000u64,
+        files: Map.new<str, str>(),
+        env: Map.new<str, str>(),
+        env_secrets: Map.new<str, u64>(),
+        http_responses: [],
+        http_index: 0u64,
+        http_requests: [],
+        exec_result: ExecResult { code: .Some(0i32), signal: .None, stdout: "", stderr: "" },
+    }
+}
+
+/// Control service paired with `DriverTest` for seeding and inspecting fake driver state.
+pub shareable service DriverTestControl {
+    fn set_env(name: str, value: str)
+    fn set_env_secret(name: str, id: u64)
+    fn push_http_response(resp: HttpResponse)
+    fn recorded_http_requests() -> Vec<std.json.Value>
+    fn set_exec_result(res: ExecResult)
+    fn set_now_ms(ms: u64)
+}
+
+/// In-memory fake layer providing all driver services plus `DriverTestControl`.
+pub layer DriverCoreTest: Secrets, Http, Crypto, Fs, Env, Process, Clock, DriverTestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeDriverState>> =
+        std.sync.Shared.new_mutex<FakeDriverState>(fake_driver_empty())
+
+    fn join(_parts: Vec<SecretPart>) -> u64 {
+        std.sync.Shared.with_mutex<FakeDriverState, u64>(state, { (mut st: FakeDriverState) -> u64 =>
+            let id = st.next_secret_id
+            st.next_secret_id += 1u64
+            id
+        })
+    }
+
+    fn transform(_id: u64, _op: str) -> u64 {
+        std.sync.Shared.with_mutex<FakeDriverState, u64>(state, { (mut st: FakeDriverState) -> u64 =>
+            let id = st.next_secret_id
+            st.next_secret_id += 1u64
+            id
+        })
+    }
+
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DriverError } {
+        let encoded = req.to_json()
+        std.sync.Shared.with_mutex<FakeDriverState, HttpResponse>(state, { (mut st: FakeDriverState) -> HttpResponse =>
+            st.http_requests.push(encoded.clone())
+            if st.http_index < st.http_responses.len() {
+                let r = st.http_responses[st.http_index].clone()
+                st.http_index += 1u64
+                r
+            } else {
+                HttpResponse { status: 200u16, headers: [], body: json_str("") }
+            }
+        })
+    }
+
+    fn call(req: std.json.Value) -> std.json.Value fails { DriverError } {
+        let op = json_get_str(req, "op") ?? ""
+        if op == "sha256" {
+            let d = json_get_str(req, "data") ?? ""
+            json_str("sha256:$d")
+        } else if op == "hmac_sha256" {
+            let d = json_get_str(req, "data") ?? ""
+            json_str("hmac:$d")
+        } else if op == "random_bytes" {
+            let n = json_get_u64(req, "len") ?? 4u64
+            let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                bs.push(((i + 1u64) & 0xffu64).to_u8())
+            }
+            json_str(std.enc.base64_str(bs, .Standard))
+        } else if op == "random_secret" {
+            let id = std.sync.Shared.with_mutex<FakeDriverState, u64>(state, { (mut st: FakeDriverState) -> u64 =>
+                let cur = st.next_secret_id
+                st.next_secret_id += 1u64
+                cur
+            })
+            json_obj([("$$secret", json_u64(id))])
+        } else if op == "random_uuid" {
+            json_str("00000000-0000-4000-8000-000000000001")
+        } else {
+            fail DriverError.new("unsupported_crypto_op", "unknown op: $op")
+        }
+    }
+
+    fn read(path: str) -> str fails { DriverError } {
+        let found = std.sync.Shared.with_mutex<FakeDriverState, Option<str>>(state, { (mut st: FakeDriverState) -> Option<str> =>
+            st.files.lookup_str(path)
+        })
+        match found {
+            .Some(s) => s,
+            .None => fail DriverError.new("not_found", "file not found: $path"),
+        }
+    }
+
+    fn read_bytes(path: str) -> Vec<u8> fails { DriverError } {
+        let found = std.sync.Shared.with_mutex<FakeDriverState, Option<str>>(state, { (mut st: FakeDriverState) -> Option<str> =>
+            st.files.lookup_str(path)
+        })
+        match found {
+            .Some(s) => std.bytes.of_str(s),
+            .None => fail DriverError.new("not_found", "file not found: $path"),
+        }
+    }
+
+    fn write(path: str, content: std.json.Value, _mode: Option<u64>) fails { DriverError } {
+        let text = match content.as_str() {
+            .Some(s) => s,
+            .None => content.encode(),
+        }
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.files.insert(path.clone(), text.clone())
+        })
+    }
+
+    fn list(_path: str) -> Vec<FsEntry> fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, Vec<FsEntry>>(state, { (mut st: FakeDriverState) -> Vec<FsEntry> =>
+            let out: Vec<FsEntry> = []
+            for k in st.files.keys() {
+                out.push(FsEntry { name: k.clone(), kind: .File })
+            }
+            out
+        })
+    }
+
+    fn stat(path: str) -> FsStat fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, FsStat>(state, { (mut st: FakeDriverState) -> FsStat =>
+            match st.files.lookup_str(path) {
+                .Some(s) => FsStat { exists: true, kind: .File, is_dir: false, size: s.len, mode: 0o644u64 },
+                .None => FsStat { exists: false, kind: .Other, is_dir: false, size: 0u64, mode: 0u64 },
+            }
+        })
+    }
+
+    fn remove(path: str) fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            let _ = st.files.remove(path)
+        })
+    }
+
+    fn get(name: str) -> Option<str> fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, Option<str>>(state, { (mut st: FakeDriverState) -> Option<str> =>
+            st.env.lookup_str(name)
+        })
+    }
+
+    fn get_secret(name: str) -> Option<Secret> fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, Option<Secret>>(state, { (mut st: FakeDriverState) -> Option<Secret> =>
+            match st.env_secrets.lookup_str(name) {
+                .Some(id) => .Some(Secret.from_id(id)),
+                .None => .None,
+            }
+        })
+    }
+
+    fn exec(_req: ExecRequest) -> ExecResult fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, ExecResult>(state, { (mut st: FakeDriverState) -> ExecResult =>
+            st.exec_result.clone()
+        })
+    }
+
+    fn now_ms() -> u64 fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, u64>(state, { (mut st: FakeDriverState) -> u64 =>
+            st.now_ms
+        })
+    }
+
+    fn sleep_ms(ms: u64) fails { DriverError } {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.now_ms += ms
+        })
+    }
+
+    fn set_env(name: str, value: str) {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.env.insert(name.clone(), value.clone())
+        })
+    }
+
+    fn set_env_secret(name: str, id: u64) {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.env_secrets.insert(name.clone(), id)
+        })
+    }
+
+    fn push_http_response(resp: HttpResponse) {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.http_responses.push(resp.clone())
+        })
+    }
+
+    fn recorded_http_requests() -> Vec<std.json.Value> {
+        std.sync.Shared.with_mutex<FakeDriverState, Vec<std.json.Value>>(state, { (mut st: FakeDriverState) -> Vec<std.json.Value> =>
+            st.http_requests.clone()
+        })
+    }
+
+    fn set_exec_result(res: ExecResult) {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.exec_result = res.clone()
+        })
+    }
+
+    fn set_now_ms(ms: u64) {
+        std.sync.Shared.with_mutex<FakeDriverState, ()>(state, { (mut st: FakeDriverState) -> () =>
+            st.now_ms = ms
+        })
+    }
+}
+/// In-memory fake `Zip` layer (separate from `DriverCoreTest` because `Fs` and `Zip` both have `read`).
+pub layer Zip.Test: Zip {
+    fn create(req: std.json.Value) -> std.json.Value fails { DriverError } {
+        json_obj([("created", json_bool(true)), ("req", req.clone())])
+    }
+    fn read(req: std.json.Value) -> std.json.Value fails { DriverError } {
+        json_obj([("entries", json_list([])), ("req", req.clone())])
+    }
+}
+
+/// Complete in-memory fake driver layer bundle.
+pub layer DriverTest = { DriverCoreTest, Zip.Test }

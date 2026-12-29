@@ -1,0 +1,707 @@
+/// Isolated, fuel-metered `bwasm` runner implementing `thermite_abi = 1`.
+/// Every invocation creates a brand-new `bwasm.Store` and instance with zero shared state.
+namespace tm.host
+
+priv const HOST_INPUT_READ: u32 = 1u32
+priv const HOST_OUTPUT_WRITE: u32 = 2u32
+priv const HOST_CALL: u32 = 3u32
+priv const HOST_REPLY_READ: u32 = 4u32
+
+priv const I32_MAX_U64: u64 = 2_147_483_647u64
+
+/// Resource limits enforced on a single Wasm guest invocation.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub fuel: u64 = 50_000_000u64
+    pub max_memory_pages: u32 = 1024u32
+    pub max_payload_bytes: u64 = 4_194_304u64
+    pub max_call_depth: u32 = 512u32
+    pub max_table_elements: u32 = 65_536u32
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Decoded return code from `tm_run`.
+@derive(Copy, Eq, Show)
+pub enum RunStatus {
+    Ok,
+    Cut,
+    Wait,
+    Error,
+}
+
+/// Successful completion of `tm_run` (including guest-returned Cut/Wait/Error statuses).
+@derive(Eq, Show)
+pub struct RunOutput {
+    pub status: RunStatus
+    pub output: Vec<u8>
+    pub fuel_used: u64
+}
+
+/// Typed failure returned by the runner; Wasm traps, fuel exhaustion, OOM, and OOB pointers
+/// are always captured here and never trap or exit the host.
+@derive(Eq, Show)
+pub enum RunError {
+    InvalidModule(str),
+    LinkError(str),
+    MissingExport(str),
+    InvalidExportSignature(str),
+    AbiMismatch { got: u32, expected: u32 },
+    OutOfFuel { fuel_limit: u64 },
+    OutOfMemory(str),
+    MemoryOutOfBounds(str),
+    PayloadTooLarge { size: u64, limit: u64 },
+    Trap { code: str, message: str },
+    CutSwallowed { op: i32, component: str, message: str },
+    HostAbort { code: str, message: str },
+    InvalidStatus(u32),
+}
+
+pub fn RunError.code(e: RunError) -> str {
+    match e {
+        .InvalidModule(_) => "E_WASM_INVALID",
+        .LinkError(_) => "E_WASM_LINK",
+        .MissingExport(_) => "E_WASM_MISSING_EXPORT",
+        .InvalidExportSignature(_) => "E_WASM_BAD_SIGNATURE",
+        .AbiMismatch { .. } => "E_ABI_MISMATCH",
+        .OutOfFuel { .. } => "E_OUT_OF_FUEL",
+        .OutOfMemory(_) => "E_OUT_OF_MEMORY",
+        .MemoryOutOfBounds(_) => "E_MEMORY_OOB",
+        .PayloadTooLarge { .. } => "E_PAYLOAD_TOO_LARGE",
+        .Trap { .. } => "E_WASM_TRAP",
+        .CutSwallowed { .. } => "E_CUT_SWALLOWED",
+        .HostAbort { code, .. } => code.clone(),
+        .InvalidStatus(_) => "E_INVALID_STATUS",
+    }
+}
+
+/// Outcome returned by a host-call dispatcher for a single `tm_host_call`.
+@derive(Eq)
+pub enum DispatchOutcome {
+    /// Store UTF-8 JSON reply envelope and return its byte length to the guest.
+    Reply(Vec<u8>),
+    /// Immediately abort the guest invocation with `E_CUT_SWALLOWED`.
+    AbortCutSwallowed { op: i32, component: str, message: str },
+    /// Immediately abort the guest invocation with a custom host error code.
+    Abort { code: str, message: str },
+}
+
+/// Service seam for handling `tm_host_call` invocations when using `tm.host.run`.
+pub service Dispatcher {
+    fn dispatch(op: i32, req: [u8]) -> DispatchOutcome
+}
+
+/// Stateless `Dispatcher` layer that replies `E_UNKNOWN_OP` to every host call.
+pub layer Dispatcher.Reject: Dispatcher {
+    fn dispatch(op: i32, _req: [u8]) -> DispatchOutcome {
+        .Reply(reply_err("E_UNKNOWN_OP", "host call $op is not handled", "provide a session dispatcher"))
+    }
+}
+
+/// Event yielded while stepping an `Invocation`.
+@derive(Eq)
+pub enum RunEvent {
+    HostCall { op: i32, req: Vec<u8> },
+    Finished(RunOutput),
+}
+
+/// Single-use, isolated Wasm execution session backed by its own `bwasm.Store`.
+///
+/// `PlanSession`, `DriverSession`, and `tm.host.run` all drive `Invocation` directly so mutable
+/// session state and arbitrary `needs { ... }` effects compose without locking or shared globals.
+pub struct Invocation {
+    priv store: bwasm.Store
+    priv inst_id: u32
+    priv session: bwasm.ExecSession
+    priv limits: Limits
+    priv input: Vec<u8>
+    priv output: Vec<u8>
+    priv last_reply: Vec<u8>
+    priv active: bool
+    priv awaiting_reply: bool
+    priv closed: bool
+}
+
+priv fn make_engine_config(limits: Limits) -> bwasm.Config {
+    let cfg = bwasm.Config.default()
+    cfg.fuel_metering = true
+    // Threaded dispatch requires --release sibling-call lowering; keep false so --dev and
+    // --release builds behave identically without risking host stack overflow.
+    cfg.enable_threaded_dispatch = false
+    cfg.max_memory_pages = limits.max_memory_pages
+    cfg.max_call_depth = limits.max_call_depth
+    cfg.max_table_elements = limits.max_table_elements
+    cfg
+}
+
+priv fn has_wasm_header(bytes: [u8]) -> bool {
+    bytes.len() >= 8u64
+        && bytes[0] == 0x00u8 && bytes[1] == 0x61u8 && bytes[2] == 0x73u8 && bytes[3] == 0x6du8
+        && bytes[4] == 0x01u8 && bytes[5] == 0x00u8 && bytes[6] == 0x00u8 && bytes[7] == 0x00u8
+}
+
+priv fn trap_code_name(t: bwasm.TrapCode) -> str {
+    match t {
+        .Unreachable => "unreachable",
+        .MemoryOutOfBounds => "memory_out_of_bounds",
+        .TableOutOfBounds => "table_out_of_bounds",
+        .IndirectCallNull => "indirect_call_null",
+        .IndirectCallTypeMismatch => "indirect_call_type_mismatch",
+        .IntegerOverflow => "integer_overflow",
+        .IntegerDivByZero => "integer_div_by_zero",
+        .InvalidConversionToInt => "invalid_conversion_to_int",
+        .CallStackExhausted => "call_stack_exhausted",
+        .OutOfFuel => "out_of_fuel",
+        .UninitializedElement => "uninitialized_element",
+        .HostTrap => "host_trap",
+    }
+}
+
+priv fn map_wasm_error(err: bwasm.WasmError, fuel_limit: u64) -> RunError {
+    match err {
+        .Trap(t) => match t {
+            .OutOfFuel => .OutOfFuel { fuel_limit: fuel_limit },
+            .MemoryOutOfBounds => .MemoryOutOfBounds(bwasm.trap_code_message(t)),
+            _ => .Trap { code: trap_code_name(t), message: bwasm.trap_code_message(t) },
+        },
+        .Unlinkable(m) => .LinkError(m.clone()),
+        .Uninstantiable(m) => {
+            if m.contains("memory") || m.contains("page") {
+                .OutOfMemory(m.clone())
+            } else {
+                .InvalidModule(m.clone())
+            }
+        },
+        .Malformed(m) => .InvalidModule("malformed: $m"),
+        .Invalid(m) => .InvalidModule("invalid: $m"),
+        .Unsupported(m) => .InvalidModule("unsupported: $m"),
+        .HostExit(code) => .HostAbort { code: "E_HOST_EXIT", message: "guest exited with $code" },
+        .HostError(m) => .HostAbort { code: "E_HOST", message: m.clone() },
+    }
+}
+
+priv fn define_abi_imports(mut store: bwasm.Store, mut linker: bwasm.Linker) {
+    let _ = store.define_host_func(
+        mut linker, "env", "tm_input_read",
+        [bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_INPUT_READ,
+    )
+    let _ = store.define_host_func(
+        mut linker, "env", "tm_output_write",
+        [bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_OUTPUT_WRITE,
+    )
+    let _ = store.define_host_func(
+        mut linker, "env", "tm_host_call",
+        [bwasm.VAL_I32, bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_CALL,
+    )
+    let _ = store.define_host_func(
+        mut linker, "env", "tm_reply_read",
+        [bwasm.VAL_I32, bwasm.VAL_I32], [bwasm.VAL_I32], HOST_REPLY_READ,
+    )
+}
+
+priv fn require_export_func(
+    store: bwasm.Store,
+    inst_id: u32,
+    name: str,
+    params: [u8],
+    results: [u8],
+) -> Result<u32, RunError> {
+    let .Some(addr) = store.export_func(inst_id, name) else {
+        return .Err(.MissingExport(name.clone()))
+    }
+    let ty = store.funcs[addr.to_u64()].ty
+    if ty.params.len() != params.len() || ty.results.len() != results.len() {
+        return .Err(.InvalidExportSignature(name.clone()))
+    }
+    for i in 0..params.len() {
+        if ty.params[i] != params[i] {
+            return .Err(.InvalidExportSignature(name.clone()))
+        }
+    }
+    for i in 0..results.len() {
+        if ty.results[i] != results[i] {
+            return .Err(.InvalidExportSignature(name.clone()))
+        }
+    }
+    .Ok(addr)
+}
+
+priv fn run_no_host(
+    mut store: bwasm.Store,
+    func_addr: u32,
+    fuel_limit: u64,
+    phase: str,
+) -> Result<Vec<bwasm.Val>, RunError> {
+    let empty: Vec<bwasm.Val> = []
+    let ses: bwasm.ExecSession = try { store.call_func_addr_begin(func_addr, empty)? } catch {
+        err => return .Err(map_wasm_error(err, fuel_limit)),
+    }
+    while true {
+        let step: bwasm.StepResult = try { store.call_step(mut ses)? } catch {
+            err => {
+                store.call_cancel()
+                return .Err(map_wasm_error(err, fuel_limit))
+            },
+        }
+        match step {
+            .Done => break,
+            .HostCall(hid) => {
+                store.call_cancel()
+                return .Err(.HostAbort {
+                    code: "E_HOST_CALL_FORBIDDEN",
+                    message: "host import $hid called during $phase",
+                })
+            },
+        }
+    }
+    .Ok(store.call_finish(ses))
+}
+
+priv fn zero_store_memories(mut store: bwasm.Store) {
+    for i in 0..store.memories.len() {
+        let length: u64 = store.memories[i].data.len()
+        if length > 0u64 {
+            let slice = store.memories[i].data.slice_mut(0u64, length)
+            let offset: u64 = 0u64
+            while offset + 8u64 <= length {
+                std.bytes.store_u64_le_slice(mut slice, offset, 0u64)
+                offset += 8u64
+            }
+            while offset < length {
+                slice[offset] = 0u8
+                offset += 1u64
+            }
+        }
+    }
+}
+
+priv fn copy_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn decode_status(raw: u32) -> Result<RunStatus, RunError> {
+    if raw == STATUS_OK { return .Ok(.Ok) }
+    if raw == STATUS_CUT { return .Ok(.Cut) }
+    if raw == STATUS_WAIT { return .Ok(.Wait) }
+    if raw == STATUS_ERROR { return .Ok(.Error) }
+    .Err(.InvalidStatus(raw))
+}
+
+/// Validate and compile a Wasm module under `limits` without instantiating or executing it.
+pub fn validate_wasm(wasm_bytes: [u8], limits: Limits) -> Result<(), RunError> {
+    if !has_wasm_header(wasm_bytes) {
+        return .Err(.InvalidModule("invalid WebAssembly header (expected \\0asm v1)"))
+    }
+    let cfg = make_engine_config(limits)
+    let _m: bwasm.Module = try { bwasm.compile_with(wasm_bytes, cfg)? } catch {
+        err => return .Err(map_wasm_error(err, limits.fuel)),
+    }
+    .Ok(())
+}
+
+/// Compile, instantiate in a fresh `bwasm.Store`, run optional `start` and `__wasm_call_ctors`,
+/// verify `tm_abi_version() == 1`, and begin executing `tm_run(input.len())`.
+pub fn Invocation.start(wasm_bytes: [u8], input: [u8], limits: Limits) -> Result<Invocation, RunError> {
+    if input.len() > limits.max_payload_bytes || input.len() > I32_MAX_U64 {
+        return .Err(.PayloadTooLarge { size: input.len(), limit: limits.max_payload_bytes })
+    }
+    if !has_wasm_header(wasm_bytes) {
+        return .Err(.InvalidModule("invalid WebAssembly header (expected \\0asm v1)"))
+    }
+    let cfg = make_engine_config(limits)
+    let compiled: bwasm.Module = try { bwasm.compile_with(wasm_bytes, cfg)? } catch {
+        err => return .Err(map_wasm_error(err, limits.fuel)),
+    }
+
+    let store = bwasm.Store.new(cfg)
+    let linker = bwasm.Linker.new()
+    define_abi_imports(mut store, mut linker)
+    let module_id: u32 = store.add_module(move compiled)
+
+    let (inst_id, start_addr) = try { store.instantiate_no_start(module_id, linker)? } catch {
+        err => {
+            zero_store_memories(mut store)
+            return .Err(map_wasm_error(err, limits.fuel))
+        },
+    }
+
+    if store.export_memory(inst_id, "memory") is .None {
+        zero_store_memories(mut store)
+        return .Err(.MissingExport("memory"))
+    }
+
+    let fa_version: u32 = match require_export_func(store, inst_id, "tm_abi_version", [], [bwasm.VAL_I32]) {
+        .Ok(a) => a,
+        .Err(e) => {
+            zero_store_memories(mut store)
+            return .Err(move e)
+        },
+    }
+    let fa_run: u32 = match require_export_func(store, inst_id, "tm_run", [bwasm.VAL_I32], [bwasm.VAL_I32]) {
+        .Ok(a) => a,
+        .Err(e) => {
+            zero_store_memories(mut store)
+            return .Err(move e)
+        },
+    }
+    let fa_ctors: Option<u32> = if store.find_export(inst_id, "__wasm_call_ctors") is .Some(_) {
+        match require_export_func(store, inst_id, "__wasm_call_ctors", [], []) {
+            .Ok(a) => .Some(a),
+            .Err(e) => {
+                zero_store_memories(mut store)
+                return .Err(move e)
+            },
+        }
+    } else {
+        .None
+    }
+
+    // One shared fuel budget covers start, __wasm_call_ctors, tm_abi_version, and tm_run.
+    store.set_fuel(limits.fuel)
+
+    if start_addr is .Some(fa_start) {
+        if run_no_host(mut store, fa_start, limits.fuel, "start") is .Err(e) {
+            zero_store_memories(mut store)
+            return .Err(move e)
+        }
+    }
+    if fa_ctors is .Some(ctor_addr) {
+        if run_no_host(mut store, ctor_addr, limits.fuel, "__wasm_call_ctors") is .Err(e) {
+            zero_store_memories(mut store)
+            return .Err(move e)
+        }
+    }
+
+    let ver_vals = match run_no_host(mut store, fa_version, limits.fuel, "tm_abi_version") {
+        .Ok(vs) => vs,
+        .Err(e) => {
+            zero_store_memories(mut store)
+            return .Err(move e)
+        },
+    }
+    let got_ver: u32 = ver_vals[0].as_u32()
+    if got_ver != THERMITE_ABI_VERSION {
+        zero_store_memories(mut store)
+        return .Err(.AbiMismatch { got: got_ver, expected: THERMITE_ABI_VERSION })
+    }
+
+    let args: Vec<bwasm.Val> = [bwasm.val_u32(input.len().to_u32())]
+    let ses: bwasm.ExecSession = try { store.call_func_addr_begin(fa_run, args)? } catch {
+        err => {
+            zero_store_memories(mut store)
+            return .Err(map_wasm_error(err, limits.fuel))
+        },
+    }
+
+    .Ok(Invocation {
+        store: move store,
+        inst_id: inst_id,
+        session: move ses,
+        limits: limits,
+        input: copy_slice(input),
+        output: [],
+        last_reply: [],
+        active: true,
+        awaiting_reply: false,
+        closed: false,
+    })
+}
+
+priv fn fuel_used_of(inv: Invocation) -> u64 {
+    let rem: u64 = inv.store.get_fuel()
+    if inv.limits.fuel >= rem { inv.limits.fuel - rem } else { inv.limits.fuel }
+}
+
+priv fn resume_i32(mut inv: Invocation, val: i32) -> Result<(), RunError> {
+    inv.store.host_results.clear()
+    inv.store.host_results.push(bwasm.val_i32(val))
+    try { inv.store.call_resume_host(mut inv.session)? } catch {
+        err => {
+            inv.store.call_cancel()
+            inv.active = false
+            return .Err(map_wasm_error(err, inv.limits.fuel))
+        },
+    }
+    .Ok(())
+}
+
+/// Advance execution until the guest issues `tm_host_call`, finishes `tm_run`, or fails.
+pub fn Invocation.next(mut inv: Invocation) -> Result<RunEvent, RunError> {
+    if !inv.active || inv.closed {
+        return .Err(.HostAbort { code: "E_INVOCATION_DONE", message: "invocation is no longer active" })
+    }
+    if inv.awaiting_reply {
+        return .Err(.HostAbort { code: "E_AWAITING_REPLY", message: "call resume_reply before next" })
+    }
+
+    loop {
+        let step: bwasm.StepResult = try { inv.store.call_step(mut inv.session)? } catch {
+            err => {
+                inv.store.call_cancel()
+                inv.active = false
+                return .Err(map_wasm_error(err, inv.limits.fuel))
+            },
+        }
+        match step {
+            .Done => {
+                let vals = inv.store.call_finish(inv.session)
+                inv.active = false
+                let raw_status: u32 = vals[0].as_u32()
+                let status: RunStatus = decode_status(raw_status)?
+                let out = RunOutput {
+                    status: status,
+                    output: inv.output.clone(),
+                    fuel_used: fuel_used_of(inv),
+                }
+                return .Ok(.Finished(move out))
+            },
+            .HostCall(host_id) => {
+                if host_id == HOST_INPUT_READ {
+                    let ptr: u64 = inv.store.host_args[0].as_u32().to_u64()
+                    let len_i: i32 = inv.store.host_args[1].as_i32()
+                    if len_i < 0 {
+                        inv.store.call_cancel()
+                        inv.active = false
+                        return .Err(.MemoryOutOfBounds("tm_input_read: negative length $len_i"))
+                    }
+                    let requested: u64 = len_i.to_u64()
+                    let avail: u64 = inv.input.len()
+                    let count: u64 = if requested < avail { requested } else { avail }
+                    if count > 0u64 {
+                        try { inv.store.memory_write(inv.inst_id, ptr, inv.input[0u64..count])? } catch {
+                            err => {
+                                inv.store.call_cancel()
+                                inv.active = false
+                                return .Err(map_wasm_error(err, inv.limits.fuel))
+                            },
+                        }
+                    }
+                    resume_i32(mut inv, count.to_i32())?
+                } else if host_id == HOST_OUTPUT_WRITE {
+                    let ptr: u64 = inv.store.host_args[0].as_u32().to_u64()
+                    let len_i: i32 = inv.store.host_args[1].as_i32()
+                    if len_i < 0 {
+                        resume_i32(mut inv, ERR_INVALID_LEN)?
+                    } else {
+                        let requested: u64 = len_i.to_u64()
+                        if requested > inv.limits.max_payload_bytes {
+                            resume_i32(mut inv, ERR_PAYLOAD_TOO_LARGE)?
+                        } else if requested == 0u64 {
+                            inv.output.clear()
+                            resume_i32(mut inv, 0)?
+                        } else {
+                            let mem_len: u64 = inv.store.memory_len(inv.inst_id)
+                            if ptr > mem_len || requested > mem_len - ptr {
+                                resume_i32(mut inv, ERR_OUT_OF_BOUNDS)?
+                            } else {
+                                let bytes: Vec<u8> = try {
+                                    inv.store.memory_read_bytes(inv.inst_id, ptr, requested)?
+                                } catch {
+                                    _ => {
+                                        resume_i32(mut inv, ERR_OUT_OF_BOUNDS)?
+                                        continue
+                                    },
+                                }
+                                inv.output = move bytes
+                                resume_i32(mut inv, 0)?
+                            }
+                        }
+                    }
+                } else if host_id == HOST_REPLY_READ {
+                    let ptr: u64 = inv.store.host_args[0].as_u32().to_u64()
+                    let len_i: i32 = inv.store.host_args[1].as_i32()
+                    if len_i < 0 {
+                        inv.store.call_cancel()
+                        inv.active = false
+                        return .Err(.MemoryOutOfBounds("tm_reply_read: negative length $len_i"))
+                    }
+                    let requested: u64 = len_i.to_u64()
+                    let avail: u64 = inv.last_reply.len()
+                    let count: u64 = if requested < avail { requested } else { avail }
+                    if count > 0u64 {
+                        try { inv.store.memory_write(inv.inst_id, ptr, inv.last_reply[0u64..count])? } catch {
+                            err => {
+                                inv.store.call_cancel()
+                                inv.active = false
+                                return .Err(map_wasm_error(err, inv.limits.fuel))
+                            },
+                        }
+                    }
+                    resume_i32(mut inv, count.to_i32())?
+                } else if host_id == HOST_CALL {
+                    let op: i32 = inv.store.host_args[0].as_i32()
+                    let ptr: u64 = inv.store.host_args[1].as_u32().to_u64()
+                    let len_i: i32 = inv.store.host_args[2].as_i32()
+                    if len_i < 0 {
+                        resume_i32(mut inv, ERR_INVALID_LEN)?
+                    } else {
+                        let requested: u64 = len_i.to_u64()
+                        if requested > inv.limits.max_payload_bytes {
+                            resume_i32(mut inv, ERR_PAYLOAD_TOO_LARGE)?
+                        } else {
+                            let mem_len: u64 = inv.store.memory_len(inv.inst_id)
+                            if requested > 0u64 && (ptr > mem_len || requested > mem_len - ptr) {
+                                resume_i32(mut inv, ERR_OUT_OF_BOUNDS)?
+                            } else {
+                                let req: Vec<u8> = if requested == 0u64 {
+                                    []
+                                } else {
+                                    try {
+                                        inv.store.memory_read_bytes(inv.inst_id, ptr, requested)?
+                                    } catch {
+                                        _ => {
+                                            resume_i32(mut inv, ERR_OUT_OF_BOUNDS)?
+                                            continue
+                                        },
+                                    }
+                                }
+                                let utf8_ok: bool = try {
+                                    let _ = std.text.from_utf8_slice(req)?
+                                    true
+                                } catch {
+                                    std.Malformed { .. } => false,
+                                }
+                                if !utf8_ok {
+                                    resume_i32(mut inv, ERR_INVALID_UTF8)?
+                                } else {
+                                    inv.awaiting_reply = true
+                                    return .Ok(.HostCall { op: op, req: move req })
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    inv.store.call_cancel()
+                    inv.active = false
+                    return .Err(.HostAbort {
+                        code: "E_UNKNOWN_IMPORT",
+                        message: "unknown host import id $host_id",
+                    })
+                }
+            },
+        }
+    }
+}
+
+/// Supply the UTF-8 JSON reply envelope for a pending `RunEvent.HostCall`.
+pub fn Invocation.resume_reply(mut inv: Invocation, move reply: Vec<u8>) -> Result<(), RunError> {
+    if !inv.active || !inv.awaiting_reply {
+        return .Err(.HostAbort { code: "E_NOT_AWAITING_REPLY", message: "no pending host call" })
+    }
+    inv.awaiting_reply = false
+    if reply.len() > inv.limits.max_payload_bytes || reply.len() > I32_MAX_U64 {
+        inv.last_reply.clear()
+        return resume_i32(mut inv, ERR_REPLY_TOO_LARGE)
+    }
+    let rlen: i32 = reply.len().to_i32()
+    inv.last_reply = move reply
+    resume_i32(mut inv, rlen)
+}
+
+/// Cancel an in-flight invocation (e.g. on `E_CUT_SWALLOWED`) and return `err`.
+pub fn Invocation.abort(mut inv: Invocation, move err: RunError) -> RunError {
+    if inv.active {
+        inv.store.call_cancel()
+        inv.active = false
+        inv.awaiting_reply = false
+    }
+    err
+}
+
+/// Apply a `DispatchOutcome` to a pending `RunEvent.HostCall`.
+pub fn Invocation.apply_outcome(mut inv: Invocation, move outcome: DispatchOutcome) -> Result<(), RunError> {
+    match move outcome {
+        .Reply(bytes) => inv.resume_reply(move bytes),
+        .AbortCutSwallowed { op, component, message } => {
+            .Err(inv.abort(.CutSwallowed { op: op, component: move component, message: move message }))
+        },
+        .Abort { code, message } => {
+            .Err(inv.abort(.HostAbort { code: move code, message: move message }))
+        },
+    }
+}
+
+/// Copy the entire guest linear memory (all memories in the store) for inspection/testing.
+pub fn Invocation.memory_snapshot(inv: Invocation) -> Vec<u8> {
+    let total: u64 = 0u64
+    for i in 0..inv.store.memories.len() {
+        total += inv.store.memories[i].data.len()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0..inv.store.memories.len() {
+        let len: u64 = inv.store.memories[i].data.len()
+        for j in 0..len {
+            out.push(inv.store.memories[i].data.byte(j))
+        }
+    }
+    out
+}
+
+/// Scan the entire guest linear memory for `needle` without copying.
+pub fn Invocation.memory_contains(inv: Invocation, needle: [u8]) -> bool {
+    for i in 0..inv.store.memories.len() {
+        if bytes_contains(inv.store.memories[i].data, needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Total bytes of guest linear memory currently allocated in this invocation.
+pub fn Invocation.memory_len(inv: Invocation) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..inv.store.memories.len() {
+        total += inv.store.memories[i].data.len()
+    }
+    total
+}
+
+/// Zero all guest linear memory and scratch buffers.
+pub fn Invocation.close(mut inv: Invocation) {
+    if inv.active {
+        inv.store.call_cancel()
+        inv.active = false
+        inv.awaiting_reply = false
+    }
+    if !inv.closed {
+        inv.input.clear()
+        inv.output.clear()
+        inv.last_reply.clear()
+        zero_store_memories(mut inv.store)
+        inv.closed = true
+    }
+}
+
+/// Run a Wasm guest to completion in a fresh `bwasm.Store`, dispatching host calls through
+/// the `Dispatcher` service and zeroing guest memory before returning.
+pub fn run(wasm_bytes: [u8], input: [u8], limits: Limits) -> Result<RunOutput, RunError> needs { Dispatcher } {
+    let inv = Invocation.start(wasm_bytes, input, limits)?
+    loop {
+        let ev = match inv.next() {
+            .Ok(e) => e,
+            .Err(err) => {
+                inv.close()
+                return .Err(move err)
+            },
+        }
+        match move ev {
+            .Finished(out) => {
+                inv.close()
+                return .Ok(move out)
+            },
+            .HostCall { op, req } => {
+                let outcome = Dispatcher.dispatch(op, req)
+                if inv.apply_outcome(move outcome) is .Err(err) {
+                    inv.close()
+                    return .Err(move err)
+                }
+            },
+        }
+    }
+}

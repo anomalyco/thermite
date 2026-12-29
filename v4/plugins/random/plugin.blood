@@ -1,0 +1,605 @@
+/// Built-in `random` plugin: `random.Id`, `random.String`, `random.Password`,
+/// `random.Uuid`, and `random.Integer`.
+///
+/// A random value is created once and kept in state; every prop replaces.
+/// `random.Password` delegates generation to `tm.Crypto.random_secret` so raw
+/// password bytes never enter Wasm memory.
+namespace random
+
+pub const SOURCE: str = "builtin:random"
+
+priv const UPPER: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+priv const LOWER: str = "abcdefghijklmnopqrstuvwxyz"
+priv const NUMERIC: str = "0123456789"
+priv const SPECIAL: str = r#"!@#$%&*()-_=+[]{}<>:?"#
+priv const SPAN_48: u64 = 281474976710656 // 2^48
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "random",
+  "contract": 1,
+  "config": {},
+  "ctx": "local",
+  "caps": ["crypto"],
+  "types": {
+    "$defaults": {
+      "errors": [],
+      "delete": { "kind": "none" },
+      "recovery": "upsert",
+      "plan": true
+    },
+    "random.Id": {
+      "props": {
+        "byteLength": { "type": "number", "required": true, "replace": true },
+        "prefix": { "type": "string", "replace": true },
+        "keepers": { "type": "any", "replace": true }
+      },
+      "outputs": {
+        "hex": { "type": "string", "stable": true },
+        "base64url": { "type": "string", "stable": true }
+      }
+    },
+    "random.String": {
+      "props": {
+        "length": { "type": "number", "required": true, "replace": true },
+        "upper": { "type": "boolean", "replace": true },
+        "lower": { "type": "boolean", "replace": true },
+        "numeric": { "type": "boolean", "replace": true },
+        "special": { "type": "boolean", "replace": true },
+        "overrideSpecial": { "type": "string", "replace": true },
+        "keepers": { "type": "any", "replace": true }
+      },
+      "outputs": {
+        "result": { "type": "string", "stable": true }
+      }
+    },
+    "random.Password": {
+      "props": {
+        "length": { "type": "number", "required": true, "replace": true },
+        "upper": { "type": "boolean", "replace": true },
+        "lower": { "type": "boolean", "replace": true },
+        "numeric": { "type": "boolean", "replace": true },
+        "special": { "type": "boolean", "replace": true },
+        "overrideSpecial": { "type": "string", "replace": true },
+        "keepers": { "type": "any", "replace": true }
+      },
+      "outputs": {
+        "result": { "type": "string", "stable": true, "secret": true }
+      }
+    },
+    "random.Uuid": {
+      "props": {
+        "keepers": { "type": "any", "replace": true }
+      },
+      "outputs": {
+        "result": { "type": "string", "stable": true }
+      }
+    },
+    "random.Integer": {
+      "props": {
+        "min": { "type": "number", "required": true, "replace": true },
+        "max": { "type": "number", "required": true, "replace": true },
+        "keepers": { "type": "any", "replace": true }
+      },
+      "outputs": {
+        "result": { "type": "number", "stable": true }
+      }
+    }
+  }
+}"#
+
+/// Plugin manifest and type catalog matching `plugins/random/{manifest,types}.json`.
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+/// Exact `DriverCap` allowlist required by this plugin's driver.
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Crypto]
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers (alphabet, JSON inspection, unbiased sampling)
+// ---------------------------------------------------------------------------
+
+priv fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn refuse(message: str, fix: str) -> std.json.Value {
+    let inner = std.json.object()
+    inner.push("message", std.json.Value.Str { value: message.clone() })
+    inner.push("fix", std.json.Value.Str { value: fix.clone() })
+    let outer = std.json.object()
+    outer.push("refuse", inner.finish())
+    outer.finish()
+}
+
+/// A marker (JSON object or array) stands where a value isn't known yet.
+priv fn is_known(v: Option<view std.json.Value>) -> bool {
+    match v {
+        .None => true
+        .Some(val) => !val.is_object() && !val.is_array()
+    }
+}
+
+/// Whole integer check matching JS `typeof v === "number" && Number.isInteger(v)`.
+priv fn as_whole(v: Option<view std.json.Value>) -> Option<i64> {
+    let .Some(val) = v else { return .None }
+    match val {
+        .Number { value } => {
+            if val.as_i64() is .Some(n) {
+                return .Some(n)
+            }
+            // Accept integral floats such as `4.0` while rejecting `4.5`.
+            let f = std.num.parse_f64(value.text) ?? (0.0 / 0.0)
+            if f != f { return .None }
+            let truncated = f.to_i64()
+            if truncated.to_f64() == f { .Some(truncated) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn show_prop(v: Option<view std.json.Value>) -> str {
+    match v {
+        .None => "undefined"
+        .Some(val) => val.encode()
+    }
+}
+
+priv fn flag_on(props: std.json.Value, key: str) -> bool {
+    match props.get_view(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b
+            .None => true
+        }
+        .None => true
+    }
+}
+
+/// Deduplicated Unicode scalar list for `random.String` / `random.Password`.
+/// Every class defaults to on unless explicitly `false`.
+priv fn alphabet_scalars(props: std.json.Value) -> Vec<std.text.Char> {
+    let raw: str = ""
+    if flag_on(props, "upper") { raw.push(UPPER) }
+    if flag_on(props, "lower") { raw.push(LOWER) }
+    if flag_on(props, "numeric") { raw.push(NUMERIC) }
+    if flag_on(props, "special") {
+        match props.get_view("overrideSpecial") {
+            .Some(v) => match v.as_str_view() {
+                .Some(s) => raw.push(s)
+                .None => raw.push(SPECIAL)
+            }
+            .None => raw.push(SPECIAL)
+        }
+    }
+    let out: Vec<std.text.Char> = []
+    let seen = Set.new<str>()
+    for c in raw.chars() {
+        let s: str = ""
+        std.text.push_char(mut s, c)
+        if seen.insert(s) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn scalars_to_str(chars: Vec<std.text.Char>) -> str {
+    let out: str = ""
+    for c in chars {
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// Overflow-safe `max - min` when `min <= max`.
+priv fn range_diff(min: i64, max: i64) -> u64 {
+    if min >= 0 {
+        max.to_u64() - min.to_u64()
+    } else if max < 0 {
+        (max - min).to_u64()
+    } else {
+        // min < 0 && max >= 0: split across zero to avoid signed overflow.
+        let neg_part = (-(min + 1)).to_u64() + 1
+        neg_part + max.to_u64()
+    }
+}
+
+/// Uniform integer in `[0, count)` via rejection sampling over `2^48`.
+priv fn below(count: u64) -> u64 needs { tm.Crypto } fails { tm.DriverError } {
+    let fair = SPAN_48 - (SPAN_48 % count)
+    loop {
+        let bytes = tm.Crypto.random_bytes(6)?
+        if bytes.len() < 6 {
+            fail tm.DriverError.msg("tm.Crypto.random_bytes returned fewer than 6 bytes")
+        }
+        let drawn: u64 = 0
+        for i in 0u64..6u64 {
+            drawn = drawn * 256 + bytes[i].to_u64()
+        }
+        if drawn < fair {
+            return drawn % count
+        }
+    }
+}
+
+priv fn make_text(length: u64, alphabet: Vec<std.text.Char>) -> str needs { tm.Crypto } fails { tm.DriverError } {
+    let out: str = ""
+    let n = alphabet.len()
+    for _ in 0u64..length {
+        let idx = below(n)?
+        std.text.push_char(mut out, alphabet[idx])
+    }
+    out
+}
+
+priv fn make(type_name: str, props: std.json.Value) -> std.json.Value needs { tm.Crypto } fails { tm.DriverError } {
+    if type_name == "random.Id" {
+        let .Some(len_i) = as_whole(props.get_view("byteLength")) else {
+            fail tm.DriverError.msg("random.Id requires integer byteLength")
+        }
+        if len_i < 1 || len_i > 1024 {
+            fail tm.DriverError.msg("random.Id byteLength must be between 1 and 1024")
+        }
+        let bytes = tm.Crypto.random_bytes(len_i.to_u64())?
+        let prefix = match props.get_view("prefix") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let hex = prefix.clone()
+        hex.push(std.enc.hex_str(bytes.view_of()))
+        let b64 = prefix.clone()
+        b64.push(std.enc.base64_str(bytes.view_of(), .UrlNoPad))
+        let o = std.json.object()
+        o.push("hex", std.json.Value.Str { value: hex })
+        o.push("base64url", std.json.Value.Str { value: b64 })
+        return o.finish()
+    }
+    if type_name == "random.String" {
+        let .Some(len_i) = as_whole(props.get_view("length")) else {
+            fail tm.DriverError.msg("random.String requires integer length")
+        }
+        if len_i < 1 || len_i > 4096 {
+            fail tm.DriverError.msg("random.String length must be between 1 and 4096")
+        }
+        let alpha = alphabet_scalars(props)
+        if alpha.is_empty() {
+            fail tm.DriverError.msg("random.String alphabet is empty")
+        }
+        let o = std.json.object()
+        o.push("result", std.json.Value.Str { value: make_text(len_i.to_u64(), alpha)? })
+        return o.finish()
+    }
+    if type_name == "random.Password" {
+        let .Some(len_i) = as_whole(props.get_view("length")) else {
+            fail tm.DriverError.msg("random.Password requires integer length")
+        }
+        if len_i < 1 || len_i > 4096 {
+            fail tm.DriverError.msg("random.Password length must be between 1 and 4096")
+        }
+        let alpha = scalars_to_str(alphabet_scalars(props))
+        if alpha.is_empty() {
+            fail tm.DriverError.msg("random.Password alphabet is empty")
+        }
+        // The host draws the characters and returns a secret handle.
+        let handle = tm.Crypto.random_secret(len_i.to_u64(), alpha)?
+        let o = std.json.object()
+        o.push("result", handle.to_wire())
+        return o.finish()
+    }
+    if type_name == "random.Uuid" {
+        let o = std.json.object()
+        o.push("result", std.json.Value.Str { value: tm.Crypto.random_uuid()? })
+        return o.finish()
+    }
+    if type_name == "random.Integer" {
+        let .Some(min) = as_whole(props.get_view("min")) else {
+            fail tm.DriverError.msg("random.Integer requires integer min")
+        }
+        let .Some(max) = as_whole(props.get_view("max")) else {
+            fail tm.DriverError.msg("random.Integer requires integer max")
+        }
+        if min > max {
+            fail tm.DriverError.msg("random.Integer requires min <= max")
+        }
+        let diff = range_diff(min, max)
+        if diff >= SPAN_48 {
+            fail tm.DriverError.msg("random.Integer range exceeds 2^48")
+        }
+        let offset = below(diff + 1)?
+        let value = min + offset.to_i64()
+        let o = std.json.object()
+        o.push("result", std.json.Value.from_i64(value))
+        return o.finish()
+    }
+    fail tm.DriverError.msg("the random plugin has no type $type_name")
+}
+
+// ---------------------------------------------------------------------------
+// Driver & pure plan entry points
+// ---------------------------------------------------------------------------
+
+/// Pure plan-time validation matching `plugins/random/plan.js`.
+pub fn plan(input: std.json.Value) -> std.json.Value {
+    let type_name = match input.get_view("type") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let props = match input.get_view("props") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    if type_name == "random.Id" {
+        let bl = props.get_view("byteLength")
+        if is_known(bl) {
+            let ok = match as_whole(bl) {
+                .Some(n) => n >= 1 && n <= 1024
+                .None => false
+            }
+            if !ok {
+                return refuse(
+                    "byteLength is ${show_prop(bl)}, and an ID has 1 to 1024 random bytes",
+                    "set byteLength to a whole number from 1 to 1024",
+                )
+            }
+        }
+    }
+    if type_name == "random.String" || type_name == "random.Password" {
+        let len_v = props.get_view("length")
+        if is_known(len_v) {
+            let ok = match as_whole(len_v) {
+                .Some(n) => n >= 1 && n <= 4096
+                .None => false
+            }
+            if !ok {
+                return refuse(
+                    "length is ${show_prop(len_v)}, and a random string has 1 to 4096 characters",
+                    "set length to a whole number from 1 to 4096",
+                )
+            }
+        }
+        let all_known = is_known(props.get_view("upper"))
+            && is_known(props.get_view("lower"))
+            && is_known(props.get_view("numeric"))
+            && is_known(props.get_view("special"))
+            && is_known(props.get_view("overrideSpecial"))
+        if all_known && alphabet_scalars(props).is_empty() {
+            return refuse(
+                "every character class is off, so there is nothing to draw from",
+                "leave at least one of upper, lower, numeric and special on",
+            )
+        }
+    }
+    if type_name == "random.Integer" {
+        let min_v = props.get_view("min")
+        let max_v = props.get_view("max")
+        if is_known(min_v) && is_known(max_v) {
+            match (as_whole(min_v), as_whole(max_v)) {
+                (.Some(min), .Some(max)) if min <= max => {
+                    if range_diff(min, max) >= SPAN_48 {
+                        return refuse(
+                            "the range from min to max holds more than 2^48 numbers",
+                            "narrow the range",
+                        )
+                    }
+                }
+                _ => {
+                    return refuse(
+                        "min is ${show_prop(min_v)} and max is ${show_prop(max_v)}: the range is empty or not whole numbers",
+                        "set min and max to whole numbers with min <= max",
+                    )
+                }
+            }
+        }
+    }
+    empty_obj()
+}
+
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Crypto } fails { tm.DriverError } {
+    let op = match input.get_view("op") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if op == "update" {
+        if input.get_view("prior") is .Some(prior) {
+            if !prior.is_null() {
+                let outs = match prior.get_view("outputs") {
+                    .Some(v) => v.to_owned()
+                    .None => empty_obj()
+                }
+                let o = std.json.object()
+                o.push("outputs", outs)
+                return o.finish()
+            }
+        }
+    }
+    let type_name = match input.get_view("type") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let props = match input.get_view("props") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let o = std.json.object()
+    o.push("outputs", make(type_name, props)?)
+    o.finish()
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+    let .Some(row) = input.get_view("row") else { return std.json.Value.Null }
+    if row.is_null() { return std.json.Value.Null }
+    let inputs = match row.get_view("inputs") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let outputs = match row.get_view("outputs") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let o = std.json.object()
+    o.push("props", inputs)
+    o.push("outputs", outputs)
+    o.finish()
+}
+
+pub fn destroy(_input: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+    std.json.Value.Null
+}
+
+/// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy", "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Crypto } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    fail tm.DriverError.new("unknown_fn", "random driver has no function '$fn_name'")
+}
+
+// ---------------------------------------------------------------------------
+// Typed program-facing API
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct Client {
+    pub instance: str
+}
+
+pub fn new() -> Client needs { tm.Plan } {
+    Client { instance: tm.Plan.instance(SOURCE, empty_obj()) }
+}
+
+pub struct IdArgs {
+    pub byte_length: u64
+    pub prefix: Option<str> = .None
+    pub keepers: Option<std.json.Value> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+pub struct Id {
+    pub resource_id: str
+    pub hex: tm.Ref<str>
+    pub base64url: tm.Ref<str>
+}
+
+pub fn id(client: Client, name: str, args: IdArgs) -> Id needs { tm.Plan } {
+    let p = std.json.object()
+    p.push("byteLength", std.json.Value.from_u64(args.byte_length))
+    if args.prefix is .Some(pre) {
+        p.push("prefix", std.json.Value.Str { value: pre.clone() })
+    }
+    if args.keepers is .Some(k) {
+        p.push("keepers", k.clone())
+    }
+    let d = tm.Plan.declare(client.instance, "random.Id", name, p.finish(), args.options)
+    Id {
+        resource_id: d.key.clone()
+        hex: d.output_ref<str>("hex")
+        base64url: d.output_ref<str>("base64url")
+    }
+}
+
+pub struct StringArgs {
+    pub length: u64
+    pub upper: bool = true
+    pub lower: bool = true
+    pub numeric: bool = true
+    pub special: bool = true
+    pub override_special: Option<str> = .None
+    pub keepers: Option<std.json.Value> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+priv fn string_props(args: StringArgs) -> std.json.Value {
+    let p = std.json.object()
+    p.push("length", std.json.Value.from_u64(args.length))
+    if !args.upper { p.push("upper", std.json.Value.Bool { value: false }) }
+    if !args.lower { p.push("lower", std.json.Value.Bool { value: false }) }
+    if !args.numeric { p.push("numeric", std.json.Value.Bool { value: false }) }
+    if !args.special { p.push("special", std.json.Value.Bool { value: false }) }
+    if args.override_special is .Some(ov) {
+        p.push("overrideSpecial", std.json.Value.Str { value: ov.clone() })
+    }
+    if args.keepers is .Some(k) {
+        p.push("keepers", k.clone())
+    }
+    p.finish()
+}
+
+pub struct RandomString {
+    pub resource_id: str
+    pub result: tm.Ref<str>
+}
+
+pub fn string(client: Client, name: str, args: StringArgs) -> RandomString needs { tm.Plan } {
+    let d = tm.Plan.declare(client.instance, "random.String", name, string_props(args), args.options)
+    RandomString {
+        resource_id: d.key.clone()
+        result: d.output_ref<str>("result")
+    }
+}
+
+pub struct Password {
+    pub resource_id: str
+    pub result: tm.Secret
+}
+
+pub fn password(client: Client, name: str, args: StringArgs) -> Password needs { tm.Plan } {
+    let d = tm.Plan.declare(client.instance, "random.Password", name, string_props(args), args.options)
+    Password {
+        resource_id: d.key.clone()
+        result: d.output_secret("result")
+    }
+}
+
+pub struct UuidArgs {
+    pub keepers: Option<std.json.Value> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+pub struct Uuid {
+    pub resource_id: str
+    pub result: tm.Ref<str>
+}
+
+pub fn uuid(client: Client, name: str, args: UuidArgs) -> Uuid needs { tm.Plan } {
+    let p = std.json.object()
+    if args.keepers is .Some(k) {
+        p.push("keepers", k.clone())
+    }
+    let d = tm.Plan.declare(client.instance, "random.Uuid", name, p.finish(), args.options)
+    Uuid {
+        resource_id: d.key.clone()
+        result: d.output_ref<str>("result")
+    }
+}
+
+pub struct IntegerArgs {
+    pub min: i64
+    pub max: i64
+    pub keepers: Option<std.json.Value> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+pub struct Integer {
+    pub resource_id: str
+    pub result: tm.Ref<i64>
+}
+
+pub fn integer(client: Client, name: str, args: IntegerArgs) -> Integer needs { tm.Plan } {
+    let p = std.json.object()
+    p.push("min", std.json.Value.from_i64(args.min))
+    p.push("max", std.json.Value.from_i64(args.max))
+    if args.keepers is .Some(k) {
+        p.push("keepers", k.clone())
+    }
+    let d = tm.Plan.declare(client.instance, "random.Integer", name, p.finish(), args.options)
+    Integer {
+        resource_id: d.key.clone()
+        result: d.output_ref<i64>("result")
+    }
+}

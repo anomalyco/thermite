@@ -1,0 +1,967 @@
+/// Program-side `PlanSession` handling `thermite_abi = 1` opcodes `1..15`,
+/// scoped component cuts, `E_CUT_SWALLOWED` enforcement, automatic `REF_GET`
+/// dependency edges, boolean-cut previews (up to 4 combinations), and the
+/// read-round replay loop (up to 24 rounds).
+namespace tm.host
+
+pub const MAX_PREVIEW_BRANCHES: u64 = 4u64
+pub const MAX_READ_ROUNDS: u64 = 24u64
+
+@derive(Eq, Show)
+pub struct InstanceRecord {
+    pub key: str
+    pub plugin: str
+    pub config: std.json.Value
+}
+
+@derive(Eq, Show)
+pub struct RefEntry {
+    pub id: u64
+    pub value: Option<std.json.Value>
+    pub producers: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Declaration {
+    pub key: str
+    pub kind: str
+    pub instance: str
+    pub inputs: std.json.Value
+    pub options: std.json.Value
+    pub deps: Vec<str>
+    pub ref_id: u64
+    pub component: str
+}
+
+@derive(Eq, Show)
+pub struct PendingRead {
+    pub key: str
+    pub kind: str
+    pub instance: str
+    pub inputs: std.json.Value
+}
+
+@derive(Eq, Show)
+pub struct CutRecord {
+    pub ref_id: u64
+    pub kind: str
+    pub component: str
+    pub producers: Vec<str>
+    pub scoped: bool
+}
+
+@derive(Eq, Show)
+pub struct AssetRecord {
+    pub id: u64
+    pub path: str
+    pub kind: str
+    pub hash: str
+}
+
+@derive(Eq, Show)
+pub struct FailRecord {
+    pub code: str
+    pub message: str
+    pub fix: str
+}
+
+@derive(Eq, Show)
+pub struct ComponentFrame {
+    pub name: str
+    pub cut_active: bool
+    pub scope_deps: Vec<str>
+}
+
+/// Reusable configuration for spawning fresh `PlanSession` passes.
+pub struct PlanConfig {
+    pub stage: str
+    pub known_outputs: Map<str, std.json.Value>
+    /// Optional per-resource-type output field names for allocating pending per-field `Ref`s.
+    pub output_fields: Map<str, Vec<str>>
+    /// Optional per-path precomputed asset hashes.
+    pub asset_hashes: Map<str, str>
+    /// Optional external stack outputs keyed by `"<path>:<stage>"`.
+    pub external_stack_outputs: Map<str, std.json.Value>
+    pub read_cache: Map<str, std.json.Value>
+    pub vault: SecretVault
+}
+
+pub fn PlanConfig.new(stage: str) -> PlanConfig {
+    PlanConfig {
+        stage: stage.clone(),
+        known_outputs: Map.new<str, std.json.Value>(),
+        output_fields: Map.new<str, Vec<str>>(),
+        asset_hashes: Map.new<str, str>(),
+        external_stack_outputs: Map.new<str, std.json.Value>(),
+        read_cache: Map.new<str, std.json.Value>(),
+        vault: SecretVault.new(),
+    }
+}
+
+/// Host state for a single program planning pass.
+pub struct PlanSession {
+    pub stage: str
+    pub instances: Vec<InstanceRecord>
+    pub refs: Map<u64, RefEntry>
+    priv next_ref_id: u64
+    priv next_asset_id: u64
+    pub known_outputs: Map<str, std.json.Value>
+    pub output_fields: Map<str, Vec<str>>
+    pub asset_hashes: Map<str, str>
+    pub external_stack_outputs: Map<str, std.json.Value>
+    pub declarations: Vec<Declaration>
+    pub read_cache: Map<str, std.json.Value>
+    pub pending_reads: Vec<PendingRead>
+    pub component_stack: Vec<ComponentFrame>
+    pub cuts: Vec<CutRecord>
+    pub pending_bool_cuts: Vec<u64>
+    pub assumptions: Vec<(u64, bool)>
+    pub assets: Vec<AssetRecord>
+    pub stack_outputs: Option<std.json.Value>
+    pub failures: Vec<FailRecord>
+    pub vault: SecretVault
+}
+
+pub fn PlanSession.new(stage: str) -> PlanSession {
+    let root = ComponentFrame { name: "", cut_active: false, scope_deps: [] }
+    PlanSession {
+        stage: stage.clone(),
+        instances: [],
+        refs: Map.new<u64, RefEntry>(),
+        next_ref_id: 1u64,
+        next_asset_id: 1u64,
+        known_outputs: Map.new<str, std.json.Value>(),
+        output_fields: Map.new<str, Vec<str>>(),
+        asset_hashes: Map.new<str, str>(),
+        external_stack_outputs: Map.new<str, std.json.Value>(),
+        declarations: [],
+        read_cache: Map.new<str, std.json.Value>(),
+        pending_reads: [],
+        component_stack: [move root],
+        cuts: [],
+        pending_bool_cuts: [],
+        assumptions: [],
+        assets: [],
+        stack_outputs: .None,
+        failures: [],
+        vault: SecretVault.new(),
+    }
+}
+
+pub fn PlanSession.from_config(cfg: PlanConfig, assumptions: [(u64, bool)]) -> PlanSession {
+    let s = PlanSession.new(cfg.stage)
+    s.known_outputs = cfg.known_outputs.clone()
+    s.output_fields = cfg.output_fields.clone()
+    s.asset_hashes = cfg.asset_hashes.clone()
+    s.external_stack_outputs = cfg.external_stack_outputs.clone()
+    s.read_cache = cfg.read_cache.clone()
+    s.vault = cfg.vault.clone()
+    for i in 0..assumptions.len() {
+        s.assumptions.push(assumptions[i])
+    }
+    s
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, val: u64) {
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return
+        }
+    }
+    xs.push(val)
+}
+
+priv fn top_index(s: PlanSession) -> u64 {
+    s.component_stack.len() - 1u64
+}
+
+priv fn top_cut_active(s: PlanSession) -> bool {
+    s.component_stack[top_index(s)].cut_active
+}
+
+priv fn current_component(s: PlanSession) -> str {
+    let out: str = ""
+    for i in 1..s.component_stack.len() {
+        let name = s.component_stack[i].name
+        if out.is_empty() {
+            out = name.clone()
+        } else {
+            out.push("/")
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn push_scope_deps(mut s: PlanSession, producers: [str]) {
+    let idx = top_index(s)
+    let frame = s.component_stack[idx].clone()
+    for i in 0..producers.len() {
+        push_unique_str(mut frame.scope_deps, producers[i])
+    }
+    let _ = try std.Vec.replace(mut s.component_stack, idx, move frame)
+}
+
+priv fn set_top_cut_active(mut s: PlanSession, active: bool) {
+    let idx = top_index(s)
+    let frame = s.component_stack[idx].clone()
+    frame.cut_active = active
+    let _ = try std.Vec.replace(mut s.component_stack, idx, move frame)
+}
+
+priv fn lookup_assumption(s: PlanSession, ref_id: u64) -> Option<bool> {
+    for i in 0..s.assumptions.len() {
+        if s.assumptions[i].0 == ref_id {
+            return .Some(s.assumptions[i].1)
+        }
+    }
+    .None
+}
+
+priv fn alloc_ref(mut s: PlanSession, move value: Option<std.json.Value>, move producers: Vec<str>) -> u64 {
+    let id: u64 = s.next_ref_id
+    s.next_ref_id += 1u64
+    s.refs.insert(id, RefEntry { id: id, value: move value, producers: move producers })
+    id
+}
+
+/// Pre-register a known ref (useful for unit tests and engine-seeded inputs).
+pub fn PlanSession.add_known_ref(mut s: PlanSession, value: std.json.Value, producer: Option<str>) -> u64 {
+    let prods: Vec<str> = []
+    if producer is .Some(p) {
+        push_unique_str(mut prods, p)
+    }
+    alloc_ref(mut s, .Some(value.clone()), move prods)
+}
+
+/// Pre-register a pending ref (useful for unit tests and engine-seeded inputs).
+pub fn PlanSession.add_pending_ref(mut s: PlanSession, producer: Option<str>) -> u64 {
+    let prods: Vec<str> = []
+    if producer is .Some(p) {
+        push_unique_str(mut prods, p)
+    }
+    alloc_ref(mut s, .None, move prods)
+}
+
+priv fn collect_input_ref_deps(s: PlanSession, v: std.json.Value, mut deps: Vec<str>) {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            if n == 1u64 && std.buf.get(keys, 0u64) == REF_KEY {
+                if std.buf.get(values, 0u64).as_u64() is .Some(rid) {
+                    if s.refs.get_view(rid) is .Some(entry) {
+                        for j in 0..entry.producers.len() {
+                            push_unique_str(mut deps, entry.producers[j])
+                        }
+                    }
+                    return
+                }
+            }
+            for i in 0..n {
+                collect_input_ref_deps(s, std.buf.get(values, i), mut deps)
+            }
+        },
+        .List { items } => {
+            let n: u64 = std.buf.len(items)
+            for i in 0..n {
+                collect_input_ref_deps(s, std.buf.get(items, i), mut deps)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn guard_cut_swallowed(s: PlanSession, op: i32) -> Option<DispatchOutcome> {
+    if top_cut_active(s) {
+        let comp = current_component(s)
+        let label = if comp.is_empty() { "<root>" } else { comp.clone() }
+        return .Some(.AbortCutSwallowed {
+            op: op,
+            component: comp,
+            message: "E_CUT_SWALLOWED: guest called opcode $op while a cut was active in $label",
+        })
+    }
+    .None
+}
+
+priv fn pick_str_2(obj: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if json_field_str(obj, k1) is .Some(v) {
+        return .Some(v)
+    }
+    json_field_str(obj, k2)
+}
+
+priv fn traverse_path(val: std.json.Value, path: str) -> std.json.Value {
+    if path.is_empty() {
+        return val.clone()
+    }
+    let parts = path.split(".")
+    let cur = val.clone()
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            continue
+        }
+        if cur.is_object() {
+            match cur.get_view(seg) {
+                .Some(next) => { cur = next.to_owned() },
+                .None => return .Null,
+            }
+        } else if cur.is_array() {
+            let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(seg)?) } catch { _ => .None }
+            let .Some(idx) = idx_opt else { return .Null }
+            match cur.at_view(idx) {
+                .Some(next) => { cur = next.to_owned() },
+                .None => return .Null,
+            }
+        } else {
+            return .Null
+        }
+    }
+    cur
+}
+
+priv fn has_pending_read(s: PlanSession, key: str) -> bool {
+    for i in 0..s.pending_reads.len() {
+        if s.pending_reads[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatch one program-side `tm_host_call` opcode (`1..15`).
+pub fn PlanSession.dispatch(mut s: PlanSession, op: i32, req_bytes: [u8]) -> DispatchOutcome {
+    // Enforce E_CUT_SWALLOWED before doing anything else on guarded opcodes.
+    if op == OP_DECLARE || op == OP_READ || op == OP_REF_GET || op == OP_INSTANCE || op == OP_COMPONENT_ENTER {
+        if guard_cut_swallowed(s, op) is .Some(abort) {
+            return abort
+        }
+    }
+
+    let req: std.json.Value = match parse_req_json(req_bytes) {
+        .Ok(v) => v,
+        .Err(msg) => return .Reply(reply_err("E_BAD_JSON", msg, "send valid UTF-8 JSON")),
+    }
+
+    if op == OP_STAGE {
+        return .Reply(reply_ok(json_str(s.stage)))
+    }
+
+    if op == OP_INSTANCE {
+        let plugin = json_field_str(req, "plugin") ?? ""
+        let explicit_key = match pick_str_2(req, "key", "name") {
+            .Some(k) => k,
+            .None => json_field_str(req, "id") ?? "",
+        }
+        let key = if !explicit_key.is_empty() {
+            explicit_key
+        } else if !plugin.is_empty() {
+            let seq = s.instances.len() + 1u64
+            "$plugin#$seq"
+        } else {
+            return .Reply(reply_err("E_BAD_REQUEST", "INSTANCE requires 'plugin' or 'key'", "pass {\"plugin\": \"...\", \"config\": {}}"))
+        }
+        let config = json_field_cloned(req, "config") ?? std.json.object().finish()
+        s.instances.push(InstanceRecord { key: key.clone(), plugin: plugin, config: config })
+        return .Reply(reply_ok(json_str(key)))
+    }
+
+    if op == OP_DECLARE {
+        let kind = pick_str_2(req, "type", "kind") ?? ""
+        let comp = current_component(s)
+        let key = match json_field_str(req, "key") {
+            .Some(k) if !k.is_empty() => k,
+            _ => {
+                let id = pick_str_2(req, "id", "name") ?? ""
+                if id.is_empty() || kind.is_empty() {
+                    ""
+                } else if comp.is_empty() {
+                    "$kind:$id"
+                } else {
+                    "$kind:$comp/$id"
+                }
+            },
+        }
+        if key.is_empty() || kind.is_empty() {
+            return .Reply(reply_err("E_BAD_REQUEST", "DECLARE requires 'type' and 'id' (or 'key')", "pass {\"type\": \"...\", \"id\": \"...\"}"))
+        }
+        let instance = json_field_str(req, "instance") ?? ""
+        let inputs = match json_field_cloned(req, "props") {
+            .Some(p) => p,
+            .None => json_field_cloned(req, "inputs") ?? std.json.object().finish(),
+        }
+        let options = json_field_cloned(req, "options") ?? std.json.object().finish()
+        let deps: Vec<str> = []
+        if json_field_cloned(req, "deps") is .Some(dv) {
+            if dv is .List { items } {
+                for i in 0..std.buf.len(items) {
+                    if std.buf.get(items, i).as_str() is .Some(d) {
+                        push_unique_str(mut deps, d)
+                    }
+                }
+            }
+        }
+        if json_field_cloned(options, "dependsOn") is .Some(dv) {
+            if dv is .List { items } {
+                for i in 0..std.buf.len(items) {
+                    if std.buf.get(items, i).as_str() is .Some(d) {
+                        push_unique_str(mut deps, d)
+                    }
+                }
+            }
+        }
+        // Attach scope_deps from all enclosing component frames (including current frame).
+        for i in 0..s.component_stack.len() {
+            for j in 0..s.component_stack[i].scope_deps.len() {
+                push_unique_str(mut deps, s.component_stack[i].scope_deps[j])
+            }
+        }
+        // Attach producers of any {"$ref": id} referenced in inputs.
+        collect_input_ref_deps(s, inputs, mut deps)
+
+        let known_val: Option<std.json.Value> = s.known_outputs.lookup(key)
+        let outputs_obj = std.json.object()
+        let seen_fields: Set<str> = Set.new<str>()
+        if known_val is .Some(kv) {
+            if kv is .Object { keys, values } {
+                for i in 0..std.buf.len(keys) {
+                    let fk = std.buf.get(keys, i).clone()
+                    let fv = std.buf.get(values, i).clone()
+                    let _ = seen_fields.insert(fk.clone())
+                    if fv.is_object() && fv.len() == 1u64 && json_field_u64(fv, SECRET_KEY) is .Some(_) {
+                        outputs_obj.push(fk, fv)
+                    } else {
+                        let fid = alloc_ref(mut s, .Some(move fv), [key.clone()])
+                        let ro = std.json.object()
+                        ro.push(REF_KEY, json_u64(fid))
+                        outputs_obj.push(fk, ro.finish())
+                    }
+                }
+            }
+        }
+        if s.output_fields.lookup(kind) is .Some(fields) {
+            for i in 0..fields.len() {
+                let fk = fields[i]
+                if !seen_fields.contains(fk) {
+                    let _ = seen_fields.insert(fk.clone())
+                    let fid = alloc_ref(mut s, .None, [key.clone()])
+                    let ro = std.json.object()
+                    ro.push(REF_KEY, json_u64(fid))
+                    outputs_obj.push(fk, ro.finish())
+                }
+            }
+        }
+
+        let prods: Vec<str> = [key.clone()]
+        let ref_id: u64 = alloc_ref(mut s, move known_val, move prods)
+        s.declarations.push(Declaration {
+            key: key.clone(),
+            kind: kind,
+            instance: instance,
+            inputs: inputs,
+            options: options,
+            deps: move deps,
+            ref_id: ref_id,
+            component: comp,
+        })
+        let o = std.json.object()
+        o.push("key", json_str(key))
+        o.push("ref", json_u64(ref_id))
+        o.push("outputs", outputs_obj.finish())
+        return .Reply(reply_ok(o.finish()))
+    }
+
+    if op == OP_READ {
+        let kind = match pick_str_2(req, "name", "type") {
+            .Some(k) => k,
+            .None => json_field_str(req, "kind") ?? "",
+        }
+        let instance = json_field_str(req, "instance") ?? ""
+        let inputs = match json_field_cloned(req, "args") {
+            .Some(a) => a,
+            .None => json_field_cloned(req, "inputs") ?? std.json.object().finish(),
+        }
+        let key = match json_field_str(req, "key") {
+            .Some(k) if !k.is_empty() => k,
+            _ => "$kind:${inputs.encode()}",
+        }
+        if s.read_cache.get_view(key) is .Some(cached) {
+            return .Reply(reply_ok(cached.to_owned()))
+        }
+        if !has_pending_read(s, key) {
+            s.pending_reads.push(PendingRead {
+                key: key.clone(),
+                kind: kind.clone(),
+                instance: instance,
+                inputs: inputs,
+            })
+        }
+        let o = std.json.object()
+        o.push("id", json_str(key))
+        o.push("read", json_str(key))
+        o.push("type", json_str(kind))
+        return .Reply(reply_wait(o.finish()))
+    }
+
+    if op == OP_REF_LIT {
+        let val = json_field_cloned(req, "value") ?? .Null
+        let id = alloc_ref(mut s, .Some(move val), [])
+        return .Reply(reply_ok(json_u64(id)))
+    }
+
+    if op == OP_REF_JOIN {
+        let .Some(parts_v) = json_field_cloned(req, "parts") else {
+            return .Reply(reply_err("E_BAD_REQUEST", "REF_JOIN requires 'parts'", "pass {\"parts\": [...]}"))
+        }
+        let .List { items } = parts_v else {
+            return .Reply(reply_err("E_BAD_REQUEST", "REF_JOIN 'parts' must be an array", "pass {\"parts\": [...]}"))
+        }
+        let any_pending: bool = false
+        let prods: Vec<str> = []
+        let joined: str = ""
+        for i in 0..std.buf.len(items) {
+            let item = std.buf.get(items, i)
+            if item.as_str() is .Some(txt) {
+                if !any_pending {
+                    joined.push(txt)
+                }
+            } else if json_field_str(item, "lit") is .Some(txt) {
+                if !any_pending {
+                    joined.push(txt)
+                }
+            } else {
+                let rid_opt: Option<u64> = match json_field_u64(item, REF_KEY) {
+                    .Some(r) => .Some(r),
+                    .None => json_field_u64(item, "ref"),
+                }
+                let .Some(rid) = rid_opt else {
+                    return .Reply(reply_err("E_BAD_REQUEST", "invalid REF_JOIN part at $i", "use {\"lit\": \"...\"} or {\"ref\": id}"))
+                }
+                let .Some(entry) = s.refs.get_view(rid) else {
+                    return .Reply(reply_err("E_REF_NOT_FOUND", "ref $rid not found", "check ref handle"))
+                }
+                for j in 0..entry.producers.len() {
+                    push_unique_str(mut prods, entry.producers[j])
+                }
+                match entry.value {
+                    .Some(v) => {
+                        if !any_pending {
+                            if v.as_str() is .Some(txt) {
+                                joined.push(txt)
+                            } else {
+                                joined.push(v.encode())
+                            }
+                        }
+                    },
+                    .None => { any_pending = true },
+                }
+            }
+        }
+        let val: Option<std.json.Value> = if any_pending { .None } else { .Some(json_str(joined)) }
+        let id = alloc_ref(mut s, move val, move prods)
+        return .Reply(reply_ok(json_u64(id)))
+    }
+
+    if op == OP_REF_GET {
+        let rid_opt: Option<u64> = match json_field_u64(req, "ref") {
+            .Some(r) => .Some(r),
+            .None => json_field_u64(req, "id"),
+        }
+        let .Some(rid) = rid_opt else {
+            return .Reply(reply_err("E_BAD_REQUEST", "REF_GET requires 'ref'", "pass {\"ref\": <u64>, \"kind\": \"value\"}"))
+        }
+        let kind = json_field_str(req, "kind") ?? "value"
+        if kind != "value" && kind != "bool" && kind != "is_some" {
+            return .Reply(reply_err("E_BAD_REQUEST", "invalid REF_GET kind: $kind", "use value, bool, or is_some"))
+        }
+        let path = json_field_str(req, "path") ?? ""
+        let .Some(entry_view) = s.refs.get_view(rid) else {
+            return .Reply(reply_err("E_REF_NOT_FOUND", "ref $rid not found", "check ref handle"))
+        }
+        let entry = entry_view.to_owned()
+        match entry.value {
+            .Some(raw_val) => {
+                push_scope_deps(mut s, entry.producers)
+                let val = traverse_path(raw_val, path)
+                if kind == "is_some" {
+                    return .Reply(reply_ok(json_bool(!val.is_null())))
+                }
+                if kind == "bool" {
+                    let .Some(b) = val.as_bool() else {
+                        return .Reply(reply_err("E_TYPE_MISMATCH", "ref $rid is not a boolean", "use kind 'value' or 'is_some'"))
+                    }
+                    return .Reply(reply_ok(json_bool(b)))
+                }
+                return .Reply(reply_ok(val))
+            },
+            .None => {
+                if kind == "bool" || kind == "is_some" {
+                    if lookup_assumption(s, rid) is .Some(assumed) {
+                        push_scope_deps(mut s, entry.producers)
+                        return .Reply(reply_ok(json_bool(assumed)))
+                    }
+                    push_unique_u64(mut s.pending_bool_cuts, rid)
+                }
+                set_top_cut_active(mut s, true)
+                let comp = current_component(s)
+                s.cuts.push(CutRecord {
+                    ref_id: rid,
+                    kind: kind.clone(),
+                    component: comp.clone(),
+                    producers: entry.producers.clone(),
+                    scoped: false,
+                })
+                let o = std.json.object()
+                o.push("id", json_u64(rid))
+                o.push("ref", json_u64(rid))
+                o.push("why", json_str("pending ref $rid"))
+                o.push("kind", json_str(kind))
+                o.push("component", json_str(comp))
+                return .Reply(reply_cut(o.finish()))
+            },
+        }
+    }
+
+    if op == OP_COMPONENT_ENTER {
+        let .Some(name) = pick_str_2(req, "id", "name") else {
+            return .Reply(reply_err("E_BAD_REQUEST", "COMPONENT_ENTER requires 'id'", "pass {\"id\": \"...\"}"))
+        }
+        s.component_stack.push(ComponentFrame { name: name, cut_active: false, scope_deps: [] })
+        return .Reply(reply_ok(json_bool(true)))
+    }
+
+    if op == OP_COMPONENT_EXIT {
+        if s.component_stack.len() <= 1u64 {
+            return .Reply(reply_err("E_COMPONENT_UNDERFLOW", "COMPONENT_EXIT without matching COMPONENT_ENTER", "balance component enter/exit"))
+        }
+        let exited_cut: bool = json_field_bool(req, "cut") ?? false
+        let comp = current_component(s)
+        let was_cut: bool = top_cut_active(s)
+        if was_cut && !exited_cut {
+            return .AbortCutSwallowed {
+                op: op,
+                component: comp.clone(),
+                message: "E_CUT_SWALLOWED: component '$comp' exited with cut=false while a cut was active",
+            }
+        }
+        let _ = try { s.component_stack.pop()? } catch { _ => ComponentFrame { name: "", cut_active: false, scope_deps: [] } }
+        if exited_cut {
+            // Mark cuts recorded in this component as scoped so callers know siblings continued.
+            for i in 0..s.cuts.len() {
+                if s.cuts[i].component == comp && !s.cuts[i].scoped {
+                    let rec = s.cuts[i].clone()
+                    rec.scoped = true
+                    let _ = try std.Vec.replace(mut s.cuts, i, move rec)
+                }
+            }
+        }
+        return .Reply(reply_ok(json_bool(true)))
+    }
+
+    if op == OP_SECRET_GET {
+        let .Some(name) = json_field_str(req, "name") else {
+            return .Reply(reply_err("E_BAD_REQUEST", "SECRET_GET requires 'name'", "pass {\"name\": \"...\"}"))
+        }
+        let .Some(id) = s.vault.lookup_named(name) else {
+            return .Reply(reply_err("E_SECRET_NOT_FOUND", "secret '$name' is not defined", "configure secret '$name' before planning"))
+        }
+        return .Reply(reply_ok(json_secret_ref(id)))
+    }
+
+    if op == OP_SECRET_JOIN {
+        let .Some(parts_val) = json_field_cloned(req, "parts") else {
+            return .Reply(reply_err("E_BAD_REQUEST", "SECRET_JOIN requires 'parts' array", "pass {\"parts\": [...]}"))
+        }
+        let .List { items } = parts_val else {
+            return .Reply(reply_err("E_BAD_REQUEST", "SECRET_JOIN 'parts' must be an array", "pass {\"parts\": [...]}"))
+        }
+        let resolved: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(std.buf.len(items))
+        for i in 0..std.buf.len(items) {
+            let item = std.buf.get(items, i)
+            let rid_opt: Option<u64> = if item.is_object() {
+                match json_field_u64(item, "ref") {
+                    .Some(r) => .Some(r),
+                    .None => json_field_u64(item, REF_KEY),
+                }
+            } else {
+                .None
+            }
+            if rid_opt is .Some(rid) {
+                let .Some(entry) = s.refs.get_view(rid) else {
+                    return .Reply(reply_err("E_REF_NOT_FOUND", "ref $rid not found in SECRET_JOIN", "check ref handle"))
+                }
+                match entry.value {
+                    .Some(v) => {
+                        let txt = v.as_str() ?? v.encode()
+                        resolved.push(json_str(txt))
+                    },
+                    .None => {
+                        let pid = s.vault.put_pending("ref($rid)")
+                        resolved.push(json_secret_ref(pid))
+                    },
+                }
+            } else {
+                resolved.push(item.clone())
+            }
+        }
+        let norm = std.json.object()
+        norm.push("parts", json_list(move resolved))
+        let scope: Option<SecretScope> = .None
+        return .Reply(dispatch_secret_join(mut s.vault, norm.finish(), mut scope))
+    }
+
+    if op == OP_SECRET_TRANSFORM {
+        let scope: Option<SecretScope> = .None
+        return .Reply(dispatch_secret_transform(mut s.vault, req, mut scope))
+    }
+
+    if op == OP_ASSET {
+        let .Some(path) = json_field_str(req, "path") else {
+            return .Reply(reply_err("E_BAD_REQUEST", "ASSET requires 'path'", "pass {\"path\": \"...\"}"))
+        }
+        let kind = json_field_str(req, "kind") ?? "file"
+        let hash = match s.asset_hashes.lookup(path) {
+            .Some(h) => h,
+            .None => {
+                let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(path))
+                "sha256:${std.enc.hex_32(digest)}"
+            },
+        }
+        let id: u64 = s.next_asset_id
+        s.next_asset_id += 1u64
+        s.assets.push(AssetRecord { id: id, path: path.clone(), kind: kind, hash: hash.clone() })
+        let o = std.json.object()
+        o.push("id", json_u64(id))
+        o.push("path", json_str(path))
+        o.push("hash", json_str(hash))
+        return .Reply(reply_ok(o.finish()))
+    }
+
+    if op == OP_STACK_OUTPUTS {
+        if json_field_str(req, "path") is .Some(path) {
+            let stg = json_field_str(req, "stage") ?? s.stage.clone()
+            let found = s.external_stack_outputs.lookup("$path:$stg") ?? std.json.object().finish()
+            return .Reply(reply_ok(found))
+        }
+        let outs = json_field_cloned(req, "outputs") ?? req.clone()
+        s.stack_outputs = .Some(move outs)
+        return .Reply(reply_ok(json_bool(true)))
+    }
+
+    if op == OP_FAIL {
+        let code = json_field_str(req, "code") ?? "E_PROGRAM_FAIL"
+        let message = json_field_str(req, "message") ?? "program failed"
+        let fix = json_field_str(req, "fix") ?? ""
+        s.failures.push(FailRecord { code: code.clone(), message: message.clone(), fix: fix.clone() })
+        return .Reply(reply_err(code, message, fix))
+    }
+
+    .Reply(reply_err("E_UNKNOWN_OP", "unknown program opcode $op", "use program opcodes 1..15"))
+}
+
+/// Run one planning pass of `wasm_bytes` against `s` in a fresh `bwasm.Store`.
+pub fn PlanSession.run_pass(
+    mut s: PlanSession,
+    wasm_bytes: [u8],
+    input: [u8],
+    limits: Limits,
+) -> Result<RunOutput, RunError> {
+    let inv = Invocation.start(wasm_bytes, input, limits)?
+    loop {
+        let ev = match inv.next() {
+            .Ok(e) => e,
+            .Err(err) => {
+                inv.close()
+                return .Err(move err)
+            },
+        }
+        match move ev {
+            .Finished(out) => {
+                inv.close()
+                // Returning STATUS_OK while the top frame still has an active cut is swallowing it.
+                if out.status is .Ok && top_cut_active(s) {
+                    let comp = current_component(s)
+                    return .Err(.CutSwallowed {
+                        op: 0,
+                        component: comp,
+                        message: "E_CUT_SWALLOWED: tm_run returned OK while a cut was still active",
+                    })
+                }
+                return .Ok(move out)
+            },
+            .HostCall { op, req } => {
+                let outcome = s.dispatch(op, req)
+                if inv.apply_outcome(move outcome) is .Err(err) {
+                    inv.close()
+                    return .Err(move err)
+                }
+            },
+        }
+    }
+}
+
+/// Result of a single planning pass, bundling the `RunOutput` and final `PlanSession`.
+pub struct PlanPassResult {
+    pub run: RunOutput
+    pub session: PlanSession
+}
+
+/// One explored boolean-assumption branch from `plan_with_previews`.
+pub struct PreviewBranch {
+    pub assumptions: Vec<(u64, bool)>
+    pub result: PlanPassResult
+}
+
+/// Base plan plus up to `MAX_PREVIEW_BRANCHES` (4) boolean-cut preview branches.
+pub struct PreviewPlan {
+    pub base: PlanPassResult
+    pub branches: Vec<PreviewBranch>
+}
+
+priv fn has_assumption_for(assumptions: [(u64, bool)], ref_id: u64) -> bool {
+    for i in 0..assumptions.len() {
+        if assumptions[i].0 == ref_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_unresolved_bool(session: PlanSession, assumptions: [(u64, bool)]) -> Option<u64> {
+    for i in 0..session.pending_bool_cuts.len() {
+        let rid = session.pending_bool_cuts[i]
+        if !has_assumption_for(assumptions, rid) {
+            return .Some(rid)
+        }
+    }
+    .None
+}
+
+/// Run the base planning pass and, if it encounters pending boolean cuts (`kind: "bool"|"is_some"`),
+/// replay up to `MAX_PREVIEW_BRANCHES` (4) `true`/`false` assumption combinations.
+pub fn plan_with_previews(
+    cfg: PlanConfig,
+    wasm_bytes: [u8],
+    input: [u8],
+    limits: Limits,
+) -> Result<PreviewPlan, RunError> {
+    let base_session = PlanSession.from_config(cfg, [])
+    let base_run = base_session.run_pass(wasm_bytes, input, limits)?
+    let first_opt = first_unresolved_bool(base_session, [])
+    let base = PlanPassResult { run: move base_run, session: move base_session }
+
+    let branches: Vec<PreviewBranch> = []
+    let .Some(first_ref) = first_opt else {
+        return .Ok(PreviewPlan { base: move base, branches: move branches })
+    }
+
+    let queue: Vec<Vec<(u64, bool)>> = [
+        [(first_ref, true)],
+        [(first_ref, false)],
+    ]
+    let head: u64 = 0u64
+    while head < queue.len() && branches.len() < MAX_PREVIEW_BRANCHES {
+        let cur_assumptions = queue[head].clone()
+        head += 1u64
+        let ses = PlanSession.from_config(cfg, cur_assumptions)
+        let out = ses.run_pass(wasm_bytes, input, limits)?
+        let next_opt = first_unresolved_bool(ses, cur_assumptions)
+        let remaining_slots: u64 = MAX_PREVIEW_BRANCHES - branches.len()
+        let queued_left: u64 = queue.len() - head
+        // Expand further only if the two child branches still fit within the 4-branch budget.
+        if next_opt is .Some(next_ref) && queued_left + 2u64 <= remaining_slots {
+            let t_branch = cur_assumptions.clone()
+            t_branch.push((next_ref, true))
+            let f_branch = cur_assumptions.clone()
+            f_branch.push((next_ref, false))
+            queue.push(move t_branch)
+            queue.push(move f_branch)
+        } else {
+            branches.push(PreviewBranch {
+                assumptions: move cur_assumptions,
+                result: PlanPassResult { run: move out, session: move ses },
+            })
+        }
+    }
+
+    .Ok(PreviewPlan { base: move base, branches: move branches })
+}
+
+/// Injectable resolver used by `plan_with_reads` to fetch pending `READ` requests between passes.
+pub service ReadResolver {
+    fn resolve(reads: [PendingRead]) -> Result<Vec<(str, std.json.Value)>, str>
+}
+
+@derive(Eq, Show)
+pub enum PlanLoopError {
+    Run(RunError),
+    ResolveFailed(str),
+    NoProgress(str),
+    MaxReadRoundsExceeded(u64),
+}
+
+/// Result of `plan_with_reads`, including how many read rounds were executed.
+pub struct ReadLoopResult {
+    pub result: PlanPassResult
+    pub rounds: u64
+}
+
+/// Replay fresh planning passes until no pending reads remain, up to `MAX_READ_ROUNDS` (24).
+pub fn plan_with_reads(
+    cfg: PlanConfig,
+    wasm_bytes: [u8],
+    input: [u8],
+    limits: Limits,
+) -> Result<ReadLoopResult, PlanLoopError> needs { ReadResolver } {
+    let working = PlanConfig {
+        stage: cfg.stage.clone(),
+        known_outputs: cfg.known_outputs.clone(),
+        output_fields: cfg.output_fields.clone(),
+        asset_hashes: cfg.asset_hashes.clone(),
+        external_stack_outputs: cfg.external_stack_outputs.clone(),
+        read_cache: cfg.read_cache.clone(),
+        vault: cfg.vault.clone(),
+    }
+    let round: u64 = 0u64
+    while round < MAX_READ_ROUNDS {
+        round += 1u64
+        let ses = PlanSession.from_config(working, [])
+        let out = match ses.run_pass(wasm_bytes, input, limits) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(.Run(move e)),
+        }
+        if ses.pending_reads.is_empty() && !(out.status is .Wait) {
+            return .Ok(ReadLoopResult {
+                result: PlanPassResult { run: move out, session: move ses },
+                rounds: round,
+            })
+        }
+        if ses.pending_reads.is_empty() {
+            return .Err(.NoProgress("guest returned WAIT with no pending reads"))
+        }
+        let resolved = match ReadResolver.resolve(ses.pending_reads) {
+            .Ok(r) => r,
+            .Err(msg) => return .Err(.ResolveFailed(move msg)),
+        }
+        if resolved.is_empty() {
+            return .Err(.NoProgress("ReadResolver returned no values for pending reads"))
+        }
+        for i in 0..resolved.len() {
+            working.read_cache.insert(resolved[i].0.clone(), resolved[i].1.clone())
+        }
+    }
+    .Err(.MaxReadRoundsExceeded(MAX_READ_ROUNDS))
+}

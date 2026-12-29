@@ -1,0 +1,490 @@
+namespace codegen
+
+priv fn bad_err(ctx: str, b: std.json.Bad, src: [u8]) -> Error {
+    err("$ctx: ${b.format_in(src)}")
+}
+
+/// Parses `manifest.json` using streaming `std.json.Pull`.
+pub fn parse_manifest(src: [u8]) -> Manifest fails { Error } {
+    try {
+        parse_manifest_inner(src)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let b = std.json.Bad { at, field, expected, found }
+            fail bad_err("manifest.json", b, src)
+        },
+        e => fail e,
+    }
+}
+
+priv fn parse_manifest_inner(src: [u8]) -> Manifest fails { std.json.Bad, Error } {
+    let p = std.json.Pull.new(src)
+    p.enter_object()?
+    let name: str = ""
+    let config: Vec<ConfigField> = []
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let k = std.json.key_str(raw_k)?
+        if k == "name" {
+            name = p.read_str()?
+        } else if k == "config" {
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+            } else {
+                p.enter_object()?
+                loop {
+                    let .Some(raw_ck) = p.next_field_key()? else { break }
+                    let ck = std.json.key_str(raw_ck)?
+                    let cf = parse_config_field(mut p, ck)?
+                    config.push(move cf)
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if name.is_empty() {
+        fail err("manifest.json: missing `name`")
+    }
+    config.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    Manifest { name, config }
+}
+
+priv fn parse_config_field(mut p: std.json.Pull, name: str) -> ConfigField fails { std.json.Bad, Error } {
+    p.enter_object()?
+    let ty: str = "string"
+    let class: ConfigClass = .Target
+    let required: bool = false
+    let secret: bool = false
+    let fallback: Option<str> = .None
+    let env: Option<str> = .None
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let k = std.json.key_str(raw_k)?
+        if k == "type" {
+            ty = p.read_str()?
+        } else if k == "class" {
+            let cs = p.read_str()?
+            if cs == "target" { class = .Target }
+            else if cs == "access" { class = .Access }
+            else if cs == "machine" { class = .Machine }
+            else { fail err("manifest.json: config.$name: unknown class `$cs`") }
+        } else if k == "required" {
+            required = p.read_bool()?
+        } else if k == "secret" {
+            secret = p.read_bool()?
+        } else if k == "default" {
+            if p.peek_kind()? is .Null { p.read_null()? }
+            else { fallback = .Some(p.read_str()?) }
+        } else if k == "env" {
+            if p.peek_kind()? is .Null { p.read_null()? }
+            else { env = .Some(p.read_str()?) }
+        } else {
+            p.skip_value()?
+        }
+    }
+    ConfigField { name: name.clone(), ty, class, required, secret, fallback, env }
+}
+
+/// Lists distinct raw service segments in `types.json` (sorted), skipping all entry bodies.
+/// Flat 2-segment entries are represented as `""`.
+pub fn list_services(src: [u8]) -> Vec<str> fails { Error } {
+    try {
+        let p = std.json.Pull.new(src)
+        p.enter_object()?
+        let seen: Set<str> = Set.new()
+        let out: Vec<str> = []
+        loop {
+            let .Some(raw_k) = p.next_field_key()? else { break }
+            let k = std.json.key_str(raw_k)?
+            p.skip_value()?
+            if k.starts_with("$") { continue }
+            let (svc, _) = split_type_name(k)
+            if seen.insert(svc.clone()) {
+                out.push(move svc)
+            }
+        }
+        out.sort_by { a, b => std.text.cmp(a, b) }
+        out
+    } catch {
+        b => fail bad_err("types.json", b, src),
+    }
+}
+
+/// Parses `types.json` lazily, skipping every entry whose service is not in `services`
+/// (empty `services` parses all entries). Entries are returned sorted by `full_name`.
+pub fn parse_types(src: [u8], services: [str]) -> Vec<TypeEntry> fails { Error } {
+    try {
+        parse_types_inner(src, services)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let b = std.json.Bad { at, field, expected, found }
+            fail bad_err("types.json", b, src)
+        },
+        e => fail e,
+    }
+}
+
+priv fn parse_types_inner(src: [u8], services: [str]) -> Vec<TypeEntry> fails { std.json.Bad, Error } {
+    let p = std.json.Pull.new(src)
+    p.enter_object()?
+    let out: Vec<TypeEntry> = []
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let full_name = std.json.key_str(raw_k)?
+        if full_name.starts_with("$") {
+            p.skip_value()?
+            continue
+        }
+        let (service, leaf) = split_type_name(full_name)
+        if !service_selected(service, services) {
+            p.skip_value()?
+            continue
+        }
+        let def = parse_type_def(mut p, full_name)?
+        out.push(TypeEntry { full_name, service, leaf, def })
+    }
+    out.sort_by { a, b => std.text.cmp(a.full_name, b.full_name) }
+    out
+}
+
+priv fn parse_type_def(mut p: std.json.Pull, full_name: str) -> TypeDef fails { std.json.Bad, Error } {
+    p.enter_object()?
+    let is_read = false
+    let props: Vec<PropDef> = []
+    let outputs: Vec<OutputDef> = []
+    let args: Vec<PropDef> = []
+    let result = spec_of(.Any)
+    let secret = false
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let k = std.json.key_str(raw_k)?
+        if k == "kind" {
+            let kv = p.read_str()?
+            if kv == "read" { is_read = true }
+            else if kv == "resource" { is_read = false }
+            else { fail err("types.json: $full_name: unknown kind `$kv`") }
+        } else if k == "props" {
+            props = parse_props_map(mut p, full_name)?
+        } else if k == "outputs" {
+            outputs = parse_outputs_map(mut p, full_name)?
+        } else if k == "args" {
+            args = parse_props_map(mut p, full_name)?
+        } else if k == "result" {
+            result = parse_spec(mut p, full_name)?
+        } else if k == "secret" {
+            secret = p.read_bool()?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if is_read {
+        .Read(ReadDef { args, result, secret })
+    } else {
+        .Resource(ResourceDef { props, outputs })
+    }
+}
+
+priv fn parse_props_map(mut p: std.json.Pull, ctx: str) -> Vec<PropDef> fails { std.json.Bad, Error } {
+    let out: Vec<PropDef> = []
+    p.enter_object()?
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let name = std.json.key_str(raw_k)?
+        let def = parse_prop_def(mut p, name, ctx)?
+        out.push(move def)
+    }
+    out.sort_by { a, b =>
+        if a.required != b.required {
+            if a.required { Ordering.Less } else { Ordering.Greater }
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    out
+}
+
+priv fn parse_prop_def(mut p: std.json.Pull, name: str, ctx: str) -> PropDef fails { std.json.Bad, Error } {
+    let kind = p.peek_kind()?
+    if kind is .Str {
+        let s = p.read_str()?
+        let spec = parse_spec_str(s, "$ctx.$name")?
+        return PropDef { name: name.clone(), spec, required: false, replace: false, secret: .No, write_only: false }
+    }
+    p.enter_object()?
+    let has_type = false
+    let spec = spec_of(.Any)
+    let required = false
+    let replace = false
+    let secret: SecretRule = .No
+    let write_only = false
+    // Support shorthand spec objects (e.g. `{ "list": "string" }`) without a `"type"` wrapper.
+    let shorthand_spec: Option<Spec> = .None
+    let tag_kind: TagKind = .Fits
+    let tag: str = ""
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let k = std.json.key_str(raw_k)?
+        if k == "type" {
+            has_type = true
+            spec = parse_spec(mut p, ctx)?
+        } else if k == "required" {
+            required = p.read_bool()?
+        } else if k == "replace" {
+            replace = p.read_bool()?
+        } else if k == "secret" {
+            secret = parse_secret_rule(mut p, ctx)?
+        } else if k == "writeOnly" {
+            write_only = p.read_bool()?
+        } else if k == "list" {
+            shorthand_spec = .Some(spec_list(parse_spec(mut p, ctx)?))
+        } else if k == "map" {
+            shorthand_spec = .Some(spec_map(parse_spec(mut p, ctx)?))
+        } else if k == "object" {
+            shorthand_spec = .Some(parse_object_spec(mut p, ctx)?)
+        } else if k == "enum" {
+            shorthand_spec = .Some(parse_enum_spec(mut p)?)
+        } else if k == "union" {
+            shorthand_spec = .Some(parse_union_forms(mut p, ctx)?)
+        } else if k == "by" {
+            tag_kind = .Own
+            tag = p.read_str()?
+        } else if k == "on" {
+            tag_kind = .Beside
+            tag = p.read_str()?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !has_type {
+        match move shorthand_spec {
+            .Some(ss) => {
+                let s = ss
+                if s.kind is .Union {
+                    s.tag_kind = tag_kind
+                    s.tag = tag
+                }
+                spec = s
+            },
+            .None => (),
+        }
+    }
+    PropDef { name: name.clone(), spec, required, replace, secret, write_only }
+}
+
+priv fn parse_outputs_map(mut p: std.json.Pull, ctx: str) -> Vec<OutputDef> fails { std.json.Bad, Error } {
+    let out: Vec<OutputDef> = []
+    p.enter_object()?
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let name = std.json.key_str(raw_k)?
+        let def = parse_output_def(mut p, name, ctx)?
+        out.push(move def)
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+priv fn parse_output_def(mut p: std.json.Pull, name: str, ctx: str) -> OutputDef fails { std.json.Bad, Error } {
+    if p.peek_kind()? is .Str {
+        let s = p.read_str()?
+        let spec = parse_spec_str(s, "$ctx.outputs.$name")?
+        return OutputDef { name: name.clone(), spec, secret: false, nullable: false }
+    }
+    p.enter_object()?
+    let spec = spec_of(.Any)
+    let secret = false
+    let nullable = false
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let k = std.json.key_str(raw_k)?
+        if k == "type" {
+            spec = parse_spec(mut p, ctx)?
+        } else if k == "secret" {
+            secret = p.read_bool()?
+        } else if k == "nullable" {
+            nullable = p.read_bool()?
+        } else {
+            p.skip_value()?
+        }
+    }
+    OutputDef { name: name.clone(), spec, secret, nullable }
+}
+
+priv fn parse_secret_rule(mut p: std.json.Pull, ctx: str) -> SecretRule fails { std.json.Bad, Error } {
+    match p.peek_kind()? {
+        .Bool => if p.read_bool()? { .Required } else { .No },
+        .Str => {
+            let s = p.read_str()?
+            if s == "allowed" { .Allowed }
+            else { fail err("types.json: $ctx: invalid secret rule `$s`") }
+        },
+        _ => fail err("types.json: $ctx: secret must be bool or \"allowed\""),
+    }
+}
+
+priv fn parse_spec_str(name: str, ctx: str) -> Spec fails { Error } {
+    if name == "any" { return spec_of(.Any) }
+    if name == "string" { return spec_of(.Str) }
+    if name == "number" { return spec_of(.Num) }
+    if name == "boolean" { return spec_of(.Bool) }
+    if name == "asset" { return spec_of(.Asset) }
+    if name == "object" { return spec_map(spec_of(.Any)) }
+    if name == "list" { return spec_list(spec_of(.Any)) }
+    if name.ends_with("[]") {
+        let inner = name[0..(name.len() - 2)].clone()
+        return spec_list(parse_spec_str(inner, ctx)?)
+    }
+    fail err("types.json: $ctx: unknown type `$name`")
+}
+
+priv fn parse_spec(mut p: std.json.Pull, ctx: str) -> Spec fails { std.json.Bad, Error } {
+    match p.peek_kind()? {
+        .Str => {
+            let s = p.read_str()?
+            parse_spec_str(s, ctx)?
+        },
+        .Object => {
+            p.enter_object()?
+            let out: Option<Spec> = .None
+            let tag_kind: TagKind = .Fits
+            let tag: str = ""
+            loop {
+                let .Some(raw_k) = p.next_field_key()? else { break }
+                let k = std.json.key_str(raw_k)?
+                if k == "list" {
+                    out = .Some(spec_list(parse_spec(mut p, ctx)?))
+                } else if k == "map" {
+                    out = .Some(spec_map(parse_spec(mut p, ctx)?))
+                } else if k == "object" {
+                    out = .Some(parse_object_spec(mut p, ctx)?)
+                } else if k == "enum" {
+                    out = .Some(parse_enum_spec(mut p)?)
+                } else if k == "union" {
+                    out = .Some(parse_union_forms(mut p, ctx)?)
+                } else if k == "by" {
+                    tag_kind = .Own
+                    tag = p.read_str()?
+                } else if k == "on" {
+                    tag_kind = .Beside
+                    tag = p.read_str()?
+                } else {
+                    fail err("types.json: $ctx: unexpected spec key `$k`")
+                }
+            }
+            match move out {
+                .Some(s) => {
+                    let res = s
+                    if res.kind is .Union {
+                        res.tag_kind = tag_kind
+                        res.tag = tag
+                    }
+                    res
+                },
+                .None => fail err("types.json: $ctx: empty type spec object"),
+            }
+        },
+        _ => fail err("types.json: $ctx: expected string or object type spec"),
+    }
+}
+
+priv fn parse_object_spec(mut p: std.json.Pull, ctx: str) -> Spec fails { std.json.Bad, Error } {
+    let out = spec_of(.Object)
+    p.enter_object()?
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let name = std.json.key_str(raw_k)?
+        let f = parse_field(mut p, name, ctx)?
+        out.fields.push(move f)
+    }
+    out.fields.sort_by { a, b =>
+        if a.required != b.required {
+            if a.required { Ordering.Less } else { Ordering.Greater }
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    out
+}
+
+priv fn parse_field(mut p: std.json.Pull, name: str, ctx: str) -> Field fails { std.json.Bad, Error } {
+    if p.peek_kind()? is .Str {
+        let s = p.read_str()?
+        let spec = parse_spec_str(s, "$ctx.$name")?
+        return Field { name: name.clone(), spec, required: false, secret: .None }
+    }
+    p.enter_object()?
+    let has_type = false
+    let spec = spec_of(.Any)
+    let required = false
+    let secret: Option<SecretRule> = .None
+    let shorthand: Option<Spec> = .None
+    let tag_kind: TagKind = .Fits
+    let tag: str = ""
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let k = std.json.key_str(raw_k)?
+        if k == "type" {
+            has_type = true
+            spec = parse_spec(mut p, ctx)?
+        } else if k == "required" {
+            required = p.read_bool()?
+        } else if k == "secret" {
+            secret = .Some(parse_secret_rule(mut p, ctx)?)
+        } else if k == "list" {
+            shorthand = .Some(spec_list(parse_spec(mut p, ctx)?))
+        } else if k == "map" {
+            shorthand = .Some(spec_map(parse_spec(mut p, ctx)?))
+        } else if k == "object" {
+            shorthand = .Some(parse_object_spec(mut p, ctx)?)
+        } else if k == "enum" {
+            shorthand = .Some(parse_enum_spec(mut p)?)
+        } else if k == "union" {
+            shorthand = .Some(parse_union_forms(mut p, ctx)?)
+        } else if k == "by" {
+            tag_kind = .Own
+            tag = p.read_str()?
+        } else if k == "on" {
+            tag_kind = .Beside
+            tag = p.read_str()?
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !has_type {
+        match move shorthand {
+            .Some(ss) => {
+                let s = ss
+                if s.kind is .Union {
+                    s.tag_kind = tag_kind
+                    s.tag = tag
+                }
+                spec = s
+            },
+            .None => (),
+        }
+    }
+    Field { name: name.clone(), spec, required, secret }
+}
+
+priv fn parse_enum_spec(mut p: std.json.Pull) -> Spec fails { std.json.Bad } {
+    let out = spec_of(.Enum)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        out.values.push(p.read_str()?)
+    }
+    out
+}
+
+priv fn parse_union_forms(mut p: std.json.Pull, ctx: str) -> Spec fails { std.json.Bad, Error } {
+    let out = spec_of(.Union)
+    p.enter_object()?
+    loop {
+        let .Some(raw_k) = p.next_field_key()? else { break }
+        let name = std.json.key_str(raw_k)?
+        let spec = parse_spec(mut p, ctx)?
+        out.forms.push(UnionForm { name, spec })
+    }
+    out.forms.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}

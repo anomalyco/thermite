@@ -1,0 +1,149 @@
+/// In-memory tests for the `command` plugin using fake `tm.Process` and `tm.Env` layers.
+namespace command
+
+priv struct FakeProcState {
+    next_out: tm.ExecResult
+    next_err: Option<tm.DriverError>
+    calls: Vec<tm.ExecRequest>
+}
+
+priv service FakeProcCtl {
+    fn succeed(stdout: str, stderr: str)
+    fn exit_with(code: Option<i32>, signal: Option<str>, stdout: str, stderr: str)
+    fn fail_with(code: str, message: str)
+    fn last() -> Option<tm.ExecRequest>
+    fn count() -> u64
+}
+
+priv layer FakeProc: tm.Process, FakeProcCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeProcState>> =
+        std.sync.Shared.new_mutex(FakeProcState {
+            next_out: tm.ExecResult { code: .Some(0i32), signal: .None, stdout: "", stderr: "" }
+            next_err: .None
+            calls: []
+        })
+
+    fn succeed(stdout: str, stderr: str) {
+        state.with_mutex { mut st =>
+            st.next_out = tm.ExecResult { code: .Some(0i32), signal: .None, stdout: stdout.clone(), stderr: stderr.clone() }
+            st.next_err = .None
+        }
+    }
+
+    fn exit_with(code: Option<i32>, signal: Option<str>, stdout: str, stderr: str) {
+        state.with_mutex { mut st =>
+            st.next_out = tm.ExecResult { code, signal: signal.clone(), stdout: stdout.clone(), stderr: stderr.clone() }
+            st.next_err = .None
+        }
+    }
+
+    fn fail_with(code: str, message: str) {
+        state.with_mutex { mut st =>
+            st.next_err = .Some(tm.DriverError.new(code, message))
+        }
+    }
+
+    fn last() -> Option<tm.ExecRequest> {
+        state.with_mutex { mut st =>
+            if st.calls.is_empty() { .None } else { .Some(st.calls[st.calls.len() - 1].clone()) }
+        }
+    }
+
+    fn count() -> u64 {
+        state.with_mutex { mut st => st.calls.len() }
+    }
+
+    fn exec(req: tm.ExecRequest) -> tm.ExecResult fails { tm.DriverError } {
+        let err = state.with_mutex { mut st =>
+            st.calls.push(req.clone())
+            st.next_err.clone()
+        }
+        if err is .Some(e) { fail e }
+        state.with_mutex { mut st => st.next_out.clone() }
+    }
+}
+
+priv layer FakeEnv: tm.Env {
+    fn get(name: str) -> Option<str> {
+        if name == "PATH" { .Some("/usr/bin") }
+        else if name == "HOME" { .Some("/home/test") }
+        else if name == "AWS_SECRET_ACCESS_KEY" { .Some("should-not-leak") }
+        else { .None }
+    }
+    fn get_secret(_name: str) -> Option<tm.Secret> {
+        .None
+    }
+}
+
+priv fn j(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn env_lookup(env: Vec<(str, std.json.Value)>, key: str) -> Option<std.json.Value> {
+    for e in env {
+        if e.0 == key { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+test "command plan refuses empty run or destroy" {
+    assert plan(j(r#"{"props":{"run":["echo","hi"]}}"#)?).get_view("refuse") is .None
+    assert plan(j(r#"{"props":{"run":[]}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"run":["echo"],"destroy":[]}}"#)?).get_view("refuse") is .Some(_)
+    assert caps() == [.Process, .Env]
+}
+
+test "command apply isolates env, forwards secret handles, strips trailing newlines" {
+    provide { FakeProc, FakeEnv } {
+        FakeProcCtl.succeed("hello\n\n", "warn\n")
+        let res = apply(j(r#"{
+            "props": {
+                "run": ["sh", "-c", "echo hello"],
+                "inherit": ["HOME"],
+                "env": {"TOKEN": {"$secret": "sec_tok"}, "HOME": "/override"},
+                "stdin": {"$secret": "sec_in"}
+            }
+        }"#)?)?
+        let outs = res.get("outputs")?
+        assert outs.get("exitCode")?.as_i64() == .Some(0)
+        assert (outs.get("stdout")?.as_str() ?? "") == "hello"
+        assert (outs.get("stderr")?.as_str() ?? "") == "warn"
+
+        let .Some(call) = FakeProcCtl.last() else { assert false; return }
+        assert (env_lookup(call.env, "PATH") ?? std.json.Value.Null).as_str() == .Some("/usr/bin")
+        assert (env_lookup(call.env, "HOME") ?? std.json.Value.Null).as_str() == .Some("/override")
+        assert env_lookup(call.env, "AWS_SECRET_ACCESS_KEY") is .None
+        let .Some(tok) = env_lookup(call.env, "TOKEN") else { assert false; return }
+        assert (tok.get(r#"$secret"#)?.as_str() ?? "") == "sec_tok"
+        let .Some(sin) = call.stdin else { assert false; return }
+        assert (sin.get(r#"$secret"#)?.as_str() ?? "") == "sec_in"
+    }
+}
+
+test "command error mapping, read, and destroy" {
+    provide { FakeProc, FakeEnv } {
+        FakeProcCtl.exit_with(.Some(2i32), .None, "", "line1\nline2\n")
+        let f = try apply(j(r#"{"props":{"run":["false"]}}"#)?)
+        if f is .Err(e) {
+            assert e.tag == "command.Failed"
+            assert e.message.contains("exited with 2")
+        } else { assert false }
+
+        FakeProcCtl.fail_with("not_found", "ENOENT")
+        let nf = try apply(j(r#"{"props":{"run":["nope"],"cwd":"sub"}}"#)?)
+        if nf is .Err(e) {
+            assert e.tag == "command.NotFound"
+            assert e.message.contains("sub")
+        } else { assert false }
+
+        FakeProcCtl.fail_with("timed_out", "timeout")
+        let to = try apply(j(r#"{"props":{"run":["sleep","9"]}}"#)?)
+        if to is .Err(e) { assert e.tag == "command.TimedOut" } else { assert false }
+
+        FakeProcCtl.succeed("", "")
+        let before = FakeProcCtl.count()
+        let _ = destroy(j(r#"{"row":{"inputs":{"run":["up"],"destroy":["down","--now"]}}}"#)?)?
+        assert FakeProcCtl.count() == before + 1
+        assert read(j(r#"{}"#)?)?.is_null()
+    }
+}

@@ -1,0 +1,282 @@
+/// Standalone Blood wasm32 guest exercising thermite_abi = 1 scenarios selected by input JSON `mode`.
+namespace tm_test_guest
+
+pub shareable extern service TmAbi {
+    fn input_read(mut dst: [u8]) -> i32 = "tm_input_read"
+    fn output_write(src: [u8]) -> i32 = "tm_output_write"
+    fn host_call(op: i32, req: [u8]) -> i32 = "tm_host_call"
+    fn reply_read(mut dst: [u8]) -> i32 = "tm_reply_read"
+}
+
+priv const OP_STAGE: i32 = 1
+priv const OP_INSTANCE: i32 = 2
+priv const OP_DECLARE: i32 = 3
+priv const OP_READ: i32 = 4
+priv const OP_REF_LIT: i32 = 5
+priv const OP_REF_JOIN: i32 = 6
+priv const OP_REF_GET: i32 = 7
+priv const OP_COMPONENT_ENTER: i32 = 8
+priv const OP_COMPONENT_EXIT: i32 = 9
+priv const OP_SECRET_GET: i32 = 10
+priv const OP_SECRET_JOIN: i32 = 11
+priv const OP_SECRET_TRANSFORM: i32 = 12
+priv const OP_STACK_OUTPUTS: i32 = 14
+priv const OP_HTTP_FETCH: i32 = 101
+priv const OP_ENV_GET: i32 = 104
+
+priv const STATUS_OK: u32 = 0u32
+priv const STATUS_CUT: u32 = 1u32
+priv const STATUS_WAIT: u32 = 2u32
+priv const STATUS_ERROR: u32 = 3u32
+
+priv fn read_input(input_len: u32) -> Vec<u8> needs { TmAbi } {
+    if input_len == 0u32 {
+        return []
+    }
+    let want: u64 = input_len.to_u64()
+    let buf: Vec<u8> = Vec.zeroed_u8(want)
+    let n: i32 = TmAbi.input_read(mut buf)
+    if n <= 0 {
+        return []
+    }
+    let got: u64 = n.to_u64()
+    if got < want {
+        buf.truncate(got)
+    }
+    buf
+}
+
+priv fn write_out(text: str) -> i32 needs { TmAbi } {
+    let bytes = std.bytes.of_str(text)
+    TmAbi.output_write(bytes)
+}
+
+priv fn call_json(op: i32, req_text: str) -> Result<std.json.Value, str> needs { TmAbi } {
+    let req_bytes = std.bytes.of_str(req_text)
+    let rlen: i32 = TmAbi.host_call(op, req_bytes)
+    if rlen < 0 {
+        return .Err("host_call transport error: $rlen")
+    }
+    if rlen == 0 {
+        return .Err("empty host reply")
+    }
+    let want: u64 = rlen.to_u64()
+    let buf: Vec<u8> = Vec.zeroed_u8(want)
+    let got_i: i32 = TmAbi.reply_read(mut buf)
+    if got_i < 0 {
+        return .Err("reply_read error: $got_i")
+    }
+    let got: u64 = got_i.to_u64()
+    if got < want {
+        buf.truncate(got)
+    }
+    let parsed: std.json.Value = try { std.json.Value.parse_bytes(buf)? } catch {
+        _ => return .Err("invalid reply json"),
+    }
+    .Ok(move parsed)
+}
+
+priv fn extract_ref(reply: std.json.Value) -> Option<u64> {
+    let .Some(ok_v) = reply.get_view("ok") else { return .None }
+    let .Some(r_v) = ok_v.get_view("ref") else { return .None }
+    r_v.as_u64()
+}
+
+priv fn extract_secret_id(reply: std.json.Value) -> Option<u64> {
+    let .Some(ok_v) = reply.get_view("ok") else { return .None }
+    let .Some(s_v) = ok_v.get_view("$$secret") else { return .None }
+    s_v.as_u64()
+}
+
+priv fn run_echo_stage() -> u32 needs { TmAbi } {
+    let .Ok(reply) = call_json(OP_STAGE, "{}") else {
+        let _ = write_out("{\"error\":\"stage failed\"}")
+        return STATUS_ERROR
+    }
+    let _ = write_out(reply.encode())
+    STATUS_OK
+}
+
+priv fn run_scoped_cut() -> u32 needs { TmAbi } {
+    // Declare a pending resource "vpc"
+    let .Ok(vpc_reply) = call_json(OP_DECLARE, "{\"key\":\"vpc\",\"type\":\"aws.Vpc\",\"inputs\":{}}") else {
+        return STATUS_ERROR
+    }
+    let .Some(vpc_ref) = extract_ref(vpc_reply) else { return STATUS_ERROR }
+
+    // Enter component "net", attempt REF_GET on pending vpc_ref, catch cut and exit with cut: true
+    let .Ok(_) = call_json(OP_COMPONENT_ENTER, "{\"name\":\"net\"}") else { return STATUS_ERROR }
+    let .Ok(get_reply) = call_json(OP_REF_GET, "{\"ref\":$vpc_ref,\"kind\":\"value\"}") else {
+        return STATUS_ERROR
+    }
+    if get_reply.get_view("cut") is .Some(_) {
+        let .Ok(_) = call_json(OP_COMPONENT_EXIT, "{\"cut\":true}") else { return STATUS_ERROR }
+    } else {
+        let .Ok(_) = call_json(OP_DECLARE, "{\"key\":\"subnet\",\"type\":\"aws.Subnet\",\"inputs\":{}}") else {
+            return STATUS_ERROR
+        }
+        let .Ok(_) = call_json(OP_COMPONENT_EXIT, "{\"cut\":false}") else { return STATUS_ERROR }
+    }
+
+    // Sibling resource outside the cut component MUST still declare!
+    let .Ok(_) = call_json(OP_DECLARE, "{\"key\":\"bucket\",\"type\":\"aws.Bucket\",\"inputs\":{}}") else {
+        return STATUS_ERROR
+    }
+    let _ = write_out("{\"done\":true}")
+    STATUS_OK
+}
+
+priv fn run_swallow_cut() -> u32 needs { TmAbi } {
+    let .Ok(vpc_reply) = call_json(OP_DECLARE, "{\"key\":\"vpc\",\"type\":\"aws.Vpc\",\"inputs\":{}}") else {
+        return STATUS_ERROR
+    }
+    let .Some(vpc_ref) = extract_ref(vpc_reply) else { return STATUS_ERROR }
+    let .Ok(_) = call_json(OP_COMPONENT_ENTER, "{\"name\":\"bad\"}") else { return STATUS_ERROR }
+    // This returns {"cut": ...}, and we deliberately ignore it and call DECLARE!
+    let _ = call_json(OP_REF_GET, "{\"ref\":$vpc_ref,\"kind\":\"value\"}")
+    let _ = call_json(OP_DECLARE, "{\"key\":\"illegal\",\"type\":\"aws.Subnet\",\"inputs\":{}}")
+    STATUS_OK
+}
+
+priv fn run_bool_preview() -> u32 needs { TmAbi } {
+    let .Ok(flag_reply) = call_json(OP_DECLARE, "{\"key\":\"flag\",\"type\":\"cfg.Flag\",\"inputs\":{}}") else {
+        return STATUS_ERROR
+    }
+    let .Some(flag_ref) = extract_ref(flag_reply) else { return STATUS_ERROR }
+    let .Ok(get_reply) = call_json(OP_REF_GET, "{\"ref\":$flag_ref,\"kind\":\"bool\"}") else {
+        return STATUS_ERROR
+    }
+    if get_reply.get_view("cut") is .Some(_) {
+        return STATUS_CUT
+    }
+    let .Some(ok_v) = get_reply.get_view("ok") else { return STATUS_ERROR }
+    let .Some(enabled) = ok_v.as_bool() else { return STATUS_ERROR }
+    if enabled {
+        let .Ok(_) = call_json(OP_DECLARE, "{\"key\":\"cdn\",\"type\":\"aws.Cdn\",\"inputs\":{}}") else {
+            return STATUS_ERROR
+        }
+    } else {
+        let .Ok(_) = call_json(OP_DECLARE, "{\"key\":\"direct\",\"type\":\"aws.Direct\",\"inputs\":{}}") else {
+            return STATUS_ERROR
+        }
+    }
+    STATUS_OK
+}
+
+priv fn run_read_rounds() -> u32 needs { TmAbi } {
+    let .Ok(r1) = call_json(OP_READ, "{\"key\":\"ami\",\"type\":\"aws.Ami\",\"inputs\":{\"name\":\"al2023\"}}") else {
+        return STATUS_ERROR
+    }
+    if r1.get_view("wait") is .Some(_) {
+        return STATUS_WAIT
+    }
+    let .Some(ok1) = r1.get_view("ok") else { return STATUS_ERROR }
+    let .Some(ami) = ok1.as_str() else { return STATUS_ERROR }
+    let .Ok(_) = call_json(OP_DECLARE, "{\"key\":\"vm\",\"type\":\"aws.Vm\",\"inputs\":{\"ami\":\"$ami\"}}") else {
+        return STATUS_ERROR
+    }
+    STATUS_OK
+}
+
+priv fn run_known_ref_dep() -> u32 needs { TmAbi } {
+    let .Ok(vpc_reply) = call_json(OP_DECLARE, "{\"key\":\"vpc\",\"type\":\"aws.Vpc\",\"inputs\":{}}") else {
+        return STATUS_ERROR
+    }
+    let .Some(vpc_ref) = extract_ref(vpc_reply) else { return STATUS_ERROR }
+    let .Ok(get_reply) = call_json(OP_REF_GET, "{\"ref\":$vpc_ref,\"kind\":\"value\"}") else {
+        return STATUS_ERROR
+    }
+    if get_reply.get_view("cut") is .Some(_) {
+        return STATUS_CUT
+    }
+    let .Ok(_) = call_json(OP_DECLARE, "{\"key\":\"subnet\",\"type\":\"aws.Subnet\",\"inputs\":{}}") else {
+        return STATUS_ERROR
+    }
+    STATUS_OK
+}
+
+priv fn run_driver_secret_http(input: std.json.Value) -> u32 needs { TmAbi } {
+    let .Some(sid_v) = input.get_view("secret_id") else { return STATUS_ERROR }
+    let .Some(sid) = sid_v.as_u64() else { return STATUS_ERROR }
+
+    // Transform secret with base64 in the host vault; guest only receives a new handle ID.
+    let .Ok(b64_reply) = call_json(OP_SECRET_TRANSFORM, "{\"id\":$sid,\"op\":\"base64\"}") else {
+        return STATUS_ERROR
+    }
+    let .Some(b64_id) = extract_secret_id(b64_reply) else {
+        let _ = write_out(b64_reply.encode())
+        return STATUS_ERROR
+    }
+
+    // Join "Basic " + base64(secret) in the host vault.
+    let .Ok(join_reply) = call_json(OP_SECRET_JOIN, "{\"parts\":[\"Basic \",{\"$$secret\":$b64_id}]}") else {
+        return STATUS_ERROR
+    }
+    let .Some(auth_id) = extract_secret_id(join_reply) else {
+        let _ = write_out(join_reply.encode())
+        return STATUS_ERROR
+    }
+
+    // Send HTTP_FETCH with the secret handle in Authorization header and raw secret handle in body,
+    // and ask the host to seal `data.token` in the response before returning to Wasm!
+    let req = "{\"method\":\"POST\",\"url\":\"https://api.example.test/v1/tokens\",\"headers\":{\"Authorization\":{\"$$secret\":$auth_id}},\"body\":{\"key\":{\"$$secret\":$sid}},\"seal\":[\"data.token\"]}"
+    let .Ok(http_reply) = call_json(OP_HTTP_FETCH, req) else {
+        return STATUS_ERROR
+    }
+    let _ = write_out(http_reply.encode())
+    STATUS_OK
+}
+
+priv fn run_driver_cap_denied() -> u32 needs { TmAbi } {
+    let .Ok(reply) = call_json(OP_ENV_GET, "{\"name\":\"HOME\"}") else {
+        return STATUS_ERROR
+    }
+    let _ = write_out(reply.encode())
+    STATUS_OK
+}
+
+@export("tm_abi_version")
+pub fn tm_abi_version() -> u32 {
+    1u32
+}
+
+@export("tm_run")
+pub fn tm_run(input_len: u32) -> u32 needs { TmAbi } {
+    let raw = read_input(input_len)
+    let input: std.json.Value = try { std.json.Value.parse_bytes(raw)? } catch {
+        _ => {
+            let _ = write_out("{\"error\":\"bad input json\"}")
+            return STATUS_ERROR
+        },
+    }
+    let mode: str = match input.get_view("mode") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if mode == "echo_stage" {
+        return run_echo_stage()
+    }
+    if mode == "scoped_cut" {
+        return run_scoped_cut()
+    }
+    if mode == "swallow_cut" {
+        return run_swallow_cut()
+    }
+    if mode == "bool_preview" {
+        return run_bool_preview()
+    }
+    if mode == "read_rounds" {
+        return run_read_rounds()
+    }
+    if mode == "known_ref_dep" {
+        return run_known_ref_dep()
+    }
+    if mode == "driver_secret_http" {
+        return run_driver_secret_http(input)
+    }
+    if mode == "driver_cap_denied" {
+        return run_driver_cap_denied()
+    }
+    let _ = write_out("{\"error\":\"unknown mode\"}")
+    STATUS_ERROR
+}

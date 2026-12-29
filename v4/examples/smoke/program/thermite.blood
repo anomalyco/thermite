@@ -1,0 +1,44 @@
+/// Smoke-test Thermite v4 stack program exercising `tm.Plan`, `tm.Secrets`,
+/// `tm.Ref"..."`, `tm.SecretText"..."`, `tm.Json"""..."""`, and `tm.component`.
+namespace smoke.program
+
+pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.JsonError } {
+    let stage = tm.Plan.stage()
+    let aws = tm.Plan.instance("aws", tm.json_obj([("region", tm.json_str("us-east-1"))]))
+
+    let bucket = tm.Plan.declare(
+        aws,
+        "Bucket",
+        "assets",
+        tm.json_obj([("stage", tm.json_str(stage))]),
+        tm.Options { protect: stage == "prod" },
+    )
+    let domain = bucket.ref_field<str>("domain") ?? tm.Ref.lit<str>("assets.example.com")
+    let arn = bucket.ref_field<str>("arn") ?? tm.Ref.lit<str>("arn:aws:s3:::assets")
+    let url = tm.Ref"https://${domain}/v1"
+
+    let tok = tm.secret("API_TOKEN")
+    let auth = tm.SecretText"Bearer $tok".seal()
+    let auth_b64 = auth.to_base64()
+
+    let policy = tm.Json"""
+        {"Resource": ${arn}, "Auth": ${auth_b64}, "Stage": ${stage}}
+        """?
+
+    tm.component("optional-db") {
+        try {
+            let db = tm.Plan.declare(aws, "Db", "main", tm.json_obj([]), tm.Options {})
+            if db.ref_field<str>("endpoint") is .Some(ep) {
+                let resolved = ep.get()?
+                let _ = tm.Plan.declare(aws, "Record", "db-dns", tm.json_obj([("target", tm.json_str(resolved))]), tm.Options {})
+            }
+        }
+    }
+
+    let _ = tm.Plan.declare(aws, "Policy", "web", policy, tm.Options {})
+
+    tm.json_obj([
+        ("stage", tm.json_str(stage)),
+        ("url", url.to_wire()),
+    ])
+}

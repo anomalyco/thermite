@@ -1,0 +1,212 @@
+namespace codegen
+
+/// Failure returned when a manifest or types.json cannot be parsed or generated.
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+/// Config field class from `manifest.json`.
+@derive(Copy, Eq)
+pub enum ConfigClass {
+    Target
+    Access
+    /// Set only via environment variable; rejected in code and omitted from `Config`.
+    Machine
+}
+
+/// One config field in `manifest.json`.
+pub struct ConfigField {
+    pub name: str
+    pub ty: str
+    pub class: ConfigClass
+    pub required: bool
+    pub secret: bool
+    pub fallback: Option<str>
+    pub env: Option<str>
+}
+
+/// Parsed subset of `manifest.json` needed for `client.blood`.
+pub struct Manifest {
+    pub name: str
+    pub config: Vec<ConfigField>
+}
+
+/// Whether a prop or field accepts a secret handle.
+@derive(Copy, Eq)
+pub enum SecretRule {
+    No
+    Required
+    Allowed
+}
+
+/// Schema node kind in `types.json`.
+@derive(Copy, Eq)
+pub enum SpecKind {
+    Any
+    Str
+    Num
+    Bool
+    Asset
+    Enum
+    List
+    Map
+    Object
+    Union
+}
+
+/// How a `union` spec is discriminated.
+@derive(Copy, Eq)
+pub enum TagKind {
+    Fits
+    /// Self-discriminated by a field inside each object form (`"by"`).
+    Own
+    /// Discriminated by a sibling field (`"on"`).
+    Beside
+}
+
+/// One field of an `object` spec.
+pub struct Field {
+    pub name: str
+    pub spec: Spec
+    pub required: bool
+    pub secret: Option<SecretRule>
+}
+
+/// One named form of a `union` spec.
+pub struct UnionForm {
+    pub name: str
+    pub spec: Spec
+}
+
+/// Recursive type specification from `types.json` (uses `Vec` to break inline cycles).
+pub struct Spec {
+    pub kind: SpecKind
+    pub values: Vec<str>
+    pub item: Vec<Spec>
+    pub fields: Vec<Field>
+    pub forms: Vec<UnionForm>
+    pub tag_kind: TagKind
+    pub tag: str
+}
+
+pub fn spec_of(kind: SpecKind) -> Spec {
+    Spec {
+        kind,
+        values: [],
+        item: [],
+        fields: [],
+        forms: [],
+        tag_kind: .Fits,
+        tag: "",
+    }
+}
+
+pub fn spec_list(move inner: Spec) -> Spec {
+    let s = spec_of(.List)
+    s.item.push(move inner)
+    s
+}
+
+pub fn spec_map(move inner: Spec) -> Spec {
+    let s = spec_of(.Map)
+    s.item.push(move inner)
+    s
+}
+
+/// One resource prop or read argument.
+pub struct PropDef {
+    pub name: str
+    pub spec: Spec
+    pub required: bool
+    pub replace: bool
+    pub secret: SecretRule
+    pub write_only: bool
+}
+
+/// One resource output.
+pub struct OutputDef {
+    pub name: str
+    pub spec: Spec
+    pub secret: bool
+    pub nullable: bool
+}
+
+/// A resource schema entry.
+pub struct ResourceDef {
+    pub props: Vec<PropDef>
+    pub outputs: Vec<OutputDef>
+}
+
+/// A read schema entry (`kind: "read"`).
+pub struct ReadDef {
+    pub args: Vec<PropDef>
+    pub result: Spec
+    pub secret: bool
+}
+
+pub enum TypeDef {
+    Resource(ResourceDef)
+    Read(ReadDef)
+}
+
+/// One parsed entry from `types.json`.
+pub struct TypeEntry {
+    /// Exact v3 wire type name, e.g. `"cloudflare.workers.Script"` or `"http.Request"`.
+    pub full_name: str
+    /// Raw service segment (e.g. `"workers"`, `"aiGateway"`), or `""` for flat 2-segment entries.
+    pub service: str
+    /// Leaf name after the last dot (e.g. `"Script"`, `"getZone"`, `"Request"`).
+    pub leaf: str
+    pub def: TypeDef
+}
+
+/// Generator options.
+pub struct Options {
+    /// Requested services (raw or snake_case). Empty means generate all services (and flat entries).
+    /// Include `"resources"` or `""` to also emit flat 2-segment entries when filtering.
+    pub services: Vec<str> = []
+    /// Whether to emit `<plugin>/client.blood`.
+    pub emit_client: bool = true
+}
+
+/// One generated `.blood` file, with path relative to the output directory (e.g. `"aws/s3.blood"`).
+pub struct GeneratedFile {
+    pub path: str
+    pub content: str
+    pub lines: u64
+}
+
+/// Record of a schema position that fell back to `std.json.Value`.
+pub struct Fallback {
+    pub path: str
+    pub reason: str
+}
+
+/// Summary statistics from a generation run.
+pub struct Stats {
+    pub plugin: str
+    pub services_emitted: u64 = 0
+    pub has_flat: bool = false
+    pub resources: u64 = 0
+    pub reads: u64 = 0
+    pub structs_emitted: u64 = 0
+    pub enums_emitted: u64 = 0
+    pub files: u64 = 0
+    pub lines: u64 = 0
+    pub fallback_any: u64 = 0
+    pub fallback_union_on: u64 = 0
+    pub fallback_union_fits: u64 = 0
+    pub fallback_output_complex: u64 = 0
+    pub fallback_other: u64 = 0
+    pub fallbacks: Vec<Fallback> = []
+}
+
+/// Result of `codegen.generate`.
+pub struct Output {
+    pub files: Vec<GeneratedFile>
+    pub stats: Stats
+}

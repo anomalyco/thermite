@@ -1,0 +1,627 @@
+/// Built-in `build` plugin: `build.Build`.
+///
+/// Computes a deterministic `sha256:` key and normalized output `path` purely at
+/// plan time using `std.crypto.sha256` (no hand-rolled SHA-256 and no `tm.Crypto`
+/// capability needed). During apply, checks `<output>.thermite-build.json` and
+/// skips re-running when both `key` and the output's content hash match.
+namespace build
+
+pub const SOURCE: str = "builtin:build"
+
+priv const NOTE: str = ".thermite-build.json"
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "build",
+  "contract": 1,
+  "config": {},
+  "ctx": "local",
+  "caps": ["fs", "process", "env"],
+  "types": {
+    "build.Build": {
+      "props": {
+        "command": { "type": { "list": "string" }, "required": true },
+        "output": { "type": "string", "required": true },
+        "cwd": { "type": "string" },
+        "env": { "type": { "map": "string" }, "secret": "allowed" },
+        "inherit": { "type": { "list": "string" } },
+        "inputs": { "type": "any" },
+        "timeoutMs": { "type": "number" }
+      },
+      "outputs": {
+        "key": { "type": "string" },
+        "path": { "type": "string" },
+        "hash": { "type": "string", "restore": true }
+      },
+      "effect": true,
+      "errors": [
+        "build.Failed",
+        "build.NotFound",
+        "build.TimedOut",
+        "build.NoOutput"
+      ],
+      "delete": { "kind": "none" },
+      "recovery": "upsert",
+      "plan": true
+    }
+  }
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Fs, .Process, .Env]
+}
+
+// ---------------------------------------------------------------------------
+// Pure key & path helpers (matching `plugins/build/lib/key.js`)
+// ---------------------------------------------------------------------------
+
+priv fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    std.json.Value.List { items }
+}
+
+priv fn refuse(message: str, fix: str) -> std.json.Value {
+    let inner = std.json.object()
+    inner.push("message", std.json.Value.Str { value: message.clone() })
+    inner.push("fix", std.json.Value.Str { value: fix.clone() })
+    let outer = std.json.object()
+    outer.push("refuse", inner.finish())
+    outer.finish()
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn quote_json_str(s: str) -> str {
+    (std.json.Value.Str { value: s.clone() }).encode()
+}
+
+/// Canonical JSON text with sorted object keys. Assets become their content
+/// hash and secrets their fingerprint; returns `.None` when any part is pending
+/// or a secret has no fingerprint yet.
+priv fn canonical(value: std.json.Value) -> Option<str> {
+    match value {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let parts: Vec<str> = []
+            for i in 0u64..n {
+                let .Some(inner) = canonical(std.buf.get(items, i)) else { return .None }
+                parts.push(inner)
+            }
+            .Some("[${std.text.join(parts, ",")}]")
+        }
+        .Object { keys, .. } => {
+            if value.get_view(r#"$pending"#) is .Some(_) {
+                return .None
+            }
+            if value.get_view(r#"$secret"#) is .Some(_) {
+                let .Some(fp_v) = value.get_view("fingerprint") else { return .None }
+                let .Some(fp) = fp_v.as_str() else { return .None }
+                let depth = match value.get_view("json") {
+                    .Some(jv) => if jv.is_null() { "0" } else { jv.encode() }
+                    .None => "0"
+                }
+                return .Some(quote_json_str("secret $fp $depth"))
+            }
+            if value.get_view(r#"$join"#) is .Some(jv) {
+                return canonical(jv)
+            }
+            if value.get_view(r#"$asset"#) is .Some(_) {
+                let h = match value.get_view("hash") {
+                    .Some(hv) => hv.as_str() ?? "undefined"
+                    .None => "undefined"
+                }
+                return .Some(quote_json_str("asset $h"))
+            }
+            let n = std.buf.len(keys)
+            let sorted: Vec<str> = []
+            for i in 0u64..n {
+                sorted.push(std.buf.get(keys, i).clone())
+            }
+            sorted.sort()
+            let parts: Vec<str> = []
+            for name in sorted {
+                if value.get_view(name) is .Some(v) {
+                    let .Some(inner) = canonical(v) else { return .None }
+                    parts.push("${quote_json_str(name)}:$inner")
+                }
+            }
+            .Some("{${std.text.join(parts, ",")}}")
+        }
+        _ => .Some(value.encode())
+    }
+}
+
+/// Digest of everything the program declares the build is made from.
+/// Inherited host env values are intentionally excluded so `plan()` stays pure.
+pub fn key_of(props: std.json.Value) -> Option<str> {
+    let o = std.json.object()
+    o.push("command", match props.get_view("command") {
+        .Some(v) => v.to_owned()
+        .None => std.json.Value.Null
+    })
+    o.push("cwd", match props.get_view("cwd") {
+        .Some(v) if !v.is_null() => v.to_owned()
+        _ => std.json.Value.Str { value: "." }
+    })
+    o.push("env", match props.get_view("env") {
+        .Some(v) if !v.is_null() => v.to_owned()
+        _ => empty_obj()
+    })
+    o.push("inherit", match props.get_view("inherit") {
+        .Some(v) if !v.is_null() => v.to_owned()
+        _ => empty_list()
+    })
+    o.push("inputs", match props.get_view("inputs") {
+        .Some(v) => v.to_owned()
+        .None => std.json.Value.Null
+    })
+    o.push("output", match props.get_view("output") {
+        .Some(v) => v.to_owned()
+        .None => std.json.Value.Null
+    })
+    let .Some(text) = canonical(o.finish()) else { return .None }
+    .Some("sha256:${sha256_hex(text)}")
+}
+
+/// Normalized output path relative to the stack directory (`output` resolved from `cwd`).
+pub fn path_of(props: std.json.Value) -> Option<str> {
+    let cwd = match props.get_view("cwd") {
+        .Some(v) if !v.is_null() => match v.as_str() {
+            .Some(s) => s
+            .None => return .None
+        }
+        _ => "."
+    }
+    let .Some(out_v) = props.get_view("output") else { return .None }
+    let .Some(output) = out_v.as_str() else { return .None }
+    let from = if output.starts_with("/") { output } else { "$cwd/$output" }
+    let abs = from.starts_with("/")
+    let parts: Vec<str> = []
+    for part in from.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." {
+            parts.truncate(parts.len() - 1)
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    if abs {
+        .Some("/${std.text.join(parts, "/")}")
+    } else if parts.is_empty() {
+        .Some(".")
+    } else {
+        .Some(std.text.join(parts, "/"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver helpers
+// ---------------------------------------------------------------------------
+
+priv fn map_fs_err(e: tm.DriverError) -> tm.DriverError {
+    tm.DriverError.msg("${e.code}: ${e.message}")
+}
+
+priv fn tail(text: str, max_lines: u64) -> str {
+    let trimmed = std.text.trim_end(text)
+    if trimmed.is_empty() { return "" }
+    let parts = trimmed.split("\n")
+    if parts.len() <= max_lines { return trimmed }
+    let start = parts.len() - max_lines
+    let kept: Vec<str> = []
+    for i in start..parts.len() {
+        kept.push(parts[i].clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn as_str_list(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                let .Some(s) = std.buf.get(items, i).as_str() else { return .None }
+                out.push(s)
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn environment_of(props: std.json.Value) -> Vec<(str, std.json.Value)> needs { tm.Env } fails { tm.DriverError } {
+    let merged = Map.new<str, std.json.Value>()
+    if tm.Env.get("PATH")? is .Some(p) {
+        merged.insert("PATH", std.json.Value.Str { value: p })
+    }
+    if props.get_view("inherit") is .Some(inh) {
+        if as_str_list(inh) is .Some(names) {
+            for name in names {
+                if tm.Env.get(name)? is .Some(val) {
+                    merged.insert(name.clone(), std.json.Value.Str { value: val })
+                }
+            }
+        }
+    }
+    if props.get_view("env") is .Some(ev) {
+        if ev is .Object { keys, values } {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                merged.insert(std.buf.get(keys, i).clone(), std.buf.get(values, i).clone())
+            }
+        }
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    merged.for_each { k, v =>
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+priv fn run_build(argv: Vec<str>, props: std.json.Value) needs { tm.Process, tm.Env } fails { tm.DriverError } {
+    if argv.is_empty() {
+        fail tm.DriverError.msg("build command must not be empty")
+    }
+    let cwd: Option<str> = match props.get_view("cwd") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let timeout_ms: Option<u64> = match props.get_view("timeoutMs") {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    let joined = std.text.join(argv, " ")
+    let prog = argv[0].clone()
+    let req = tm.ExecRequest {
+        command: argv.clone()
+        cwd: cwd.clone()
+        env: environment_of(props)?
+        stdin: .None
+        timeout_ms
+    }
+    let ran = try {
+        tm.Process.exec(req)?
+    } catch {
+        e => {
+            if e.code == "not_found" || e.code == "ENOENT" {
+                let where_msg = match cwd {
+                    .Some(d) => ", or no directory $d to run it in"
+                    .None => ""
+                }
+                fail tm.DriverError.typed("build.NotFound", "there is no program $prog$where_msg")
+            } else if e.code == "timed_out" || e.code == "ETIMEDOUT" {
+                fail tm.DriverError.typed("build.TimedOut", "$joined ran past its timeout and was stopped")
+            } else {
+                fail tm.DriverError.msg(e.message)
+            }
+        }
+    }
+    let ok = match ran.code {
+        .Some(c) => c == 0i32
+        .None => false
+    }
+    if !ok {
+        let how = match ran.code {
+            .Some(c) => "exited with $c"
+            .None => "was ended by signal ${ran.signal.clone() ?? "unknown"}"
+        }
+        let err_tail = tail(ran.stderr, 30)
+        let msg_tail = if err_tail.is_empty() { tail(ran.stdout, 30) } else { err_tail }
+        let suffix = if msg_tail.is_empty() { "" } else { ":\n$msg_tail" }
+        fail tm.DriverError.typed("build.Failed", "$joined $how$suffix")
+    }
+}
+
+priv fn walk_dir(folder: str, prefix: str, mut acc: std.bytes.Bytes) needs { tm.Fs } fails { tm.DriverError } {
+    let entries = try { tm.Fs.list(folder)? } catch { e => fail map_fs_err(e) }
+    // Sort explicitly so directory hashes are deterministic regardless of Fs layer ordering.
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let full = "$folder/${entry.name}"
+        if entry.kind == .Directory {
+            walk_dir(full, "$prefix${entry.name}/", mut acc)?
+        } else {
+            let bytes = try { tm.Fs.read_bytes(full)? } catch { e => fail map_fs_err(e) }
+            let d = sha256_hex(bytes.view_of())
+            acc.push_str(prefix)
+            acc.push_str(entry.name)
+            acc.push_byte(0u8)
+            acc.push_str(d)
+            acc.push_byte('\n')
+        }
+    }
+}
+
+/// Content hash of a file or directory, or `.None` when nothing exists at `path`.
+priv fn hash_of(path: str) -> Option<str> needs { tm.Fs } fails { tm.DriverError } {
+    let found = try { tm.Fs.stat(path)? } catch { e => fail map_fs_err(e) }
+    if !found.exists { return .None }
+    if found.kind != .Directory {
+        let bytes = try { tm.Fs.read_bytes(path)? } catch { e => fail map_fs_err(e) }
+        return .Some("sha256:${sha256_hex(bytes.view_of())}")
+    }
+    let acc = std.bytes.Bytes.new()
+    walk_dir(path, "", mut acc)?
+    .Some("sha256:${sha256_hex(acc.view_of())}")
+}
+
+priv struct Note {
+    key: str
+    hash: str
+}
+
+priv fn read_note(path: str) -> Option<Note> needs { tm.Fs } fails { tm.DriverError } {
+    let note_path = "$path$NOTE"
+    let st = try { tm.Fs.stat(note_path)? } catch { e => fail map_fs_err(e) }
+    if !st.exists { return .None }
+    let text = try { tm.Fs.read(note_path)? } catch { _ => return .None }
+    let parsed = try { std.json.Value.parse(text)? } catch { _ => return .None }
+    let key = match parsed.get_view("key") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => return .None
+        }
+        .None => return .None
+    }
+    let hash = match parsed.get_view("hash") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => return .None
+        }
+        .None => return .None
+    }
+    .Some(Note { key, hash })
+}
+
+// ---------------------------------------------------------------------------
+// Driver & pure plan entry points
+// ---------------------------------------------------------------------------
+
+/// Pure plan-time validation and precomputed `key` / `path` outputs.
+pub fn plan(input: std.json.Value) -> std.json.Value {
+    let .Some(props) = input.get_view("props") else { return empty_obj() }
+    if props.get_view("command") is .Some(cmd) {
+        if cmd.is_array() && cmd.len() == 0 {
+            return refuse(
+                "command is an empty list, and a build is a program and its arguments",
+                "write command as [\"program\", \"argument\", ...]",
+            )
+        }
+    }
+    if props.get_view("output") is .Some(out_v) {
+        if out_v.as_str_view() is .Some(s) {
+            if s.is_empty() {
+                return refuse(
+                    "output is empty, and a build has a file or a directory it makes",
+                    "write the path of what the build makes, from its cwd",
+                )
+            }
+        }
+    }
+    let outs = std.json.object()
+    if key_of(props) is .Some(k) {
+        outs.push("key", std.json.Value.Str { value: k })
+    }
+    if path_of(props) is .Some(p) {
+        outs.push("path", std.json.Value.Str { value: p })
+    }
+    let res = std.json.object()
+    res.push("outputs", outs.finish())
+    res.finish()
+}
+
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Fs, tm.Process, tm.Env } fails { tm.DriverError } {
+    let .Some(props) = input.get_view("props") else {
+        fail tm.DriverError.msg("build.apply requires props")
+    }
+    let planned_key: Option<str> = match input.get_view("planned") {
+        .Some(pl) => match pl.get_view("key") {
+            .Some(kv) => kv.as_str()
+            .None => .None
+        }
+        .None => .None
+    }
+    let key = match planned_key {
+        .Some(k) => k
+        .None => match key_of(props) {
+            .Some(k) => k
+            .None => fail tm.DriverError.msg("build.apply could not compute build key (missing planned.key for secret/pending input)")
+        }
+    }
+    let .Some(path) = path_of(props) else {
+        fail tm.DriverError.msg("build.apply requires known string output and cwd")
+    }
+    if read_note(path)? is .Some(before) {
+        if before.key == key {
+            if hash_of(path)? is .Some(live_hash) {
+                if before.hash == live_hash {
+                    let outs = std.json.object()
+                    outs.push("key", std.json.Value.Str { value: key })
+                    outs.push("path", std.json.Value.Str { value: path })
+                    outs.push("hash", std.json.Value.Str { value: before.hash })
+                    let res = std.json.object()
+                    res.push("outputs", outs.finish())
+                    return res.finish()
+                }
+            }
+        }
+    }
+    let .Some(cmd_v) = props.get_view("command") else {
+        fail tm.DriverError.msg("build.Build requires command")
+    }
+    let .Some(argv) = as_str_list(cmd_v) else {
+        fail tm.DriverError.msg("build.Build command must be a list of strings")
+    }
+    run_build(argv, props)?
+    let .Some(hash) = hash_of(path)? else {
+        let joined = std.text.join(argv, " ")
+        fail tm.DriverError.typed(
+            "build.NoOutput",
+            "$joined ran, and there is no $path: output is the path of what the build makes, from its cwd",
+        )
+    }
+    let note = std.json.object()
+    note.push("key", std.json.Value.Str { value: key.clone() })
+    note.push("hash", std.json.Value.Str { value: hash.clone() })
+    let note_text = "${note.finish().encode()}\n"
+    try {
+        tm.Fs.write("$path$NOTE", std.json.Value.Str { value: note_text }, .None)?
+    } catch {
+        e => fail map_fs_err(e)
+    }
+    let outs = std.json.object()
+    outs.push("key", std.json.Value.Str { value: key })
+    outs.push("path", std.json.Value.Str { value: path })
+    outs.push("hash", std.json.Value.Str { value: hash })
+    let res = std.json.object()
+    res.push("outputs", outs.finish())
+    res.finish()
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    let .Some(row) = input.get_view("row") else { return std.json.Value.Null }
+    if row.is_null() { return std.json.Value.Null }
+    let inputs = match row.get_view("inputs") {
+        .Some(v) => v.to_owned()
+        .None => empty_obj()
+    }
+    let outs = std.json.object()
+    let out_path: Option<str> = .None
+    if row.get_view("outputs") is .Some(prev) {
+        if prev is .Object { keys, values } {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                let k = std.buf.get(keys, i).clone()
+                if k == "hash" { continue }
+                let v = std.buf.get(values, i).clone()
+                if k == "path" {
+                    out_path = v.as_str()
+                }
+                outs.push(k, v)
+            }
+        }
+    }
+    let live_hash = match out_path {
+        .Some(p) => match hash_of(p)? {
+            .Some(h) => std.json.Value.Str { value: h }
+            .None => std.json.Value.Null
+        }
+        .None => std.json.Value.Null
+    }
+    outs.push("hash", live_hash)
+    let res = std.json.object()
+    res.push("props", inputs)
+    res.push("outputs", outs.finish())
+    res.finish()
+}
+
+/// Leaves the built artifact on disk and removes the sidecar note if present.
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    if input.get_view("row") is .Some(row) {
+        if row.get_view("outputs") is .Some(outs) {
+            if outs.get_view("path") is .Some(pv) {
+                if pv.as_str() is .Some(p) {
+                    let note_path = "$p$NOTE"
+                    let st = try { tm.Fs.stat(note_path)? } catch { e => fail map_fs_err(e) }
+                    if st.exists {
+                        try { tm.Fs.remove(note_path)? } catch { e => fail map_fs_err(e) }
+                    }
+                }
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+/// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy", "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Fs, tm.Process, tm.Env } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    fail tm.DriverError.new("unknown_fn", "build driver has no function '$fn_name'")
+}
+
+// ---------------------------------------------------------------------------
+// Typed program-facing API
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct Client {
+    pub instance: str
+}
+
+pub fn new() -> Client needs { tm.Plan } {
+    Client { instance: tm.Plan.instance(SOURCE, empty_obj()) }
+}
+
+pub struct BuildArgs {
+    pub command: Vec<str>
+    pub output: str
+    pub cwd: Option<str> = .None
+    pub env: Vec<(str, tm.Text)> = []
+    pub inherit: Vec<str> = []
+    pub inputs: Option<std.json.Value> = .None
+    pub timeout_ms: Option<u64> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+pub struct Build {
+    pub resource_id: str
+    pub key: tm.Ref<str>
+    pub path: tm.Ref<str>
+    pub hash: tm.Ref<str>
+}
+
+priv fn str_list_json(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for x in xs {
+        std.buf.push(mut items, std.json.Value.Str { value: x.clone() })
+    }
+    std.json.Value.List { items }
+}
+
+pub fn build(client: Client, name: str, args: BuildArgs) -> Build needs { tm.Plan } {
+    let p = std.json.object()
+    p.push("command", str_list_json(args.command))
+    p.push("output", std.json.Value.Str { value: args.output.clone() })
+    if args.cwd is .Some(d) {
+        p.push("cwd", std.json.Value.Str { value: d.clone() })
+    }
+    if !args.env.is_empty() {
+        let eobj = std.json.object()
+        for e in args.env {
+            eobj.push(e.0, e.1.to_json())
+        }
+        p.push("env", eobj.finish())
+    }
+    if !args.inherit.is_empty() {
+        p.push("inherit", str_list_json(args.inherit))
+    }
+    if args.inputs is .Some(inp) {
+        p.push("inputs", inp.clone())
+    }
+    if args.timeout_ms is .Some(ms) {
+        p.push("timeoutMs", std.json.Value.from_u64(ms))
+    }
+    let d = tm.Plan.declare(client.instance, "build.Build", name, p.finish(), args.options)
+    Build {
+        resource_id: d.key.clone()
+        key: d.output_ref<str>("key")
+        path: d.output_ref<str>("path")
+        hash: d.output_ref<str>("hash")
+    }
+}

@@ -1,0 +1,186 @@
+/// Shared `thermite_abi = 1` constants, opcodes, and JSON reply envelope helpers.
+namespace tm.host
+
+pub const THERMITE_ABI_VERSION: u32 = 1u32
+
+// Guest `tm_run` return status codes.
+pub const STATUS_OK: u32 = 0u32
+pub const STATUS_CUT: u32 = 1u32
+pub const STATUS_WAIT: u32 = 2u32
+pub const STATUS_ERROR: u32 = 3u32
+
+// Transport error codes returned by `tm_output_write` and `tm_host_call` (always < 0).
+pub const ERR_INVALID_LEN: i32 = -1
+pub const ERR_OUT_OF_BOUNDS: i32 = -2
+pub const ERR_PAYLOAD_TOO_LARGE: i32 = -3
+pub const ERR_INVALID_UTF8: i32 = -4
+pub const ERR_REPLY_TOO_LARGE: i32 = -5
+
+// Program (`PlanSession`) opcodes.
+pub const OP_STAGE: i32 = 1
+pub const OP_INSTANCE: i32 = 2
+pub const OP_DECLARE: i32 = 3
+pub const OP_READ: i32 = 4
+pub const OP_REF_LIT: i32 = 5
+pub const OP_REF_JOIN: i32 = 6
+pub const OP_REF_GET: i32 = 7
+pub const OP_COMPONENT_ENTER: i32 = 8
+pub const OP_COMPONENT_EXIT: i32 = 9
+pub const OP_SECRET_GET: i32 = 10
+pub const OP_SECRET_JOIN: i32 = 11
+pub const OP_SECRET_TRANSFORM: i32 = 12
+pub const OP_ASSET: i32 = 13
+pub const OP_STACK_OUTPUTS: i32 = 14
+pub const OP_FAIL: i32 = 15
+
+// Driver (`DriverSession`) opcodes (also accepts OP_SECRET_JOIN and OP_SECRET_TRANSFORM).
+pub const OP_HTTP_FETCH: i32 = 101
+pub const OP_CRYPTO: i32 = 102
+pub const OP_FS: i32 = 103
+pub const OP_ENV_GET: i32 = 104
+pub const OP_PROCESS_EXEC: i32 = 105
+pub const OP_CLOCK: i32 = 106
+pub const OP_ZIP: i32 = 107
+
+/// Canonical JSON marker key for an opaque host-side secret handle (`{"$secret": id}`).
+pub const SECRET_KEY: str = "$$secret"
+/// Canonical JSON marker key for a host-side concatenation (`{"$join": [...]}`).
+pub const JOIN_KEY: str = "$$join"
+/// Canonical JSON marker key for a host-side JSON serialization (`{"$json": value}`).
+pub const JSON_KEY: str = "$$json"
+/// Canonical JSON marker key for a plan-time ref (`{"$ref": id}`).
+pub const REF_KEY: str = "$$ref"
+
+pub fn json_str(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn json_bool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn json_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn json_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in move items {
+        std.buf.push(mut b, move item)
+    }
+    .List { items: move b }
+}
+
+pub fn json_secret_ref(id: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push(SECRET_KEY, json_u64(id))
+    o.finish()
+}
+
+pub fn json_field_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+pub fn json_field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_u64()
+}
+
+pub fn json_field_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+pub fn json_field_cloned(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    .Some(v.to_owned())
+}
+
+pub fn parse_req_json(req: [u8]) -> Result<std.json.Value, str> {
+    if req.is_empty() {
+        return .Ok(std.json.object().finish())
+    }
+    let v: std.json.Value = try { std.json.Value.parse_bytes(req)? } catch {
+        bad => return .Err(bad.format()),
+    }
+    .Ok(move v)
+}
+
+pub fn encode_reply(v: std.json.Value) -> Vec<u8> {
+    std.bytes.of_str(v.encode())
+}
+
+pub fn reply_ok(value: std.json.Value) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("ok", value)
+    encode_reply(o.finish())
+}
+
+pub fn reply_cut(value: std.json.Value) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("cut", value)
+    encode_reply(o.finish())
+}
+
+pub fn reply_wait(value: std.json.Value) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("wait", value)
+    encode_reply(o.finish())
+}
+
+pub fn reply_err(code: str, message: str, fix: str) -> Vec<u8> {
+    let inner = std.json.object()
+    inner.push("code", json_str(code))
+    inner.push("message", json_str(message))
+    inner.push("fix", json_str(fix))
+    let o = std.json.object()
+    o.push("err", inner.finish())
+    encode_reply(o.finish())
+}
+
+/// Extract a secret handle ID from either `u64` or `{"$secret": u64}`.
+pub fn extract_secret_handle(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(id) {
+        return .Some(id)
+    }
+    if v.is_object() && v.len() == 1u64 {
+        return json_field_u64(v, SECRET_KEY)
+    }
+    .None
+}
+
+/// Returns true if `haystack` contains `needle` as a contiguous byte slice.
+pub fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let last: u64 = haystack.len() - needle.len()
+    let first: u8 = needle[0]
+    let i: u64 = 0u64
+    while i <= last {
+        if haystack[i] == first {
+            let matched: bool = true
+            let j: u64 = 1u64
+            while j < needle.len() {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}

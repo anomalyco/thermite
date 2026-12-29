@@ -1,0 +1,169 @@
+namespace codegen
+
+test "to_snake and to_pascal handle camelCase, acronyms, hyphens, and digits" {
+    assert to_snake_raw("compatibilityDate") == "compatibility_date"
+    assert to_snake_raw("previewsEnabled") == "previews_enabled"
+    assert to_snake_raw("s3Bucket") == "s3_bucket"
+    assert to_snake_raw("APIKey") == "api_key"
+    assert to_snake_raw("max-age") == "max_age"
+    assert to_snake_raw("600") == "f_600"
+    assert to_snake_raw("0rtt") == "f_0rtt"
+    assert to_snake_raw("") == "value"
+
+    assert to_pascal_raw("plain_text") == "PlainText"
+    assert to_pascal_raw("r2_bucket") == "R2Bucket"
+    assert to_pascal_raw("0rtt") == "V0rtt"
+    assert to_pascal_raw("getZone") == "GetZone"
+    assert to_pascal_raw("ai_search_namespace") == "AiSearchNamespace"
+    assert to_pascal_raw("s3Bucket") == "S3Bucket"
+}
+
+test "keyword escaping and reserved type names" {
+    assert to_snake("region") == "r#region"
+    assert to_snake("namespace") == "r#namespace"
+    assert to_snake("match") == "r#match"
+    assert to_snake("test") == "r#test"
+    assert to_snake("mut") == "r#mut"
+    assert to_snake("move") == "r#move"
+    assert to_snake("type") == "type"
+    assert to_snake("service") == "service"
+    assert to_snake("default") == "default"
+    assert safe_type_name("Self") == "SelfType"
+    assert safe_type_name("Option") == "OptionType"
+    assert safe_type_name("String") == "StringType"
+    assert safe_type_name("Bucket") == "Bucket"
+}
+
+test "cap_ident stays within IDENT_MAX and is deterministic" {
+    let long: str = ""
+    for _ in 0..20 {
+        long.push("VeryLongSegment")
+    }
+    let a = cap_ident(long, IDENT_CAP)
+    let b = cap_ident(long, IDENT_CAP)
+    assert a == b
+    assert a.len() == IDENT_CAP
+    assert a.len() <= IDENT_MAX
+    let other = "${long}X"
+    assert cap_ident(other, IDENT_CAP) != a
+}
+
+test "quote_str escapes quotes, backslashes, newlines, and dollar signs" {
+    assert quote_str("hello") == "\"hello\""
+    assert quote_str("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert quote_str("a\nb") == "\"a\\nb\""
+    assert quote_str(r"$ref") == r#""$$ref""#
+}
+
+test "client generation omits machine config and preserves wire keys" {
+    let manifest = r#"{
+        "name": "aws",
+        "contract": 1,
+        "config": {
+            "region": { "type": "string", "class": "target", "default": "us-east-1" },
+            "secretAccessKey": { "type": "string", "class": "access", "secret": true },
+            "profile": { "type": "string", "class": "machine", "env": "AWS_PROFILE" }
+        }
+    }"#
+    let out = generate(manifest, "{}", Options {})?
+    assert out.files.len() == 1
+    assert out.files[0].path == "aws/client.blood"
+    let c = out.files[0].content
+    assert c.contains("pub r#region: Option<str> = .None")
+    assert c.contains("pub secret_access_key: Option<tm.Secret> = .None")
+    assert !c.contains("profile")
+    assert c.contains("\"secretAccessKey\"")
+    assert c.contains("\"region\"")
+    assert c.contains("tm.Plan.instance(\"aws\"")
+}
+
+test "lazy service filtering, options collision, by-union, secrets, and reads" {
+    let manifest = r#"{ "name": "demo", "contract": 1, "config": {} }"#
+    let types = r#"{
+        "$defaults": { "errors": [] },
+        "demo.getInfo": {
+            "kind": "read",
+            "args": {},
+            "result": { "object": { "version": "string" } }
+        },
+        "demo.ignored.Thing": {
+            "props": { "x": { "type": "string" } },
+            "outputs": {}
+        },
+        "demo.app.Worker": {
+            "props": {
+                "compatibilityDate": { "type": "string", "required": true },
+                "options": { "type": "boolean" },
+                "bundle": { "type": "asset" },
+                "bindings": {
+                    "type": {
+                        "map": {
+                            "by": "type",
+                            "union": {
+                                "ai": { "object": {} },
+                                "plain_text": { "object": { "text": { "type": "string", "required": true } } },
+                                "secret_text": { "object": { "text": { "type": "string", "required": true, "secret": true } } }
+                            }
+                        }
+                    }
+                }
+            },
+            "outputs": {
+                "id": { "type": "string" },
+                "token": { "type": "string", "secret": true }
+            }
+        },
+        "demo.app.getSecret": {
+            "kind": "read",
+            "secret": true,
+            "args": {
+                "secretId": { "type": "string", "required": true },
+                "versionId": "string"
+            },
+            "result": {
+                "object": {
+                    "arn": "string",
+                    "secretString": { "type": "string", "secret": true }
+                }
+            }
+        },
+        "demo.app.findSecret": {
+            "kind": "read",
+            "args": { "secretId": { "type": "string", "required": true } },
+            "result": { "object": { "arn": "string" } }
+        },
+        "demo.app.findItems": {
+            "kind": "read",
+            "args": {},
+            "result": { "list": { "object": { "id": "string" } } }
+        }
+    }"#
+
+    let out = generate(manifest, types, Options { services: ["app"] })?
+    assert out.files.len() == 2
+    assert out.files[0].path == "demo/client.blood"
+    assert out.files[1].path == "demo/app.blood"
+    assert out.stats.services_emitted == 1
+    assert !out.stats.has_flat
+    assert out.stats.resources == 1
+    assert out.stats.reads == 3
+
+    let s = out.files[1].content
+    assert s.contains("namespace demo.app")
+    assert s.contains("\"demo.app.Worker\"")
+    assert s.contains("\"compatibilityDate\"")
+    assert s.contains("pub options: Option<tm.Ref<bool>> = .None")
+    assert s.contains("pub tm_options: tm.Options = tm.Options {}")
+    assert s.contains("pub bundle: Option<tm.Asset> = .None")
+    assert s.contains("pub id: tm.Ref<str>")
+    assert s.contains("pub token: tm.Secret")
+    assert !s.contains("tm.Ref<tm.Secret>")
+    assert s.contains("pub enum WorkerBinding")
+    assert s.contains("    Ai\n")
+    assert s.contains("text: tm.Secret")
+    assert s.contains("pub fn get_secret(client: demo.Client, args: GetSecretArgs) -> GetSecretResult needs { tm.Plan } fails { tm.Wait, tm.PlanError }")
+    assert s.contains("pub secret_string: tm.Secret")
+    assert s.contains("pub version_id: Option<str> = .None")
+    assert s.contains("pub fn find_secret(client: demo.Client, args: FindSecretArgs) -> Option<FindSecretResult> needs { tm.Plan } fails { tm.Wait, tm.PlanError }")
+    assert s.contains("pub fn find_items(client: demo.Client) -> Vec<FindItemsResultItem> needs { tm.Plan } fails { tm.Wait, tm.PlanError }")
+}

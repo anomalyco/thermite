@@ -1,0 +1,989 @@
+namespace codegen
+
+@derive(Copy, Eq)
+priv enum InputMode {
+    /// Resource prop: scalars are `tm.Ref<T>`.
+    Prop
+    /// Read argument: scalars are plain `T` (reads execute at plan time on known values).
+    Arg
+}
+
+@derive(Copy, Eq)
+priv enum EncKind {
+    Ref
+    Secret
+    Asset
+    Json
+    PlainStr
+    PlainBool
+    PlainNum
+    Fn
+}
+
+priv struct EncType {
+    ty: str
+    kind: EncKind
+    helper: str
+}
+
+@derive(Copy, Eq)
+priv enum DecKind {
+    Secret
+    Json
+    Str
+    Bool
+    Num
+    Fn
+}
+
+priv struct DecType {
+    ty: str
+    kind: DecKind
+    helper: str
+}
+
+priv struct EmitCtx {
+    plugin_ns: str
+    plugin_wire: str
+    used: Set<str>
+    enc_cache: Map<str, str>
+    dec_cache: Map<str, str>
+    decls: std.bytes.Bytes
+    helper_seq: u64
+    stats: Stats
+}
+
+priv fn count_lines(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' { n += 1 }
+    }
+    if s.byte(s.len() - 1) != '\n' { n += 1 }
+    n
+}
+
+priv fn record_fallback(mut stats: Stats, path: str, reason: str) {
+    if reason == "any" { stats.fallback_any += 1 }
+    else if reason == "union_on" { stats.fallback_union_on += 1 }
+    else if reason == "union_fits" { stats.fallback_union_fits += 1 }
+    else if reason == "output_complex" { stats.fallback_output_complex += 1 }
+    else { stats.fallback_other += 1 }
+    // Keep non-`any` and non-`output_complex` fallback details (plus a small sample cap).
+    if reason != "any" && reason != "output_complex" && stats.fallbacks.len() < 200 {
+        stats.fallbacks.push(Fallback { path: path.clone(), reason: reason.clone() })
+    }
+}
+
+priv fn singular_hint(hint: str) -> str {
+    if hint.len() > 2 && hint.ends_with("s") && !hint.ends_with("ss") && !hint.ends_with("us") && !hint.ends_with("is") {
+        if hint.ends_with("ies") && hint.len() > 4 {
+            let stem = hint[0..(hint.len() - 3)].clone()
+            return "${stem}y"
+        }
+        return hint[0..(hint.len() - 1)].clone()
+    }
+    "${hint}Item"
+}
+
+priv fn alloc_type(mut ctx: EmitCtx, hint: str) -> str {
+    let base = safe_type_name(hint)
+    alloc_unique(mut ctx.used, base, false)
+}
+
+priv fn alloc_helper(mut ctx: EmitCtx, prefix: str) -> str {
+    ctx.helper_seq += 1
+    let base = "${prefix}_${ctx.helper_seq}"
+    alloc_unique(mut ctx.used, base, true)
+}
+
+priv fn enc_expr(et: EncType, expr: str) -> str {
+    match et.kind {
+        .Ref => "tm.Ref.to_wire($expr)",
+        .Secret => "tm.Secret.to_wire($expr)",
+        .Asset => "tm.Asset.to_wire($expr)",
+        .Json => "$expr.clone()",
+        .PlainStr => "std.json.Value.Str { value: $expr.clone() }",
+        .PlainBool => "std.json.Value.Bool { value: $expr }",
+        .PlainNum => "std.json.Value.from_f64($expr)",
+        .Fn => "${et.helper}($expr)",
+    }
+}
+
+priv fn dec_expr(dt: DecType, expr: str) -> str {
+    match dt.kind {
+        .Secret => "tm.Secret.from_wire($expr)",
+        .Json => "$expr.clone()",
+        .Str => "($expr.as_str() ?? \"\")",
+        .Bool => "($expr.as_bool() ?? false)",
+        .Num => "($expr.as_f64() ?? 0.0)",
+        .Fn => "${dt.helper}($expr)",
+    }
+}
+
+priv fn push_enum_doc(mut out: std.bytes.Bytes, indent: str, spec: Spec, secret: SecretRule) {
+    if spec.kind is .Enum && !spec.values.is_empty() {
+        out.push_str(indent)
+        out.push_str("/// Allowed values: ")
+        let limit: u64 = if spec.values.len() > 16 { 16 } else { spec.values.len() }
+        for i in 0..limit {
+            if i > 0 { out.push_str(", ") }
+            out.push_byte('`')
+            out.push_str(sanitize_doc(spec.values[i]))
+            out.push_byte('`')
+        }
+        if spec.values.len() > limit {
+            out.push_str(", ... (")
+            out.push_u64(spec.values.len())
+            out.push_str(" total)")
+        }
+        out.push_byte('\n')
+    }
+    if secret is .Allowed {
+        out.push_str(indent)
+        out.push_str("/// Schema marks this field `secret: \"allowed\"`.\n")
+    }
+}
+
+priv fn child_secret(parent: SecretRule, field_secret: Option<SecretRule>) -> SecretRule {
+    match field_secret {
+        .Some(r) => r,
+        .None => match parent {
+            .Required => .Required,
+            .Allowed => .Allowed,
+            .No => .No,
+        },
+    }
+}
+
+priv fn resolve_input(
+    mut ctx: EmitCtx,
+    spec: Spec,
+    secret: SecretRule,
+    mode: InputMode,
+    hint: str,
+    path: str,
+) -> EncType {
+    // `secret: true` on non-object specs maps directly to `tm.Secret`.
+    // For objects (e.g. `cloudflare.r2.DataCatalog.credential`), propagate to leaf fields.
+    if secret is .Required && !(spec.kind is .Object) {
+        return EncType { ty: "tm.Secret", kind: .Secret, helper: "" }
+    }
+    match spec.kind {
+        .Str | .Enum => match mode {
+            .Prop => EncType { ty: "tm.Ref<str>", kind: .Ref, helper: "" },
+            .Arg => EncType { ty: "str", kind: .PlainStr, helper: "" },
+        },
+        .Bool => match mode {
+            .Prop => EncType { ty: "tm.Ref<bool>", kind: .Ref, helper: "" },
+            .Arg => EncType { ty: "bool", kind: .PlainBool, helper: "" },
+        },
+        .Num => match mode {
+            .Prop => EncType { ty: "tm.Ref<f64>", kind: .Ref, helper: "" },
+            .Arg => EncType { ty: "f64", kind: .PlainNum, helper: "" },
+        },
+        .Asset => EncType { ty: "tm.Asset", kind: .Asset, helper: "" },
+        .Any => {
+            record_fallback(mut ctx.stats, path, "any")
+            EncType { ty: "std.json.Value", kind: .Json, helper: "" }
+        },
+        .List => {
+            let elem_spec = if spec.item.is_empty() { spec_of(.Any) } else { spec.item[0].clone() }
+            let elem = resolve_input(mut ctx, elem_spec, secret, mode, singular_hint(hint), "${path}[]")
+            let ty = "Vec<${elem.ty}>"
+            let cache_key = "L:$ty"
+            if ctx.enc_cache.lookup(cache_key) is .Some(h) {
+                return EncType { ty, kind: .Fn, helper: h }
+            }
+            let h = alloc_helper(mut ctx, "enc_list")
+            ctx.enc_cache.insert(cache_key, h.clone())
+            ctx.decls.push_str("priv fn $h(__v: $ty) -> std.json.Value {\n")
+            ctx.decls.push_str("    let __items = std.buf.new<std.json.Value>()\n")
+            ctx.decls.push_str("    for __e in __v {\n")
+            ctx.decls.push_str("        __items.push(${enc_expr(elem, "__e")})\n")
+            ctx.decls.push_str("    }\n")
+            ctx.decls.push_str("    std.json.Value.List { items: __items }\n")
+            ctx.decls.push_str("}\n\n")
+            EncType { ty, kind: .Fn, helper: h }
+        },
+        .Map => {
+            let val_spec = if spec.item.is_empty() { spec_of(.Any) } else { spec.item[0].clone() }
+            let val = resolve_input(mut ctx, val_spec, secret, mode, singular_hint(hint), "${path}{}")
+            let ty = "Vec<(str, ${val.ty})>"
+            let cache_key = "M:$ty"
+            if ctx.enc_cache.lookup(cache_key) is .Some(h) {
+                return EncType { ty, kind: .Fn, helper: h }
+            }
+            let h = alloc_helper(mut ctx, "enc_map")
+            ctx.enc_cache.insert(cache_key, h.clone())
+            ctx.decls.push_str("priv fn $h(__v: $ty) -> std.json.Value {\n")
+            ctx.decls.push_str("    let __o = std.json.object()\n")
+            ctx.decls.push_str("    for __p in __v {\n")
+            ctx.decls.push_str("        __o.push(__p.0, ${enc_expr(val, "__p.1")})\n")
+            ctx.decls.push_str("    }\n")
+            ctx.decls.push_str("    __o.finish()\n")
+            ctx.decls.push_str("}\n\n")
+            EncType { ty, kind: .Fn, helper: h }
+        },
+        .Object => emit_input_struct(mut ctx, spec.fields, secret, mode, hint, path),
+        .Union => {
+            if spec.tag_kind is .Own {
+                emit_input_union(mut ctx, spec, secret, mode, hint, path)
+            } else if spec.tag_kind is .Beside {
+                record_fallback(mut ctx.stats, path, "union_on")
+                EncType { ty: "std.json.Value", kind: .Json, helper: "" }
+            } else {
+                record_fallback(mut ctx.stats, path, "union_fits")
+                EncType { ty: "std.json.Value", kind: .Json, helper: "" }
+            }
+        },
+    }
+}
+
+priv struct ResolvedField {
+    wire: str
+    ident: str
+    required: bool
+    enc: EncType
+    spec: Spec
+    secret: SecretRule
+}
+
+priv fn emit_input_struct(
+    mut ctx: EmitCtx,
+    fields: [Field],
+    parent_secret: SecretRule,
+    mode: InputMode,
+    hint: str,
+    path: str,
+) -> EncType {
+    let name = alloc_type(mut ctx, hint)
+    let f_used: Set<str> = Set.new()
+    let resolved: Vec<ResolvedField> = []
+    for f in fields {
+        let raw_id = alloc_unique(mut f_used, to_snake_raw(f.name), true)
+        let ident = escape_ident(raw_id)
+        let sec = child_secret(parent_secret, f.secret)
+        let f_hint = "${name}${to_pascal_raw(f.name)}"
+        let enc = resolve_input(mut ctx, f.spec, sec, mode, f_hint, "$path.${f.name}")
+        resolved.push(ResolvedField {
+            wire: f.name.clone(),
+            ident,
+            required: f.required,
+            enc,
+            spec: f.spec.clone(),
+            secret: sec,
+        })
+    }
+    ctx.stats.structs_emitted += 1
+    if resolved.is_empty() {
+        ctx.decls.push_str("pub struct $name {}\n\n")
+    } else {
+        ctx.decls.push_str("pub struct $name {\n")
+        for rf in resolved {
+            push_enum_doc(mut ctx.decls, "    ", rf.spec, rf.secret)
+            if rf.required {
+                ctx.decls.push_str("    pub ${rf.ident}: ${rf.enc.ty}\n")
+            } else {
+                ctx.decls.push_str("    pub ${rf.ident}: Option<${rf.enc.ty}> = .None\n")
+            }
+        }
+        ctx.decls.push_str("}\n\n")
+    }
+    let h = alloc_helper(mut ctx, "enc_obj")
+    ctx.decls.push_str("priv fn $h(__v: $name) -> std.json.Value {\n")
+    ctx.decls.push_str("    let __o = std.json.object()\n")
+    for rf in resolved {
+        let qk = quote_str(rf.wire)
+        if rf.required {
+            ctx.decls.push_str("    __o.push($qk, ${enc_expr(rf.enc, "__v.${rf.ident}")})\n")
+        } else {
+            ctx.decls.push_str("    if __v.${rf.ident} is .Some(__val) {\n")
+            ctx.decls.push_str("        __o.push($qk, ${enc_expr(rf.enc, "__val")})\n")
+            ctx.decls.push_str("    }\n")
+        }
+    }
+    ctx.decls.push_str("    __o.finish()\n")
+    ctx.decls.push_str("}\n\n")
+    EncType { ty: name, kind: .Fn, helper: h }
+}
+
+priv struct ResolvedVariant {
+    wire: str
+    ident: str
+    fields: Vec<ResolvedField>
+}
+
+priv fn emit_input_union(
+    mut ctx: EmitCtx,
+    spec: Spec,
+    parent_secret: SecretRule,
+    mode: InputMode,
+    hint: str,
+    path: str,
+) -> EncType {
+    // Verify every form is an object; otherwise fall back safely to std.json.Value.
+    for form in spec.forms {
+        if !(form.spec.kind is .Object) {
+            record_fallback(mut ctx.stats, path, "union_by_non_object")
+            return EncType { ty: "std.json.Value", kind: .Json, helper: "" }
+        }
+    }
+    let name = alloc_type(mut ctx, hint)
+    let v_used: Set<str> = Set.new()
+    let variants: Vec<ResolvedVariant> = []
+    for form in spec.forms {
+        let v_ident = alloc_unique(mut v_used, safe_variant_name(form.name), false)
+        let f_used: Set<str> = Set.new()
+        let rfs: Vec<ResolvedField> = []
+        for f in form.spec.fields {
+            if f.name == spec.tag { continue }
+            let raw_id = alloc_unique(mut f_used, to_snake_raw(f.name), true)
+            let ident = escape_ident(raw_id)
+            let sec = child_secret(parent_secret, f.secret)
+            let f_hint = "${name}${v_ident}${to_pascal_raw(f.name)}"
+            let enc = resolve_input(mut ctx, f.spec, sec, mode, f_hint, "$path|${form.name}.${f.name}")
+            rfs.push(ResolvedField {
+                wire: f.name.clone(),
+                ident,
+                required: f.required,
+                enc,
+                spec: f.spec.clone(),
+                secret: sec,
+            })
+        }
+        variants.push(ResolvedVariant { wire: form.name.clone(), ident: v_ident, fields: rfs })
+    }
+    ctx.stats.enums_emitted += 1
+    ctx.decls.push_str("/// Discriminated union tagged by `${sanitize_doc(spec.tag)}`.\n")
+    ctx.decls.push_str("pub enum $name {\n")
+    for rv in variants {
+        if rv.fields.is_empty() {
+            ctx.decls.push_str("    ${rv.ident}\n")
+        } else {
+            ctx.decls.push_str("    ${rv.ident} {\n")
+            for rf in rv.fields {
+                push_enum_doc(mut ctx.decls, "        ", rf.spec, rf.secret)
+                if rf.required {
+                    ctx.decls.push_str("        ${rf.ident}: ${rf.enc.ty}\n")
+                } else {
+                    ctx.decls.push_str("        ${rf.ident}: Option<${rf.enc.ty}> = .None\n")
+                }
+            }
+            ctx.decls.push_str("    }\n")
+        }
+    }
+    ctx.decls.push_str("}\n\n")
+
+    let h = alloc_helper(mut ctx, "enc_union")
+    let qtag = quote_str(spec.tag)
+    ctx.decls.push_str("priv fn $h(__v: $name) -> std.json.Value {\n")
+    ctx.decls.push_str("    let __o = std.json.object()\n")
+    ctx.decls.push_str("    match __v {\n")
+    for rv in variants {
+        let qv = quote_str(rv.wire)
+        if rv.fields.is_empty() {
+            ctx.decls.push_str("        .${rv.ident} => {\n")
+            ctx.decls.push_str("            __o.push($qtag, std.json.Value.Str { value: $qv })\n")
+            ctx.decls.push_str("        },\n")
+        } else {
+            ctx.decls.push_str("        .${rv.ident} { ")
+            for i in 0..rv.fields.len() {
+                if i > 0 { ctx.decls.push_str(", ") }
+                ctx.decls.push_str("${rv.fields[i].ident}: __f$i")
+            }
+            ctx.decls.push_str(" } => {\n")
+            ctx.decls.push_str("            __o.push($qtag, std.json.Value.Str { value: $qv })\n")
+            for i in 0..rv.fields.len() {
+                let rf = rv.fields[i]
+                let qk = quote_str(rf.wire)
+                if rf.required {
+                    ctx.decls.push_str("            __o.push($qk, ${enc_expr(rf.enc, "__f$i")})\n")
+                } else {
+                    ctx.decls.push_str("            if __f$i is .Some(__val) {\n")
+                    ctx.decls.push_str("                __o.push($qk, ${enc_expr(rf.enc, "__val")})\n")
+                    ctx.decls.push_str("            }\n")
+                }
+            }
+            ctx.decls.push_str("        },\n")
+        }
+    }
+    ctx.decls.push_str("    }\n")
+    ctx.decls.push_str("    __o.finish()\n")
+    ctx.decls.push_str("}\n\n")
+    EncType { ty: name, kind: .Fn, helper: h }
+}
+
+priv fn resolve_result(
+    mut ctx: EmitCtx,
+    spec: Spec,
+    secret: SecretRule,
+    hint: str,
+    path: str,
+) -> DecType {
+    if secret is .Required && !(spec.kind is .Object) {
+        return DecType { ty: "tm.Secret", kind: .Secret, helper: "" }
+    }
+    match spec.kind {
+        .Str | .Enum => DecType { ty: "str", kind: .Str, helper: "" },
+        .Bool => DecType { ty: "bool", kind: .Bool, helper: "" },
+        .Num => DecType { ty: "f64", kind: .Num, helper: "" },
+        .Any | .Asset => {
+            record_fallback(mut ctx.stats, path, "any")
+            DecType { ty: "std.json.Value", kind: .Json, helper: "" }
+        },
+        .List => {
+            let elem_spec = if spec.item.is_empty() { spec_of(.Any) } else { spec.item[0].clone() }
+            let elem = resolve_result(mut ctx, elem_spec, secret, singular_hint(hint), "${path}[]")
+            let ty = "Vec<${elem.ty}>"
+            let cache_key = "L:$ty"
+            if ctx.dec_cache.lookup(cache_key) is .Some(h) {
+                return DecType { ty, kind: .Fn, helper: h }
+            }
+            let h = alloc_helper(mut ctx, "dec_list")
+            ctx.dec_cache.insert(cache_key, h.clone())
+            ctx.decls.push_str("priv fn $h(__v: std.json.Value) -> $ty {\n")
+            ctx.decls.push_str("    let __out: $ty = []\n")
+            ctx.decls.push_str("    match __v {\n")
+            ctx.decls.push_str("        .List { items } => {\n")
+            ctx.decls.push_str("            for __e in std.buf.view_of(items) {\n")
+            ctx.decls.push_str("                __out.push(${dec_expr(elem, "__e")})\n")
+            ctx.decls.push_str("            }\n")
+            ctx.decls.push_str("        },\n")
+            ctx.decls.push_str("        _ => (),\n")
+            ctx.decls.push_str("    }\n")
+            ctx.decls.push_str("    __out\n")
+            ctx.decls.push_str("}\n\n")
+            DecType { ty, kind: .Fn, helper: h }
+        },
+        .Map => {
+            let val_spec = if spec.item.is_empty() { spec_of(.Any) } else { spec.item[0].clone() }
+            let val = resolve_result(mut ctx, val_spec, secret, singular_hint(hint), "${path}{}")
+            let ty = "Vec<(str, ${val.ty})>"
+            let cache_key = "M:$ty"
+            if ctx.dec_cache.lookup(cache_key) is .Some(h) {
+                return DecType { ty, kind: .Fn, helper: h }
+            }
+            let h = alloc_helper(mut ctx, "dec_map")
+            ctx.dec_cache.insert(cache_key, h.clone())
+            ctx.decls.push_str("priv fn $h(__v: std.json.Value) -> $ty {\n")
+            ctx.decls.push_str("    let __out: $ty = []\n")
+            ctx.decls.push_str("    match __v {\n")
+            ctx.decls.push_str("        .Object { keys, values } => {\n")
+            ctx.decls.push_str("            let __ks = std.buf.view_of(keys)\n")
+            ctx.decls.push_str("            let __vs = std.buf.view_of(values)\n")
+            ctx.decls.push_str("            for __i in 0..__ks.len() {\n")
+            ctx.decls.push_str("                __out.push((__ks[__i].clone(), ${dec_expr(val, "__vs[__i]")}))\n")
+            ctx.decls.push_str("            }\n")
+            ctx.decls.push_str("        },\n")
+            ctx.decls.push_str("        _ => (),\n")
+            ctx.decls.push_str("    }\n")
+            ctx.decls.push_str("    __out\n")
+            ctx.decls.push_str("}\n\n")
+            DecType { ty, kind: .Fn, helper: h }
+        },
+        .Object => emit_result_struct(mut ctx, spec.fields, secret, hint, path),
+        .Union => {
+            let reason = if spec.tag_kind is .Beside { "union_on" } else if spec.tag_kind is .Fits { "union_fits" } else { "union_result" }
+            record_fallback(mut ctx.stats, path, reason)
+            DecType { ty: "std.json.Value", kind: .Json, helper: "" }
+        },
+    }
+}
+
+priv struct ResolvedDecField {
+    wire: str
+    ident: str
+    dec: DecType
+}
+
+priv fn emit_result_struct(
+    mut ctx: EmitCtx,
+    fields: [Field],
+    parent_secret: SecretRule,
+    hint: str,
+    path: str,
+) -> DecType {
+    let name = alloc_type(mut ctx, hint)
+    let f_used: Set<str> = Set.new()
+    let resolved: Vec<ResolvedDecField> = []
+    for f in fields {
+        let raw_id = alloc_unique(mut f_used, to_snake_raw(f.name), true)
+        let ident = escape_ident(raw_id)
+        let sec = child_secret(parent_secret, f.secret)
+        let f_hint = "${name}${to_pascal_raw(f.name)}"
+        let dec = resolve_result(mut ctx, f.spec, sec, f_hint, "$path.${f.name}")
+        resolved.push(ResolvedDecField { wire: f.name.clone(), ident, dec })
+    }
+    ctx.stats.structs_emitted += 1
+    if resolved.is_empty() {
+        ctx.decls.push_str("pub struct $name {}\n\n")
+    } else {
+        ctx.decls.push_str("pub struct $name {\n")
+        for rf in resolved {
+            ctx.decls.push_str("    pub ${rf.ident}: ${rf.dec.ty}\n")
+        }
+        ctx.decls.push_str("}\n\n")
+    }
+    let h = alloc_helper(mut ctx, "dec_obj")
+    ctx.decls.push_str("priv fn $h(__v: std.json.Value) -> $name {\n")
+    if resolved.is_empty() {
+        ctx.decls.push_str("    $name {}\n")
+    } else {
+        for i in 0..resolved.len() {
+            let qk = quote_str(resolved[i].wire)
+            ctx.decls.push_str("    let __f$i = __v.get($qk) ?? std.json.Value.Null\n")
+        }
+        ctx.decls.push_str("    $name {\n")
+        for i in 0..resolved.len() {
+            let rf = resolved[i]
+            ctx.decls.push_str("        ${rf.ident}: ${dec_expr(rf.dec, "__f$i")},\n")
+        }
+        ctx.decls.push_str("    }\n")
+    }
+    ctx.decls.push_str("}\n\n")
+    DecType { ty: name, kind: .Fn, helper: h }
+}
+
+priv fn emit_client_file(manifest: Manifest, plugin_dir: str, plugin_ns: str, mut stats: Stats) -> GeneratedFile {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("// Generated by thermite v4 codegen. Do not edit.\n")
+    out.push_str("namespace $plugin_ns\n\n")
+    out.push_str("/// Configured instance of the `${sanitize_doc(manifest.name)}` plugin.\n")
+    out.push_str("pub struct Client {\n")
+    out.push_str("    pub instance: str\n")
+    out.push_str("}\n\n")
+
+    // Collect non-machine config fields, required first then alphabetical.
+    let fields: Vec<ConfigField> = []
+    for cf in manifest.config {
+        if cf.class is .Machine { continue }
+        fields.push(cf.clone())
+    }
+    fields.sort_by { a, b =>
+        if a.required != b.required {
+            if a.required { Ordering.Less } else { Ordering.Greater }
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+
+    let f_used: Set<str> = Set.new()
+    let idents: Vec<str> = []
+    let base_tys: Vec<str> = []
+    let kinds: Vec<EncKind> = []
+    for cf in fields {
+        let raw_id = alloc_unique(mut f_used, to_snake_raw(cf.name), true)
+        idents.push(escape_ident(raw_id))
+        if cf.secret {
+            base_tys.push("tm.Secret")
+            kinds.push(.Secret)
+        } else if cf.ty == "string" {
+            base_tys.push("str")
+            kinds.push(.PlainStr)
+        } else if cf.ty == "boolean" {
+            base_tys.push("bool")
+            kinds.push(.PlainBool)
+        } else if cf.ty == "number" {
+            base_tys.push("f64")
+            kinds.push(.PlainNum)
+        } else {
+            base_tys.push("std.json.Value")
+            kinds.push(.Json)
+        }
+    }
+
+    out.push_str("/// Configuration for `${sanitize_doc(manifest.name)}`.\n")
+    if fields.is_empty() {
+        out.push_str("pub struct Config {}\n\n")
+    } else {
+        out.push_str("pub struct Config {\n")
+        for i in 0..fields.len() {
+            let cf = fields[i]
+            if cf.fallback is .Some(fb) {
+                out.push_str("    /// Plugin default when omitted: `${sanitize_doc(fb)}`.\n")
+            }
+            if cf.required {
+                out.push_str("    pub ${idents[i]}: ${base_tys[i]}\n")
+            } else {
+                out.push_str("    pub ${idents[i]}: Option<${base_tys[i]}> = .None\n")
+            }
+        }
+        out.push_str("}\n\n")
+    }
+
+    stats.structs_emitted += 2
+    let qp = quote_str(manifest.name)
+    out.push_str("/// Creates a configured `${sanitize_doc(manifest.name)}` plugin client.\n")
+    out.push_str("pub fn new(cfg: Config) -> Client needs { tm.Plan } {\n")
+    out.push_str("    let __o = std.json.object()\n")
+    for i in 0..fields.len() {
+        let cf = fields[i]
+        let qk = quote_str(cf.name)
+        let et = EncType { ty: base_tys[i].clone(), kind: kinds[i], helper: "" }
+        if cf.required {
+            out.push_str("    __o.push($qk, ${enc_expr(et, "cfg.${idents[i]}")})\n")
+        } else {
+            out.push_str("    if cfg.${idents[i]} is .Some(__val) {\n")
+            out.push_str("        __o.push($qk, ${enc_expr(et, "__val")})\n")
+            out.push_str("    }\n")
+        }
+    }
+    out.push_str("    Client { instance: tm.Plan.instance($qp, __o.finish()) }\n")
+    out.push_str("}\n")
+
+    let content = out.to_str() ?? ""
+    let lines = count_lines(content)
+    GeneratedFile { path: "$plugin_dir/client.blood", content, lines }
+}
+
+priv struct ReservedNames {
+    type_name: str
+    props_name: str
+    fn_name: str
+}
+
+priv fn emit_service_file(
+    plugin_dir: str,
+    plugin_ns: str,
+    plugin_wire: str,
+    raw_service: str,
+    entries: [TypeEntry],
+    mut stats: Stats,
+) -> GeneratedFile {
+    let is_flat = raw_service.is_empty()
+    let svc_snake = if is_flat { "resources" } else { to_snake_raw(raw_service) }
+    let ns = if is_flat { plugin_ns.clone() } else { "$plugin_ns.${escape_ident(svc_snake)}" }
+
+    let used: Set<str> = Set.new()
+    if is_flat {
+        // Shares `namespace <plugin>` with `client.blood`.
+        let _ = used.insert("Client")
+        let _ = used.insert("Config")
+        let _ = used.insert("new")
+    }
+
+    // Reserve top-level names first so nested structs never steal a resource/read name.
+    let reserved: Vec<ReservedNames> = []
+    for e in entries {
+        let pascal = to_pascal_raw(e.leaf)
+        let snake = to_snake_raw(e.leaf)
+        match e.def {
+            .Resource(_) => {
+                let tn = alloc_unique(mut used, safe_type_name(pascal), false)
+                let pn = alloc_unique(mut used, safe_type_name("${tn}Props"), false)
+                let fn_raw = alloc_unique(mut used, snake, true)
+                reserved.push(ReservedNames { type_name: tn, props_name: pn, fn_name: escape_ident(fn_raw) })
+            },
+            .Read(r) => {
+                let pn = if r.args.is_empty() {
+                    ""
+                } else {
+                    alloc_unique(mut used, safe_type_name("${pascal}Args"), false)
+                }
+                let fn_raw = alloc_unique(mut used, snake, true)
+                reserved.push(ReservedNames { type_name: pascal, props_name: pn, fn_name: escape_ident(fn_raw) })
+            },
+        }
+    }
+
+    let ctx = EmitCtx {
+        plugin_ns: plugin_ns.clone(),
+        plugin_wire: plugin_wire.clone(),
+        used,
+        enc_cache: Map.new(),
+        dec_cache: Map.new(),
+        decls: std.bytes.Bytes.with_capacity(4096),
+        helper_seq: 0,
+        stats: stats.clone(),
+    }
+
+    let body = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let rn = reserved[i]
+        match e.def {
+            .Resource(r) => emit_resource(mut ctx, mut body, e.full_name, rn, r),
+            .Read(r) => emit_read(mut ctx, mut body, e.full_name, e.leaf, rn, r),
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(ctx.decls.len() + body.len() + 128)
+    out.push_str("// Generated by thermite v4 codegen. Do not edit.\n")
+    out.push_str("namespace $ns\n\n")
+    out.push_bytes(body.view_of())
+    out.push_bytes(ctx.decls.view_of())
+
+    stats = ctx.stats
+    let content = out.to_str() ?? ""
+    let lines = count_lines(content)
+    GeneratedFile { path: "$plugin_dir/$svc_snake.blood", content, lines }
+}
+
+priv fn emit_resource(
+    mut ctx: EmitCtx,
+    mut body: std.bytes.Bytes,
+    full_name: str,
+    rn: ReservedNames,
+    r: ResourceDef,
+) {
+    ctx.stats.resources += 1
+    let tn = rn.type_name
+    let pn = rn.props_name
+    let fn_name = rn.fn_name
+
+    // Resolve props.
+    let p_used: Set<str> = Set.new()
+    let rprops: Vec<ResolvedField> = []
+    for p in r.props {
+        let raw_id = alloc_unique(mut p_used, to_snake_raw(p.name), true)
+        let ident = escape_ident(raw_id)
+        let hint = "${tn}${to_pascal_raw(p.name)}"
+        let enc = resolve_input(mut ctx, p.spec, p.secret, .Prop, hint, "$full_name.props.${p.name}")
+        rprops.push(ResolvedField {
+            wire: p.name.clone(),
+            ident,
+            required: p.required,
+            enc,
+            spec: p.spec.clone(),
+            secret: p.secret,
+        })
+    }
+    // Embed `options: tm.Options = tm.Options {}`, avoiding collision with a schema prop named `options`.
+    let opts_field = if !p_used.contains("options") {
+        let _ = p_used.insert("options")
+        "options"
+    } else {
+        alloc_unique(mut p_used, "tm_options", true)
+    }
+
+    ctx.stats.structs_emitted += 1
+    body.push_str("/// Props for `${sanitize_doc(full_name)}`.\n")
+    body.push_str("pub struct $pn {\n")
+    for rf in rprops {
+        push_enum_doc(mut body, "    ", rf.spec, rf.secret)
+        if rf.required {
+            body.push_str("    pub ${rf.ident}: ${rf.enc.ty}\n")
+        } else {
+            body.push_str("    pub ${rf.ident}: Option<${rf.enc.ty}> = .None\n")
+        }
+    }
+    body.push_str("    pub $opts_field: tm.Options = tm.Options {}\n")
+    body.push_str("}\n\n")
+
+    // Resolve outputs.
+    let o_used: Set<str> = Set.new()
+    let o_idents: Vec<str> = []
+    let o_tys: Vec<str> = []
+    let o_inits: Vec<str> = []
+    for o in r.outputs {
+        let raw_id = alloc_unique(mut o_used, to_snake_raw(o.name), true)
+        let ident = escape_ident(raw_id)
+        let qk = quote_str(o.name)
+        o_idents.push(ident)
+        if o.secret {
+            o_tys.push("tm.Secret")
+            o_inits.push("__d.output_secret($qk)")
+        } else {
+            match o.spec.kind {
+                .Str | .Enum => {
+                    o_tys.push("tm.Ref<str>")
+                    o_inits.push("__d.output_ref<str>($qk)")
+                },
+                .Bool => {
+                    o_tys.push("tm.Ref<bool>")
+                    o_inits.push("__d.output_ref<bool>($qk)")
+                },
+                .Num => {
+                    o_tys.push("tm.Ref<f64>")
+                    o_inits.push("__d.output_ref<f64>($qk)")
+                },
+                .Any => {
+                    record_fallback(mut ctx.stats, "$full_name.outputs.${o.name}", "any")
+                    o_tys.push("tm.Ref<std.json.Value>")
+                    o_inits.push("__d.output_ref<std.json.Value>($qk)")
+                },
+                _ => {
+                    record_fallback(mut ctx.stats, "$full_name.outputs.${o.name}", "output_complex")
+                    o_tys.push("tm.Ref<std.json.Value>")
+                    o_inits.push("__d.output_ref<std.json.Value>($qk)")
+                },
+            }
+        }
+    }
+    let id_field = alloc_unique(mut o_used, "tm_id", true)
+
+    ctx.stats.structs_emitted += 1
+    body.push_str("/// Outputs of `${sanitize_doc(full_name)}`.\n")
+    body.push_str("pub struct $tn {\n")
+    body.push_str("    /// Logical declared resource id (for `tm.Options.depends_on`).\n")
+    body.push_str("    pub $id_field: str\n")
+    for i in 0..o_idents.len() {
+        body.push_str("    pub ${o_idents[i]}: ${o_tys[i]}\n")
+    }
+    body.push_str("}\n\n")
+
+    let qtype = quote_str(full_name)
+    body.push_str("/// Declares a `${sanitize_doc(full_name)}` resource.\n")
+    body.push_str("pub fn $fn_name(client: ${ctx.plugin_ns}.Client, id: str, props: $pn) -> $tn needs { tm.Plan } {\n")
+    body.push_str("    let __o = std.json.object()\n")
+    for rf in rprops {
+        let qk = quote_str(rf.wire)
+        if rf.required {
+            body.push_str("    __o.push($qk, ${enc_expr(rf.enc, "props.${rf.ident}")})\n")
+        } else {
+            body.push_str("    if props.${rf.ident} is .Some(__val) {\n")
+            body.push_str("        __o.push($qk, ${enc_expr(rf.enc, "__val")})\n")
+            body.push_str("    }\n")
+        }
+    }
+    body.push_str("    let __d = tm.Plan.declare(client.instance, $qtype, id, __o.finish(), props.$opts_field)\n")
+    body.push_str("    $tn {\n")
+    body.push_str("        $id_field: __d.key.clone(),\n")
+    for i in 0..o_idents.len() {
+        body.push_str("        ${o_idents[i]}: ${o_inits[i]},\n")
+    }
+    body.push_str("    }\n")
+    body.push_str("}\n\n")
+}
+
+priv fn emit_read(
+    mut ctx: EmitCtx,
+    mut body: std.bytes.Bytes,
+    full_name: str,
+    leaf: str,
+    rn: ReservedNames,
+    r: ReadDef,
+) {
+    ctx.stats.reads += 1
+    let pascal = rn.type_name
+    let an = rn.props_name
+    let fn_name = rn.fn_name
+
+    // Resolve args (plain scalars, since reads run at plan time).
+    let a_used: Set<str> = Set.new()
+    let rargs: Vec<ResolvedField> = []
+    for a in r.args {
+        let raw_id = alloc_unique(mut a_used, to_snake_raw(a.name), true)
+        let ident = escape_ident(raw_id)
+        let hint = "${pascal}${to_pascal_raw(a.name)}"
+        let enc = resolve_input(mut ctx, a.spec, a.secret, .Arg, hint, "$full_name.args.${a.name}")
+        rargs.push(ResolvedField {
+            wire: a.name.clone(),
+            ident,
+            required: a.required,
+            enc,
+            spec: a.spec.clone(),
+            secret: a.secret,
+        })
+    }
+
+    if !rargs.is_empty() {
+        ctx.stats.structs_emitted += 1
+        body.push_str("/// Arguments for `${sanitize_doc(full_name)}`.\n")
+        body.push_str("pub struct $an {\n")
+        for rf in rargs {
+            push_enum_doc(mut body, "    ", rf.spec, rf.secret)
+            if rf.required {
+                body.push_str("    pub ${rf.ident}: ${rf.enc.ty}\n")
+            } else {
+                body.push_str("    pub ${rf.ident}: Option<${rf.enc.ty}> = .None\n")
+            }
+        }
+        body.push_str("}\n\n")
+    }
+
+    // Resolve plain result type.
+    let res_hint = "${pascal}Result"
+    let dec = resolve_result(mut ctx, r.result, .No, res_hint, "$full_name.result")
+    let is_find = leaf.starts_with("find")
+    let is_list = r.result.kind is .List
+    let wrap_opt = is_find && !is_list
+    let ret_ty = if wrap_opt { "Option<${dec.ty}>" } else { dec.ty.clone() }
+
+    let qtype = quote_str(full_name)
+    body.push_str("/// Executes the `${sanitize_doc(full_name)}` read.\n")
+    if rargs.is_empty() {
+        body.push_str("pub fn $fn_name(client: ${ctx.plugin_ns}.Client) -> $ret_ty needs { tm.Plan } fails { tm.Wait, tm.PlanError } {\n")
+    } else {
+        body.push_str("pub fn $fn_name(client: ${ctx.plugin_ns}.Client, args: $an) -> $ret_ty needs { tm.Plan } fails { tm.Wait, tm.PlanError } {\n")
+    }
+    body.push_str("    let __o = std.json.object()\n")
+    for rf in rargs {
+        let qk = quote_str(rf.wire)
+        if rf.required {
+            body.push_str("    __o.push($qk, ${enc_expr(rf.enc, "args.${rf.ident}")})\n")
+        } else {
+            body.push_str("    if args.${rf.ident} is .Some(__val) {\n")
+            body.push_str("        __o.push($qk, ${enc_expr(rf.enc, "__val")})\n")
+            body.push_str("    }\n")
+        }
+    }
+    body.push_str("    let __raw = tm.Plan.read(client.instance, $qtype, __o.finish())?\n")
+    if wrap_opt {
+        body.push_str("    if __raw.is_null() {\n")
+        body.push_str("        .None\n")
+        body.push_str("    } else {\n")
+        body.push_str("        .Some(${dec_expr(dec, "__raw")})\n")
+        body.push_str("    }\n")
+    } else {
+        body.push_str("    ${dec_expr(dec, "__raw")}\n")
+    }
+    body.push_str("}\n\n")
+}
+
+/// Generates Blood bindings for a plugin from raw `manifest.json` and `types.json` bytes.
+pub fn generate(manifest_json: [u8], types_json: [u8], opts: Options) -> Output fails { Error } {
+    let manifest = parse_manifest(manifest_json)?
+    let entries = parse_types(types_json, opts.services)?
+    let plugin_dir = to_snake_raw(manifest.name)
+    let plugin_ns = escape_ident(plugin_dir)
+
+    let stats = Stats { plugin: manifest.name.clone() }
+    let files: Vec<GeneratedFile> = []
+
+    if opts.emit_client {
+        let cf = emit_client_file(manifest, plugin_dir, plugin_ns, mut stats)
+        stats.lines += cf.lines
+        stats.files += 1
+        files.push(move cf)
+    }
+
+    // Group entries by raw service segment (already sorted by `full_name`).
+    let svc_names: Vec<str> = []
+    let svc_seen: Set<str> = Set.new()
+    for e in entries {
+        if svc_seen.insert(e.service.clone()) {
+            svc_names.push(e.service.clone())
+        }
+    }
+    svc_names.sort_by { a, b => std.text.cmp(a, b) }
+
+    // Map service -> index in `groups` in O(N) using a Map.
+    let svc_idx: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<TypeEntry>> = []
+    for i in 0..svc_names.len() {
+        svc_idx.insert(svc_names[i].clone(), i)
+        groups.push([])
+    }
+    for e in move entries {
+        if svc_idx.lookup(e.service) is .Some(idx) {
+            groups[idx].push(move e)
+        }
+    }
+
+    for i in 0..svc_names.len() {
+        let svc = svc_names[i]
+        if svc.is_empty() {
+            stats.has_flat = true
+        } else {
+            stats.services_emitted += 1
+        }
+        let gf = emit_service_file(plugin_dir, plugin_ns, manifest.name, svc, groups[i], mut stats)
+        stats.lines += gf.lines
+        stats.files += 1
+        files.push(move gf)
+    }
+
+    Output { files, stats }
+}

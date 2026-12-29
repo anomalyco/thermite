@@ -1,0 +1,68 @@
+/// thorn/cache: global artifact cache Worker and R2 bucket behind anoma.ly/thorn/cache/*.
+///
+///   thermite plan --stage production
+///   thermite apply --stage production
+///
+/// Note: on stock Blood 0.0.26 (before optional implicit `T -> Ref<T>` coercion),
+/// `tm.Ref"..."` (`@interpolator`) and `tm.Ref.lit(...)` lift literal values into `tm.Ref<T>`.
+namespace stack
+
+pub fn plan() needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanError } {
+    if tm.Plan.stage() != "production" {
+        tm.Plan.fail_with(
+            "E_STAGE_UNSUPPORTED",
+            "use --stage production",
+            "pass --stage production",
+        )?
+    }
+
+    // Plugin source and pinned commit live in `thermite.lock` (updated via `thermite lock`).
+    let cf = cloudflare.new(cloudflare.Config {
+        account_id: .Some("15d29c8639fd3733b1b5486a2acfd968"),
+    })
+    let zone = cloudflare.zones.get_zone(cf, cloudflare.zones.GetZoneArgs {
+        name: "anoma.ly",
+    })?
+
+    let bucket = cloudflare.r2.bucket(cf, "artifacts", cloudflare.r2.BucketProps {
+        name: .Some(tm.Ref"thorn-global-cache-v1"),
+        options: tm.Options {
+            adopt: .Some("thorn-global-cache-v1"),
+            protect: true,
+        },
+    })
+
+    // cache/demand/deploy owns the builder (container, Durable Object, secret).
+    // Reading it here fails the plan when it is missing.
+    let builder = cloudflare.workers.get_script(cf, cloudflare.workers.GetScriptArgs {
+        script_name: "thorn-cache-builder",
+    })?
+
+    let worker = cloudflare.workers.script(cf, "cache", cloudflare.workers.ScriptProps {
+        name: .Some(tm.Ref"thorn-global-cache"),
+        code: .Some(tm.Plan.asset("./worker.mjs").to_wire()),
+        compatibility_date: tm.Ref"2026-01-01",
+        bindings: .Some([
+            ("CACHE", .R2Bucket { bucket_name: bucket.name }),
+            ("BUILDS", .Service { service: tm.Ref"${builder.script_name}" }),
+            ("LIMIT", .Ratelimit {
+                namespace_id: tm.Ref"7301",
+                simple: cloudflare.workers.ScriptBindingRatelimitSimple {
+                    limit: tm.Ref.lit<f64>(600.0),
+                    period: tm.Ref.lit<f64>(60.0),
+                },
+            }),
+        ]),
+        options: tm.Options {
+            adopt: .Some("thorn-global-cache"),
+            protect: true,
+        },
+    })
+
+    let _ = cloudflare.workers.route(cf, "public", cloudflare.workers.RouteProps {
+        zone_id: tm.Ref"${zone.id}",
+        pattern: tm.Ref"anoma.ly/thorn/cache/*",
+        script: .Some(worker.name),
+        options: tm.Options { protect: true },
+    })
+}

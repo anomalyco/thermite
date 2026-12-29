@@ -1,0 +1,794 @@
+/// Core Thermite v4 types: `Ref<T>`, `Secret`, `SecretText`, `Json` interpolator,
+/// `Cut`, `Wait`, `PlanError`, `DriverError`, `Options`, `Asset`, `Declared`, and `component`.
+namespace tm
+
+/// Raised when `Ref.get` / `Ref.get_json` / `Ref.is_some` hits a pending `Ref`.
+@derive(Eq, Show)
+pub struct Cut {
+    pub id: u64
+    pub why: str
+}
+
+/// Encode a `Cut` as the ABI v1 output JSON payload.
+pub fn Cut.to_json(c: Cut) -> std.json.Value {
+    json_obj([
+        ("id", json_u64(c.id)),
+        ("why", json_str(c.why)),
+    ])
+}
+
+/// Raised when `Plan.read` hits an uncached read that the host must perform.
+@derive(Eq, Show)
+pub struct Wait {
+    pub id: str
+}
+
+/// Encode a `Wait` as the ABI v1 output JSON payload.
+pub fn Wait.to_json(w: Wait) -> std.json.Value {
+    json_obj([
+        ("id", json_str(w.id)),
+    ])
+}
+
+/// Structured planning error returned by the host or raised via `tm.fail_plan`.
+@derive(Eq, Show)
+pub struct PlanError {
+    pub code: str
+    pub message: str
+    pub fix: Option<str> = .None
+}
+
+/// Encode a `PlanError` as `{"code", "message", "fix"?}`.
+pub fn PlanError.to_json(e: PlanError) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", json_str(e.code))
+    o.push("message", json_str(e.message))
+    if e.fix is .Some(f) {
+        o.push("fix", json_str(f))
+    }
+    o.finish()
+}
+
+/// Structured error raised by driver capability services and plugin drivers.
+@derive(Eq, Show)
+pub struct DriverError {
+    pub code: str
+    pub tag: str = ""
+    pub message: str
+    pub fix: Option<str> = .None
+    pub transient: bool = false
+}
+
+/// Construct a `DriverError` with a code and message.
+pub fn DriverError.new(code: str, message: str) -> DriverError {
+    DriverError { code: code.clone(), message: message.clone() }
+}
+
+/// Construct a `DriverError` with a code, message, and optional fix hint.
+pub fn DriverError.coded(code: str, message: str, fix: Option<str>) -> DriverError {
+    DriverError { code: code.clone(), message: message.clone(), fix: fix.clone() }
+}
+
+/// Construct a typed `DriverError` (e.g. `"http.TimedOut"`, `"file.NotAFile"`).
+pub fn DriverError.typed(tag: str, message: str) -> DriverError {
+    DriverError { code: tag.clone(), tag: tag.clone(), message: message.clone() }
+}
+
+/// Construct an untagged `DriverError` with a message.
+pub fn DriverError.msg(message: str) -> DriverError {
+    DriverError { code: "driver_error", message: message.clone() }
+}
+
+/// Host capability allowlist entry declared by a plugin driver.
+@derive(Copy, Eq, Show)
+pub enum DriverCap {
+    Http
+    Fs
+    Crypto
+    Process
+    Env
+    Clock
+    Zip
+}
+
+/// Encode a `DriverError` as `{"code", "message", "fix"?, "tag"?, "transient"?}`.
+pub fn DriverError.to_json(e: DriverError) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", json_str(e.code))
+    o.push("message", json_str(e.message))
+    if e.fix is .Some(f) {
+        o.push("fix", json_str(f))
+    }
+    if !e.tag.is_empty() {
+        o.push("tag", json_str(e.tag))
+    }
+    if e.transient {
+        o.push("transient", json_bool(true))
+    }
+    o.finish()
+}
+
+/// Resource declaration options passed to `Plan.declare`.
+@derive(Eq, Show)
+pub struct Options {
+    pub depends_on: Vec<str> = []
+    pub protect: bool = false
+    pub retain: bool = false
+    pub renamed_from: Option<str> = .None
+    pub adopt: Option<str> = .None
+    pub retry_attempts: Option<u64> = .None
+    pub timeout_create: Option<str> = .None
+    pub timeout_update: Option<str> = .None
+    pub timeout_delete: Option<str> = .None
+}
+
+/// Encode `Options` as the wire JSON object for `OP_DECLARE`.
+pub fn Options.to_json(opts: Options) -> std.json.Value {
+    let o = std.json.object()
+    if !opts.depends_on.is_empty() {
+        o.push("dependsOn", ToJson.to_json(opts.depends_on))
+    }
+    if opts.protect {
+        o.push("protect", json_bool(true))
+    }
+    if opts.retain {
+        o.push("retain", json_bool(true))
+    }
+    if opts.renamed_from is .Some(v) {
+        o.push("renamedFrom", json_str(v))
+    }
+    if opts.adopt is .Some(v) {
+        o.push("adopt", json_str(v))
+    }
+    if opts.retry_attempts is .Some(n) {
+        o.push("retryAttempts", json_u64(n))
+    }
+    if opts.timeout_create is .Some(v) {
+        o.push("timeoutCreate", json_str(v))
+    }
+    if opts.timeout_update is .Some(v) {
+        o.push("timeoutUpdate", json_str(v))
+    }
+    if opts.timeout_delete is .Some(v) {
+        o.push("timeoutDelete", json_str(v))
+    }
+    o.finish()
+}
+
+impl ToJson for Options {
+    fn to_json(x: Options) -> std.json.Value { Options.to_json(x) }
+}
+
+/// Content-addressed local asset returned by `Plan.asset`.
+@derive(Eq, Show)
+pub struct Asset {
+    pub path: str
+    pub hash: str
+}
+
+/// Encode an `Asset` as its wire JSON object `{"path", "hash"}`.
+pub fn Asset.to_wire(a: Asset) -> std.json.Value {
+    json_obj([
+        ("path", json_str(a.path)),
+        ("hash", json_str(a.hash)),
+    ])
+}
+
+impl ToJson for Asset {
+    fn to_json(x: Asset) -> std.json.Value {
+        Asset.to_wire(x)
+    }
+}
+
+/// Result of `Plan.declare`: the resource key, its output JSON map (containing
+/// `{"$ref": id}` / `{"$secret": id}`), and the resource's root `ref_id`.
+pub struct Declared {
+    pub key: str
+    pub outputs: std.json.Value
+    pub ref_id: u64 = 0u64
+}
+
+/// Extract a typed `Ref<T>` from a declared resource's `outputs` object by field name.
+pub fn Declared.ref_field<T>(d: Declared, name: str) -> Option<Ref<T>> {
+    match d.outputs.get_view(name) {
+        .Some(v) => match json_get_u64(v.to_owned(), "$$ref") {
+            .Some(id) => .Some(Ref.from_id<T>(id)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Extract a typed `Ref<T>` output by field name, falling back to the resource's
+/// root `ref_id` so producer dependency tracking still holds when the host has
+/// not pre-populated per-field output schemas.
+pub fn Declared.output_ref<T>(d: Declared, name: str) -> Ref<T> {
+    match Declared.ref_field<T>(d, name) {
+        .Some(r) => r,
+        .None => Ref.from_id<T>(d.ref_id),
+    }
+}
+
+/// Extract a `Secret` from a declared resource's `outputs` object by field name.
+pub fn Declared.secret_field(d: Declared, name: str) -> Option<Secret> {
+    match d.outputs.get_view(name) {
+        .Some(v) => match json_get_u64(v.to_owned(), "$$secret") {
+            .Some(id) => .Some(Secret.from_id(id)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Extract a `Secret` output by field name, defaulting to handle `0` when absent.
+pub fn Declared.output_secret(d: Declared, name: str) -> Secret {
+    match Declared.secret_field(d, name) {
+        .Some(s) => s,
+        .None => Secret.from_id(0u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ref<T> and `Ref"..."` interpolator
+// ---------------------------------------------------------------------------
+
+/// One segment of a `REF_JOIN` request.
+@derive(Eq, Show)
+pub enum RefPart {
+    Lit { text: str }
+    Ref { id: u64 }
+}
+
+/// Encode a `RefPart` as `{"lit": "..."}` or `{"ref": id}`.
+pub fn RefPart.to_json(p: RefPart) -> std.json.Value {
+    match p {
+        .Lit { text } => json_obj([("lit", json_str(text))]),
+        .Ref { id } => json_obj([("ref", json_u64(id))]),
+    }
+}
+
+/// Opaque handle to a (possibly pending) planned value of type `T`.
+///
+/// Intentionally does NOT implement `Show` so `Ref` handles cannot be
+/// accidentally interpolated into plain strings; use `tm.Ref"..."` instead.
+@derive(Copy)
+pub struct Ref<T> {
+    priv id: u64
+}
+
+/// Wrap a raw host ref ID.
+pub fn Ref.from_id<T>(id: u64) -> Ref<T> {
+    Ref<T> { id }
+}
+
+/// Return the raw host ref ID.
+pub fn Ref.id<T>(r: Ref<T>) -> u64 {
+    r.id
+}
+
+/// Encode a `Ref<T>` as its wire marker `{"$ref": id}`.
+pub fn Ref.to_wire<T>(r: Ref<T>) -> std.json.Value {
+    json_obj([("$$ref", json_u64(r.id))])
+}
+
+impl<T> ToJson for Ref<T> {
+    fn to_json(x: Ref<T>) -> std.json.Value { Ref.to_wire<T>(x) }
+}
+
+/// Lift a known value into a `Ref<T>` via `OP_REF_LIT`.
+pub fn Ref.lit<T: ToJson>(v: T) -> Ref<T> needs { Plan } {
+    Ref.from_id<T>(Plan.ref_lit(ToJson.to_json(v)))
+}
+
+/// Resolve this `Ref` to raw JSON, cutting if it is still pending.
+pub fn Ref.get_json<T>(r: Ref<T>) -> std.json.Value needs { Plan } fails { Cut } {
+    Plan.ref_get(r.id, "value")?
+}
+
+/// Resolve and decode this `Ref<T>`, returning `JsonError` on a type mismatch.
+/// For `Ref<bool>`, passes `kind: "bool"` so the host can preview both branches.
+pub fn Ref.try_get<T: FromJson>(r: Ref<T>) -> T needs { Plan } fails { Cut, JsonError } {
+    let kind = FromJson.ref_get_kind<T>()
+    let raw = Plan.ref_get(r.id, kind)?
+    let decoded: Result<T, JsonError> = FromJson.from_json(raw)
+    match decoded {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Resolve and decode this `Ref<T>`, cutting if pending.
+/// For `Ref<bool>`, passes `kind: "bool"` so the host can preview both branches.
+pub fn Ref.get<T: FromJson>(r: Ref<T>) -> T needs { Plan } fails { Cut } {
+    let kind = FromJson.ref_get_kind<T>()
+    let raw = Plan.ref_get(r.id, kind)?
+    let decoded: Result<T, JsonError> = FromJson.from_json(raw)
+    match decoded {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = try { Plan.fail_with("ref_type_mismatch", e.message, "ensure Ref<T> matches the host value type")? }
+            assert false
+            fail Cut { id: r.id, why: e.message }
+        }
+    }
+}
+
+/// Check whether a `Ref<Option<T>>` is `.Some`, passing `kind: "is_some"`.
+pub fn Ref.is_some<T>(r: Ref<Option<T>>) -> bool needs { Plan } fails { Cut } {
+    let raw = Plan.ref_get(r.id, "is_some")?
+    match raw.as_bool() {
+        .Some(b) => b,
+        .None => !raw.is_null(),
+    }
+}
+
+/// Values accepted as interpolation holes inside `Ref"..."`.
+pub trait IntoRefPart {
+    fn push_ref_parts(x: Self, mut out: Vec<RefPart>)
+}
+
+impl IntoRefPart for str {
+    fn push_ref_parts(x: str, mut out: Vec<RefPart>) {
+        if !x.is_empty() {
+            out.push(.Lit { text: x.clone() })
+        }
+    }
+}
+
+impl IntoRefPart for u64 {
+    fn push_ref_parts(x: u64, mut out: Vec<RefPart>) {
+        out.push(.Lit { text: "$x" })
+    }
+}
+
+impl IntoRefPart for i64 {
+    fn push_ref_parts(x: i64, mut out: Vec<RefPart>) {
+        out.push(.Lit { text: "$x" })
+    }
+}
+
+impl IntoRefPart for bool {
+    fn push_ref_parts(x: bool, mut out: Vec<RefPart>) {
+        out.push(.Lit { text: if x { "true" } else { "false" } })
+    }
+}
+
+impl IntoRefPart for Ref<str> {
+    fn push_ref_parts(x: Ref<str>, mut out: Vec<RefPart>) {
+        out.push(.Ref { id: x.id })
+    }
+}
+
+/// Builder backing the `Ref"..."` tagged string interpolator.
+pub struct RefBuilder {
+    priv parts: Vec<RefPart>
+}
+
+/// Entry point for `Ref"..."` / `tm.Ref"..."`.
+@interpolator
+pub fn Ref.begin(holes: u64, _static_bytes: u64) -> RefBuilder {
+    RefBuilder { parts: Vec.with_capacity<RefPart>(holes * 2 + 1) }
+}
+
+/// Append a static literal chunk to `RefBuilder`.
+pub fn RefBuilder.lit(mut b: RefBuilder, chunk: str) {
+    if !chunk.is_empty() {
+        b.parts.push(.Lit { text: chunk.clone() })
+    }
+}
+
+/// Append an interpolated hole to `RefBuilder`.
+pub fn RefBuilder.val<T: IntoRefPart>(mut b: RefBuilder, x: T) {
+    IntoRefPart.push_ref_parts(x, mut b.parts)
+}
+
+/// Finalize `Ref"..."` into a `Ref<str>` via `OP_REF_JOIN`.
+pub fn RefBuilder.finish(move b: RefBuilder) -> Ref<str> needs { Plan } {
+    Ref.from_id<str>(Plan.ref_join(b.parts))
+}
+
+// ---------------------------------------------------------------------------
+// Secret, SecretText, and `SecretText"..."` interpolator
+// ---------------------------------------------------------------------------
+
+/// Opaque handle to a host-held secret.
+///
+/// Intentionally has NO `Show` implementation and NO `.get()` method:
+/// bare `"Bearer $secret"` is a compile-time error. Use `SecretText"Bearer $secret"`.
+@derive(Copy, Eq)
+pub struct Secret {
+    priv id: u64
+}
+
+/// Wrap a raw host secret ID.
+pub fn Secret.from_id(id: u64) -> Secret {
+    Secret { id }
+}
+
+/// Return the raw host secret ID.
+pub fn Secret.id(s: Secret) -> u64 {
+    s.id
+}
+
+/// Decode a `Secret` from its wire marker `{"$secret": id}` (or a bare `u64`).
+pub fn Secret.from_wire(v: std.json.Value) -> Secret {
+    match json_get_u64(v, "$$secret") {
+        .Some(id) => Secret { id },
+        .None => Secret { id: v.as_u64() ?? 0u64 },
+    }
+}
+
+/// Encode a `Secret` as its wire marker `{"$secret": id}`.
+pub fn Secret.to_wire(s: Secret) -> std.json.Value {
+    json_obj([("$$secret", json_u64(s.id))])
+}
+
+impl ToJson for Secret {
+    fn to_json(x: Secret) -> std.json.Value { Secret.to_wire(x) }
+}
+
+/// Look up a named stack secret via `OP_SECRET_GET`.
+pub fn secret(name: str) -> Secret needs { Plan } {
+    Secret.from_id(Plan.secret_get(name))
+}
+
+/// Transform a secret to standard Base64 on the host.
+pub fn Secret.to_base64(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "base64"))
+}
+
+/// Transform a secret to URL-safe Base64 on the host.
+pub fn Secret.to_base64url(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "base64url"))
+}
+
+/// Transform a secret to lowercase hex on the host.
+pub fn Secret.to_hex(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "hex"))
+}
+
+/// Gzip-compress a secret on the host.
+pub fn Secret.gzip(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "gzip"))
+}
+
+/// JSON-escape a secret on the host.
+pub fn Secret.json_escape(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "json_escape"))
+}
+
+/// YAML-quote a secret on the host.
+pub fn Secret.yaml_quote(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "yaml_quote"))
+}
+
+/// XML-escape a secret on the host.
+pub fn Secret.xml_escape(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "xml_escape"))
+}
+
+/// One segment of a `SecretText` / `OP_SECRET_JOIN` request.
+@derive(Eq, Show)
+pub enum SecretPart {
+    Lit { text: str }
+    Ref { id: u64 }
+    Secret { id: u64 }
+}
+
+/// Encode a `SecretPart` as `{"lit": ...}`, `{"ref": id}`, or `{"secret": id}`.
+pub fn SecretPart.to_json(p: SecretPart) -> std.json.Value {
+    match p {
+        .Lit { text } => json_obj([("lit", json_str(text))]),
+        .Ref { id } => json_obj([("ref", json_u64(id))]),
+        .Secret { id } => json_obj([("secret", json_u64(id))]),
+    }
+}
+
+/// Encode a list of `SecretPart`s as a JSON array.
+pub fn secret_parts_to_json(parts: Vec<SecretPart>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for p in parts {
+        std.buf.push<std.json.Value>(mut b, SecretPart.to_json(p))
+    }
+    std.json.Value.List { items: b }
+}
+
+/// Unsealed template combining literal text, `Ref<str>`, and `Secret` handles.
+///
+/// Intentionally does NOT implement `Show`. Call `.seal()` to obtain an opaque
+/// `Secret` via `tm.Secrets`, or `.to_wire()` to pass `{"$join": [...]}` to a
+/// host call such as `Http.fetch`.
+pub struct SecretText {
+    priv parts: Vec<SecretPart>
+}
+
+/// Build a `SecretText` from a plain string.
+pub fn SecretText.from_str(s: str) -> SecretText {
+    if s.is_empty() {
+        SecretText { parts: [] }
+    } else {
+        SecretText { parts: [.Lit { text: s.clone() }] }
+    }
+}
+
+/// Build a `SecretText` from a single `Secret`.
+pub fn SecretText.from_secret(s: Secret) -> SecretText {
+    SecretText { parts: [.Secret { id: s.id }] }
+}
+
+/// Return a copy of the constituent `SecretPart`s.
+pub fn SecretText.parts(st: SecretText) -> Vec<SecretPart> {
+    st.parts.clone()
+}
+
+/// Encode as `{"$join": [...]}` for HTTP headers/URLs and JSON templates.
+pub fn SecretText.to_wire(st: SecretText) -> std.json.Value {
+    json_obj([("$$join", secret_parts_to_json(st.parts))])
+}
+
+impl ToJson for SecretText {
+    fn to_json(x: SecretText) -> std.json.Value { SecretText.to_wire(x) }
+}
+
+/// Seal this `SecretText` into a single host-held `Secret` via `OP_SECRET_JOIN`.
+pub fn SecretText.seal(st: SecretText) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.join(st.parts))
+}
+
+/// Seal and Base64-encode on the host.
+pub fn SecretText.to_base64(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().to_base64()
+}
+
+/// Seal and URL-safe Base64-encode on the host.
+pub fn SecretText.to_base64url(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().to_base64url()
+}
+
+/// Seal and hex-encode on the host.
+pub fn SecretText.to_hex(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().to_hex()
+}
+
+/// Seal and gzip-compress on the host.
+pub fn SecretText.gzip(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().gzip()
+}
+
+/// Seal and JSON-escape on the host.
+pub fn SecretText.json_escape(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().json_escape()
+}
+
+/// Seal and YAML-quote on the host.
+pub fn SecretText.yaml_quote(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().yaml_quote()
+}
+
+/// Seal and XML-escape on the host.
+pub fn SecretText.xml_escape(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().xml_escape()
+}
+
+/// Values accepted as interpolation holes inside `SecretText"..."`.
+pub trait IntoSecretPart {
+    fn push_secret_parts(x: Self, mut out: Vec<SecretPart>)
+}
+
+impl IntoSecretPart for str {
+    fn push_secret_parts(x: str, mut out: Vec<SecretPart>) {
+        if !x.is_empty() {
+            out.push(.Lit { text: x.clone() })
+        }
+    }
+}
+
+impl IntoSecretPart for u64 {
+    fn push_secret_parts(x: u64, mut out: Vec<SecretPart>) {
+        out.push(.Lit { text: "$x" })
+    }
+}
+
+impl IntoSecretPart for i64 {
+    fn push_secret_parts(x: i64, mut out: Vec<SecretPart>) {
+        out.push(.Lit { text: "$x" })
+    }
+}
+
+impl IntoSecretPart for bool {
+    fn push_secret_parts(x: bool, mut out: Vec<SecretPart>) {
+        out.push(.Lit { text: if x { "true" } else { "false" } })
+    }
+}
+
+impl IntoSecretPart for Ref<str> {
+    fn push_secret_parts(x: Ref<str>, mut out: Vec<SecretPart>) {
+        out.push(.Ref { id: x.id })
+    }
+}
+
+impl IntoSecretPart for Secret {
+    fn push_secret_parts(x: Secret, mut out: Vec<SecretPart>) {
+        out.push(.Secret { id: x.id })
+    }
+}
+
+impl IntoSecretPart for SecretText {
+    fn push_secret_parts(x: SecretText, mut out: Vec<SecretPart>) {
+        for p in x.parts {
+            out.push(p.clone())
+        }
+    }
+}
+
+/// Builder backing the `SecretText"..."` tagged string interpolator.
+pub struct SecretTextBuilder {
+    priv parts: Vec<SecretPart>
+}
+
+/// Entry point for `SecretText"..."` / `tm.SecretText"..."`.
+@interpolator
+pub fn SecretText.begin(holes: u64, _static_bytes: u64) -> SecretTextBuilder {
+    SecretTextBuilder { parts: Vec.with_capacity<SecretPart>(holes * 2 + 1) }
+}
+
+/// Append a static literal chunk to `SecretTextBuilder`.
+pub fn SecretTextBuilder.lit(mut b: SecretTextBuilder, chunk: str) {
+    if !chunk.is_empty() {
+        b.parts.push(.Lit { text: chunk.clone() })
+    }
+}
+
+/// Append an interpolated hole to `SecretTextBuilder`.
+pub fn SecretTextBuilder.val<T: IntoSecretPart>(mut b: SecretTextBuilder, x: T) {
+    IntoSecretPart.push_secret_parts(x, mut b.parts)
+}
+
+/// Finalize `SecretText"..."` into a `SecretText`.
+pub fn SecretTextBuilder.finish(move b: SecretTextBuilder) -> SecretText {
+    SecretText { parts: b.parts }
+}
+
+/// A string-valued prop that allows either plain/referenced text or a secret handle
+/// (matches `"secret": "allowed"` in `types.json`).
+pub enum Text {
+    Plain(str)
+    Ref(Ref<str>)
+    Secret(Secret)
+    SecretText(SecretText)
+}
+
+/// Encode a `Text` value to its Thermite wire JSON representation.
+pub fn Text.to_json(t: Text) -> std.json.Value {
+    match t {
+        .Plain(s) => json_str(s),
+        .Ref(r) => r.to_wire(),
+        .Secret(s) => s.to_wire(),
+        .SecretText(s) => s.to_wire(),
+    }
+}
+
+impl ToJson for Text {
+    fn to_json(x: Text) -> std.json.Value { Text.to_json(x) }
+}
+
+// ---------------------------------------------------------------------------
+// `Json"..."` interpolator (injection-safe, preserves `Ref` and `Secret` holes)
+// ---------------------------------------------------------------------------
+
+/// Tag type for the `Json"..."` / `Json"""..."""` interpolator.
+///
+/// Each hole must implement `ToJson` and appear in a JSON value position (not
+/// inside quotes). `Ref<T>` becomes `{"$ref": id}`, `Secret` becomes
+/// `{"$secret": id}`, `SecretText` becomes `{"$join": [...]}`, and strings are
+/// JSON-escaped and quoted.
+pub struct Json {}
+
+/// Builder backing `Json"..."`.
+pub struct JsonBuilder {
+    priv buf: str
+    priv in_string: bool
+    priv escaped: bool
+    priv hole_in_string: bool
+}
+
+/// Entry point for `Json"..."` / `tm.Json"..."`.
+@interpolator
+pub fn Json.begin(_holes: u64, _static_bytes: u64) -> JsonBuilder {
+    JsonBuilder { buf: "", in_string: false, escaped: false, hole_in_string: false }
+}
+
+/// Append a static JSON template chunk, tracking whether we are inside a JSON string.
+pub fn JsonBuilder.lit(mut b: JsonBuilder, chunk: str) {
+    for i in 0..chunk.len {
+        let c = chunk.byte(i)
+        if b.in_string {
+            if b.escaped {
+                b.escaped = false
+            } else if c == 92u8 {
+                b.escaped = true
+            } else if c == 34u8 {
+                b.in_string = false
+            }
+        } else if c == 34u8 {
+            b.in_string = true
+        }
+    }
+    b.buf.push(chunk)
+}
+
+/// Append a JSON-encoded hole value. Rejects holes placed inside a JSON string literal.
+pub fn JsonBuilder.val<T: ToJson>(mut b: JsonBuilder, x: T) {
+    if b.in_string {
+        b.hole_in_string = true
+        return
+    }
+    let encoded = ToJson.to_json(x).encode()
+    b.buf.push(encoded)
+}
+
+/// Parse and return the resulting `std.json.Value`.
+pub fn JsonBuilder.finish(move b: JsonBuilder) -> std.json.Value fails { JsonError } {
+    if b.hole_in_string {
+        fail JsonError { message: "Json interpolator hole cannot appear inside a JSON string literal; use unquoted $${...} or Ref\"...\"" }
+    }
+    try {
+        std.json.Value.parse(b.buf)?
+    } catch {
+        bad => fail JsonError { message: "invalid Json template: ${bad.format()}" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped `component` helpers
+// ---------------------------------------------------------------------------
+
+/// Run `f` inside a named component scope.
+///
+/// Calls `COMPONENT_ENTER`, runs `f`, and if `f` raises `Cut`, catches it and
+/// calls `COMPONENT_EXIT(cut: true)` so sibling resources after the component
+/// continue planning. On normal return, calls `COMPONENT_EXIT(cut: false)`.
+///
+/// Note (Blood 0.0.26): closure types cannot name a concrete `fails Cut` row
+/// (only forward an open `fails E`, which cannot be caught inside the callee),
+/// so `f` returns `Result<(), Cut>` — pass `component("id") { try { ... } }`.
+pub fn component(id: str, f: () -> Result<(), Cut> from { f }) needs { Plan } {
+    Plan.component_enter(id, .None)
+    let was_cut = f() is .Err(_)
+    Plan.component_exit(was_cut)
+}
+
+/// Like `component`, with a `renamed_from` component ID.
+pub fn component_renamed(id: str, renamed_from: str, f: () -> Result<(), Cut> from { f }) needs { Plan } {
+    Plan.component_enter(id, .Some(renamed_from.clone()))
+    let was_cut = f() is .Err(_)
+    Plan.component_exit(was_cut)
+}
+
+/// Run an infallible component body inside a named component scope.
+pub fn component_pure(id: str, f: () -> () from { f }) needs { Plan } {
+    Plan.component_enter(id, .None)
+    f()
+    Plan.component_exit(false)
+}
+
+/// Run `f` inside a named component scope, returning `.Some(val)` on normal
+/// completion or `.None` if `f` returned `.Err(Cut)`.
+pub fn component_val<T>(id: str, f: () -> Result<T, Cut> from { f }) -> Option<T> needs { Plan } {
+    Plan.component_enter(id, .None)
+    match f() {
+        .Ok(v) => {
+            Plan.component_exit(false)
+            .Some(move v)
+        }
+        .Err(_) => {
+            Plan.component_exit(true)
+            .None
+        }
+    }
+}
+
+/// Record a structured plan failure via `OP_FAIL` and raise `PlanError`.
+pub fn fail_plan(code: str, message: str, fix: str = "") needs { Plan } fails { PlanError } {
+    Plan.fail_with(code, message, fix)?
+}

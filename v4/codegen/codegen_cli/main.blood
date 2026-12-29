@@ -1,0 +1,134 @@
+namespace codegen_cli
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: codegen_cli (--plugin-dir DIR | --manifest FILE --types FILE) --out DIR [--service SVC]... [--services A,B,...] [--no-client] [--list-services] [--show-fallbacks]")
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, codegen.Error } {
+    let args = std.os.args()
+    let manifest_path: str = ""
+    let types_path: str = ""
+    let out_dir: str = ""
+    let services: Vec<str> = []
+    let emit_client = true
+    let list_only = false
+    let show_fallbacks = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            usage()
+            return 0
+        } else if a == "--plugin-dir" && i + 1 < args.len() {
+            let d = args[i + 1]
+            manifest_path = std.path.join(d, "manifest.json")
+            types_path = std.path.join(d, "types.json")
+            i += 2
+        } else if a == "--manifest" && i + 1 < args.len() {
+            manifest_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--types" && i + 1 < args.len() {
+            types_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--out" && i + 1 < args.len() {
+            out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--service" && i + 1 < args.len() {
+            services.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--services" && i + 1 < args.len() {
+            for part in args[i + 1].split(",") {
+                let t = part.trim()
+                if !t.is_empty() { services.push(move t) }
+            }
+            i += 2
+        } else if a == "--no-client" {
+            emit_client = false
+            i += 1
+        } else if a == "--list-services" {
+            list_only = true
+            i += 1
+        } else if a == "--show-fallbacks" {
+            show_fallbacks = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unknown or incomplete argument: $a")
+            usage()
+            return 2
+        }
+    }
+
+    if list_only {
+        if types_path.is_empty() {
+            usage()
+            return 2
+        }
+        let types_bytes = std.sys.Fs.read(types_path)?
+        let svcs = codegen.list_services(types_bytes)?
+        for s in svcs {
+            let label = if s.is_empty() { "resources" } else { s }
+            std.sys.Stdio.write_out("$label\n")?
+        }
+        return 0
+    }
+
+    if manifest_path.is_empty() || types_path.is_empty() || out_dir.is_empty() {
+        usage()
+        return 2
+    }
+
+    let t0 = std.perf.now_ns()
+    let manifest_bytes = std.sys.Fs.read(manifest_path)?
+    let types_bytes = std.sys.Fs.read(types_path)?
+    let t_read = std.perf.now_ns()
+
+    let out = codegen.generate(manifest_bytes, types_bytes, codegen.Options { services, emit_client })?
+    let t_gen = std.perf.now_ns()
+
+    let made_dirs: Set<str> = Set.new()
+    for f in out.files {
+        let dest = std.path.join(out_dir, f.path)
+        if (try std.path.parent(dest)) is .Ok(parent) {
+            if made_dirs.insert(parent.clone()) {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+        }
+        std.sys.write_text(dest, f.content)?
+    }
+    let t_write = std.perf.now_ns()
+
+    let st = out.stats
+    let read_ms = (t_read - t0) / 1_000_000
+    let gen_ms = (t_gen - t_read) / 1_000_000
+    let write_ms = (t_write - t_gen) / 1_000_000
+    let total_ms = (t_write - t0) / 1_000_000
+    let flat_str = if st.has_flat { "+flat" } else { "" }
+    let summary = "plugin=${st.plugin} services=${st.services_emitted}${flat_str} resources=${st.resources} reads=${st.reads} structs=${st.structs_emitted} enums=${st.enums_emitted} files=${st.files} lines=${st.lines} fallbacks(any=${st.fallback_any},union_on=${st.fallback_union_on},union_fits=${st.fallback_union_fits},output_complex=${st.fallback_output_complex},other=${st.fallback_other}) time_ms=${total_ms}(read=${read_ms},gen=${gen_ms},write=${write_ms})\n"
+    std.sys.Stdio.write_out(summary)?
+
+    if show_fallbacks {
+        for fb in st.fallbacks {
+            std.sys.Stdio.write_out("  fallback [${fb.reason}] ${fb.path}\n")?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                let _ = kind
+                std.sys.Stdio.eprintln("io error: $path")
+                1
+            },
+            codegen.Error { message } => {
+                std.sys.Stdio.eprintln("codegen error: $message")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,200 @@
+/// In-memory tests for the `file` plugin using a fake `tm.Fs` layer.
+namespace file
+
+priv struct MemNode {
+    kind: tm.FsKind
+    content: str
+    raw_written: std.json.Value
+    mode: u64
+}
+
+priv struct MemFsState {
+    nodes: Map<str, MemNode>
+    deny_path: Option<str>
+}
+
+priv service MemFsCtl {
+    fn put_dir(path: str)
+    fn deny(path: str)
+    fn last_raw(path: str) -> Option<std.json.Value>
+}
+
+priv layer MemFs: tm.Fs, MemFsCtl {
+    let state: std.sync.Shared<std.sync.Mutex<MemFsState>> =
+        std.sync.Shared.new_mutex(MemFsState { nodes: Map.new(), deny_path: .None })
+
+    fn put_dir(path: str) {
+        state.with_mutex { mut st =>
+            st.nodes.insert(path.clone(), MemNode {
+                kind: .Directory
+                content: ""
+                raw_written: std.json.Value.Null
+                mode: 0o755
+            })
+        }
+    }
+
+    fn deny(path: str) {
+        state.with_mutex { mut st => st.deny_path = .Some(path.clone()) }
+    }
+
+    fn last_raw(path: str) -> Option<std.json.Value> {
+        state.with_mutex { mut st =>
+            match st.nodes.get_view(path) {
+                .Some(n) => .Some(n.raw_written.clone())
+                .None => .None
+            }
+        }
+    }
+
+    fn stat(path: str) -> tm.FsStat fails { tm.DriverError } {
+        let denied = state.with_mutex { mut st => st.deny_path == .Some(path.clone()) }
+        if denied {
+            fail tm.DriverError.new("EACCES", "permission denied")
+        }
+        state.with_mutex { mut st =>
+            match st.nodes.get_view(path) {
+                .Some(n) => tm.FsStat { exists: true, kind: n.kind, is_dir: n.kind == .Directory, size: n.content.len(), mode: n.mode }
+                .None => tm.FsStat { exists: false, kind: .Other, is_dir: false, size: 0, mode: 0 }
+            }
+        }
+    }
+
+    fn read_bytes(path: str) -> Vec<u8> fails { tm.DriverError } {
+        let got: Option<Vec<u8>> = state.with_mutex { mut st =>
+            match st.nodes.get_view(path) {
+                .Some(n) => Option.Some(std.bytes.of_str(n.content))
+                .None => Option.None
+            }
+        }
+        match got {
+            .Some(b) => b
+            .None => fail tm.DriverError.new("ENOENT", "no such file")
+        }
+    }
+
+    fn read(path: str) -> str fails { tm.DriverError } {
+        let got: Option<str> = state.with_mutex { mut st =>
+            match st.nodes.get_view(path) {
+                .Some(n) => Option.Some(n.content.clone())
+                .None => Option.None
+            }
+        }
+        match got {
+            .Some(s) => s
+            .None => fail tm.DriverError.new("ENOENT", "no such file")
+        }
+    }
+
+    fn write(path: str, content: std.json.Value, mode: Option<u64>) fails { tm.DriverError } {
+        let denied = state.with_mutex { mut st => st.deny_path == .Some(path.clone()) }
+        if denied {
+            fail tm.DriverError.new("EACCES", "permission denied")
+        }
+        let text = content.as_str() ?? "<spliced-secret>"
+        state.with_mutex { mut st =>
+            let m = match mode {
+                .Some(v) => v
+                .None => 0o644
+            }
+            st.nodes.insert(path.clone(), MemNode {
+                kind: .File
+                content: text
+                raw_written: content.clone()
+                mode: m
+            })
+        }
+    }
+
+    fn list(_path: str) -> Vec<tm.FsEntry> {
+        []
+    }
+
+    fn remove(path: str) {
+        state.with_mutex { mut st =>
+            let _ = st.nodes.remove(path)
+        }
+    }
+}
+
+priv fn j(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+test "file plan validates octal mode" {
+    assert plan(j(r#"{"props":{"path":"a","content":"x","mode":"0644"}}"#)?).get_view("refuse") is .None
+    assert plan(j(r#"{"props":{"path":"a","content":"x","mode":"600"}}"#)?).get_view("refuse") is .None
+    assert plan(j(r#"{"props":{"path":"a","content":"x","mode":"0888"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"path":"a","content":"x","mode":"64"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"path":"a","content":"x","mode":{"$pending":true}}}"#)?).get_view("refuse") is .None
+    assert caps() == [.Fs]
+}
+
+test "file apply, read (mode normalization), read_file, destroy" {
+    provide { MemFs } {
+        let created = apply(j(r#"{"op":"create","props":{"path":"hello.txt","content":"hi","mode":"644"}}"#)?)?
+        assert (created.get("physical")?.as_str() ?? "") == "hello.txt"
+        assert (created.get("outputs")?.get("path")?.as_str() ?? "") == "hello.txt"
+
+        // Re-creating with identical content succeeds; different content raises E_OWNED.
+        let _ = apply(j(r#"{"op":"create","props":{"path":"hello.txt","content":"hi"}}"#)?)?
+        let owned = try apply(j(r#"{"op":"create","props":{"path":"hello.txt","content":"other"}}"#)?)
+        assert owned is .Err(_)
+        if owned is .Err(e) {
+            assert e.code == "E_OWNED"
+        }
+
+        // Recovering create may overwrite.
+        let _ = apply(j(r#"{"op":"create","recovering":true,"props":{"path":"hello.txt","content":"recovered","mode":"0644"}}"#)?)?
+
+        // Declared "644" matches live 0o644 and stays "644"; adoption (no row) gets "0644".
+        let r1 = read(j(r#"{"physical":"hello.txt","row":{"inputs":{"path":"hello.txt","mode":"644"}}}"#)?)?
+        assert (r1.get("props")?.get("mode")?.as_str() ?? "") == "644"
+        let r2 = read(j(r#"{"physical":"hello.txt"}"#)?)?
+        assert (r2.get("props")?.get("mode")?.as_str() ?? "") == "0644"
+
+        // read_file (getFile / findFile)
+        let rf = read_file(j(r#"{"args":{"path":"hello.txt"}}"#)?)?
+        assert (rf.get("content")?.as_str() ?? "") == "recovered"
+        assert rf.get("size")?.as_u64() == .Some(9)
+        assert read_file(j(r#"{"args":{"path":"missing.txt"}}"#)?)?.is_null()
+
+        // Secret handle passes straight to tm.Fs.write.
+        let _ = apply(j(r#"{"op":"create","props":{"path":"secret.txt","content":{"$secret":"s1"},"mode":"0600"}}"#)?)?
+        let raw = MemFsCtl.last_raw("secret.txt")
+        assert raw is .Some(_)
+        if raw is .Some(rv) {
+            assert (rv.get(r#"$secret"#)?.as_str() ?? "") == "s1"
+        }
+
+        // Destroy removes the file; updating a missing file raises E_RESOURCE_GONE.
+        let _ = destroy(j(r#"{"physical":"hello.txt"}"#)?)?
+        assert read(j(r#"{"physical":"hello.txt"}"#)?)?.is_null()
+        let gone = try apply(j(r#"{"op":"update","props":{"path":"hello.txt","content":"x"}}"#)?)
+        if gone is .Err(e) {
+            assert e.code == "E_RESOURCE_GONE"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "file refuses directories and maps EACCES" {
+    provide { MemFs } {
+        MemFsCtl.put_dir("adir")
+        let d = try destroy(j(r#"{"physical":"adir"}"#)?)
+        if d is .Err(e) {
+            assert e.tag == "file.NotAFile"
+        } else {
+            assert false
+        }
+
+        MemFsCtl.deny("locked.txt")
+        let a = try read(j(r#"{"physical":"locked.txt"}"#)?)
+        if a is .Err(e) {
+            assert e.tag == "file.AccessDenied"
+        } else {
+            assert false
+        }
+    }
+}

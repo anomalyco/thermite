@@ -1,0 +1,581 @@
+/// End-to-end and unit tests for `tm.host` (thermite_abi = 1).
+namespace tm.host
+
+priv fn push_uleb(mut out: Vec<u8>, val: u64) {
+    let v: u64 = val
+    loop {
+        let b: u8 = (v & 0x7fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+priv fn push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn push_name(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    push_uleb(mut out, bs.len())
+    push_bytes(mut out, bs)
+}
+
+priv fn push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    push_uleb(mut out, payload.len())
+    push_bytes(mut out, payload)
+}
+
+/// Build a minimal valid Wasm module exporting `memory`, `tm_abi_version() -> abi_ver`,
+/// and `tm_run(i32) -> i32` with `run_body` (raw instructions ending with `0x0b`).
+priv fn build_tiny_wasm(abi_ver: u64, min_pages: u64, run_body: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // Type section: type 0 = () -> i32, type 1 = (i32) -> i32
+    let types: Vec<u8> = [
+        0x02u8,
+        0x60u8, 0x00u8, 0x01u8, 0x7fu8,
+        0x60u8, 0x01u8, 0x7fu8, 0x01u8, 0x7fu8,
+    ]
+    push_section(mut m, 1u8, types)
+
+    // Function section: func 0 -> type 0, func 1 -> type 1
+    let funcs: Vec<u8> = [0x02u8, 0x00u8, 0x01u8]
+    push_section(mut m, 3u8, funcs)
+
+    // Memory section: 1 memory, limits { flags: 0, min: min_pages }
+    let mems: Vec<u8> = [0x01u8, 0x00u8]
+    push_uleb(mut mems, min_pages)
+    push_section(mut m, 5u8, mems)
+
+    // Export section: memory, tm_abi_version, tm_run
+    let exps: Vec<u8> = [0x03u8]
+    push_name(mut exps, "memory")
+    exps.push(0x02u8)
+    exps.push(0x00u8)
+    push_name(mut exps, "tm_abi_version")
+    exps.push(0x00u8)
+    exps.push(0x00u8)
+    push_name(mut exps, "tm_run")
+    exps.push(0x00u8)
+    exps.push(0x01u8)
+    push_section(mut m, 7u8, exps)
+
+    // Code section
+    let f0: Vec<u8> = [0x00u8, 0x41u8] // 0 locals, i32.const
+    // Signed LEB128 for small positive abi_ver (< 64) or 99 (0xe3 0x00)
+    if abi_ver < 64u64 {
+        f0.push(abi_ver.to_u8())
+    } else {
+        f0.push(((abi_ver & 0x7fu64) | 0x80u64).to_u8())
+        f0.push((abi_ver >> 7u64).to_u8())
+    }
+    f0.push(0x0bu8)
+
+    let f1: Vec<u8> = [0x00u8] // 0 locals
+    push_bytes(mut f1, run_body)
+
+    let code: Vec<u8> = [0x02u8]
+    push_uleb(mut code, f0.len())
+    push_bytes(mut code, f0)
+    push_uleb(mut code, f1.len())
+    push_bytes(mut code, f1)
+    push_section(mut m, 10u8, code)
+    m
+}
+
+/// Build a tiny Wasm module that imports `env.tm_input_read` and calls it with an OOB pointer.
+priv fn build_oob_input_read_wasm() -> Vec<u8> {
+    let m: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // type 0: (i32, i32) -> i32, type 1: () -> i32, type 2: (i32) -> i32
+    let types: Vec<u8> = [
+        0x03u8,
+        0x60u8, 0x02u8, 0x7fu8, 0x7fu8, 0x01u8, 0x7fu8,
+        0x60u8, 0x00u8, 0x01u8, 0x7fu8,
+        0x60u8, 0x01u8, 0x7fu8, 0x01u8, 0x7fu8,
+    ]
+    push_section(mut m, 1u8, types)
+
+    // Import section: func 0 = env.tm_input_read : type 0
+    let imps: Vec<u8> = [0x01u8]
+    push_name(mut imps, "env")
+    push_name(mut imps, "tm_input_read")
+    imps.push(0x00u8)
+    imps.push(0x00u8)
+    push_section(mut m, 2u8, imps)
+
+    // Function section: func 1 -> type 1, func 2 -> type 2
+    let funcs: Vec<u8> = [0x02u8, 0x01u8, 0x02u8]
+    push_section(mut m, 3u8, funcs)
+
+    // Memory section: 1 page (65536 bytes)
+    let mems: Vec<u8> = [0x01u8, 0x00u8, 0x01u8]
+    push_section(mut m, 5u8, mems)
+
+    // Export section
+    let exps: Vec<u8> = [0x03u8]
+    push_name(mut exps, "memory")
+    exps.push(0x02u8)
+    exps.push(0x00u8)
+    push_name(mut exps, "tm_abi_version")
+    exps.push(0x00u8)
+    exps.push(0x01u8)
+    push_name(mut exps, "tm_run")
+    exps.push(0x00u8)
+    exps.push(0x02u8)
+    push_section(mut m, 7u8, exps)
+
+    // Code section: func 1 returns 1; func 2 calls tm_input_read(65536, 4)
+    let f1: Vec<u8> = [0x00u8, 0x41u8, 0x01u8, 0x0bu8]
+    // 65536 in signed LEB128 = 0x80 0x80 0x04
+    let f2: Vec<u8> = [
+        0x00u8,
+        0x41u8, 0x80u8, 0x80u8, 0x04u8,
+        0x41u8, 0x04u8,
+        0x10u8, 0x00u8,
+        0x0bu8,
+    ]
+    let code: Vec<u8> = [0x02u8]
+    push_uleb(mut code, f1.len())
+    push_bytes(mut code, f1)
+    push_uleb(mut code, f2.len())
+    push_bytes(mut code, f2)
+    push_section(mut m, 10u8, code)
+    m
+}
+
+priv fn load_guest_wasm() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("testdata/guest.wasm")? {
+        return std.sys.Fs.read("testdata/guest.wasm")?
+    }
+    std.sys.Fs.read("v4/host/testdata/guest.wasm")?
+}
+
+priv fn has_decl(s: PlanSession, key: str) -> bool {
+    for i in 0..s.declarations.len() {
+        if s.declarations[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_decl(s: PlanSession, key: str) -> Option<Declaration> {
+    for i in 0..s.declarations.len() {
+        if s.declarations[i].key == key {
+            return .Some(s.declarations[i].clone())
+        }
+    }
+    .None
+}
+
+// --- Fake services for tests ---
+
+priv layer FakeStageDispatcher: Dispatcher {
+    fn dispatch(op: i32, _req: [u8]) -> DispatchOutcome {
+        if op == OP_STAGE {
+            return .Reply(reply_ok(json_str("via-dispatcher")))
+        }
+        .Reply(reply_err("E_UNKNOWN_OP", "unexpected op $op", ""))
+    }
+}
+
+priv layer FakeReadResolver: ReadResolver {
+    fn resolve(reads: [PendingRead]) -> Result<Vec<(str, std.json.Value)>, str> {
+        let out: Vec<(str, std.json.Value)> = []
+        for i in 0..reads.len() {
+            if reads[i].key == "ami" {
+                out.push(("ami", json_str("ami-0123456789abcdef")))
+            }
+        }
+        .Ok(move out)
+    }
+}
+
+priv struct FakeHttpState {
+    requests: Vec<HttpRequest>
+    response_body: str
+}
+
+priv service FakeHttpControl {
+    fn set_response_body(body: str)
+    fn recorded() -> Vec<HttpRequest>
+}
+
+priv layer FakeHttp: HostHttp, FakeHttpControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeHttpState>> =
+        std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { requests: [], response_body: "{}" })
+
+    fn fetch(req: HttpRequest) -> Result<HttpResponse, str> {
+        let body: str = std.sync.Shared.with_mutex(state) { mut st =>
+            st.requests.push(req.clone())
+            st.response_body.clone()
+        }
+        .Ok(HttpResponse {
+            status: 201u16,
+            headers: [HttpHeader { name: "content-type", value: "application/json" }],
+            body: std.bytes.of_str(body),
+        })
+    }
+
+    fn set_response_body(body: str) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.response_body = body.clone()
+        }
+    }
+
+    fn recorded() -> Vec<HttpRequest> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.requests.clone()
+        }
+    }
+}
+
+// --- (a) tm_abi_version check & invalid module ---
+
+test "runner rejects bad abi version and invalid header" {
+    let bad_abi = build_tiny_wasm(99u64, 1u64, [0x41u8, 0x00u8, 0x0bu8])
+    provide { Dispatcher.Reject } {
+        let res = run(bad_abi, [], Limits.default())
+        assert res == .Err(.AbiMismatch { got: 99u32, expected: 1u32 })
+
+        let bad_hdr = run([0x01u8, 0x02u8, 0x03u8], [], Limits.default())
+        assert bad_hdr is .Err(.InvalidModule(_))
+    }
+}
+
+// --- (c) fuel exhaustion ---
+
+test "runner catches infinite loop fuel exhaustion as RunError.OutOfFuel" {
+    // loop (void) br 0 end; i32.const 0; end
+    let spin = build_tiny_wasm(1u64, 1u64, [0x03u8, 0x40u8, 0x0cu8, 0x00u8, 0x0bu8, 0x41u8, 0x00u8, 0x0bu8])
+    let limits = Limits { fuel: 500u64 }
+    provide { Dispatcher.Reject } {
+        let res = run(spin, [], limits)
+        assert res == .Err(.OutOfFuel { fuel_limit: 500u64 })
+    }
+}
+
+// --- (d) unreachable trap, OOB, and OOM ---
+
+test "runner catches unreachable trap, OOB memory, and memory page cap" {
+    let trap_wasm = build_tiny_wasm(1u64, 1u64, [0x00u8, 0x0bu8])
+    // i32.const 65536 (0x80 0x80 0x04); i32.load align=0 offset=0; end
+    let oob_load = build_tiny_wasm(1u64, 1u64, [0x41u8, 0x80u8, 0x80u8, 0x04u8, 0x28u8, 0x00u8, 0x00u8, 0x0bu8])
+    let oob_import = build_oob_input_read_wasm()
+    let big_mem = build_tiny_wasm(1u64, 32u64, [0x41u8, 0x00u8, 0x0bu8])
+
+    provide { Dispatcher.Reject } {
+        let r1 = run(trap_wasm, [], Limits.default())
+        assert r1 is .Err(.Trap { .. })
+        if r1 is .Err(.Trap { code, .. }) {
+            assert code == "unreachable"
+        }
+
+        let r2 = run(oob_load, [], Limits.default())
+        assert r2 is .Err(.MemoryOutOfBounds(_))
+
+        let r3 = run(oob_import, std.bytes.of_str("hello"), Limits.default())
+        assert r3 is .Err(.MemoryOutOfBounds(_))
+
+        let r4 = run(big_mem, [], Limits { max_memory_pages: 4u32 })
+        assert r4 is .Err(.OutOfMemory(_)) || r4 is .Err(.InvalidModule(_))
+    }
+}
+
+// --- (b) tm_host_call round-trip with real compiled Blood wasm32 guest ---
+
+test "real guest tm_host_call round-trip via Dispatcher and PlanSession" {
+    provide { std.sys.SystemFs, FakeStageDispatcher } {
+        let wasm = load_guest_wasm()?
+        let input = std.bytes.of_str("{\"mode\":\"echo_stage\"}")
+
+        let out1 = run(wasm, input, Limits.default())?
+        assert out1.status == .Ok
+        assert std.text.from_utf8(out1.output)? == "{\"ok\":\"via-dispatcher\"}"
+
+        let ses = PlanSession.new("production")
+        let out2 = ses.run_pass(wasm, input, Limits.default())?
+        assert out2.status == .Ok
+        assert std.text.from_utf8(out2.output)? == "{\"ok\":\"production\"}"
+    }
+}
+
+// --- (e) PlanSession scoped component cut ---
+
+test "PlanSession scoped component cut lets sibling resource declare" {
+    provide { std.sys.SystemFs } {
+        let wasm = load_guest_wasm()?
+        let input = std.bytes.of_str("{\"mode\":\"scoped_cut\"}")
+        let ses = PlanSession.new("dev")
+        let out = ses.run_pass(wasm, input, Limits.default())?
+        assert out.status == .Ok
+        assert has_decl(ses, "vpc")
+        assert !has_decl(ses, "subnet")
+        assert has_decl(ses, "bucket")
+        assert ses.cuts.len() == 1u64
+        assert ses.cuts[0].component == "net"
+        assert ses.cuts[0].scoped == true
+        assert ses.component_stack.len() == 1u64
+        assert ses.component_stack[0].cut_active == false
+    }
+}
+
+// --- (f) E_CUT_SWALLOWED ---
+
+test "PlanSession aborts with E_CUT_SWALLOWED when guest ignores a cut" {
+    provide { std.sys.SystemFs } {
+        let wasm = load_guest_wasm()?
+        let input = std.bytes.of_str("{\"mode\":\"swallow_cut\"}")
+        let ses = PlanSession.new("dev")
+        let res = ses.run_pass(wasm, input, Limits.default())
+        assert res is .Err(.CutSwallowed { .. })
+        if res is .Err(err) {
+            assert err.code() == "E_CUT_SWALLOWED"
+        }
+        assert has_decl(ses, "vpc")
+        assert !has_decl(ses, "illegal")
+    }
+}
+
+// --- (g) boolean-cut preview + known-ref deps + read rounds ---
+
+test "plan_with_previews explores true and false branches" {
+    provide { std.sys.SystemFs } {
+        let wasm = load_guest_wasm()?
+        let input = std.bytes.of_str("{\"mode\":\"bool_preview\"}")
+        let cfg = PlanConfig.new("dev")
+        let plan = plan_with_previews(cfg, wasm, input, Limits.default())?
+        assert plan.base.run.status == .Cut
+        assert plan.branches.len() == 2u64
+
+        let b_true = plan.branches[0]
+        assert b_true.assumptions.len() == 1u64
+        assert b_true.assumptions[0].1 == true
+        assert b_true.result.run.status == .Ok
+        assert has_decl(b_true.result.session, "cdn")
+        assert !has_decl(b_true.result.session, "direct")
+        let cdn = find_decl(b_true.result.session, "cdn")
+        assert cdn is .Some(_)
+        if cdn is .Some(d) {
+            assert d.deps.contains("flag")
+        }
+
+        let b_false = plan.branches[1]
+        assert b_false.assumptions.len() == 1u64
+        assert b_false.assumptions[0].1 == false
+        assert b_false.result.run.status == .Ok
+        assert has_decl(b_false.result.session, "direct")
+        assert !has_decl(b_false.result.session, "cdn")
+    }
+}
+
+test "PlanSession attaches producer dep after known REF_GET and replays read rounds" {
+    provide { std.sys.SystemFs, FakeReadResolver } {
+        let wasm = load_guest_wasm()?
+
+        let cfg = PlanConfig.new("dev")
+        cfg.known_outputs.insert("vpc", json_str("vpc-123"))
+        let ses = PlanSession.from_config(cfg, [])
+        let out = ses.run_pass(wasm, std.bytes.of_str("{\"mode\":\"known_ref_dep\"}"), Limits.default())?
+        assert out.status == .Ok
+        let sub = find_decl(ses, "subnet")
+        assert sub is .Some(_)
+        if sub is .Some(d) {
+            assert d.deps.contains("vpc")
+        }
+
+        let rcfg = PlanConfig.new("dev")
+        let rr = plan_with_reads(rcfg, wasm, std.bytes.of_str("{\"mode\":\"read_rounds\"}"), Limits.default())?
+        assert rr.rounds == 2u64
+        assert rr.result.run.status == .Ok
+        assert has_decl(rr.result.session, "vm")
+    }
+}
+
+// --- (h) DriverSession SecretVault base64 + HTTP_FETCH egress + seal + full memory scan ---
+
+test "DriverSession renders base64 secret on HTTP egress and never leaks into Wasm memory" {
+    provide {
+        std.sys.SystemFs,
+        FakeHttp,
+        HostCrypto.Deny,
+        HostFs.Deny,
+        HostEnv.Empty,
+        HostProcess.Deny,
+        HostClock.Zero,
+        HostZip.Deny,
+    } {
+        let wasm = load_guest_wasm()?
+        let raw_secret = "s3cr3t-api-key-DO-NOT-LEAK-7741"
+        let b64_secret = std.enc.base64_str(std.bytes.of_str(raw_secret), .Standard)
+        let resp_token = "resp-ultra-secret-token-998877"
+
+        FakeHttpControl.set_response_body("{\"data\":{\"token\":\"$resp_token\",\"public\":\"ok\"}}")
+
+        let vault = SecretVault.new()
+        let sid = vault.put_str(raw_secret)
+        let other_id = vault.put_str("ungranted-other-secret")
+
+        let caps = DriverCaps { http: true }
+        let driver = DriverSession.new(caps, move vault, [sid])
+
+        let forbidden: Vec<Vec<u8>> = [
+            std.bytes.of_str(raw_secret),
+            std.bytes.of_str(b64_secret),
+            std.bytes.of_str(resp_token),
+        ]
+        let input = std.bytes.of_str("{\"mode\":\"driver_secret_http\",\"secret_id\":$sid}")
+        let inspected = driver.run_inspecting(wasm, input, Limits.default(), forbidden)?
+        assert inspected.run.status == .Ok
+
+        // 1. Fake HostHttp received the real rendered secret and base64-transformed header.
+        let reqs = FakeHttpControl.recorded()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == "POST"
+        assert reqs[0].url == "https://api.example.test/v1/tokens"
+        assert reqs[0].headers.len() == 1u64
+        assert reqs[0].headers[0].name == "Authorization"
+        assert reqs[0].headers[0].value == "Basic $b64_secret"
+        assert std.text.from_utf8(reqs[0].body.clone())? == "{\"key\":\"$raw_secret\"}"
+
+        // 2. Response data.token was sealed into a new SecretVault handle accessible in scope.
+        let out_val = std.json.Value.parse_bytes(inspected.run.output)?
+        let ok_v = out_val.get("ok")?
+        let sealed_v = ok_v.get("sealed")?
+        let tok_ref = sealed_v.get("data.token")?
+        let .Some(tok_id) = extract_secret_handle(tok_ref) else {
+            assert false
+            return
+        }
+        assert tok_id != sid && tok_id != other_id
+        assert driver.scope.contains(tok_id)
+        let tok_bytes = driver.vault.get_bytes_scoped(tok_id, driver.scope)?
+        assert std.text.from_utf8(tok_bytes)? == resp_token
+
+        // 3. Entire Wasm linear memory was scanned at every host call AND at exit: zero leaks!
+        assert inspected.memory.len() >= 65_536u64
+        assert inspected.leaked_indices.is_empty()
+        assert !bytes_contains(inspected.memory, std.bytes.of_str(raw_secret))
+        assert !bytes_contains(inspected.memory, std.bytes.of_str(b64_secret))
+        assert !bytes_contains(inspected.memory, std.bytes.of_str(resp_token))
+        assert !bytes_contains(inspected.run.output, std.bytes.of_str(raw_secret))
+        assert !bytes_contains(inspected.run.output, std.bytes.of_str(b64_secret))
+        assert !bytes_contains(inspected.run.output, std.bytes.of_str(resp_token))
+
+        // 4. Ungranted handle in the same vault is denied by SecretScope.
+        let denied_input = std.bytes.of_str("{\"mode\":\"driver_secret_http\",\"secret_id\":$other_id}")
+        let denied_out = driver.run(wasm, denied_input, Limits.default())?
+        assert denied_out.status == .Error
+        assert std.text.from_utf8(denied_out.output)?.contains("E_SECRET_DENIED")
+
+        // 5. Ungranted DriverCaps returns E_CAP_DENIED.
+        let cap_out = driver.run(wasm, std.bytes.of_str("{\"mode\":\"driver_cap_denied\"}"), Limits.default())?
+        assert cap_out.status == .Ok
+        assert std.text.from_utf8(cap_out.output)?.contains("E_CAP_DENIED")
+    }
+}
+
+// --- SecretVault transforms & pending propagation ---
+
+test "SecretVault supports all 7 transforms, join, pending, and render" {
+    let v = SecretVault.new()
+    let id = v.put_str("hi+there/a\"b'c&<d>")
+
+    let b64 = v.transform(id, "base64")?
+    let b64u = v.transform(id, "base64url")?
+    let hx = v.transform(id, "hex")?
+    let gz = v.transform(id, "gzip")?
+    let je = v.transform(id, "json_escape")?
+    let yq = v.transform(id, "yaml_quote")?
+    let xe = v.transform(id, "xml_escape")?
+
+    assert b64 != id && b64u != b64 && hx != b64u && gz != hx
+    let b64_str = std.text.from_utf8(v.get_bytes(b64)?)?
+    let b64u_str = std.text.from_utf8(v.get_bytes(b64u)?)?
+    assert std.enc.base64_decode_vec(std.bytes.of_str(b64_str), .Standard)? == std.bytes.of_str("hi+there/a\"b'c&<d>")
+    assert !b64u_str.contains("+") && !b64u_str.contains("/") && !b64u_str.contains("=")
+
+    let gz_bytes = v.get_bytes(gz)?
+    let gunzipped = std.compress.gzip.decompress(gz_bytes, 4096u64)?
+    assert std.text.from_utf8(gunzipped)? == "hi+there/a\"b'c&<d>"
+
+    assert std.text.from_utf8(v.get_bytes(je)?)? == "hi+there/a\\\"b'c&<d>"
+    assert std.text.from_utf8(v.get_bytes(yq)?)? == "'hi+there/a\"b''c&<d>'"
+    assert std.text.from_utf8(v.get_bytes(xe)?)? == "hi+there/a&quot;b&apos;c&amp;&lt;d&gt;"
+
+    let small = v.put_str("AB")
+    let small_hex = v.transform(small, "hex")?
+    assert std.text.from_utf8(v.get_bytes(small_hex)?)? == "4142"
+
+    let expr = std.json.Value.parse("{\"$$join\":[\"pre-\",{\"$$secret\":$small},\"-post\"]}")?
+    assert std.text.from_utf8(v.render(expr)?)? == "pre-AB-post"
+
+    let pend = v.put_pending("db.password")
+    let pend_b64 = v.transform(pend, "base64")?
+    assert v.is_pending(pend_b64)
+    assert v.get_bytes(pend_b64) is .Err(.Pending { .. })
+}
+
+// --- Compiler seam: cache key, cache dir resolution, and real CliWasmCompiler ---
+
+test "compiler cache key is deterministic and resolve_cache_dir honors XDG_CACHE_HOME" {
+    let s1 = CompileSpec {
+        name: "demo",
+        files: [
+            SourceFile { rel_path: "a.blood", content: std.bytes.of_str("1") },
+            SourceFile { rel_path: "b.blood", content: std.bytes.of_str("2") },
+        ],
+    }
+    let s2 = CompileSpec {
+        name: "demo",
+        files: [
+            SourceFile { rel_path: "b.blood", content: std.bytes.of_str("2") },
+            SourceFile { rel_path: "a.blood", content: std.bytes.of_str("1") },
+        ],
+    }
+    let k1 = compute_cache_key("program", s1)
+    let k2 = compute_cache_key("program", s2)
+    let kp = compute_cache_key("plugin", s1)
+    assert k1.len() == 64u64
+    assert k1 == k2
+    assert k1 != kp
+
+    let env_map = std.sys.EnvMap.from([("XDG_CACHE_HOME", "/var/cache/custom"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        assert resolve_cache_dir("")? == "/var/cache/custom/thermite/stage"
+    }
+    let env_home = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env_home) } {
+        assert resolve_cache_dir("")? == "/home/u/.cache/thermite/stage"
+    }
+}
+
+test "CliWasmCompiler stages, builds, caches, and produces runnable wasm" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, CliWasmCompiler, Dispatcher.Reject } {
+        let base_tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "target/tmp-t3"
+        let cache_dir = std.path.join(base_tmp, "cli-compiler-test-cache")
+        let src = "namespace tiny_prog\n@export(\"tm_abi_version\")\npub fn tm_abi_version() -> u32 { 1u32 }\n@export(\"tm_run\")\npub fn tm_run(_n: u32) -> u32 { 0u32 }\n"
+        let spec = CompileSpec {
+            name: "tiny_prog",
+            files: [SourceFile { rel_path: "main.blood", content: std.bytes.of_str(src) }],
+            cache_dir: cache_dir,
+        }
+        let first = WasmCompiler.compile_program(spec)?
+        assert first.wasm.len() > 8u64
+        assert std.sys.Fs.exists(first.wasm_path)?
+        let second = WasmCompiler.compile_program(spec)?
+        assert second.cached == true
+        assert second.cache_key == first.cache_key
+
+        let out = run(second.wasm, [], Limits.default())?
+        assert out.status == .Ok
+    }
+}

@@ -1,0 +1,627 @@
+/// WebAssembly ABI v1 guest runtime and host-backed `Live` layers for Thermite v4.
+///
+/// Guest programs and plugin drivers normally depend only on `tm` (zero FFI).
+/// `v4/scripts/build-wasm.sh` generates a thin `entry` package that exports
+/// `tm_abi_version` and `tm_run` and provides `tm.wasm.PlanLive` or
+/// `tm.wasm.DriverLive`.
+namespace tm.wasm
+
+/// Raw host imports from Wasm module `"env"` (`thermite_abi = 1`).
+///
+/// On `wasm32`, `[u8]` / `mut [u8]` lowers to `(ptr: i32, len: i32)`.
+pub shareable extern service HostAbi {
+    fn input_read(mut dst: [u8]) -> i32 = "tm_input_read"
+    fn output_write(src: [u8]) -> i32 = "tm_output_write"
+    fn host_call(op: i32, req: [u8]) -> i32 = "tm_host_call"
+    fn reply_read(mut dst: [u8]) -> i32 = "tm_reply_read"
+}
+
+/// Decoded JSON envelope returned by `tm_host_call`.
+pub enum Envelope {
+    Ok { value: std.json.Value }
+    Cut { cut: tm.Cut }
+    Wait { wait: tm.Wait }
+    Err { code: str, message: str, fix: Option<str> }
+}
+
+/// Read raw input bytes supplied for the current `tm_run` invocation.
+pub fn read_input_bytes(input_len: u32) -> Result<Vec<u8>, tm.PlanError> needs { HostAbi } {
+    if input_len == 0u32 {
+        return .Ok([])
+    }
+    let want: u64 = input_len.to_u64()
+    if want > tm.MAX_PAYLOAD_BYTES {
+        return .Err(tm.PlanError {
+            code: "input_too_large",
+            message: "run input ($want bytes) exceeds maximum payload size",
+        })
+    }
+    let buf: Vec<u8> = Vec.zeroed_u8(want)
+    let rc: i32 = HostAbi.input_read(mut buf)
+    if rc < 0i32 {
+        return .Err(tm.PlanError {
+            code: "input_read_failed",
+            message: "tm_input_read returned $rc",
+        })
+    }
+    let written: u64 = rc.to_u64()
+    if written < want {
+        buf.truncate(written)
+    }
+    .Ok(move buf)
+}
+
+/// Read and parse the run input JSON (empty input decodes as `{}`).
+pub fn read_input(input_len: u32) -> Result<std.json.Value, tm.PlanError> needs { HostAbi } {
+    let bytes = match read_input_bytes(input_len) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    if bytes.is_empty() {
+        return .Ok(tm.json_obj([]))
+    }
+    try {
+        .Ok(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        bad => .Err(tm.PlanError {
+            code: "invalid_input_json",
+            message: "failed to parse run input JSON: ${bad.format()}",
+        })
+    }
+}
+
+/// Write raw UTF-8 text to the host output buffer.
+pub fn write_output_str(text: str) -> i32 needs { HostAbi } {
+    let bytes = std.bytes.of_str(text)
+    HostAbi.output_write(bytes)
+}
+
+/// Encode a `std.json.Value` as UTF-8 JSON and write it to the host output buffer.
+pub fn write_output(value: std.json.Value) -> i32 needs { HostAbi } {
+    write_output_str(value.encode())
+}
+
+/// Write an OK output payload and return `tm.STATUS_OK` (or `tm.STATUS_ERROR` if writing failed).
+pub fn write_ok(value: std.json.Value) -> u32 needs { HostAbi } {
+    if write_output(value) < 0i32 {
+        tm.STATUS_ERROR
+    } else {
+        tm.STATUS_OK
+    }
+}
+
+/// Write a `Cut` payload and return `tm.STATUS_CUT`.
+pub fn write_cut(c: tm.Cut) -> u32 needs { HostAbi } {
+    let _ = write_output(c.to_json())
+    tm.STATUS_CUT
+}
+
+/// Write a `Wait` payload and return `tm.STATUS_WAIT`.
+pub fn write_wait(w: tm.Wait) -> u32 needs { HostAbi } {
+    let _ = write_output(w.to_json())
+    tm.STATUS_WAIT
+}
+
+/// Write `{"code", "message", "fix"?}` and return `tm.STATUS_ERROR`.
+pub fn write_error(code: str, message: str, fix: Option<str>) -> u32 needs { HostAbi } {
+    let err = tm.PlanError { code: code.clone(), message: message.clone(), fix: fix.clone() }
+    let _ = write_output(err.to_json())
+    tm.STATUS_ERROR
+}
+
+/// Write a `PlanError` and return `tm.STATUS_ERROR`.
+pub fn write_plan_error(e: tm.PlanError) -> u32 needs { HostAbi } {
+    let _ = write_output(e.to_json())
+    tm.STATUS_ERROR
+}
+
+/// Write a `DriverError` and return `tm.STATUS_ERROR`.
+pub fn write_driver_error(e: tm.DriverError) -> u32 needs { HostAbi } {
+    let _ = write_output(e.to_json())
+    tm.STATUS_ERROR
+}
+
+priv fn decode_envelope(raw: std.json.Value) -> Envelope {
+    if raw.get_view("ok") is .Some(v) {
+        return .Ok { value: v.to_owned() }
+    }
+    if raw.get_view("cut") is .Some(v) {
+        let owned = v.to_owned()
+        let id = tm.json_get_u64(owned, "id") ?? 0u64
+        let why = tm.json_get_str(owned, "why") ?? "pending ref"
+        return .Cut { cut: tm.Cut { id, why } }
+    }
+    if raw.get_view("wait") is .Some(v) {
+        let owned = v.to_owned()
+        let id = tm.json_get_str(owned, "id") ?? ""
+        return .Wait { wait: tm.Wait { id } }
+    }
+    if raw.get_view("err") is .Some(v) {
+        let owned = v.to_owned()
+        let code = tm.json_get_str(owned, "code") ?? "host_error"
+        let message = tm.json_get_str(owned, "message") ?? "host call failed"
+        let fix: Option<str> = match tm.json_get_str(owned, "fix") {
+            .Some(f) if !f.is_empty() => .Some(f),
+            _ => .None,
+        }
+        return .Err { code, message, fix }
+    }
+    .Err {
+        code: "invalid_envelope",
+        message: "host reply missing ok/cut/wait/err key",
+        fix: .None,
+    }
+}
+
+/// Invoke `tm_host_call(op, req)` and decode the JSON reply envelope.
+pub fn host_call(op: i32, req: std.json.Value) -> Envelope needs { HostAbi } {
+    let payload = std.bytes.of_str(req.encode())
+    let rc: i32 = HostAbi.host_call(op, payload)
+    if rc < 0i32 {
+        let code = if rc == -1i32 {
+            "invalid_len"
+        } else if rc == -2i32 {
+            "out_of_bounds"
+        } else if rc == -3i32 {
+            "payload_too_large"
+        } else if rc == -4i32 {
+            "invalid_utf8"
+        } else if rc == -5i32 {
+            "reply_too_large"
+        } else {
+            "transport_error"
+        }
+        return .Err { code, message: "tm_host_call(op=$op) transport error $rc", fix: .None }
+    }
+    if rc == 0i32 {
+        return .Ok { value: tm.json_null() }
+    }
+    let want: u64 = rc.to_u64()
+    if want > tm.MAX_PAYLOAD_BYTES {
+        return .Err { code: "reply_too_large", message: "host reply ($want bytes) exceeds limit", fix: .None }
+    }
+    let buf: Vec<u8> = Vec.zeroed_u8(want)
+    let rrc: i32 = HostAbi.reply_read(mut buf)
+    if rrc < 0i32 {
+        return .Err { code: "reply_read_failed", message: "tm_reply_read returned $rrc", fix: .None }
+    }
+    let written: u64 = rrc.to_u64()
+    if written < want {
+        buf.truncate(written)
+    }
+    try {
+        let parsed = std.json.Value.parse_bytes(buf)?
+        decode_envelope(parsed)
+    } catch {
+        bad => .Err {
+            code: "invalid_reply_json",
+            message: "failed to parse host reply for op $op: ${bad.format()}",
+            fix: .None,
+        }
+    }
+}
+
+priv fn fatal_host_error(op: i32, code: str, message: str, fix: Option<str>) needs { HostAbi } {
+    let _ = write_error(code, "op $op: $message", fix)
+    assert false
+}
+
+priv fn expect_plan_ok(op: i32, req: std.json.Value) -> std.json.Value needs { HostAbi } {
+    match host_call(op, req) {
+        .Ok { value } => value,
+        .Err { code, message, fix } => {
+            fatal_host_error(op, code, message, fix)
+            tm.json_null()
+        }
+        .Cut { cut } => {
+            fatal_host_error(op, "unexpected_cut", cut.why, .None)
+            tm.json_null()
+        }
+        .Wait { wait } => {
+            fatal_host_error(op, "unexpected_wait", wait.id, .None)
+            tm.json_null()
+        }
+    }
+}
+
+priv fn expect_driver_ok(op: i32, req: std.json.Value) -> std.json.Value needs { HostAbi } fails { tm.DriverError } {
+    match host_call(op, req) {
+        .Ok { value } => value,
+        .Err { code, message, fix } => fail tm.DriverError { code, message, fix },
+        .Cut { cut } => fail tm.DriverError.new("unexpected_cut", cut.why),
+        .Wait { wait } => fail tm.DriverError.new("unexpected_wait", wait.id),
+    }
+}
+
+priv fn expect_u64(op: i32, v: std.json.Value) -> u64 needs { HostAbi } {
+    match v.as_u64() {
+        .Some(n) => n,
+        .None => {
+            fatal_host_error(op, "invalid_reply", "expected u64", .None)
+            0u64
+        }
+    }
+}
+
+priv fn expect_secret_id(op: i32, v: std.json.Value) -> u64 needs { HostAbi } {
+    if tm.json_get_u64(v, "$$secret") is .Some(id) {
+        return id
+    }
+    if v.as_u64() is .Some(id) {
+        return id
+    }
+    fatal_host_error(op, "invalid_reply", "expected {\"$$secret\": u64}", .None)
+    0u64
+}
+
+priv fn expect_str(op: i32, v: std.json.Value) -> str needs { HostAbi } {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => {
+            fatal_host_error(op, "invalid_reply", "expected string", .None)
+            ""
+        }
+    }
+}
+
+priv fn with_op_field(op_name: str, req: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("op", tm.json_str(op_name))
+    match req {
+        .Object { keys, values } => {
+            let n = std.buf.len<str>(keys)
+            for i in 0..n {
+                let k = std.buf.get<str>(keys, i)
+                if k != "op" {
+                    let v = std.buf.get<std.json.Value>(values, i)
+                    o.push(k, v)
+                }
+            }
+        }
+        _ => o.push("args", req),
+    }
+    o.finish()
+}
+
+/// Host-backed `tm.Secrets` layer (opcodes 11, 12).
+pub layer HostSecrets: tm.Secrets needs { HostAbi } {
+    fn join(parts: Vec<tm.SecretPart>) -> u64 {
+        let req = tm.json_obj([("parts", tm.secret_parts_to_json(parts))])
+        expect_secret_id(tm.OP_SECRET_JOIN, expect_plan_ok(tm.OP_SECRET_JOIN, req))
+    }
+
+    fn transform(id: u64, op: str) -> u64 {
+        let req = tm.json_obj([("id", tm.json_u64(id)), ("op", tm.json_str(op))])
+        expect_secret_id(tm.OP_SECRET_TRANSFORM, expect_plan_ok(tm.OP_SECRET_TRANSFORM, req))
+    }
+}
+
+/// Host-backed `tm.Plan` layer (opcodes 1..10, 13..15).
+pub layer HostPlan: tm.Plan needs { HostAbi } {
+    fn stage() -> str {
+        expect_str(tm.OP_STAGE, expect_plan_ok(tm.OP_STAGE, tm.json_obj([])))
+    }
+
+    fn instance(plugin: str, config: std.json.Value) -> str {
+        let req = tm.json_obj([("plugin", tm.json_str(plugin)), ("config", config.clone())])
+        expect_str(tm.OP_INSTANCE, expect_plan_ok(tm.OP_INSTANCE, req))
+    }
+
+    fn declare(instance: str, resource_type: str, id: str, props: std.json.Value, options: tm.Options) -> tm.Declared {
+        let req = tm.json_obj([
+            ("instance", tm.json_str(instance)),
+            ("type", tm.json_str(resource_type)),
+            ("id", tm.json_str(id)),
+            ("props", props.clone()),
+            ("options", options.to_json()),
+        ])
+        let res = expect_plan_ok(tm.OP_DECLARE, req)
+        let key = tm.json_get_str(res, "key") ?? ""
+        let outputs = tm.json_get_opt(res, "outputs") ?? tm.json_obj([])
+        let ref_id = tm.json_get_u64(res, "ref") ?? 0u64
+        tm.Declared { key, outputs, ref_id }
+    }
+
+    fn read(instance: str, name: str, args: std.json.Value) -> std.json.Value fails { tm.Wait, tm.PlanError } {
+        let req = tm.json_obj([
+            ("instance", tm.json_str(instance)),
+            ("name", tm.json_str(name)),
+            ("args", args.clone()),
+        ])
+        match host_call(tm.OP_READ, req) {
+            .Ok { value } => value,
+            .Wait { wait } => fail wait,
+            .Err { code, message, fix } => fail tm.PlanError { code, message, fix },
+            .Cut { cut } => fail tm.PlanError { code: "unexpected_cut", message: cut.why },
+        }
+    }
+
+    fn ref_lit(value: std.json.Value) -> u64 {
+        let req = tm.json_obj([("value", value.clone())])
+        expect_u64(tm.OP_REF_LIT, expect_plan_ok(tm.OP_REF_LIT, req))
+    }
+
+    fn ref_join(parts: Vec<tm.RefPart>) -> u64 {
+        let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(parts.len())
+        for p in parts {
+            items.push(tm.RefPart.to_json(p))
+        }
+        let req = tm.json_obj([("parts", tm.json_list(items))])
+        expect_u64(tm.OP_REF_JOIN, expect_plan_ok(tm.OP_REF_JOIN, req))
+    }
+
+    fn ref_get(id: u64, kind: str) -> std.json.Value fails { tm.Cut } {
+        let req = tm.json_obj([("id", tm.json_u64(id)), ("kind", tm.json_str(kind))])
+        match host_call(tm.OP_REF_GET, req) {
+            .Ok { value } => value,
+            .Cut { cut } => fail cut,
+            .Err { code, message, fix } => {
+                fatal_host_error(tm.OP_REF_GET, code, message, fix)
+                tm.json_null()
+            }
+            .Wait { wait } => {
+                fatal_host_error(tm.OP_REF_GET, "unexpected_wait", wait.id, .None)
+                tm.json_null()
+            }
+        }
+    }
+
+    fn component_enter(id: str, renamed_from: Option<str>) {
+        let req = tm.json_obj([
+            ("id", tm.json_str(id)),
+            ("renamedFrom", tm.json_opt_str(renamed_from)),
+        ])
+        let _ = expect_plan_ok(tm.OP_COMPONENT_ENTER, req)
+    }
+
+    fn component_exit(cut: bool) {
+        let req = tm.json_obj([("cut", tm.json_bool(cut))])
+        let _ = expect_plan_ok(tm.OP_COMPONENT_EXIT, req)
+    }
+
+    fn secret_get(name: str) -> u64 {
+        let req = tm.json_obj([("name", tm.json_str(name))])
+        expect_secret_id(tm.OP_SECRET_GET, expect_plan_ok(tm.OP_SECRET_GET, req))
+    }
+
+    fn asset(path: str) -> tm.Asset {
+        let req = tm.json_obj([("path", tm.json_str(path))])
+        let res = expect_plan_ok(tm.OP_ASSET, req)
+        tm.Asset {
+            path: tm.json_get_str(res, "path") ?? path.clone(),
+            hash: tm.json_get_str(res, "hash") ?? "",
+        }
+    }
+
+    fn stack_outputs(path: str, stage: str) -> std.json.Value {
+        let req = tm.json_obj([("path", tm.json_str(path)), ("stage", tm.json_str(stage))])
+        expect_plan_ok(tm.OP_STACK_OUTPUTS, req)
+    }
+
+    fn fail_with(code: str, message: str, fix: str) fails { tm.PlanError } {
+        let req = tm.json_obj([
+            ("code", tm.json_str(code)),
+            ("message", tm.json_str(message)),
+            ("fix", tm.json_str(fix)),
+        ])
+        let _ = host_call(tm.OP_FAIL, req)
+        fail tm.PlanError {
+            code: code.clone(),
+            message: message.clone(),
+            fix: if fix.is_empty() { .None } else { .Some(fix.clone()) },
+        }
+    }
+}
+
+/// Host-backed `tm.Http` layer (opcode 101).
+pub layer HostHttp: tm.Http needs { HostAbi } {
+    fn fetch(req: tm.HttpRequest) -> tm.HttpResponse fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_HTTP_FETCH, req.to_json())?
+        let status_u64 = tm.json_get_u64(res, "status") ?? 0u64
+        let status: u16 = std.num.min(status_u64, 65535u64).to_u16()
+        let headers: Vec<(str, str)> = []
+        if res.get_view("headers") is .Some(hv) {
+            if hv.is_array() {
+                for i in 0..hv.len() {
+                    if hv.at_view(i) is .Some(pair) {
+                        if pair.is_array() && pair.len() >= 2u64 {
+                            let k = match pair.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                            let v = match pair.at_view(1u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                            headers.push((k, v))
+                        }
+                    }
+                }
+            } else if hv is .Object { keys, values } {
+                let n = std.buf.len<str>(keys)
+                for i in 0..n {
+                    let k = std.buf.get<str>(keys, i).clone()
+                    let v = std.buf.get<std.json.Value>(values, i).as_str() ?? ""
+                    headers.push((k, v))
+                }
+            }
+        }
+        let body = tm.json_get_opt(res, "body") ?? tm.json_null()
+        tm.HttpResponse { status, headers: move headers, body }
+    }
+}
+
+/// Host-backed `tm.Crypto` layer (opcode 102).
+pub layer HostCrypto: tm.Crypto needs { HostAbi } {
+    fn call(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        expect_driver_ok(tm.OP_CRYPTO, req)?
+    }
+}
+
+/// Host-backed `tm.Fs` layer (opcode 103).
+pub layer HostFs: tm.Fs needs { HostAbi } {
+    fn read(path: str) -> str fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_FS, tm.json_obj([("op", tm.json_str("read")), ("path", tm.json_str(path))]))?
+        match res.as_str() {
+            .Some(s) => s,
+            .None => fail tm.DriverError.new("invalid_reply", "fs.read expected string"),
+        }
+    }
+
+    fn read_bytes(path: str) -> Vec<u8> fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_FS, tm.json_obj([("op", tm.json_str("read_bytes")), ("path", tm.json_str(path))]))?
+        let .Some(s) = res.as_str() else {
+            fail tm.DriverError.new("invalid_reply", "fs.read_bytes expected base64 string")
+        }
+        try {
+            std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)?
+        } catch {
+            _ => fail tm.DriverError.new("invalid_reply", "fs.read_bytes returned invalid base64"),
+        }
+    }
+
+    fn write(path: str, content: std.json.Value, mode: Option<u64>) fails { tm.DriverError } {
+        let o = std.json.object()
+        o.push("op", tm.json_str("write"))
+        o.push("path", tm.json_str(path))
+        o.push("content", content.clone())
+        if mode is .Some(m) {
+            o.push("mode", tm.json_u64(m))
+        }
+        let _ = expect_driver_ok(tm.OP_FS, o.finish())?
+    }
+
+    fn list(path: str) -> Vec<tm.FsEntry> fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_FS, tm.json_obj([("op", tm.json_str("list")), ("path", tm.json_str(path))]))?
+        let out: Vec<tm.FsEntry> = []
+        if res.is_array() {
+            for i in 0..res.len() {
+                if res.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        out.push(tm.FsEntry { name: s, kind: .File })
+                    } else if item.is_object() {
+                        let owned = item.to_owned()
+                        if tm.json_get_str(owned, "name") is .Some(name) {
+                            let kind_str = tm.json_get_str(owned, "kind") ?? "other"
+                            out.push(tm.FsEntry { name, kind: tm.FsKind.from_str(kind_str) })
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn stat(path: str) -> tm.FsStat fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_FS, tm.json_obj([("op", tm.json_str("stat")), ("path", tm.json_str(path))]))?
+        if res.is_null() {
+            return tm.FsStat { exists: false, kind: .Other, is_dir: false, size: 0u64, mode: 0u64 }
+        }
+        let exists = tm.json_get_bool(res, "exists") ?? true
+        let is_dir_raw = tm.json_get_bool(res, "isDir") ?? (tm.json_get_bool(res, "is_dir") ?? false)
+        let kind: tm.FsKind = match tm.json_get_str(res, "kind") {
+            .Some(k) => tm.FsKind.from_str(k),
+            .None => if !exists { tm.FsKind.Other } else if is_dir_raw { tm.FsKind.Directory } else { tm.FsKind.File },
+        }
+        let is_dir = is_dir_raw || kind == .Directory
+        let size = tm.json_get_u64(res, "size") ?? 0u64
+        let mode = tm.json_get_u64(res, "mode") ?? 0u64
+        tm.FsStat { exists, kind, is_dir, size, mode }
+    }
+
+    fn remove(path: str) fails { tm.DriverError } {
+        let _ = expect_driver_ok(tm.OP_FS, tm.json_obj([("op", tm.json_str("remove")), ("path", tm.json_str(path))]))?
+    }
+}
+
+/// Host-backed `tm.Env` layer (opcode 104).
+pub layer HostEnv: tm.Env needs { HostAbi } {
+    fn get(name: str) -> Option<str> fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_ENV_GET, tm.json_obj([("name", tm.json_str(name)), ("secret", tm.json_bool(false))]))?
+        if res.is_null() {
+            .None
+        } else {
+            res.as_str()
+        }
+    }
+
+    fn get_secret(name: str) -> Option<tm.Secret> fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_ENV_GET, tm.json_obj([("name", tm.json_str(name)), ("secret", tm.json_bool(true))]))?
+        if res.is_null() {
+            return .None
+        }
+        match tm.json_get_u64(res, "$$secret") {
+            .Some(id) => .Some(tm.Secret.from_id(id)),
+            .None => match res.as_u64() {
+                .Some(id) => .Some(tm.Secret.from_id(id)),
+                .None => fail tm.DriverError.new("invalid_reply", "env.get_secret expected {\"$$secret\": u64} or null"),
+            },
+        }
+    }
+}
+
+/// Host-backed `tm.Process` layer (opcode 105).
+pub layer HostProcess: tm.Process needs { HostAbi } {
+    fn exec(req: tm.ExecRequest) -> tm.ExecResult fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_PROCESS_EXEC, req.to_json())?
+        let code: Option<i32> = match tm.json_get_i64(res, "code") {
+            .Some(c) => .Some(c.to_i32()),
+            .None => .None,
+        }
+        let signal = tm.json_get_str(res, "signal")
+        let stdout = tm.json_get_str(res, "stdout") ?? ""
+        let stderr = tm.json_get_str(res, "stderr") ?? ""
+        tm.ExecResult { code, signal, stdout, stderr }
+    }
+}
+
+/// Host-backed `tm.Clock` layer (opcode 106).
+pub layer HostClock: tm.Clock needs { HostAbi } {
+    fn now_ms() -> u64 fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_CLOCK, tm.json_obj([("op", tm.json_str("now_ms"))]))?
+        match res.as_u64() {
+            .Some(ms) => ms,
+            .None => fail tm.DriverError.new("invalid_reply", "clock.now_ms expected u64"),
+        }
+    }
+
+    fn sleep_ms(ms: u64) fails { tm.DriverError } {
+        let _ = expect_driver_ok(tm.OP_CLOCK, tm.json_obj([("op", tm.json_str("sleep_ms")), ("ms", tm.json_u64(ms))]))?
+    }
+}
+
+/// Host-backed `tm.Zip` layer (opcode 107).
+pub layer HostZip: tm.Zip needs { HostAbi } {
+    fn create(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        expect_driver_ok(tm.OP_ZIP, with_op_field("create", req))?
+    }
+
+    fn read(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        expect_driver_ok(tm.OP_ZIP, with_op_field("read", req))?
+    }
+}
+
+/// Host-backed layers for a Thermite stack program.
+pub layer PlanLive = {
+    HostPlan,
+    HostSecrets,
+}
+
+/// Host-backed layers for a Thermite plugin driver.
+pub layer DriverLive = {
+    HostSecrets,
+    HostHttp,
+    HostCrypto,
+    HostFs,
+    HostEnv,
+    HostProcess,
+    HostClock,
+    HostZip,
+}
+
+/// All host-backed layers combined.
+pub layer Live = {
+    HostPlan,
+    HostSecrets,
+    HostHttp,
+    HostCrypto,
+    HostFs,
+    HostEnv,
+    HostProcess,
+    HostClock,
+    HostZip,
+}

@@ -1,0 +1,300 @@
+/// Thermite v4 Wasm ABI v1 constants, JSON helpers, and `ToJson`/`FromJson` traits.
+namespace tm
+
+/// Wire ABI version returned by `tm_abi_version()`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// `tm_run` status: completed normally; output JSON written via `tm_output_write`.
+pub const STATUS_OK: u32 = 0u32
+/// `tm_run` status: plan paused on a pending `Ref`; output JSON holds cut info.
+pub const STATUS_CUT: u32 = 1u32
+/// `tm_run` status: plan paused on an uncached read; output JSON holds wait info.
+pub const STATUS_WAIT: u32 = 2u32
+/// `tm_run` status: failed; output JSON holds `{"code", "message", "fix"?}`.
+pub const STATUS_ERROR: u32 = 3u32
+
+/// Maximum single input/reply payload accepted by the guest shim (64 MiB).
+pub const MAX_PAYLOAD_BYTES: u64 = 67_108_864u64
+
+// Program (`tm.Plan`) opcodes.
+pub const OP_STAGE: i32 = 1i32
+pub const OP_INSTANCE: i32 = 2i32
+pub const OP_DECLARE: i32 = 3i32
+pub const OP_READ: i32 = 4i32
+pub const OP_REF_LIT: i32 = 5i32
+pub const OP_REF_JOIN: i32 = 6i32
+pub const OP_REF_GET: i32 = 7i32
+pub const OP_COMPONENT_ENTER: i32 = 8i32
+pub const OP_COMPONENT_EXIT: i32 = 9i32
+pub const OP_SECRET_GET: i32 = 10i32
+pub const OP_SECRET_JOIN: i32 = 11i32
+pub const OP_SECRET_TRANSFORM: i32 = 12i32
+pub const OP_ASSET: i32 = 13i32
+pub const OP_STACK_OUTPUTS: i32 = 14i32
+pub const OP_FAIL: i32 = 15i32
+
+// Driver opcodes (drivers also share `OP_SECRET_JOIN` and `OP_SECRET_TRANSFORM`).
+pub const OP_HTTP_FETCH: i32 = 101i32
+pub const OP_CRYPTO: i32 = 102i32
+pub const OP_FS: i32 = 103i32
+pub const OP_ENV_GET: i32 = 104i32
+pub const OP_PROCESS_EXEC: i32 = 105i32
+pub const OP_CLOCK: i32 = 106i32
+pub const OP_ZIP: i32 = 107i32
+
+/// Error returned when decoding a `std.json.Value` or parsing a `Json"..."` template.
+@derive(Eq, Show)
+pub struct JsonError {
+    pub message: str
+}
+
+/// Construct a JSON `null`.
+pub fn json_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+/// Construct a JSON boolean.
+pub fn json_bool(v: bool) -> std.json.Value {
+    std.json.Value.Bool { value: v }
+}
+
+/// Construct a JSON string.
+pub fn json_str(v: str) -> std.json.Value {
+    std.json.Value.Str { value: v.clone() }
+}
+
+/// Construct a JSON unsigned integer.
+pub fn json_u64(v: u64) -> std.json.Value {
+    std.json.Value.from_u64(v)
+}
+
+/// Construct a JSON signed integer.
+pub fn json_i64(v: i64) -> std.json.Value {
+    std.json.Value.from_i64(v)
+}
+
+/// Construct a JSON floating-point number.
+pub fn json_f64(v: f64) -> std.json.Value {
+    std.json.Value.from_f64(v)
+}
+
+/// Construct a JSON string or `null`.
+pub fn json_opt_str(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => json_str(s),
+        .None => json_null(),
+    }
+}
+
+/// Construct a JSON array from a `Vec<std.json.Value>`.
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for item in items {
+        std.buf.push<std.json.Value>(mut b, item.clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+/// Construct a JSON object from `(key, value)` pairs.
+pub fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for pair in entries {
+        o.push(pair.0, pair.1)
+    }
+    o.finish()
+}
+
+/// Look up an object field, returning `.None` if missing or not an object.
+pub fn json_get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Look up a string field on a JSON object.
+pub fn json_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// Look up a `u64` field on a JSON object.
+pub fn json_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(found) => found.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Look up an `i64` field on a JSON object.
+pub fn json_get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(found) => found.as_i64(),
+        .None => .None,
+    }
+}
+
+/// Look up a `bool` field on a JSON object.
+pub fn json_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(found) => found.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Convert a value to its Thermite wire `std.json.Value` representation.
+///
+/// `Ref<T>` encodes as `{"$ref": id}`, `Secret` as `{"$secret": id}`, and
+/// `SecretText` as `{"$join": [...]}`.
+pub trait ToJson {
+    fn to_json(x: Self) -> std.json.Value
+}
+
+impl ToJson for str {
+    fn to_json(x: str) -> std.json.Value { json_str(x) }
+}
+
+impl ToJson for bool {
+    fn to_json(x: bool) -> std.json.Value { json_bool(x) }
+}
+
+impl ToJson for u64 {
+    fn to_json(x: u64) -> std.json.Value { json_u64(x) }
+}
+
+impl ToJson for i64 {
+    fn to_json(x: i64) -> std.json.Value { json_i64(x) }
+}
+
+impl ToJson for f64 {
+    fn to_json(x: f64) -> std.json.Value { json_f64(x) }
+}
+
+impl ToJson for std.json.Value {
+    fn to_json(x: std.json.Value) -> std.json.Value { x.clone() }
+}
+
+impl<T: ToJson> ToJson for Vec<T> {
+    fn to_json(x: Vec<T>) -> std.json.Value {
+        let b = std.buf.new<std.json.Value>()
+        for item in x {
+            std.buf.push<std.json.Value>(mut b, ToJson.to_json(item))
+        }
+        std.json.Value.List { items: b }
+    }
+}
+
+impl<T: ToJson> ToJson for Option<T> {
+    fn to_json(x: Option<T>) -> std.json.Value {
+        match x {
+            .Some(v) => ToJson.to_json(v),
+            .None => json_null(),
+        }
+    }
+}
+
+/// Decode a resolved `std.json.Value` into a typed Blood value.
+///
+/// `ref_get_kind` selects the `REF_GET` opcode's `kind` hint (`"bool"` for
+/// `bool`, `"value"` for all other types).
+pub trait FromJson {
+    fn from_json(v: std.json.Value) -> Result<Self, JsonError>
+    fn ref_get_kind() -> str
+}
+
+impl FromJson for str {
+    fn from_json(v: std.json.Value) -> Result<str, JsonError> {
+        match v.as_str() {
+            .Some(s) => .Ok(s),
+            .None => .Err(JsonError { message: "expected JSON string" }),
+        }
+    }
+    fn ref_get_kind() -> str { "value" }
+}
+
+impl FromJson for bool {
+    fn from_json(v: std.json.Value) -> Result<bool, JsonError> {
+        match v.as_bool() {
+            .Some(b) => .Ok(b),
+            .None => .Err(JsonError { message: "expected JSON bool" }),
+        }
+    }
+    fn ref_get_kind() -> str { "bool" }
+}
+
+impl FromJson for u64 {
+    fn from_json(v: std.json.Value) -> Result<u64, JsonError> {
+        match v.as_u64() {
+            .Some(n) => .Ok(n),
+            .None => .Err(JsonError { message: "expected JSON u64" }),
+        }
+    }
+    fn ref_get_kind() -> str { "value" }
+}
+
+impl FromJson for i64 {
+    fn from_json(v: std.json.Value) -> Result<i64, JsonError> {
+        match v.as_i64() {
+            .Some(n) => .Ok(n),
+            .None => .Err(JsonError { message: "expected JSON i64" }),
+        }
+    }
+    fn ref_get_kind() -> str { "value" }
+}
+
+impl FromJson for f64 {
+    fn from_json(v: std.json.Value) -> Result<f64, JsonError> {
+        match v.as_f64() {
+            .Some(n) => .Ok(n),
+            .None => .Err(JsonError { message: "expected JSON f64" }),
+        }
+    }
+    fn ref_get_kind() -> str { "value" }
+}
+
+impl FromJson for std.json.Value {
+    fn from_json(v: std.json.Value) -> Result<std.json.Value, JsonError> {
+        .Ok(v.clone())
+    }
+    fn ref_get_kind() -> str { "value" }
+}
+
+impl<T: FromJson> FromJson for Vec<T> {
+    fn from_json(v: std.json.Value) -> Result<Vec<T>, JsonError> {
+        if !v.is_array() {
+            return .Err(JsonError { message: "expected JSON array" })
+        }
+        let n = v.len()
+        let out: Vec<T> = Vec.with_capacity<T>(n)
+        for i in 0..n {
+            match v.at_view(i) {
+                .Some(elem) => {
+                    let decoded: Result<T, JsonError> = FromJson.from_json(elem.to_owned())
+                    match decoded {
+                        .Ok(parsed) => out.push(move parsed),
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                .None => return .Err(JsonError { message: "array index out of bounds" }),
+            }
+        }
+        .Ok(move out)
+    }
+    fn ref_get_kind() -> str { "value" }
+}
+
+impl<T: FromJson> FromJson for Option<T> {
+    fn from_json(v: std.json.Value) -> Result<Option<T>, JsonError> {
+        if v.is_null() {
+            return .Ok(.None)
+        }
+        let decoded: Result<T, JsonError> = FromJson.from_json(v)
+        match decoded {
+            .Ok(parsed) => .Ok(.Some(move parsed)),
+            .Err(e) => .Err(e),
+        }
+    }
+    fn ref_get_kind() -> str { "value" }
+}

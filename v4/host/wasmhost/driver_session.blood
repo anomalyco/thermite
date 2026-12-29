@@ -1,0 +1,599 @@
+/// Driver-side `DriverSession` handling `thermite_abi = 1` opcodes `11`, `12`, and `101..107`.
+/// Enforces per-plugin `DriverCaps`, scopes `SecretVault` handles per call, renders secrets only
+/// on host-side `HTTP_FETCH` egress, and seals requested response JSON paths before returning to Wasm.
+namespace tm.host
+
+@derive(Copy, Eq, Show)
+pub struct DriverCaps {
+    pub http: bool = false
+    pub crypto: bool = false
+    pub fs: bool = false
+    pub env: bool = false
+    pub process: bool = false
+    pub clock: bool = false
+    pub zip: bool = false
+}
+
+pub fn DriverCaps.none() -> DriverCaps {
+    DriverCaps {}
+}
+
+pub fn DriverCaps.all() -> DriverCaps {
+    DriverCaps {
+        http: true,
+        crypto: true,
+        fs: true,
+        env: true,
+        process: true,
+        clock: true,
+        zip: true,
+    }
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub timeout_ms: u32 = 30_000u32
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+pub service HostHttp {
+    fn fetch(req: HttpRequest) -> Result<HttpResponse, str>
+}
+
+pub service HostCrypto {
+    fn call(req: std.json.Value) -> Result<std.json.Value, str>
+}
+
+pub service HostFs {
+    fn call(req: std.json.Value) -> Result<std.json.Value, str>
+}
+
+pub service HostEnv {
+    fn get(name: str) -> Option<str>
+}
+
+pub service HostProcess {
+    fn exec(req: std.json.Value) -> Result<std.json.Value, str>
+}
+
+pub service HostClock {
+    fn now_ms() -> i64
+}
+
+pub service HostZip {
+    fn call(req: std.json.Value) -> Result<std.json.Value, str>
+}
+
+pub layer HostHttp.Deny: HostHttp {
+    fn fetch(_req: HttpRequest) -> Result<HttpResponse, str> {
+        .Err("HostHttp is not configured")
+    }
+}
+
+pub layer HostCrypto.Deny: HostCrypto {
+    fn call(_req: std.json.Value) -> Result<std.json.Value, str> {
+        .Err("HostCrypto is not configured")
+    }
+}
+
+pub layer HostFs.Deny: HostFs {
+    fn call(_req: std.json.Value) -> Result<std.json.Value, str> {
+        .Err("HostFs is not configured")
+    }
+}
+
+pub layer HostEnv.Empty: HostEnv {
+    fn get(_name: str) -> Option<str> {
+        .None
+    }
+}
+
+pub layer HostProcess.Deny: HostProcess {
+    fn exec(_req: std.json.Value) -> Result<std.json.Value, str> {
+        .Err("HostProcess is not configured")
+    }
+}
+
+pub layer HostClock.Zero: HostClock {
+    fn now_ms() -> i64 {
+        0i64
+    }
+}
+
+pub layer HostZip.Deny: HostZip {
+    fn call(_req: std.json.Value) -> Result<std.json.Value, str> {
+        .Err("HostZip is not configured")
+    }
+}
+
+/// Host state for a single driver Wasm invocation.
+pub struct DriverSession {
+    pub caps: DriverCaps
+    pub vault: SecretVault
+    pub scope: SecretScope
+}
+
+pub fn DriverSession.new(caps: DriverCaps, move vault: SecretVault, allowed_ids: [u64]) -> DriverSession {
+    DriverSession {
+        caps: caps,
+        vault: move vault,
+        scope: SecretScope.from_ids(allowed_ids),
+    }
+}
+
+priv fn cap_denied(cap_name: str) -> DispatchOutcome {
+    .Reply(reply_err(
+        "E_CAP_DENIED",
+        "driver capability '$cap_name' is not granted",
+        "grant '$cap_name' in the plugin's DriverCaps manifest",
+    ))
+}
+
+priv fn split_seal_path(path: str) -> Vec<str> {
+    if path.starts_with("/") {
+        let raw = path.split("/")
+        let out: Vec<str> = []
+        for i in 1..raw.len() {
+            let seg = raw[i].replace("~1", "/").replace("~0", "~")
+            out.push(move seg)
+        }
+        return out
+    }
+    let raw = path.split(".")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        if !raw[i].is_empty() {
+            out.push(raw[i].clone())
+        }
+    }
+    out
+}
+
+priv fn seal_at(
+    val: std.json.Value,
+    segs: [str],
+    depth: u64,
+    mut vault: SecretVault,
+    mut scope: SecretScope,
+    mut minted: Option<u64>,
+) -> std.json.Value {
+    if depth >= segs.len() {
+        let raw: Vec<u8> = match val {
+            .Str { value: s } => std.bytes.of_str(s),
+            _ => std.bytes.of_str(val.encode()),
+        }
+        let id = vault.put(raw)
+        scope.allow(id)
+        minted = .Some(id)
+        return json_secret_ref(id)
+    }
+    let seg = segs[depth]
+    match val {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            let out = std.json.object()
+            for i in 0..n {
+                let k = std.buf.get(keys, i)
+                let child = std.buf.get(values, i)
+                if k == seg {
+                    let sealed = seal_at(child, segs, depth + 1u64, mut vault, mut scope, mut minted)
+                    out.push(k, sealed)
+                } else {
+                    out.push(k, child)
+                }
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let idx_opt: Option<u64> = try { .Some(std.num.parse_u64(seg)?) } catch { _ => .None }
+            let n: u64 = std.buf.len(items)
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let child = std.buf.get(items, i)
+                if idx_opt is .Some(want) && i == want {
+                    let sealed = seal_at(child, segs, depth + 1u64, mut vault, mut scope, mut minted)
+                    std.buf.push(mut out, move sealed)
+                } else {
+                    std.buf.push(mut out, child.clone())
+                }
+            }
+            .List { items: move out }
+        },
+        _ => val.clone(),
+    }
+}
+
+priv fn dispatch_http_fetch(mut s: DriverSession, req: std.json.Value) -> DispatchOutcome needs { HostHttp } {
+    if !s.caps.http {
+        return cap_denied("http")
+    }
+    let method = json_field_str(req, "method") ?? "GET"
+    let .Some(url_val) = json_field_cloned(req, "url") else {
+        return .Reply(reply_err("E_BAD_REQUEST", "HTTP_FETCH requires 'url'", "pass {\"url\": \"https://...\"}"))
+    }
+    let url = match s.vault.render_str_scoped(url_val, s.scope) {
+        .Ok(u) => u,
+        .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in URL")),
+    }
+
+    let headers: Vec<HttpHeader> = []
+    if json_field_cloned(req, "headers") is .Some(hv) {
+        match hv {
+            .Object { keys, values } => {
+                for i in 0..std.buf.len(keys) {
+                    let name = std.buf.get(keys, i).clone()
+                    let val = match s.vault.render_str_scoped(std.buf.get(values, i), s.scope) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in header '$name'")),
+                    }
+                    headers.push(HttpHeader { name: move name, value: move val })
+                }
+            },
+            .List { items } => {
+                for i in 0..std.buf.len(items) {
+                    let entry = std.buf.get(items, i)
+                    let (name, raw_v) = if entry.is_array() && entry.len() >= 2u64 {
+                        let k = match entry.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                        let v = match entry.at_view(1u64) { .Some(x) => x.to_owned(), .None => json_str("") }
+                        (k, v)
+                    } else {
+                        let .Some(k) = json_field_str(entry, "name") else {
+                            return .Reply(reply_err("E_BAD_REQUEST", "header entry missing 'name'", "use [name, value] or {\"name\", \"value\"}"))
+                        }
+                        let v = json_field_cloned(entry, "value") ?? json_str("")
+                        (k, v)
+                    }
+                    let val = match s.vault.render_str_scoped(raw_v, s.scope) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in header '$name'")),
+                    }
+                    headers.push(HttpHeader { name: move name, value: move val })
+                }
+            },
+            _ => return .Reply(reply_err("E_BAD_REQUEST", "HTTP_FETCH 'headers' must be an object or array", "pass {\"Header\": \"value\"}")),
+        }
+    }
+
+    let body: Vec<u8> = match json_field_cloned(req, "body") {
+        .Some(bv) => match s.vault.render_scoped(bv, s.scope) {
+            .Ok(bs) => bs,
+            .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in body")),
+        },
+        .None => [],
+    }
+
+    let timeout_u64: u64 = json_field_u64(req, "timeoutMs") ?? (json_field_u64(req, "timeout_ms") ?? 30_000u64)
+    let timeout_ms: u32 = std.num.min(timeout_u64, std.u32.MAX.to_u64()).to_u32()
+
+    let seal_paths: Vec<str> = []
+    if json_field_cloned(req, "seal") is .Some(sv) {
+        if sv is .List { items } {
+            for i in 0..std.buf.len(items) {
+                if std.buf.get(items, i).as_str() is .Some(p) {
+                    seal_paths.push(p)
+                }
+            }
+        }
+    }
+
+    let http_req = HttpRequest {
+        method: method,
+        url: url,
+        headers: move headers,
+        body: move body,
+        timeout_ms: timeout_ms,
+    }
+    let resp = match HostHttp.fetch(http_req) {
+        .Ok(r) => r,
+        .Err(msg) => return .Reply(reply_err("E_HTTP", msg, "check network connectivity or endpoint")),
+    }
+
+    let sealed_map = std.json.object()
+    let body_text: str = if !seal_paths.is_empty() {
+        // Never leak raw response bytes if sealing was requested and JSON parsing fails.
+        let doc: std.json.Value = try { std.json.Value.parse_bytes(resp.body)? } catch {
+            bad => return .Reply(reply_err(
+                "E_SEAL_INVALID_JSON",
+                "cannot seal response paths: ${bad.format()}",
+                "ensure the endpoint returns valid JSON when 'seal' is specified",
+            )),
+        }
+        for i in 0..seal_paths.len() {
+            let p = seal_paths[i]
+            let segs = split_seal_path(p)
+            let minted: Option<u64> = .None
+            doc = seal_at(doc, segs, 0u64, mut s.vault, mut s.scope, mut minted)
+            if minted is .Some(id) {
+                sealed_map.push(p, json_secret_ref(id))
+            }
+        }
+        doc.encode()
+    } else {
+        try { std.text.from_utf8(resp.body)? } catch {
+            std.Malformed { .. } => return .Reply(reply_err(
+                "E_HTTP_UTF8",
+                "HTTP response body is not valid UTF-8",
+                "return UTF-8 text or encode binary responses",
+            )),
+        }
+    }
+
+    let resp_headers = std.json.object()
+    for i in 0..resp.headers.len() {
+        resp_headers.push(resp.headers[i].name, json_str(resp.headers[i].value))
+    }
+
+    let out = std.json.object()
+    out.push("status", json_u64(resp.status.to_u64()))
+    out.push("headers", resp_headers.finish())
+    out.push("body", json_str(body_text))
+    if !seal_paths.is_empty() {
+        out.push("sealed", sealed_map.finish())
+    }
+    .Reply(reply_ok(out.finish()))
+}
+
+/// Dispatch one driver-side `tm_host_call` opcode (`11`, `12`, `101..107`).
+pub fn DriverSession.dispatch(
+    mut s: DriverSession,
+    op: i32,
+    req_bytes: [u8],
+) -> DispatchOutcome needs { HostHttp, HostCrypto, HostFs, HostEnv, HostProcess, HostClock, HostZip } {
+    let req: std.json.Value = match parse_req_json(req_bytes) {
+        .Ok(v) => v,
+        .Err(msg) => return .Reply(reply_err("E_BAD_JSON", msg, "send valid UTF-8 JSON")),
+    }
+
+    if op == OP_SECRET_JOIN {
+        let sc: Option<SecretScope> = .Some(s.scope.clone())
+        let rep = dispatch_secret_join(mut s.vault, req, mut sc)
+        if sc is .Some(updated) {
+            s.scope = move updated
+        }
+        return .Reply(move rep)
+    }
+    if op == OP_SECRET_TRANSFORM {
+        let sc: Option<SecretScope> = .Some(s.scope.clone())
+        let rep = dispatch_secret_transform(mut s.vault, req, mut sc)
+        if sc is .Some(updated) {
+            s.scope = move updated
+        }
+        return .Reply(move rep)
+    }
+    if op == OP_HTTP_FETCH {
+        return dispatch_http_fetch(mut s, req)
+    }
+    if op == OP_CRYPTO {
+        if !s.caps.crypto { return cap_denied("crypto") }
+        let sub_op = json_field_str(req, "op") ?? ""
+        let res = match HostCrypto.call(req) {
+            .Ok(v) => v,
+            .Err(m) => return .Reply(reply_err("E_CRYPTO", m, "check crypto request")),
+        }
+        if sub_op == "random_secret" {
+            // Ensure raw generated secret bytes never enter Wasm linear memory.
+            if extract_secret_handle(res) is .Some(id) {
+                s.scope.allow(id)
+                return .Reply(reply_ok(json_secret_ref(id)))
+            }
+            if res.as_str() is .Some(raw_text) {
+                let id = s.vault.put_str(raw_text)
+                s.scope.allow(id)
+                return .Reply(reply_ok(json_secret_ref(id)))
+            }
+            return .Reply(reply_err("E_CRYPTO", "random_secret must return a secret handle or string", "return {\"$$secret\": id} or raw string from HostCrypto"))
+        }
+        return .Reply(reply_ok(res))
+    }
+    if op == OP_FS {
+        if !s.caps.fs { return cap_denied("fs") }
+        let sub_op = json_field_str(req, "op") ?? ""
+        let fwd = if sub_op == "write" {
+            let .Some(raw_content) = json_field_cloned(req, "content") else {
+                return .Reply(reply_err("E_BAD_REQUEST", "FS write requires 'content'", "pass {\"op\": \"write\", \"path\": \"...\", \"content\": ...}"))
+            }
+            let rendered_bytes = match s.vault.render_scoped(raw_content, s.scope) {
+                .Ok(bs) => bs,
+                .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in fs.write content")),
+            }
+            let o = std.json.object()
+            o.push("op", json_str("write"))
+            if json_field_str(req, "path") is .Some(p) {
+                o.push("path", json_str(p))
+            }
+            let utf8_opt: Option<str> = try { .Some(std.text.from_utf8(rendered_bytes.clone())?) } catch { _ => .None }
+            match utf8_opt {
+                .Some(text) => o.push("content", json_str(text)),
+                .None => o.push("contentBase64", json_str(std.enc.base64_str(rendered_bytes, .Standard))),
+            }
+            if json_field_u64(req, "mode") is .Some(m) {
+                o.push("mode", json_u64(m))
+            }
+            o.finish()
+        } else {
+            req
+        }
+        return match HostFs.call(fwd) {
+            .Ok(v) => .Reply(reply_ok(v)),
+            .Err(m) => .Reply(reply_err("E_FS", m, "check filesystem request")),
+        }
+    }
+    if op == OP_ENV_GET {
+        if !s.caps.env { return cap_denied("env") }
+        let .Some(name) = json_field_str(req, "name") else {
+            return .Reply(reply_err("E_BAD_REQUEST", "ENV_GET requires 'name'", "pass {\"name\": \"VAR\"}"))
+        }
+        let as_secret = json_field_bool(req, "secret") ?? false
+        return match HostEnv.get(name) {
+            .Some(val) => {
+                if as_secret {
+                    let id = s.vault.put_str(val)
+                    s.scope.allow(id)
+                    .Reply(reply_ok(json_secret_ref(id)))
+                } else {
+                    .Reply(reply_ok(json_str(val)))
+                }
+            },
+            .None => .Reply(reply_ok(.Null)),
+        }
+    }
+    if op == OP_PROCESS_EXEC {
+        if !s.caps.process { return cap_denied("process") }
+        let o = std.json.object()
+        if json_field_cloned(req, "command") is .Some(cmd) {
+            o.push("command", cmd)
+        }
+        if json_field_str(req, "cwd") is .Some(cwd) {
+            o.push("cwd", json_str(cwd))
+        }
+        if json_field_cloned(req, "env") is .Some(ev) {
+            if ev is .List { items } {
+                let rendered_env: Vec<std.json.Value> = []
+                for i in 0..std.buf.len(items) {
+                    let pair = std.buf.get(items, i)
+                    if pair.is_array() && pair.len() >= 2u64 {
+                        let k = match pair.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                        let rv = match pair.at_view(1u64) { .Some(x) => x.to_owned(), .None => json_str("") }
+                        let val = match s.vault.render_str_scoped(rv, s.scope) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in env '$k'")),
+                        }
+                        rendered_env.push(json_list([json_str(k), json_str(val)]))
+                    }
+                }
+                o.push("env", json_list(move rendered_env))
+            }
+        }
+        if json_field_cloned(req, "stdin") is .Some(sv) {
+            let val = match s.vault.render_str_scoped(sv, s.scope) {
+                .Ok(v) => v,
+                .Err(e) => return .Reply(reply_err(e.code(), e.message(), "check secret handle in stdin")),
+            }
+            o.push("stdin", json_str(val))
+        }
+        if json_field_u64(req, "timeoutMs") is .Some(ms) {
+            o.push("timeoutMs", json_u64(ms))
+        }
+        return match HostProcess.exec(o.finish()) {
+            .Ok(v) => .Reply(reply_ok(v)),
+            .Err(m) => .Reply(reply_err("E_PROCESS", m, "check process request")),
+        }
+    }
+    if op == OP_CLOCK {
+        if !s.caps.clock { return cap_denied("clock") }
+        let sub_op = json_field_str(req, "op") ?? "now_ms"
+        if sub_op == "sleep_ms" {
+            return .Reply(reply_ok(.Null))
+        }
+        let now = HostClock.now_ms()
+        let now_u64: u64 = if now < 0i64 { 0u64 } else { now.to_u64() }
+        return .Reply(reply_ok(json_u64(now_u64)))
+    }
+    if op == OP_ZIP {
+        if !s.caps.zip { return cap_denied("zip") }
+        return match HostZip.call(req) {
+            .Ok(v) => .Reply(reply_ok(v)),
+            .Err(m) => .Reply(reply_err("E_ZIP", m, "check zip request")),
+        }
+    }
+
+    .Reply(reply_err("E_UNKNOWN_OP", "unknown driver opcode $op", "use driver opcodes 11, 12, or 101..107"))
+}
+
+/// Result of `DriverSession.run_inspecting`, including a snapshot of the entire guest linear
+/// memory taken right before zeroing plus any forbidden byte sequences observed during host calls.
+pub struct InspectedRun {
+    pub run: RunOutput
+    pub memory: Vec<u8>
+    pub leaked_indices: Vec<u64>
+}
+
+/// Run a driver Wasm module to completion in a fresh `bwasm.Store`.
+pub fn DriverSession.run(
+    mut s: DriverSession,
+    wasm_bytes: [u8],
+    input: [u8],
+    limits: Limits,
+) -> Result<RunOutput, RunError> needs { HostHttp, HostCrypto, HostFs, HostEnv, HostProcess, HostClock, HostZip } {
+    let inv = Invocation.start(wasm_bytes, input, limits)?
+    loop {
+        let ev = match inv.next() {
+            .Ok(e) => e,
+            .Err(err) => {
+                inv.close()
+                return .Err(move err)
+            },
+        }
+        match move ev {
+            .Finished(out) => {
+                inv.close()
+                return .Ok(move out)
+            },
+            .HostCall { op, req } => {
+                let outcome = s.dispatch(op, req)
+                if inv.apply_outcome(move outcome) is .Err(err) {
+                    inv.close()
+                    return .Err(move err)
+                }
+            },
+        }
+    }
+}
+
+/// Run a driver Wasm module while scanning the entire linear memory for `forbidden` byte slices
+/// on every host-call boundary and upon completion, returning the full final memory snapshot
+/// before zeroing the store.
+pub fn DriverSession.run_inspecting(
+    mut s: DriverSession,
+    wasm_bytes: [u8],
+    input: [u8],
+    limits: Limits,
+    forbidden: [Vec<u8>],
+) -> Result<InspectedRun, RunError> needs { HostHttp, HostCrypto, HostFs, HostEnv, HostProcess, HostClock, HostZip } {
+    let inv = Invocation.start(wasm_bytes, input, limits)?
+    let leaked: Vec<u64> = []
+    loop {
+        let ev = match inv.next() {
+            .Ok(e) => e,
+            .Err(err) => {
+                inv.close()
+                return .Err(move err)
+            },
+        }
+        for i in 0..forbidden.len() {
+            if !forbidden[i].is_empty() && inv.memory_contains(forbidden[i]) {
+                push_unique_u64(mut leaked, i)
+            }
+        }
+        match move ev {
+            .Finished(out) => {
+                let snap = inv.memory_snapshot()
+                inv.close()
+                return .Ok(InspectedRun { run: move out, memory: move snap, leaked_indices: move leaked })
+            },
+            .HostCall { op, req } => {
+                let outcome = s.dispatch(op, req)
+                if inv.apply_outcome(move outcome) is .Err(err) {
+                    inv.close()
+                    return .Err(move err)
+                }
+            },
+        }
+    }
+}

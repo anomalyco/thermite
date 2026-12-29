@@ -1,0 +1,167 @@
+/// In-memory tests for the `http` plugin using a fake `tm.Http` layer (no loopback proxy).
+namespace http
+
+priv struct FakeHttpState {
+    next_status: u64
+    next_headers: Vec<(str, str)>
+    next_body: str
+    next_err: Option<tm.DriverError>
+    recorded: Vec<tm.HttpRequest>
+}
+
+priv service FakeHttpCtl {
+    fn reply(status: u64, headers: Vec<(str, str)>, body: str)
+    fn fail_with(code: str, message: str)
+    fn count() -> u64
+    fn last() -> Option<tm.HttpRequest>
+}
+
+priv layer FakeHttp: tm.Http, FakeHttpCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeHttpState>> =
+        std.sync.Shared.new_mutex(FakeHttpState {
+            next_status: 200
+            next_headers: []
+            next_body: ""
+            next_err: .None
+            recorded: []
+        })
+
+    fn reply(status: u64, headers: Vec<(str, str)>, body: str) {
+        state.with_mutex { mut st =>
+            st.next_status = status
+            st.next_headers = headers.clone()
+            st.next_body = body.clone()
+            st.next_err = .None
+        }
+    }
+
+    fn fail_with(code: str, message: str) {
+        state.with_mutex { mut st =>
+            st.next_err = .Some(tm.DriverError.new(code, message))
+        }
+    }
+
+    fn count() -> u64 {
+        state.with_mutex { mut st => st.recorded.len() }
+    }
+
+    fn last() -> Option<tm.HttpRequest> {
+        state.with_mutex { mut st =>
+            if st.recorded.is_empty() {
+                .None
+            } else {
+                .Some(st.recorded[st.recorded.len() - 1].clone())
+            }
+        }
+    }
+
+    fn fetch(req: tm.HttpRequest) -> tm.HttpResponse fails { tm.DriverError } {
+        let err = state.with_mutex { mut st =>
+            st.recorded.push(req.clone())
+            st.next_err.clone()
+        }
+        if err is .Some(e) {
+            fail e
+        }
+        state.with_mutex { mut st =>
+            tm.HttpResponse {
+                status: st.next_status.to_u16()
+                headers: st.next_headers.clone()
+                body: tm.json_str(st.next_body)
+            }
+        }
+    }
+}
+
+priv fn j(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn find_hdr(headers: Vec<(str, std.json.Value)>, name: str) -> Option<std.json.Value> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+test "http plan validates scheme, single body, and GET/HEAD without body" {
+    assert plan(j(r#"{"props":{"url":"https://example.com/hook","json":{"a":1}}}"#)?).get_view("refuse") is .None
+    assert plan(j(r#"{"props":{"url":"ftp://example.com"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"url":"https://example.com","body":"x","json":{}}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"url":"https://example.com","method":"GET","body":"x"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"url":"https://example.com","destroy":{"url":"not-a-url"}}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"props":{"url":"https://example.com","destroy":{"$pending":true}}}"#)?).get_view("refuse") is .None
+    assert caps() == [.Http]
+}
+
+test "http apply forwards secret bearer token and secret json body as markers" {
+    provide { FakeHttp } {
+        FakeHttpCtl.reply(201, [("content-type", "application/json")], r#"{"ok":true}"#)
+        let res = apply(j(r#"{
+            "config": {"token": {"$secret": "tok_1"}},
+            "props": {
+                "url": "https://api.example.com/items",
+                "json": {"key": {"$secret": "k_1"}},
+                "expect": {"status": [200, 201]}
+            }
+        }"#)?)?
+        assert res.get("outputs")?.get("status")?.as_u64() == .Some(201)
+
+        let .Some(sent) = FakeHttpCtl.last() else { assert false; return }
+        assert sent.method == "POST"
+        let .Some(auth) = find_hdr(sent.headers, "authorization") else { assert false; return }
+        assert auth.get_view(r#"$join"#) is .Some(_)
+        let .Some(ct) = find_hdr(sent.headers, "content-type") else { assert false; return }
+        assert (ct.as_str() ?? "") == "application/json"
+        let .Some(body) = sent.body else { assert false; return }
+        assert body.get_view(r#"$json"#) is .Some(_)
+
+        // Explicit Authorization header is not overwritten by config.token.
+        let _ = apply(j(r#"{
+            "config": {"token": {"$secret": "tok_1"}},
+            "props": {
+                "url": "https://api.example.com/items",
+                "headers": {"Authorization": "Custom abc"}
+            }
+        }"#)?)?
+        let .Some(sent2) = FakeHttpCtl.last() else { assert false; return }
+        let .Some(auth2) = find_hdr(sent2.headers, "authorization") else { assert false; return }
+        assert (auth2.as_str() ?? "") == "Custom abc"
+    }
+}
+
+test "http errors, destroy, and read_url (404 + json parsing)" {
+    provide { FakeHttp } {
+        FakeHttpCtl.reply(500, [], "boom")
+        let bad = try apply(j(r#"{"props":{"url":{"$secret":"u1"},"expect":{"status":204}}}"#)?)
+        if bad is .Err(e) {
+            assert e.tag == "http.Failed"
+            assert e.message.contains("<secret>")
+            assert e.message.contains("204 was expected")
+        } else {
+            assert false
+        }
+
+        FakeHttpCtl.fail_with("timed_out", "deadline")
+        let to = try apply(j(r#"{"props":{"url":"https://example.com","timeoutMs":250}}"#)?)
+        if to is .Err(e) { assert e.tag == "http.TimedOut" } else { assert false }
+
+        FakeHttpCtl.fail_with("unreachable", "dns")
+        let ur = try apply(j(r#"{"props":{"url":"https://example.com"}}"#)?)
+        if ur is .Err(e) { assert e.tag == "http.Unreachable" } else { assert false }
+
+        FakeHttpCtl.reply(204, [], "")
+        let _ = destroy(j(r#"{"row":{"inputs":{"destroy":{"url":"https://example.com/1","method":"DELETE"}}}}"#)?)?
+        let .Some(dreq) = FakeHttpCtl.last() else { assert false; return }
+        assert dreq.method == "DELETE"
+
+        FakeHttpCtl.reply(404, [], "")
+        assert read_url(j(r#"{"args":{"url":"https://example.com/missing"}}"#)?)?.is_null()
+
+        FakeHttpCtl.reply(200, [("Content-Type", "application/json; charset=utf-8")], r#"{"n":42}"#)
+        let got = read_url(j(r#"{"args":{"url":"https://example.com/ok"}}"#)?)?
+        assert got.get("json")?.get("n")?.as_u64() == .Some(42)
+    }
+}

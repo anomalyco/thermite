@@ -1,0 +1,396 @@
+/// Built-in `file` plugin: `file.File`, `file.getFile`, and `file.findFile`.
+///
+/// Relative paths are resolved by the host against the stack directory. The
+/// file's path is its physical ID. `content` may be a secret handle or `$join`
+/// marker; `tm.Fs.write` splices secret bytes on the host without exposing them
+/// to Wasm memory.
+namespace file
+
+pub const SOURCE: str = "builtin:file"
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "file",
+  "contract": 1,
+  "config": {},
+  "ctx": "local",
+  "caps": ["fs"],
+  "types": {
+    "file.File": {
+      "props": {
+        "path": { "type": "string", "required": true, "replace": true },
+        "content": { "type": "string", "required": true, "secret": "allowed" },
+        "mode": { "type": "string" }
+      },
+      "outputs": {
+        "path": { "type": "string", "echo": "path" }
+      },
+      "replace": "create-first",
+      "errors": [
+        "file.NotAFile",
+        "file.AccessDenied",
+        "file.Failed"
+      ],
+      "delete": { "kind": "delete" },
+      "recovery": "read-by-identity",
+      "plan": true,
+      "stateful": true
+    },
+    "file.getFile": {
+      "kind": "read",
+      "args": {
+        "path": { "type": "string", "required": true }
+      },
+      "result": {
+        "object": {
+          "path": "string",
+          "content": "string",
+          "size": "number"
+        }
+      }
+    },
+    "file.findFile": {
+      "kind": "read",
+      "args": {
+        "path": { "type": "string", "required": true }
+      },
+      "result": {
+        "object": {
+          "path": "string",
+          "content": "string",
+          "size": "number"
+        }
+      }
+    }
+  }
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Fs]
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv struct Observed {
+    stat: tm.FsStat
+    content: str
+}
+
+priv fn map_fs_err(e: tm.DriverError) -> tm.DriverError {
+    if e.code == "EACCES" {
+        tm.DriverError.typed("file.AccessDenied", e.message)
+    } else if e.code == "EISDIR" || e.code == "ENOTDIR" {
+        tm.DriverError.typed("file.NotAFile", e.message)
+    } else {
+        tm.DriverError.typed("file.Failed", e.message)
+    }
+}
+
+priv fn observe(path: str) -> Option<Observed> needs { tm.Fs } fails { tm.DriverError } {
+    let stat = try { tm.Fs.stat(path)? } catch { e => fail map_fs_err(e) }
+    if !stat.exists { return .None }
+    if stat.kind != .File {
+        fail tm.DriverError.typed("file.NotAFile", "$path is a ${stat.kind.label()}, not a file")
+    }
+    let content = try { tm.Fs.read(path)? } catch { e => fail map_fs_err(e) }
+    .Some(Observed { stat, content })
+}
+
+priv fn is_valid_octal_mode(s: str) -> bool {
+    let n = s.len()
+    if n < 3 || n > 4 { return false }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < '0' || b > '7' { return false }
+    }
+    true
+}
+
+priv fn parse_octal(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '7' { return .None }
+        acc = acc * 8 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn format_mode(mode: u64) -> str {
+    let bits = mode & 0o7777
+    let d0 = ((bits >> 9) & 7).to_u8() + '0'
+    let d1 = ((bits >> 6) & 7).to_u8() + '0'
+    let d2 = ((bits >> 3) & 7).to_u8() + '0'
+    let d3 = (bits & 7).to_u8() + '0'
+    let out: str = ""
+    std.text.push_byte(mut out, d0)
+    std.text.push_byte(mut out, d1)
+    std.text.push_byte(mut out, d2)
+    std.text.push_byte(mut out, d3)
+    out
+}
+
+priv fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+// ---------------------------------------------------------------------------
+// Driver & pure plan entry points
+// ---------------------------------------------------------------------------
+
+/// Pure plan-time validation: `mode` must be 3 or 4 octal digits.
+pub fn plan(input: std.json.Value) -> std.json.Value {
+    let .Some(props) = input.get_view("props") else { return empty_obj() }
+    if props.get_view("mode") is .Some(mode_v) {
+        if mode_v.as_str_view() is .Some(mode) {
+            if !is_valid_octal_mode(mode) {
+                let inner = std.json.object()
+                inner.push("message", std.json.Value.Str {
+                    value: "mode is \"$mode\", and a file mode is three or four octal digits"
+                })
+                inner.push("fix", std.json.Value.Str {
+                    value: "write the mode as a string such as \"0644\" or \"0600\""
+                })
+                let outer = std.json.object()
+                outer.push("refuse", inner.finish())
+                return outer.finish()
+            }
+        }
+    }
+    empty_obj()
+}
+
+/// Observe, then ensure (D23).
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    let op = match input.get_view("op") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let recovering = match input.get_view("recovering") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    let .Some(props) = input.get_view("props") else {
+        fail tm.DriverError.msg("file.apply requires props")
+    }
+    let path = match props.get_view("path") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail tm.DriverError.msg("file.File path must be a string")
+        }
+        .None => fail tm.DriverError.msg("file.File requires path")
+    }
+    let content = match props.get_view("content") {
+        .Some(v) => v.to_owned()
+        .None => fail tm.DriverError.msg("file.File requires content")
+    }
+    let live = observe(path)?
+    if op == "update" && live is .None {
+        fail tm.DriverError.coded(
+            "E_RESOURCE_GONE",
+            "the file $path that this update expects no longer exists",
+            .None,
+        )
+    }
+    if op == "create" && !recovering {
+        if live is .Some(obs) {
+            // A secret handle is a JSON object, never equal to plaintext on disk,
+            // so creating over an existing file with secret content always raises E_OWNED.
+            let same = match content.as_str_view() {
+                .Some(want) => obs.content == want
+                .None => false
+            }
+            if !same {
+                fail tm.DriverError.coded(
+                    "E_OWNED",
+                    "a file already exists at $path and this stack didn't write it",
+                    .Some("adopt it with the option adopt: \"$path\", or write to another path"),
+                )
+            }
+        }
+    }
+    let mode: Option<u64> = match props.get_view("mode") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => parse_octal(s)
+            .None => .None
+        }
+        .None => .None
+    }
+    try { tm.Fs.write(path, content, mode)? } catch { e => fail map_fs_err(e) }
+    let outs = std.json.object()
+    outs.push("path", std.json.Value.Str { value: path.clone() })
+    let res = std.json.object()
+    res.push("physical", std.json.Value.Str { value: path })
+    res.push("outputs", outs.finish())
+    res.finish()
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    let physical = match input.get_view("physical") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail tm.DriverError.msg("file.read requires string physical")
+        }
+        .None => fail tm.DriverError.msg("file.read requires physical")
+    }
+    let .Some(live) = observe(physical)? else { return std.json.Value.Null }
+    let props = std.json.object()
+    props.push("path", std.json.Value.Str { value: physical.clone() })
+    props.push("content", std.json.Value.Str { value: live.content })
+    let row_opt: Option<view std.json.Value> = match input.get_view("row") {
+        .Some(r) if !r.is_null() => Option.Some(r)
+        _ => Option.None
+    }
+    match row_opt {
+        .None => {
+            props.push("mode", std.json.Value.Str { value: format_mode(live.stat.mode) })
+        }
+        .Some(row) => {
+            if row.get_view("inputs") is .Some(inputs) {
+                if inputs.get_view("mode") is .Some(decl_v) {
+                    if decl_v.as_str() is .Some(declared) {
+                        let same = match parse_octal(declared) {
+                            .Some(m) => m == (live.stat.mode & 0o7777)
+                            .None => false
+                        }
+                        let shown = if same { declared } else { format_mode(live.stat.mode) }
+                        props.push("mode", std.json.Value.Str { value: shown })
+                    }
+                }
+            }
+        }
+    }
+    let outs = std.json.object()
+    outs.push("path", std.json.Value.Str { value: physical.clone() })
+    let res = std.json.object()
+    res.push("physical", std.json.Value.Str { value: physical })
+    res.push("props", props.finish())
+    res.push("outputs", outs.finish())
+    res.finish()
+}
+
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    let physical = match input.get_view("physical") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail tm.DriverError.msg("file.destroy requires string physical")
+        }
+        .None => fail tm.DriverError.msg("file.destroy requires physical")
+    }
+    let stat = try { tm.Fs.stat(physical)? } catch { e => fail map_fs_err(e) }
+    if !stat.exists { return std.json.Value.Null }
+    if stat.kind != .File {
+        fail tm.DriverError.typed("file.NotAFile", "$physical is a ${stat.kind.label()}, not a file: it is left alone")
+    }
+    try { tm.Fs.remove(physical)? } catch { e => fail map_fs_err(e) }
+    std.json.Value.Null
+}
+
+/// Driver handler for `file.getFile` and `file.findFile`.
+/// Returns `Null` when missing; the engine turns `Null` into an error for `getFile`.
+pub fn read_file(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    let .Some(args) = input.get_view("args") else {
+        fail tm.DriverError.msg("file read requires args")
+    }
+    let path = match args.get_view("path") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail tm.DriverError.msg("file read path must be a string")
+        }
+        .None => fail tm.DriverError.msg("file read requires path")
+    }
+    let .Some(live) = observe(path)? else { return std.json.Value.Null }
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str { value: path })
+    o.push("content", std.json.Value.Str { value: live.content })
+    o.push("size", std.json.Value.from_u64(live.stat.size))
+    o.finish()
+}
+
+/// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy"|"read_file"|"file.getFile"|"file.findFile", "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    if fn_name == "read_file" || fn_name == "file.getFile" || fn_name == "file.findFile" {
+        return read_file(input)?
+    }
+    fail tm.DriverError.new("unknown_fn", "file driver has no function '$fn_name'")
+}
+
+// ---------------------------------------------------------------------------
+// Typed program-facing API
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct Client {
+    pub instance: str
+}
+
+pub fn new() -> Client needs { tm.Plan } {
+    Client { instance: tm.Plan.instance(SOURCE, empty_obj()) }
+}
+
+pub struct FileArgs {
+    pub path: tm.Ref<str>
+    pub content: tm.Text
+    pub mode: Option<str> = .None
+    pub options: tm.Options = tm.Options {}
+}
+
+pub struct File {
+    pub resource_id: str
+    pub path: tm.Ref<str>
+}
+
+pub fn file(client: Client, name: str, args: FileArgs) -> File needs { tm.Plan } {
+    let p = std.json.object()
+    p.push("path", args.path.to_wire())
+    p.push("content", args.content.to_json())
+    if args.mode is .Some(m) {
+        p.push("mode", std.json.Value.Str { value: m.clone() })
+    }
+    let d = tm.Plan.declare(client.instance, "file.File", name, p.finish(), args.options)
+    File {
+        resource_id: d.key.clone()
+        path: d.output_ref<str>("path")
+    }
+}
+
+@derive(Eq, Show)
+pub struct FileData {
+    pub path: str
+    pub content: str
+    pub size: u64
+}
+
+priv fn decode_file_data(v: std.json.Value) -> Option<FileData> {
+    if v.is_null() { return .None }
+    let path = v.get_view("path")?.as_str()?
+    let content = v.get_view("content")?.as_str()?
+    let size = v.get_view("size")?.as_u64()?
+    .Some(FileData { path, content, size })
+}
+
+pub fn get_file(client: Client, path: str) -> FileData needs { tm.Plan } fails { tm.Wait, tm.PlanError } {
+    let a = std.json.object()
+    a.push("path", std.json.Value.Str { value: path.clone() })
+    let raw = tm.Plan.read(client.instance, "file.getFile", a.finish())?
+    decode_file_data(raw) ?? FileData { path: path.clone(), content: "", size: 0 }
+}
+
+pub fn find_file(client: Client, path: str) -> Option<FileData> needs { tm.Plan } fails { tm.Wait, tm.PlanError } {
+    let a = std.json.object()
+    a.push("path", std.json.Value.Str { value: path.clone() })
+    decode_file_data(tm.Plan.read(client.instance, "file.findFile", a.finish())?)
+}

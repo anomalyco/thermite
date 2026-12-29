@@ -1,0 +1,14 @@
+/// Thermite v4 WebAssembly ABI v1 guest shim and host-backed Live layers.
+Package {
+    name: "tm.wasm"
+    caps: []
+    deps: [
+        Dep { name: "tm" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["tm_input_read", "tm_output_write", "tm_host_call", "tm_reply_read"]
+        common: Link {
+            ld_flags: ["--allow-undefined", "--export-memory"]
+        }
+    } }
+}

@@ -1,0 +1,296 @@
+namespace codegen
+
+/// Blood compiler's `blood.codec.IDENT_MAX` is 128 bytes.
+pub const IDENT_MAX: u64 = 128
+
+/// Safe cap for generated identifiers before adding short dedup suffixes or `enc_`/`dec_` prefixes.
+pub const IDENT_CAP: u64 = 108
+
+@inline
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+@inline
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_alnum(c: u8) -> bool { is_upper(c) || is_lower(c) || is_digit(c) }
+
+@inline
+priv fn to_lower_byte(c: u8) -> u8 { if is_upper(c) { c + 32 } else { c } }
+
+@inline
+priv fn to_upper_byte(c: u8) -> u8 { if is_lower(c) { c - 32 } else { c } }
+
+/// Deterministic 32-bit FNV-1a hash used when capping overlong identifiers.
+@overflow(wrap)
+priv fn fnv1a_32(s: str) -> u32 {
+    let h: u32 = 2166136261
+    let n = s.len()
+    for i in 0..n {
+        h = h ^ s.byte(i).to_u32()
+        h = h * 16777619
+    }
+    h
+}
+
+priv fn push_hex8(mut out: std.bytes.Bytes, h: u32) {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    for i in 0..8u64 {
+        let shift: u32 = (7u64 - i).to_u32() * 4
+        let nib: u64 = ((h >> shift) & 15).to_u64()
+        out.push_byte(digits[nib])
+    }
+}
+
+/// Caps an ASCII identifier to at most `max_len` bytes using a deterministic 8-hex-digit hash suffix.
+pub fn cap_ident(name: str, max_len: u64) -> str {
+    if name.len() <= max_len {
+        return name.clone()
+    }
+    let keep = if max_len > 9 { max_len - 9 } else { 1 }
+    let out = std.bytes.Bytes.with_capacity(keep + 9)
+    for i in 0..keep {
+        out.push_byte(name.byte(i))
+    }
+    out.push_byte('_')
+    push_hex8(mut out, fnv1a_32(name))
+    out.to_str() ?? name.clone()
+}
+
+/// Splits an arbitrary wire name into lowercase ASCII alphanumeric words.
+priv fn split_words(raw: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = raw.len()
+    for i in 0..n {
+        let c = raw.byte(i)
+        if !is_alnum(c) {
+            if !cur.is_empty() {
+                if (try cur.to_str()) is .Ok(w) { words.push(move w) }
+                cur.clear()
+            }
+            continue
+        }
+        if !cur.is_empty() && i > 0 {
+            let prev = raw.byte(i - 1)
+            let split_here = if is_upper(c) {
+                if is_lower(prev) || is_digit(prev) {
+                    true
+                } else if is_upper(prev) && i + 1 < n && is_lower(raw.byte(i + 1)) {
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if split_here {
+                if (try cur.to_str()) is .Ok(w) { words.push(move w) }
+                cur.clear()
+            }
+        }
+        cur.push_byte(to_lower_byte(c))
+    }
+    if !cur.is_empty() {
+        if (try cur.to_str()) is .Ok(w) { words.push(move w) }
+    }
+    words
+}
+
+/// Converts a wire name to a raw (unescaped) `snake_case` ASCII identifier.
+pub fn to_snake_raw(raw: str) -> str {
+    let words = split_words(raw)
+    if words.is_empty() {
+        return "value"
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    if is_digit(words[0].byte(0)) {
+        out.push_str("f_")
+    }
+    for i in 0..words.len() {
+        if i > 0 { out.push_byte('_') }
+        out.push_str(words[i])
+    }
+    let s = out.to_str() ?? "value"
+    cap_ident(s, IDENT_CAP)
+}
+
+/// Converts a wire name to a `PascalCase` ASCII identifier (safe for types and enum variants).
+pub fn to_pascal_raw(raw: str) -> str {
+    let words = split_words(raw)
+    if words.is_empty() {
+        return "Value"
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    if is_digit(words[0].byte(0)) {
+        out.push_byte('V')
+    }
+    for w in words {
+        if w.is_empty() { continue }
+        out.push_byte(to_upper_byte(w.byte(0)))
+        for j in 1..w.len() {
+            out.push_byte(w.byte(j))
+        }
+    }
+    let s = out.to_str() ?? "Value"
+    cap_ident(s, IDENT_CAP)
+}
+
+/// True if `s` is a Blood `v0.0.26` hard keyword or expression-head/statement-head word
+/// that should be escaped with `r#` when used as a field, function, or namespace name.
+///
+/// Matches `compiler/syntax/parse/token/kinds.blood` (`Keyword`, `ExprHead`, plus `defer`,
+/// `errdefer`, `pub`). Contextual words like `type`, `service`, `default`, `from`, `in`, `is`,
+/// `as` are plain identifiers in Blood and remain unescaped for caller ergonomics.
+pub fn needs_raw_escape(s: str) -> bool {
+    // Keyword
+    if s == "_" || s == "namespace" || s == "priv" || s == "fn" || s == "struct" || s == "enum"
+        || s == "const" || s == "test" || s == "requires" || s == "ensures" || s == "view"
+        || s == "mut" || s == "move" || s == "let" || s == "if" || s == "else" || s == "match"
+        || s == "loop" || s == "for" || s == "recur" || s == "continue" || s == "while"
+        || s == "return" || s == "break" || s == "region" || s == "self" || s == "Self"
+        || s == "true" || s == "false" {
+        return true
+    }
+    // ExprHead & statement-leading context words
+    if s == "assert" || s == "fail" || s == "try" || s == "provide" || s == "scope"
+        || s == "fork" || s == "all" || s == "race" || s == "quote" || s == "race_ok"
+        || s == "with_timeout" || s == "defer" || s == "errdefer" || s == "pub" {
+        return true
+    }
+    false
+}
+
+/// Escapes an identifier with `r#` when required by Blood's lexer/parser.
+/// Note: `Self` cannot be declared even as `r#Self`, so callers use `safe_type_name` for types.
+pub fn escape_ident(s: str) -> str {
+    if s == "Self" {
+        return "SelfType"
+    }
+    if needs_raw_escape(s) {
+        return "r#$s"
+    }
+    s.clone()
+}
+
+/// Converts a wire name to an escaped `snake_case` Blood identifier.
+pub fn to_snake(raw: str) -> str {
+    escape_ident(to_snake_raw(raw))
+}
+
+/// True if `s` is a reserved type head or `@prelude` type name that generated structs/enums
+/// must not shadow.
+pub fn is_reserved_type_name(s: str) -> bool {
+    s == "Self" || s == "String" || s == "Substring"
+        || s == "Vec" || s == "Box" || s == "Option" || s == "Result"
+        || s == "Map" || s == "Set" || s == "Ordering" || s == "NotFound"
+        || s == "Eq" || s == "Ord" || s == "Hash" || s == "Show" || s == "Default"
+        || s == "Copy" || s == "Storable" || s == "Shared" || s == "Mutex" || s == "Atomic"
+        || s == "Discard"
+}
+
+/// Converts a candidate type name into a non-reserved, length-capped `PascalCase` identifier.
+pub fn safe_type_name(raw: str) -> str {
+    let s = cap_ident(raw, IDENT_CAP)
+    if is_reserved_type_name(s) {
+        return "${s}Type"
+    }
+    s
+}
+
+/// Converts a candidate enum variant name into a non-reserved `PascalCase` identifier.
+pub fn safe_variant_name(raw: str) -> str {
+    let s = to_pascal_raw(raw)
+    if s == "Self" || s == "String" || s == "Substring" {
+        return "${s}Variant"
+    }
+    s
+}
+
+/// Allocates a unique identifier within `used`, appending `_2`, `_3`, ... (or `2`, `3`, ... when
+/// `underscore` is false) on collision.
+pub fn alloc_unique(mut used: Set<str>, base: str, underscore: bool) -> str {
+    let capped = cap_ident(base, IDENT_CAP)
+    if !used.contains(capped) {
+        let _ = used.insert(capped.clone())
+        return capped
+    }
+    let n: u64 = 2
+    loop {
+        let cand = if underscore { "${capped}_${n}" } else { "${capped}${n}" }
+        if !used.contains(cand) {
+            let _ = used.insert(cand.clone())
+            return cand
+        }
+        n += 1
+    }
+}
+
+/// Escapes `s` as a Blood double-quoted string literal (including `$$` for `$` so interpolation
+/// is never triggered by wire keys).
+pub fn quote_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\0' { out.push_str("\\0") }
+        else if c == '$' { out.push_byte('$'); out.push_byte('$') }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Sanitizes text for inclusion inside a single-line `///` doc comment.
+pub fn sanitize_doc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' { out.push_byte(' ') }
+        else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Splits a v3 full type name (`"cloudflare.workers.Script"` or `"http.Request"`) into
+/// `(service, leaf)`. Flat 2-segment names return `("", leaf)`.
+pub fn split_type_name(full: str) -> (str, str) {
+    let parts = full.split(".")
+    if parts.len() >= 3 {
+        let leaf = parts[parts.len() - 1].clone()
+        let svc = parts[1].clone()
+        (svc, leaf)
+    } else if parts.len() == 2 {
+        ("", parts[1].clone())
+    } else {
+        ("", full.clone())
+    }
+}
+
+/// Returns true if `raw_service` matches any entry in `requested` (empty `requested` matches all).
+/// Matches either the raw schema service segment (e.g. `"aiGateway"`) or its `snake_case` form
+/// (e.g. `"ai_gateway"`). Flat entries (`raw_service == ""`) match `""` or `"resources"`.
+pub fn service_selected(raw_service: str, requested: [str]) -> bool {
+    if requested.is_empty() {
+        return true
+    }
+    if raw_service.is_empty() {
+        for r in requested {
+            if r == "" || r == "resources" { return true }
+        }
+        return false
+    }
+    let snake = to_snake_raw(raw_service)
+    for r in requested {
+        if r == raw_service || r == snake { return true }
+    }
+    false
+}

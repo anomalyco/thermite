@@ -1,0 +1,516 @@
+/// End-to-end integration tests running real `build-wasm.sh`-compiled guests
+/// (smoke program/driver, built-in plugins, and codegen-backed `shop` & `thorn-cache`)
+/// inside `v4/host` (`bwasm`).
+///
+/// Activated when `TM_E2E_WASM_DIR` points to the directory containing:
+///   smoke-program.wasm, smoke-driver.wasm,
+///   plugin-random.wasm, plugin-file.wasm, plugin-http.wasm,
+///   plugin-command.wasm, plugin-build.wasm,
+///   shop.wasm, thorn-cache.wasm
+namespace tm.host
+
+priv fn e2e_wasm_dir() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("TM_E2E_WASM_DIR")
+}
+
+priv fn read_e2e_wasm(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(std.path.join(dir, name))?
+}
+
+priv fn decl_keys(s: PlanSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.declarations.len() {
+        out.push(s.declarations[i].key.clone())
+    }
+    out
+}
+
+priv fn find_header(headers: [HttpHeader], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+// --- Fake host layers for E2E driver runs ---
+
+priv struct E2eCryptoState {
+    next_byte: u8
+    last_alpha: str
+    last_len: u64
+    next_secret_text: str
+}
+
+priv service E2eCryptoCtl {
+    fn set_secret_text(s: str)
+    fn last_secret_req() -> (u64, str)
+}
+
+priv layer E2eCrypto: HostCrypto, E2eCryptoCtl {
+    let state: std.sync.Shared<std.sync.Mutex<E2eCryptoState>> =
+        std.sync.Shared.new_mutex(E2eCryptoState {
+            next_byte: 0u8,
+            last_alpha: "",
+            last_len: 0u64,
+            next_secret_text: "gen-pw-DO-NOT-LEAK-4242",
+        })
+
+    fn set_secret_text(s: str) {
+        std.sync.Shared.with_mutex(state) { mut st => st.next_secret_text = s.clone() }
+    }
+
+    fn last_secret_req() -> (u64, str) {
+        std.sync.Shared.with_mutex(state) { mut st => (st.last_len, st.last_alpha.clone()) }
+    }
+
+    fn call(req: std.json.Value) -> Result<std.json.Value, str> {
+        let op = json_field_str(req, "op") ?? ""
+        if op == "sha256" {
+            let d = json_field_str(req, "data") ?? ""
+            let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(d))
+            return .Ok(json_str(std.enc.hex_32(digest)))
+        }
+        if op == "random_bytes" {
+            let n = json_field_u64(req, "len") ?? 0u64
+            let bs: Vec<u8> = std.sync.Shared.with_mutex(state) { mut st =>
+                let out: Vec<u8> = Vec.with_capacity<u8>(n)
+                for _ in 0..n {
+                    out.push(st.next_byte)
+                    st.next_byte = ((st.next_byte.to_u64() + 1u64) % 256u64).to_u8()
+                }
+                out
+            }
+            return .Ok(json_str(std.enc.base64_str(bs, .Standard)))
+        }
+        if op == "random_uuid" {
+            return .Ok(json_str("11111111-2222-4333-8444-555555555555"))
+        }
+        if op == "random_secret" {
+            let len = json_field_u64(req, "len") ?? 0u64
+            let alpha = json_field_str(req, "alphabet") ?? ""
+            let raw = std.sync.Shared.with_mutex(state) { mut st =>
+                st.last_len = len
+                st.last_alpha = alpha.clone()
+                st.next_secret_text.clone()
+            }
+            // Return raw text; DriverSession MUST seal it into SecretVault before replying to Wasm.
+            return .Ok(json_str(raw))
+        }
+        .Err("unsupported crypto op: $op")
+    }
+}
+
+priv struct E2eFsNode {
+    content: str
+    mode: u64
+}
+
+priv struct E2eFsState {
+    files: Map<str, E2eFsNode>
+}
+
+priv service E2eFsCtl {
+    fn get_file(path: str) -> Option<(str, u64)>
+}
+
+priv layer E2eFs: HostFs, E2eFsCtl {
+    let state: std.sync.Shared<std.sync.Mutex<E2eFsState>> =
+        std.sync.Shared.new_mutex(E2eFsState { files: Map.new<str, E2eFsNode>() })
+
+    fn get_file(path: str) -> Option<(str, u64)> {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match st.files.get_view(path) {
+                .Some(n) => .Some((n.content.clone(), n.mode)),
+                .None => .None,
+            }
+        }
+    }
+
+    fn call(req: std.json.Value) -> Result<std.json.Value, str> {
+        let op = json_field_str(req, "op") ?? ""
+        let path = json_field_str(req, "path") ?? ""
+        if op == "stat" {
+            let o = std.json.object()
+            let found = std.sync.Shared.with_mutex(state) { mut st => st.files.lookup(path) }
+            match found {
+                .Some(n) => {
+                    o.push("exists", json_bool(true))
+                    o.push("kind", json_str("file"))
+                    o.push("isDir", json_bool(false))
+                    o.push("size", json_u64(n.content.len()))
+                    o.push("mode", json_u64(n.mode))
+                },
+                .None => {
+                    o.push("exists", json_bool(false))
+                    o.push("kind", json_str("other"))
+                    o.push("isDir", json_bool(false))
+                    o.push("size", json_u64(0u64))
+                    o.push("mode", json_u64(0u64))
+                },
+            }
+            return .Ok(o.finish())
+        }
+        if op == "read" {
+            let found = std.sync.Shared.with_mutex(state) { mut st => st.files.lookup(path) }
+            return match found {
+                .Some(n) => .Ok(json_str(n.content)),
+                .None => .Err("ENOENT: $path"),
+            }
+        }
+        if op == "read_bytes" {
+            let found = std.sync.Shared.with_mutex(state) { mut st => st.files.lookup(path) }
+            return match found {
+                .Some(n) => .Ok(json_str(std.enc.base64_str(std.bytes.of_str(n.content), .Standard))),
+                .None => .Err("ENOENT: $path"),
+            }
+        }
+        if op == "write" {
+            let content = json_field_str(req, "content") ?? ""
+            let mode = json_field_u64(req, "mode") ?? 0o644u64
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.files.insert(path.clone(), E2eFsNode { content: content.clone(), mode: mode })
+            }
+            return .Ok(.Null)
+        }
+        if op == "remove" {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                let _ = st.files.remove(path)
+            }
+            return .Ok(.Null)
+        }
+        if op == "list" {
+            return .Ok(json_list([]))
+        }
+        .Err("unsupported fs op: $op")
+    }
+}
+
+priv layer E2eEnv: HostEnv {
+    fn get(name: str) -> Option<str> {
+        if name == "API_URL" { .Some("https://example.test/smoke") }
+        else if name == "API_TOKEN" { .Some("smoke-env-secret-DO-NOT-LEAK-31337") }
+        else { .None }
+    }
+}
+
+priv layer E2eClock: HostClock {
+    fn now_ms() -> i64 {
+        1_700_000_000_123i64
+    }
+}
+
+priv layer E2eStackReadResolver: ReadResolver {
+    fn resolve(reads: [PendingRead]) -> Result<Vec<(str, std.json.Value)>, str> {
+        let out: Vec<(str, std.json.Value)> = []
+        for i in 0..reads.len() {
+            let r = reads[i]
+            if r.kind == "aws.secretsmanager.getSecretVersion" {
+                // Host seals SecretString into SecretVault handle 1 (pre-seeded in PlanConfig.vault).
+                let o = std.json.object()
+                o.push("arn", json_str("arn:aws:secretsmanager:us-east-1:123456789012:secret:shop/production/STOREFRONT_TOKEN"))
+                o.push("name", json_str("shop/production/STOREFRONT_TOKEN"))
+                o.push("secretString", json_secret_ref(1u64))
+                o.push("version", json_str("v1"))
+                o.push("versionStages", json_list([json_str("AWSCURRENT")]))
+                out.push((r.key.clone(), o.finish()))
+            } else if r.kind == "cloudflare.zones.getZone" {
+                let zname = json_field_str(r.inputs, "name") ?? "anoma.ly"
+                let o = std.json.object()
+                o.push("id", json_str("zone-anomaly-001"))
+                o.push("name", json_str(zname))
+                o.push("status", json_str("active"))
+                o.push("type", json_str("full"))
+                o.push("paused", json_bool(false))
+                o.push("nameServers", json_list([json_str("ns1.example.test")]))
+                o.push("accountId", json_str("15d29c8639fd3733b1b5486a2acfd968"))
+                out.push((r.key.clone(), o.finish()))
+            } else if r.kind == "cloudflare.workers.getScript" {
+                let sname = json_field_str(r.inputs, "scriptName") ?? "thorn-cache-builder"
+                let o = std.json.object()
+                o.push("scriptName", json_str(sname))
+                o.push("compatibilityDate", json_str("2026-01-01"))
+                o.push("logpush", json_bool(false))
+                o.push("usageModel", json_str("standard"))
+                out.push((r.key.clone(), o.finish()))
+            } else {
+                return .Err("unexpected read kind: ${r.kind}")
+            }
+        }
+        .Ok(move out)
+    }
+}
+
+// --- E2E tests ---
+
+test "e2e: SecretVault renders $json and {lit}/{secret} $join with JSON escaping" {
+    let v = SecretVault.new()
+    let sid = v.put_str("pw\"with\\quotes\nand\ttab")
+    let scope = SecretScope.from_ids([sid])
+
+    let join_expr = std.json.Value.parse("{\"$$join\":[{\"lit\":\"Bearer \"},{\"secret\":$sid}]}")?
+    let join_out = v.render_str_scoped(join_expr, scope)?
+    assert join_out == "Bearer pw\"with\\quotes\nand\ttab"
+
+    let json_expr = std.json.Value.parse("{\"$$json\":{\"token\":{\"$$secret\":$sid},\"auth\":{\"$$join\":[{\"lit\":\"B \"},{\"secret\":$sid}]},\"n\":7}}")?
+    let rendered = std.text.from_utf8(v.render_scoped(json_expr, scope)?)?
+    let reparsed = std.json.Value.parse(rendered)?
+    assert reparsed.get("token")?.as_str() == .Some("pw\"with\\quotes\nand\ttab")
+    assert reparsed.get("auth")?.as_str() == .Some("B pw\"with\\quotes\nand\ttab")
+    assert reparsed.get("n")?.as_u64() == .Some(7u64)
+}
+
+test "e2e: smoke program and smoke driver run in bwasm" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        FakeHttp,
+        E2eCrypto,
+        E2eFs,
+        E2eEnv,
+        HostProcess.Deny,
+        E2eClock,
+        HostZip.Deny,
+    } {
+        let .Some(dir) = e2e_wasm_dir() else { return }
+
+        // 1. smoke program in PlanSession
+        let prog_wasm = read_e2e_wasm(dir, "smoke-program.wasm")?
+        let cfg = PlanConfig.new("prod")
+        let _ = cfg.vault.put_named_str("API_TOKEN", "smoke-plan-token-999")
+        cfg.output_fields.insert("Bucket", ["domain", "arn"])
+        cfg.output_fields.insert("Db", ["endpoint"])
+        let ses = PlanSession.from_config(cfg, [])
+        let pout = ses.run_pass(prog_wasm, std.bytes.of_str("{}"), Limits.default())?
+        assert pout.status == .Ok
+        let pjson = std.json.Value.parse_bytes(pout.output)?
+        assert pjson.get("stage")?.as_str() == .Some("prod")
+        assert has_decl(ses, "Bucket:assets")
+        assert has_decl(ses, "Db:optional-db/main")
+        assert !has_decl(ses, "Record:optional-db/db-dns")
+        assert has_decl(ses, "Policy:web")
+        assert ses.cuts.len() == 1u64
+        assert ses.cuts[0].scoped == true
+        let .Some(bdecl) = find_decl(ses, "Bucket:assets") else { assert false; return }
+        assert json_field_bool(bdecl.options, "protect") == .Some(true)
+
+        // 2. smoke driver in DriverSession (with secret env + memory scan)
+        let drv_wasm = read_e2e_wasm(dir, "smoke-driver.wasm")?
+        let raw_tok = "smoke-env-secret-DO-NOT-LEAK-31337"
+        FakeHttpControl.set_response_body("{\"ok\":true}")
+        let ds = DriverSession.new(DriverCaps.all(), SecretVault.new(), [])
+        let inspected = ds.run_inspecting(
+            drv_wasm,
+            std.bytes.of_str("{\"action\":\"create\"}"),
+            Limits.default(),
+            [std.bytes.of_str(raw_tok)],
+        )?
+        assert inspected.run.status == .Ok
+        let djson = std.json.Value.parse_bytes(inspected.run.output)?
+        assert djson.get("nowMs")?.as_u64() == .Some(1_700_000_000_123u64)
+        assert djson.get("status")?.as_u64() == .Some(201u64)
+        assert (djson.get("digest")?.as_str() ?? "").len() == 64u64
+        let reqs = FakeHttpControl.recorded()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://example.test/smoke"
+        assert find_header(reqs[0].headers, "authorization") == .Some("Bearer $raw_tok")
+        assert inspected.leaked_indices.is_empty()
+        assert !bytes_contains(inspected.memory, std.bytes.of_str(raw_tok))
+
+        // Error path
+        let derr = ds.run(drv_wasm, std.bytes.of_str("{\"action\":\"fail\"}"), Limits.default())?
+        assert derr.status == .Error
+        let derr_json = std.json.Value.parse_bytes(derr.output)?
+        assert derr_json.get("code")?.as_str() == .Some("smoke_boom")
+    }
+}
+
+test "e2e: built-in plugins (random, file, http) run in bwasm with zero secret leaks; command & build validate" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        FakeHttp,
+        E2eCrypto,
+        E2eFs,
+        HostEnv.Empty,
+        HostProcess.Deny,
+        E2eClock,
+        HostZip.Deny,
+    } {
+        let .Some(dir) = e2e_wasm_dir() else { return }
+
+        // --- random ---
+        let rand_wasm = read_e2e_wasm(dir, "plugin-random.wasm")?
+        let raw_pw = "gen-pw-DO-NOT-LEAK-4242"
+        E2eCryptoCtl.set_secret_text(raw_pw)
+        let rds = DriverSession.new(DriverCaps { crypto: true }, SecretVault.new(), [])
+
+        let id_run = rds.run(
+            rand_wasm,
+            std.bytes.of_str(r#"{"fn":"apply","input":{"type":"random.Id","op":"create","props":{"byteLength":4,"prefix":"pre_"}}}"#),
+            Limits.default(),
+        )?
+        assert id_run.status == .Ok
+        let id_json = std.json.Value.parse_bytes(id_run.output)?
+        assert id_json.get("outputs")?.get("hex")?.as_str() == .Some("pre_00010203")
+        assert id_json.get("outputs")?.get("base64url")?.as_str() == .Some("pre_AAECAw")
+
+        let pw_insp = rds.run_inspecting(
+            rand_wasm,
+            std.bytes.of_str(r#"{"fn":"apply","input":{"type":"random.Password","op":"create","props":{"length":20,"upper":false,"lower":false,"numeric":false,"overrideSpecial":"xxy!"}}}"#),
+            Limits.default(),
+            [std.bytes.of_str(raw_pw)],
+        )?
+        assert pw_insp.run.status == .Ok
+        let pw_json = std.json.Value.parse_bytes(pw_insp.run.output)?
+        let pw_ref = pw_json.get("outputs")?.get("result")?
+        let .Some(pw_id) = extract_secret_handle(pw_ref) else { assert false; return }
+        assert std.text.from_utf8(rds.vault.get_bytes_scoped(pw_id, rds.scope)?)? == raw_pw
+        let (slen, salpha) = E2eCryptoCtl.last_secret_req()
+        assert slen == 20u64 && salpha == "xy!"
+        assert pw_insp.leaked_indices.is_empty()
+        assert !bytes_contains(pw_insp.memory, std.bytes.of_str(raw_pw))
+
+        // --- file (including secret-bearing write rendered on host) ---
+        let file_wasm = read_e2e_wasm(dir, "plugin-file.wasm")?
+        let file_secret = "file-secret-DO-NOT-LEAK-8811"
+        let fvault = SecretVault.new()
+        let fsid = fvault.put_str(file_secret)
+        let fds = DriverSession.new(DriverCaps { fs: true }, move fvault, [fsid])
+
+        let f_in = "{\"fn\":\"apply\",\"input\":{\"op\":\"create\",\"props\":{\"path\":\"app.env\",\"content\":{\"$$join\":[{\"lit\":\"TOKEN=\"},{\"secret\":$fsid}]},\"mode\":\"0600\"}}}"
+        let f_insp = fds.run_inspecting(file_wasm, std.bytes.of_str(f_in), Limits.default(), [std.bytes.of_str(file_secret)])?
+        assert f_insp.run.status == .Ok
+        let .Some((written, wmode)) = E2eFsCtl.get_file("app.env") else { assert false; return }
+        assert written == "TOKEN=$file_secret"
+        assert wmode == 0o600u64
+        assert f_insp.leaked_indices.is_empty()
+        assert !bytes_contains(f_insp.memory, std.bytes.of_str(file_secret))
+
+        // Plain file create + read + destroy
+        let fp_create = fds.run(file_wasm, std.bytes.of_str(r#"{"fn":"apply","input":{"op":"create","props":{"path":"note.txt","content":"hello","mode":"644"}}}"#), Limits.default())?
+        assert fp_create.status == .Ok
+        let fp_read = fds.run(file_wasm, std.bytes.of_str(r#"{"fn":"read","input":{"physical":"note.txt"}}"#), Limits.default())?
+        assert fp_read.status == .Ok
+        let fp_rjson = std.json.Value.parse_bytes(fp_read.output)?
+        assert fp_rjson.get("props")?.get("content")?.as_str() == .Some("hello")
+        assert fp_rjson.get("props")?.get("mode")?.as_str() == .Some("0644")
+        let fp_del = fds.run(file_wasm, std.bytes.of_str(r#"{"fn":"destroy","input":{"physical":"note.txt"}}"#), Limits.default())?
+        assert fp_del.status == .Ok
+        assert E2eFsCtl.get_file("note.txt") is .None
+
+        // --- http (Bearer token + {"$json": ...} body with quotes/newlines + full memory scan) ---
+        let http_wasm = read_e2e_wasm(dir, "plugin-http.wasm")?
+        let bearer_secret = "bearer-tok-DO-NOT-LEAK-5501"
+        let body_secret = "body-key-\"quoted\"\\slash\nDO-NOT-LEAK-5502"
+        let hvault = SecretVault.new()
+        let b_id = hvault.put_str(bearer_secret)
+        let k_id = hvault.put_str(body_secret)
+        let hds = DriverSession.new(DriverCaps { http: true }, move hvault, [b_id, k_id])
+        FakeHttpControl.set_response_body(r#"{"created":true}"#)
+
+        let h_in = "{\"fn\":\"apply\",\"input\":{\"config\":{\"token\":{\"$$secret\":$b_id}},\"props\":{\"url\":\"https://api.example.test/hooks\",\"json\":{\"apiKey\":{\"$$secret\":$k_id},\"label\":\"prod\"},\"expect\":{\"status\":[200,201]}}}}"
+        let h_insp = hds.run_inspecting(
+            http_wasm,
+            std.bytes.of_str(h_in),
+            Limits.default(),
+            [std.bytes.of_str(bearer_secret), std.bytes.of_str(body_secret), std.bytes.of_str("DO-NOT-LEAK-5502")],
+        )?
+        assert h_insp.run.status == .Ok
+        let h_json = std.json.Value.parse_bytes(h_insp.run.output)?
+        assert h_json.get("outputs")?.get("status")?.as_u64() == .Some(201u64)
+
+        let hreqs = FakeHttpControl.recorded()
+        assert hreqs.len() == 1u64
+        assert hreqs[0].method == "POST"
+        assert hreqs[0].url == "https://api.example.test/hooks"
+        assert find_header(hreqs[0].headers, "authorization") == .Some("Bearer $bearer_secret")
+        assert find_header(hreqs[0].headers, "content-type") == .Some("application/json")
+        let sent_body_str = std.text.from_utf8(hreqs[0].body.clone())?
+        let sent_body = std.json.Value.parse(sent_body_str)?
+        assert sent_body.get("apiKey")?.as_str() == .Some(body_secret.clone())
+        assert sent_body.get("label")?.as_str() == .Some("prod")
+        assert h_insp.leaked_indices.is_empty()
+        assert !bytes_contains(h_insp.memory, std.bytes.of_str(bearer_secret))
+        assert !bytes_contains(h_insp.memory, std.bytes.of_str(body_secret))
+        assert !bytes_contains(h_insp.memory, std.bytes.of_str("DO-NOT-LEAK-5502"))
+
+        // --- command & build: dispatch manifest in bwasm ---
+        let cmd_wasm = read_e2e_wasm(dir, "plugin-command.wasm")?
+        let cds = DriverSession.new(DriverCaps { process: true, env: true }, SecretVault.new(), [])
+        let cm = cds.run(cmd_wasm, std.bytes.of_str(r#"{"fn":"manifest"}"#), Limits.default())?
+        assert cm.status == .Ok
+        assert std.json.Value.parse_bytes(cm.output)?.get("name")?.as_str() == .Some("command")
+
+        let bld_wasm = read_e2e_wasm(dir, "plugin-build.wasm")?
+        let bds = DriverSession.new(DriverCaps { fs: true, process: true, env: true }, SecretVault.new(), [])
+        let bm = bds.run(bld_wasm, std.bytes.of_str(r#"{"fn":"manifest"}"#), Limits.default())?
+        assert bm.status == .Ok
+        assert std.json.Value.parse_bytes(bm.output)?.get("name")?.as_str() == .Some("build")
+    }
+}
+
+test "e2e: shop and thorn-cache plan in bwasm with exact v3 resource keys and secret/option parity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, E2eStackReadResolver } {
+        let .Some(dir) = e2e_wasm_dir() else { return }
+
+        // --- shop ---
+        let shop_wasm = read_e2e_wasm(dir, "shop.wasm")?
+        let shop_cfg = PlanConfig.new("production")
+        let raw_storefront = "fw-storefront-DO-NOT-LEAK-9001"
+        let sf_id = shop_cfg.vault.put_str(raw_storefront)
+        assert sf_id == 1u64
+
+        let shop_res = plan_with_reads(shop_cfg, shop_wasm, std.bytes.of_str("{}"), Limits.default())?
+        assert shop_res.result.run.status == .Ok
+        assert shop_res.rounds == 3u64
+        let shop_ses = shop_res.result.session
+        assert decl_keys(shop_ses) == [
+            "cloudflare.workers.Script:shop",
+            "cloudflare.workers.Subdomain:shop",
+            "cloudflare.workers.Route:shop",
+            "cloudflare.workers.Route:shop-pages",
+        ]
+        // STOREFRONT_TOKEN must be a {"$secret": 1} handle, never plaintext!
+        let .Some(script_decl) = find_decl(shop_ses, "cloudflare.workers.Script:shop") else { assert false; return }
+        let sf_binding = script_decl.inputs.get("bindings")?.get("STOREFRONT_TOKEN")?
+        assert sf_binding.get("type")?.as_str() == .Some("secret_text")
+        let sf_text = sf_binding.get("text")?
+        assert extract_secret_handle(sf_text) == .Some(1u64)
+        assert !script_decl.inputs.encode().contains(raw_storefront)
+        // Subdomain & Routes depend on Script:shop via worker.name Ref.
+        let .Some(sub_decl) = find_decl(shop_ses, "cloudflare.workers.Subdomain:shop") else { assert false; return }
+        assert sub_decl.deps.contains("cloudflare.workers.Script:shop")
+        let .Some(rt_decl) = find_decl(shop_ses, "cloudflare.workers.Route:shop") else { assert false; return }
+        assert rt_decl.deps.contains("cloudflare.workers.Script:shop")
+        let shop_out = std.json.Value.parse_bytes(shop_res.result.run.output)?
+        assert shop_out.get("url")?.as_str() == .Some("https://anoma.ly/shop")
+
+        // --- thorn-cache ---
+        let thorn_wasm = read_e2e_wasm(dir, "thorn-cache.wasm")?
+        let thorn_cfg = PlanConfig.new("production")
+        let thorn_res = plan_with_reads(thorn_cfg, thorn_wasm, std.bytes.of_str("{}"), Limits.default())?
+        assert thorn_res.result.run.status == .Ok
+        assert thorn_res.rounds == 3u64
+        let thorn_ses = thorn_res.result.session
+        assert decl_keys(thorn_ses) == [
+            "cloudflare.r2.Bucket:artifacts",
+            "cloudflare.workers.Script:cache",
+            "cloudflare.workers.Route:public",
+        ]
+        let .Some(bkt) = find_decl(thorn_ses, "cloudflare.r2.Bucket:artifacts") else { assert false; return }
+        assert json_field_bool(bkt.options, "protect") == .Some(true)
+        assert json_field_str(bkt.options, "adopt") == .Some("thorn-global-cache-v1")
+
+        let .Some(cache) = find_decl(thorn_ses, "cloudflare.workers.Script:cache") else { assert false; return }
+        assert json_field_bool(cache.options, "protect") == .Some(true)
+        assert json_field_str(cache.options, "adopt") == .Some("thorn-global-cache")
+        assert cache.deps.contains("cloudflare.r2.Bucket:artifacts")
+
+        let .Some(pub_rt) = find_decl(thorn_ses, "cloudflare.workers.Route:public") else { assert false; return }
+        assert json_field_bool(pub_rt.options, "protect") == .Some(true)
+        assert json_field_str(pub_rt.options, "adopt") is .None
+        assert pub_rt.deps.contains("cloudflare.workers.Script:cache")
+    }
+}

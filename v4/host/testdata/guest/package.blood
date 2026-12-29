@@ -1,0 +1,18 @@
+/// Standalone Blood wasm32 test fixture implementing thermite_abi = 1.
+Package {
+    name: "tm_test_guest"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "tm_abi_version",
+            "tm_run",
+            "tm_input_read",
+            "tm_output_write",
+            "tm_host_call",
+            "tm_reply_read",
+        ]
+        common: Link {
+            ld_flags: ["--allow-undefined", "--export-memory"]
+        }
+    } }
+}

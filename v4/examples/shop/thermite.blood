@@ -1,0 +1,108 @@
+/// anoma.ly/shop: a Worker that renders the shop from Fourthwall's Storefront API
+/// and hands carts to Fourthwall's checkout.
+///
+///   STOREFRONT_TOKEN and THERMITE_ENCRYPTION_KEY live in AWS Secrets Manager at
+///   shop/<stage>/{STOREFRONT_TOKEN,THERMITE_ENCRYPTION_KEY} (managed via anomalyco/secrets).
+///   State lives in Cloudflare R2 with per-value secret encryption (each stage has its own bucket and ?keyId=).
+///   Pass THERMITE_BACKEND=r2://d8e944f537ceef3f06a5bd3aec1d7a53/thermite-state?keyId=08cf524ecdd1e55893b55f33a6b79e2e
+///   when targeting `dev`.
+///
+///   thermite plan --stage production
+///   thermite apply --stage production
+///
+/// The Worker has no workers.dev address or preview URLs.
+///
+/// Note: on stock Blood 0.0.26 (before optional implicit `T -> Ref<T>` coercion),
+/// `tm.Ref"..."` (`@interpolator`) and `tm.Ref.lit(...)` lift literal values into `tm.Ref<T>`.
+namespace stack
+
+priv struct StageTarget {
+    account_id: str
+    worker: str
+    zone: str
+}
+
+priv fn target_for(stage: str) -> Option<StageTarget> {
+    if stage == "dev" {
+        .Some(StageTarget {
+            account_id: "d8e944f537ceef3f06a5bd3aec1d7a53"
+            worker: "anomaly-shop-dev"
+            zone: "dev.anoma.ly"
+        })
+    } else if stage == "production" {
+        .Some(StageTarget {
+            account_id: "15d29c8639fd3733b1b5486a2acfd968"
+            worker: "anomaly-shop"
+            zone: "anoma.ly"
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanError } {
+    let stage = tm.Plan.stage()
+    let .Some(target) = target_for(stage) else {
+        tm.Plan.fail_with(
+            "E_STAGE_UNSUPPORTED",
+            "unsupported stage $stage; use dev or production",
+            "pass --stage dev or --stage production",
+        )?
+        return tm.json_obj([])
+    }
+
+    // Plugin sources and pinned commits live in `thermite.lock` (updated via `thermite lock`).
+    let aws_client = aws.new(aws.Config {})
+    let secret_ver = aws.secretsmanager.get_secret_version(
+        aws_client,
+        aws.secretsmanager.GetSecretVersionArgs {
+            secret_id: "shop/$stage/STOREFRONT_TOKEN",
+        },
+    )?
+    // `secret_string` is a `tm.Secret` handle; raw bytes never enter Wasm memory.
+    let storefront_token: tm.Secret = secret_ver.secret_string
+
+    let cf = cloudflare.new(cloudflare.Config {
+        account_id: .Some(target.account_id.clone()),
+    })
+
+    let worker = cloudflare.workers.script(cf, "shop", cloudflare.workers.ScriptProps {
+        name: .Some(tm.Ref"${target.worker}"),
+        code: .Some(tm.Plan.asset("./worker").to_wire()),
+        compatibility_date: tm.Ref"2026-12-01",
+        bindings: .Some([
+            ("STOREFRONT_TOKEN", .SecretText { text: storefront_token }),
+            ("CHECKOUT_DOMAIN", .PlainText { text: tm.Ref"anomaly-yee-shop.fourthwall.com" }),
+            ("COLLECTION", .PlainText { text: tm.Ref"all" }),
+            ("CURRENCY", .PlainText { text: tm.Ref"USD" }),
+        ]),
+        observability: .Some(cloudflare.workers.ScriptObservability {
+            enabled: tm.Ref.lit<bool>(true),
+        }),
+    })
+
+    let _ = cloudflare.workers.subdomain(cf, "shop", cloudflare.workers.SubdomainProps {
+        script: worker.name,
+        enabled: .Some(tm.Ref.lit<bool>(false)),
+        previews_enabled: .Some(tm.Ref.lit<bool>(false)),
+    })
+
+    let zone = cloudflare.zones.get_zone(cf, cloudflare.zones.GetZoneArgs {
+        name: target.zone.clone(),
+    })?
+    let _ = cloudflare.workers.route(cf, "shop", cloudflare.workers.RouteProps {
+        zone_id: tm.Ref"${zone.id}",
+        pattern: tm.Ref"${target.zone}/shop",
+        script: .Some(worker.name),
+    })
+    let _ = cloudflare.workers.route(cf, "shop-pages", cloudflare.workers.RouteProps {
+        zone_id: tm.Ref"${zone.id}",
+        pattern: tm.Ref"${target.zone}/shop/*",
+        script: .Some(worker.name),
+    })
+
+    tm.json_obj([
+        ("url", tm.json_str("https://${target.zone}/shop")),
+        ("workerName", worker.name.to_wire()),
+    ])
+}

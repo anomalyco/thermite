@@ -1,0 +1,125 @@
+/// In-memory tests for the `random` plugin using a deterministic fake `tm.Crypto` layer.
+namespace random
+
+priv struct FakeCryptoState {
+    next_byte: u8
+    last_secret_len: u64
+    last_secret_alpha: str
+}
+
+priv service FakeCryptoCtl {
+    fn seed(b: u8)
+    fn last_secret() -> (u64, str)
+}
+
+priv layer FakeCrypto: tm.Crypto, FakeCryptoCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeCryptoState>> =
+        std.sync.Shared.new_mutex(FakeCryptoState { next_byte: 0u8, last_secret_len: 0, last_secret_alpha: "" })
+
+    fn seed(b: u8) {
+        state.with_mutex { mut st => st.next_byte = b }
+    }
+
+    fn last_secret() -> (u64, str) {
+        state.with_mutex { mut st => (st.last_secret_len, st.last_secret_alpha.clone()) }
+    }
+
+    fn call(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        let op = tm.json_get_str(req, "op") ?? ""
+        if op == "random_bytes" {
+            let len = tm.json_get_u64(req, "len") ?? 0u64
+            let bytes: Vec<u8> = state.with_mutex { mut st =>
+                let out: Vec<u8> = []
+                for _ in 0u64..len {
+                    out.push(st.next_byte)
+                    st.next_byte = ((st.next_byte.to_u64() + 1) % 256).to_u8()
+                }
+                out
+            }
+            return tm.json_str(std.enc.base64_str(bytes, .Standard))
+        }
+        if op == "random_uuid" {
+            return tm.json_str("11111111-2222-4333-8444-555555555555")
+        }
+        if op == "random_secret" {
+            let length = tm.json_get_u64(req, "len") ?? 0u64
+            let alphabet = tm.json_get_str(req, "alphabet") ?? ""
+            state.with_mutex { mut st =>
+                st.last_secret_len = length
+                st.last_secret_alpha = alphabet.clone()
+            }
+            return tm.json_obj([(r#"$secret"#, tm.json_u64(1u64))])
+        }
+        fail tm.DriverError.new("unsupported_op", "unknown crypto op: $op")
+    }
+}
+
+priv fn j(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+test "random manifest and caps" {
+    let m = manifest()
+    assert (m.get("name")?.as_str() ?? "") == "random"
+    assert m.get("types")?.get("random.Password")?.get("outputs")?.get("result")?.get("secret")?.as_bool() == .Some(true)
+    assert caps() == [.Crypto]
+}
+
+test "random plan validates bounds, classes, and skips pending markers" {
+    assert plan(j(r#"{"type":"random.Id","props":{"byteLength":4}}"#)?).get_view("refuse") is .None
+    assert plan(j(r#"{"type":"random.Id","props":{"byteLength":0}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.Id","props":{"byteLength":1025}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.Id","props":{"byteLength":2.5}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.Id","props":{"byteLength":{"$pending":true}}}"#)?).get_view("refuse") is .None
+
+    assert plan(j(r#"{"type":"random.String","props":{"length":8,"upper":false,"lower":false,"numeric":false,"special":false}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.String","props":{"length":8,"upper":false,"lower":false,"numeric":false,"overrideSpecial":""}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.Password","props":{"length":4097}}"#)?).get_view("refuse") is .Some(_)
+
+    assert plan(j(r#"{"type":"random.Integer","props":{"min":10,"max":5}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.Integer","props":{"min":0,"max":281474976710656}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"random.Integer","props":{"min":-100,"max":100}}"#)?).get_view("refuse") is .None
+}
+
+test "random apply creates Id, String, Password (handle only), Uuid, Integer" {
+    provide { FakeCrypto } {
+        // 0x00, 0x01, 0x02, 0x03 -> hex 00010203, base64url AAECAw
+        let id_res = apply(j(r#"{"type":"random.Id","op":"create","props":{"byteLength":4,"prefix":"pre_"}}"#)?)?
+        let id_out = id_res.get("outputs")?
+        assert (id_out.get("hex")?.as_str() ?? "") == "pre_00010203"
+        assert (id_out.get("base64url")?.as_str() ?? "") == "pre_AAECAw"
+
+        // Password never enters Wasm: returns opaque $secret marker and deduplicates alphabet.
+        let pw_res = apply(j(r#"{"type":"random.Password","op":"create","props":{"length":24,"upper":false,"lower":false,"numeric":false,"overrideSpecial":"aabb!"}}"#)?)?
+        let pw_val = pw_res.get("outputs")?.get("result")?
+        assert pw_val.get(r#"$secret"#)?.as_u64() == .Some(1u64)
+        let (slen, salpha) = FakeCryptoCtl.last_secret()
+        assert slen == 24
+        assert salpha == "ab!"
+
+        // String draws from the enabled alphabet.
+        let str_res = apply(j(r#"{"type":"random.String","op":"create","props":{"length":5,"upper":false,"lower":false,"numeric":true,"special":false}}"#)?)?
+        let s = str_res.get("outputs")?.get("result")?.as_str() ?? ""
+        assert s.len() == 5
+
+        // Uuid
+        let u_res = apply(j(r#"{"type":"random.Uuid","op":"create","props":{}}"#)?)?
+        assert (u_res.get("outputs")?.get("result")?.as_str() ?? "") == "11111111-2222-4333-8444-555555555555"
+
+        // Integer within [min, max]
+        let i_res = apply(j(r#"{"type":"random.Integer","op":"create","props":{"min":-10,"max":10}}"#)?)?
+        let n = i_res.get("outputs")?.get("result")?.as_i64() ?? 999
+        assert n >= -10 && n <= 10
+
+        // Update keeps prior outputs untouched.
+        let upd = apply(j(r#"{"type":"random.Uuid","op":"update","props":{},"prior":{"outputs":{"result":"keep-me"}}}"#)?)?
+        assert (upd.get("outputs")?.get("result")?.as_str() ?? "") == "keep-me"
+    }
+}
+
+test "random read and destroy" {
+    assert read(j(r#"{}"#)?)?.is_null()
+    let r = read(j(r#"{"row":{"inputs":{"byteLength":2},"outputs":{"hex":"abcd","base64url":"q80"}}}"#)?)?
+    assert (r.get("outputs")?.get("hex")?.as_str() ?? "") == "abcd"
+    assert destroy(j(r#"{}"#)?)?.is_null()
+}

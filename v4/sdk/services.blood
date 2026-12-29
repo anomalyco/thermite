@@ -1,0 +1,318 @@
+/// Capability services for Thermite v4 programs (`Plan`, `Secrets`) and plugin
+/// drivers (`Secrets`, `Http`, `Crypto`, `Fs`, `Env`, `Process`, `Clock`, `Zip`).
+namespace tm
+
+/// Planning service provided to stack programs (opcodes 1..10, 13..15).
+pub service Plan {
+    /// Return the active stage name (`OP_STAGE`).
+    fn stage() -> str
+    /// Instantiate a plugin with JSON config, returning its instance ID (`OP_INSTANCE`).
+    fn instance(plugin: str, config: std.json.Value) -> str
+    /// Declare a resource and return its key and output map (`OP_DECLARE`).
+    fn declare(instance: str, resource_type: str, id: str, props: std.json.Value, options: Options) -> Declared
+    /// Perform a cached data read, failing `Wait` when uncached (`OP_READ`).
+    fn read(instance: str, name: str, args: std.json.Value) -> std.json.Value fails { Wait, PlanError }
+    /// Allocate a literal `Ref` ID (`OP_REF_LIT`).
+    fn ref_lit(value: std.json.Value) -> u64
+    /// Allocate a joined string `Ref` ID (`OP_REF_JOIN`).
+    fn ref_join(parts: Vec<RefPart>) -> u64
+    /// Resolve a `Ref` ID with `kind` (`"value"`, `"bool"`, or `"is_some"`) (`OP_REF_GET`).
+    fn ref_get(id: u64, kind: str) -> std.json.Value fails { Cut }
+    /// Enter a component scope (`OP_COMPONENT_ENTER`).
+    fn component_enter(id: str, renamed_from: Option<str>)
+    /// Exit the current component scope, clearing `cut_active` when `cut` is true (`OP_COMPONENT_EXIT`).
+    fn component_exit(cut: bool)
+    /// Look up a named secret handle (`OP_SECRET_GET`).
+    fn secret_get(name: str) -> u64
+    /// Register a local asset and return its resolved path and hash (`OP_ASSET`).
+    fn asset(path: str) -> Asset
+    /// Read another stack's outputs (`OP_STACK_OUTPUTS`).
+    fn stack_outputs(path: str, stage: str) -> std.json.Value
+    /// Report a structured plan failure to the host and fail with `PlanError` (`OP_FAIL`).
+    fn fail_with(code: str, message: str, fix: str) fails { PlanError }
+}
+
+/// Secret composition and transformation service, available to both programs and drivers (opcodes 11, 12).
+pub service Secrets {
+    /// Join literal, `Ref`, and `Secret` parts into a new host-held secret ID (`OP_SECRET_JOIN`).
+    fn join(parts: Vec<SecretPart>) -> u64
+    /// Apply a named transform (`base64`, `base64url`, `hex`, `gzip`, `json_escape`, `yaml_quote`, `xml_escape`) (`OP_SECRET_TRANSFORM`).
+    fn transform(id: u64, op: str) -> u64
+}
+
+/// Outbound HTTP request for `Http.fetch` (`OP_HTTP_FETCH`).
+///
+/// `url`, header values, and `body` accept plain JSON strings as well as
+/// `Secret.to_wire()` (`{"$secret": id}`) or `SecretText.to_wire()` (`{"$join": [...]}`).
+pub struct HttpRequest {
+    pub method: str
+    pub url: std.json.Value
+    pub headers: Vec<(str, std.json.Value)> = []
+    pub body: Option<std.json.Value> = .None
+    pub seal: Vec<str> = []
+    pub timeout_ms: Option<u64> = .None
+    pub redirect: Option<str> = .None
+}
+
+/// Construct an `HttpRequest` with a plain string URL.
+pub fn HttpRequest.new(method: str, url: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), url: json_str(url) }
+}
+
+/// Construct a `GET` `HttpRequest` with a plain string URL.
+pub fn HttpRequest.get(url: str) -> HttpRequest {
+    HttpRequest.new("GET", url)
+}
+
+/// Build a plain-string HTTP header tuple.
+pub fn header_str(name: str, value: str) -> (str, std.json.Value) {
+    (name.clone(), json_str(value))
+}
+
+/// Build a secret HTTP header tuple (`{"$secret": id}`).
+pub fn header_secret(name: str, value: Secret) -> (str, std.json.Value) {
+    (name.clone(), value.to_wire())
+}
+
+/// Build a `SecretText` HTTP header tuple (`{"$join": [...]}`).
+pub fn header_secret_text(name: str, value: SecretText) -> (str, std.json.Value) {
+    (name.clone(), value.to_wire())
+}
+
+/// Encode an `HttpRequest` as the `OP_HTTP_FETCH` wire JSON object.
+pub fn HttpRequest.to_json(req: HttpRequest) -> std.json.Value {
+    let hdrs: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(req.headers.len())
+    for pair in req.headers {
+        hdrs.push(json_list([json_str(pair.0), pair.1.clone()]))
+    }
+    let o = std.json.object()
+    o.push("method", json_str(req.method))
+    o.push("url", req.url)
+    o.push("headers", json_list(hdrs))
+    match req.body {
+        .Some(b) => o.push("body", b),
+        .None => o.push("body", json_null()),
+    }
+    o.push("seal", ToJson.to_json(req.seal))
+    if req.timeout_ms is .Some(ms) {
+        o.push("timeoutMs", json_u64(ms))
+    }
+    if req.redirect is .Some(r) {
+        o.push("redirect", json_str(r))
+    }
+    o.finish()
+}
+
+/// Outbound HTTP response returned by `Http.fetch`.
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: std.json.Value
+}
+
+/// Return the response body if it is a JSON string.
+pub fn HttpResponse.body_text(r: HttpResponse) -> Option<str> {
+    r.body.as_str()
+}
+
+/// Host-mediated HTTP service for drivers (opcode 101).
+pub service Http {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DriverError }
+}
+
+/// Convenience `GET` helper on `Http`.
+pub fn Http.get(url: str) -> HttpResponse needs { Http } fails { DriverError } {
+    Http.fetch(HttpRequest.get(url))?
+}
+
+/// Host-mediated cryptography and randomness service for drivers (opcode 102).
+pub service Crypto {
+    /// Raw `OP_CRYPTO` call for operations with extra parameters.
+    fn call(req: std.json.Value) -> std.json.Value fails { DriverError }
+}
+
+/// Compute SHA-256 hex digest of `data`.
+pub fn Crypto.sha256(data: str) -> str needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("sha256")), ("data", json_str(data))]))?
+    match res.as_str() {
+        .Some(s) => s,
+        .None => fail DriverError.new("crypto_reply", "expected string from sha256"),
+    }
+}
+
+/// Compute HMAC-SHA256 using a plain string or `Secret.to_wire()` key.
+pub fn Crypto.hmac_sha256(key: std.json.Value, data: str) -> str needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("hmac_sha256")), ("key", key.clone()), ("data", json_str(data))]))?
+    match res.as_str() {
+        .Some(s) => s,
+        .None => fail DriverError.new("crypto_reply", "expected string from hmac_sha256"),
+    }
+}
+
+/// Generate `len` random bytes (standard Base64 on the JSON wire).
+pub fn Crypto.random_bytes(len: u64) -> Vec<u8> needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("random_bytes")), ("len", json_u64(len))]))?
+    let .Some(s) = res.as_str() else {
+        fail DriverError.new("crypto_reply", "expected base64 string from random_bytes")
+    }
+    try {
+        std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)?
+    } catch {
+        _ => fail DriverError.new("crypto_reply", "invalid base64 from random_bytes"),
+    }
+}
+
+/// Generate a host-held random `Secret` of `len` characters/bytes, optionally
+/// drawn from `alphabet` (empty string uses the host's default alphabet/bytes).
+pub fn Crypto.random_secret(len: u64, alphabet: str = "") -> Secret needs { Crypto } fails { DriverError } {
+    let o = std.json.object()
+    o.push("op", json_str("random_secret"))
+    o.push("len", json_u64(len))
+    if !alphabet.is_empty() {
+        o.push("alphabet", json_str(alphabet))
+    }
+    let res = Crypto.call(o.finish())?
+    match json_get_u64(res, "$$secret") {
+        .Some(id) => Secret.from_id(id),
+        .None => match res.as_u64() {
+            .Some(id) => Secret.from_id(id),
+            .None => fail DriverError.new("crypto_reply", "expected secret id from random_secret"),
+        },
+    }
+}
+
+/// Generate a random UUID string.
+pub fn Crypto.random_uuid() -> str needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("random_uuid"))]))?
+    match res.as_str() {
+        .Some(s) => s,
+        .None => fail DriverError.new("crypto_reply", "expected string from random_uuid"),
+    }
+}
+
+/// File entry kind reported by `Fs.stat` and `Fs.list`.
+@derive(Copy, Eq, Show)
+pub enum FsKind {
+    File
+    Directory
+    Symlink
+    Other
+}
+
+/// Human-readable / wire label for an `FsKind`.
+pub fn FsKind.label(k: FsKind) -> str {
+    match k {
+        .File => "file",
+        .Directory => "directory",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+}
+
+/// Parse a wire label into an `FsKind`.
+pub fn FsKind.from_str(s: str) -> FsKind {
+    if s == "file" {
+        .File
+    } else if s == "directory" || s == "dir" {
+        .Directory
+    } else if s == "symlink" {
+        .Symlink
+    } else {
+        .Other
+    }
+}
+
+/// File metadata returned by `Fs.stat`.
+@derive(Copy, Eq, Show)
+pub struct FsStat {
+    pub exists: bool = true
+    pub kind: FsKind = .File
+    pub is_dir: bool = false
+    pub size: u64 = 0u64
+    pub mode: u64 = 0u64
+}
+
+/// Directory entry returned by `Fs.list`.
+@derive(Eq, Show)
+pub struct FsEntry {
+    pub name: str
+    pub kind: FsKind
+}
+
+/// Host-mediated scoped filesystem service for drivers (opcode 103).
+///
+/// `write` accepts a `std.json.Value` so `{"$secret": id}`, `{"$join": [...]}`,
+/// and `{"$json": ...}` markers are rendered on the host without exposing raw
+/// secret bytes to Wasm.
+pub service Fs {
+    fn read(path: str) -> str fails { DriverError }
+    fn read_bytes(path: str) -> Vec<u8> fails { DriverError }
+    fn write(path: str, content: std.json.Value, mode: Option<u64>) fails { DriverError }
+    fn list(path: str) -> Vec<FsEntry> fails { DriverError }
+    fn stat(path: str) -> FsStat fails { DriverError }
+    fn remove(path: str) fails { DriverError }
+}
+
+/// Host-mediated environment variable service for drivers (opcode 104).
+pub service Env {
+    fn get(name: str) -> Option<str> fails { DriverError }
+    fn get_secret(name: str) -> Option<Secret> fails { DriverError }
+}
+
+/// Subprocess execution request for `Process.exec` (`OP_PROCESS_EXEC`).
+pub struct ExecRequest {
+    pub command: Vec<str>
+    pub cwd: Option<str> = .None
+    pub env: Vec<(str, std.json.Value)> = []
+    pub stdin: Option<std.json.Value> = .None
+    pub timeout_ms: Option<u64> = .None
+}
+
+/// Encode an `ExecRequest` as the `OP_PROCESS_EXEC` wire JSON object.
+pub fn ExecRequest.to_json(req: ExecRequest) -> std.json.Value {
+    let o = std.json.object()
+    o.push("command", ToJson.to_json(req.command))
+    if req.cwd is .Some(dir) {
+        o.push("cwd", json_str(dir))
+    }
+    if !req.env.is_empty() {
+        let pairs: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(req.env.len())
+        for pair in req.env {
+            pairs.push(json_list([json_str(pair.0), pair.1.clone()]))
+        }
+        o.push("env", json_list(pairs))
+    }
+    if req.stdin is .Some(s) {
+        o.push("stdin", s)
+    }
+    if req.timeout_ms is .Some(ms) {
+        o.push("timeoutMs", json_u64(ms))
+    }
+    o.finish()
+}
+
+/// Subprocess execution result returned by `Process.exec`.
+@derive(Eq, Show)
+pub struct ExecResult {
+    pub code: Option<i32>
+    pub signal: Option<str> = .None
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Host-mediated subprocess service for drivers (opcode 105).
+pub service Process {
+    fn exec(req: ExecRequest) -> ExecResult fails { DriverError }
+}
+
+/// Host-mediated clock service for drivers (opcode 106).
+pub service Clock {
+    fn now_ms() -> u64 fails { DriverError }
+    fn sleep_ms(ms: u64) fails { DriverError }
+}
+
+/// Host-mediated zip archive service for drivers (opcode 107).
+pub service Zip {
+    fn create(req: std.json.Value) -> std.json.Value fails { DriverError }
+    fn read(req: std.json.Value) -> std.json.Value fails { DriverError }
+}
