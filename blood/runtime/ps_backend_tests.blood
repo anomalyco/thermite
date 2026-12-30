@@ -113,3 +113,24 @@ test "psychoscript FsScope preserves cwd drive and confines Windows paths" {
         assert ps.std_fs_resolve_in(pcfg, "/srv/ROOT/a", posix) is .Err(_)
     }
 }
+
+test "process.exec is bounded by timeout_ms rather than slice_ms" {
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.ProcSys, std.sys.Host, rt.NoTransport, rt.CommandBackend, ps.CodeStoreMem, rt.TapeTestRight, rt.ZipTestSecrets } {
+            let spec = rt_tt_driver_spec("exec")
+            spec.std = .Some(rt.Std { cwd: ".", user_agent: "thermite/0.0.0" })
+            spec.limits.slice_ms = .Some(100)
+            spec.limits.timeout_ms = .Some(5000)
+            let script = rt.Script { name: "exec.js", code: """
+                const r = await process.exec(["sleep", "0.25"], { timeoutMs: 2000, env: { PATH: "/usr/bin:/bin" } });
+                return r.code === 0;
+                """ }
+            assert rt_tt_done(rt.run(spec, script)) == "true"
+        }
+    }
+}
+
+test "AWS x-amz-json content types use JSON secret escaping" {
+    assert ps.secret_syntax_of_content_type("application/x-amz-json-1.1").0 == ps.SYNTAX_JSON
+    assert ps.secret_syntax_of_content_type("application/x-amz-json-1.0; charset=utf-8").0 == ps.SYNTAX_JSON
+}

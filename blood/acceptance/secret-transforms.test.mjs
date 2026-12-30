@@ -130,3 +130,66 @@ return {}
     assert.ok(!received.some(r => r.path === "/leak"), `${label}: driver must not send mangled secret to /leak`)
   }
 })
+test("nested JSON.stringify double-escapes secrets for application/x-amz-json-1.1 and matches digest", async t => {
+  const { createHash } = await import("node:crypto")
+  const received = []
+  const api = await loopback(t, (req) => {
+    received.push({ headers: req.headers, body: req.raw })
+    return { status: 200, body: { VersionId: "v1" } }
+  })
+
+  const p = project(t)
+  const pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nline3\\end\n-----END PRIVATE KEY-----"
+  const jwk = JSON.stringify({ kty: "OKP", crv: "Ed25519", d: "secret-d-value", x: "pub-x" })
+  p.hidden.push(pem, jwk)
+
+  p.write("plugins/sm/manifest.json", JSON.stringify({ name: "sm", contract: 1, config: {}, ctx: "sm" }))
+  p.write("plugins/sm/types.json", JSON.stringify({
+    "sm.Secret": {
+      props: {
+        pem: { type: "string", required: true, secret: true },
+        jwk: { type: "string", required: true, secret: true },
+      },
+      outputs: { version: "string", digest: "string" },
+      errors: [],
+      delete: { kind: "none" },
+      recovery: "upsert",
+    },
+  }))
+  p.write("plugins/sm/driver.js", `
+export async function apply({ props }) {
+  const secretString = JSON.stringify({ PEM: props.pem, JWK: props.jwk })
+  const body = JSON.stringify({ Name: "app/env", SecretString: secretString })
+  const ct = "application/x-amz-json-1.1"
+  const buf = await crypto.subtle.digest({ name: "SHA-256", contentType: ct, seal: false }, new TextEncoder().encode(body))
+  const digest = [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("")
+  const res = await fetch("${api.url}/", {
+    method: "POST",
+    headers: { "content-type": ct, "x-amz-target": "secretsmanager.CreateSecret", "x-amz-content-sha256": digest },
+    body,
+  })
+  const data = await res.json()
+  return { physical: "app/env", outputs: { version: data.VersionId, digest } }
+}
+export async function read() { return null }
+export async function destroy() {}
+`)
+  await p.start(`
+const sm = thermite.plugin("./plugins/sm", {})
+sm.Secret("env", { pem: thermite.secret("pem"), jwk: thermite.secret("jwk") })
+return {}
+`)
+  await p.run(["secret", "set", "pem", "--stage", "dev", "--json"], 0, pem)
+  await p.run(["secret", "set", "jwk", "--stage", "dev", "--json"], 0, jwk)
+  await p.stage("apply")
+
+  assert.equal(received.length, 1)
+  const rawBody = received[0].body
+  assert.ok(!rawBody.includes("__s"), "raw secret placeholder token must never reach the server")
+  const outer = JSON.parse(rawBody)
+  const inner = JSON.parse(outer.SecretString)
+  assert.equal(inner.PEM, pem)
+  assert.equal(inner.JWK, jwk)
+  const expectedDigest = createHash("sha256").update(rawBody, "utf8").digest("hex")
+  assert.equal(received[0].headers["x-amz-content-sha256"], expectedDigest)
+})

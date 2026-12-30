@@ -256,7 +256,7 @@ fn secret_syntax_of_content_type(ct: str) -> (u8, str) {
     let ess_b: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..semi { ess_b.push_byte(bs[i]) }
     let ess: str = std_ascii_lower(std.text.trim(std.text.from_utf8_lossy(ess_b.view_of())))
-    if ess == "application/json" || std_str_ends_with(ess, "+json") {
+    if ess == "application/json" || std_str_ends_with(ess, "+json") || lbl_str_starts_with(ess, "application/x-amz-json-") {
         return (SYNTAX_JSON, "")
     }
     if ess == "application/x-www-form-urlencoded" {

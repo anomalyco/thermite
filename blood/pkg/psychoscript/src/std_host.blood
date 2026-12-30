@@ -1641,44 +1641,27 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
     let prog_red: Vec<u8> = std_redact_bytes(prog_raw_bytes.view_of(), needles, [])
     let prog_name: str = std.text.from_utf8_lossy(prog_red.view_of())
 
-    // Cap process timeout at the remaining VM deadline (timeoutMs / sliceMs) so a long command
-    // never outlives its operation timeout.
+    // Cap process timeout at the remaining VM operation deadline (timeoutMs), not sliceMs:
+    // sliceMs bounds JS compute without awaiting the host, whereas process.exec waits on a child.
     if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
     let eff_timeout_ms: u64 = timeout_ms
     let capped_by_vm: bool = false
-    if vm.limits.has_timeout_ms || vm.limits.has_slice_ms {
+    if vm.limits.has_timeout_ms {
         let now_ns: u64 = vm_mono_ns()
         if vm.start_ns == 0u64 { vm.start_ns = now_ns }
-        if vm.slice_start_ns == 0u64 { vm.slice_start_ns = now_ns }
-        let has_rem: bool = false
-        let rem_ms: u64 = 0u64
-        if vm.limits.has_timeout_ms {
-            let charged_ms: u64 = (now_ns - vm.start_ns + vm.carried_active_us * 1000u64) / 1_000_000u64
-            let left: u64 = if charged_ms < vm.limits.timeout_ms { vm.limits.timeout_ms - charged_ms } else { 0u64 }
-            has_rem = true
-            rem_ms = left
+        let charged_ms: u64 = (now_ns - vm.start_ns + vm.carried_active_us * 1000u64) / 1_000_000u64
+        let rem_ms: u64 = if charged_ms < vm.limits.timeout_ms { vm.limits.timeout_ms - charged_ms } else { 0u64 }
+        if rem_ms == 0u64 {
+            let _ = vm_check_limits(mut vm, 0u64)
+            if !vm.has_fatal {
+                vm.has_fatal = true
+                vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
+            }
+            return SLOT_UNDEF
         }
-        if vm.limits.has_slice_ms {
-            let charged_ms: u64 = (now_ns - vm.slice_start_ns + vm.carried_slice_us * 1000u64) / 1_000_000u64
-            let left: u64 = if charged_ms < vm.limits.slice_ms { vm.limits.slice_ms - charged_ms } else { 0u64 }
-            if !has_rem || left < rem_ms {
-                has_rem = true
-                rem_ms = left
-            }
-        }
-        if has_rem {
-            if rem_ms == 0u64 {
-                let _ = vm_check_limits(mut vm, 0u64)
-                if !vm.has_fatal {
-                    vm.has_fatal = true
-                    vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
-                }
-                return SLOT_UNDEF
-            }
-            if eff_timeout_ms == 0u64 || rem_ms <= eff_timeout_ms {
-                eff_timeout_ms = rem_ms
-                capped_by_vm = true
-            }
+        if eff_timeout_ms == 0u64 || rem_ms <= eff_timeout_ms {
+            eff_timeout_ms = rem_ms
+            capped_by_vm = true
         }
     }
 
@@ -1694,6 +1677,11 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
         eff_timeout_ms, STD_EXEC_MAX_OUT, lookahead,
         mut rsl,
     )
+    // Waiting on the child is host I/O, not JS compute: start a fresh slice while keeping timeoutMs.
+    if vm.limits.has_slice_ms {
+        vm.slice_start_ns = vm_mono_ns()
+        vm.carried_slice_us = 0u64
+    }
     if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
     if rc < 24i64 {
         return std_reject_coded(mut vm, "Error", "process.exec ${prog_name}: failed", "EIO")

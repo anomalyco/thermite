@@ -1,5 +1,5 @@
 diff --git a/psychoscript/c/host_trampoline.c b/psychoscript/c/host_trampoline.c
-index 95b3242..0784f1a 100644
+index 95b3242..feb5735 100644
 --- a/psychoscript/c/host_trampoline.c
 +++ b/psychoscript/c/host_trampoline.c
 @@ -1,3 +1,19 @@
@@ -5504,7 +5504,7 @@ index 36e8f64..5bb4eb3 100644
          return .Err("Snapshot bytes are too short.")
      }
 diff --git a/psychoscript/src/std_host.blood b/psychoscript/src/std_host.blood
-index 35dccfe..e5ef64c 100644
+index 35dccfe..291c952 100644
 --- a/psychoscript/src/std_host.blood
 +++ b/psychoscript/src/std_host.blood
 @@ -198,7 +198,7 @@ fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
@@ -5877,7 +5877,79 @@ index 35dccfe..e5ef64c 100644
          if !val_is_str(item) {
              return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
          }
-@@ -1605,12 +1807,12 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
+@@ -1439,44 +1641,27 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+     let prog_red: Vec<u8> = std_redact_bytes(prog_raw_bytes.view_of(), needles, [])
+     let prog_name: str = std.text.from_utf8_lossy(prog_red.view_of())
+ 
+-    // Cap process timeout at the remaining VM deadline (timeoutMs / sliceMs) so a long command
+-    // never outlives its operation timeout.
++    // Cap process timeout at the remaining VM operation deadline (timeoutMs), not sliceMs:
++    // sliceMs bounds JS compute without awaiting the host, whereas process.exec waits on a child.
+     if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+     let eff_timeout_ms: u64 = timeout_ms
+     let capped_by_vm: bool = false
+-    if vm.limits.has_timeout_ms || vm.limits.has_slice_ms {
++    if vm.limits.has_timeout_ms {
+         let now_ns: u64 = vm_mono_ns()
+         if vm.start_ns == 0u64 { vm.start_ns = now_ns }
+-        if vm.slice_start_ns == 0u64 { vm.slice_start_ns = now_ns }
+-        let has_rem: bool = false
+-        let rem_ms: u64 = 0u64
+-        if vm.limits.has_timeout_ms {
+-            let charged_ms: u64 = (now_ns - vm.start_ns + vm.carried_active_us * 1000u64) / 1_000_000u64
+-            let left: u64 = if charged_ms < vm.limits.timeout_ms { vm.limits.timeout_ms - charged_ms } else { 0u64 }
+-            has_rem = true
+-            rem_ms = left
+-        }
+-        if vm.limits.has_slice_ms {
+-            let charged_ms: u64 = (now_ns - vm.slice_start_ns + vm.carried_slice_us * 1000u64) / 1_000_000u64
+-            let left: u64 = if charged_ms < vm.limits.slice_ms { vm.limits.slice_ms - charged_ms } else { 0u64 }
+-            if !has_rem || left < rem_ms {
+-                has_rem = true
+-                rem_ms = left
+-            }
+-        }
+-        if has_rem {
+-            if rem_ms == 0u64 {
+-                let _ = vm_check_limits(mut vm, 0u64)
+-                if !vm.has_fatal {
+-                    vm.has_fatal = true
+-                    vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
+-                }
+-                return SLOT_UNDEF
+-            }
+-            if eff_timeout_ms == 0u64 || rem_ms <= eff_timeout_ms {
+-                eff_timeout_ms = rem_ms
+-                capped_by_vm = true
++        let charged_ms: u64 = (now_ns - vm.start_ns + vm.carried_active_us * 1000u64) / 1_000_000u64
++        let rem_ms: u64 = if charged_ms < vm.limits.timeout_ms { vm.limits.timeout_ms - charged_ms } else { 0u64 }
++        if rem_ms == 0u64 {
++            let _ = vm_check_limits(mut vm, 0u64)
++            if !vm.has_fatal {
++                vm.has_fatal = true
++                vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
+             }
++            return SLOT_UNDEF
++        }
++        if eff_timeout_ms == 0u64 || rem_ms <= eff_timeout_ms {
++            eff_timeout_ms = rem_ms
++            capped_by_vm = true
+         }
+     }
+ 
+@@ -1492,6 +1677,11 @@ priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
+         eff_timeout_ms, STD_EXEC_MAX_OUT, lookahead,
+         mut rsl,
+     )
++    // Waiting on the child is host I/O, not JS compute: start a fresh slice while keeping timeoutMs.
++    if vm.limits.has_slice_ms {
++        vm.slice_start_ns = vm_mono_ns()
++        vm.carried_slice_us = 0u64
++    }
+     if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+     if rc < 24i64 {
+         return std_reject_coded(mut vm, "Error", "process.exec ${prog_name}: failed", "EIO")
+@@ -1605,12 +1795,12 @@ priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>,
      if do_seal {
          let h: str = secret_seal_vm(mut vm.std_state.secrets, made)
          let sid: u32 = str_alloc(mut vm.strs, h)
@@ -5892,7 +5964,7 @@ index 35dccfe..e5ef64c 100644
      if args.len() < 2u64 {
          return std_reject_coded(mut vm, "TypeError", "digest requires an algorithm and data", "")
      }
-@@ -1653,7 +1855,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
+@@ -1653,7 +1843,7 @@ priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
      std_resolve_promise(mut vm, out)
  }
  
@@ -5901,7 +5973,7 @@ index 35dccfe..e5ef64c 100644
      if args.len() < 3u64 {
          return std_reject_coded(mut vm, "TypeError", "importKey requires format, keyData, and algorithm", "")
      }
-@@ -1708,7 +1910,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
+@@ -1708,7 +1898,7 @@ priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
      std_resolve_promise(mut vm, val_obj(oid))
  }
  
@@ -5910,7 +5982,7 @@ index 35dccfe..e5ef64c 100644
      if args.len() < 3u64 {
          return std_reject_coded(mut vm, "TypeError", "sign requires algorithm, key, and data", "")
      }
-@@ -1750,7 +1952,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
+@@ -1750,7 +1940,7 @@ priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
      std_resolve_promise(mut vm, out)
  }
  
@@ -5919,7 +5991,7 @@ index 35dccfe..e5ef64c 100644
      if args.len() < 4u64 {
          return std_reject_coded(mut vm, "TypeError", "verify requires algorithm, key, signature, and data", "")
      }
-@@ -1888,10 +2090,11 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
+@@ -1888,10 +2078,11 @@ priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
          }
      }
      let handle: str = secret_seal_vm(mut vm.std_state.secrets, out)
@@ -5933,7 +6005,7 @@ index 35dccfe..e5ef64c 100644
      if !vm_check_random(mut vm) {
          let e: Slot = vm.exception
          vm.has_exception = false
-@@ -2073,7 +2276,7 @@ priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
+@@ -2073,7 +2264,7 @@ priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
      eoid < vm.heap.objs.len() && vm.heap.objs[eoid].kind == KIND_ARRAY
  }
  
@@ -5942,7 +6014,7 @@ index 35dccfe..e5ef64c 100644
      let proto: i32 = if has_file_name { std_file_proto_id(vm) } else { std_blob_proto_id(vm) }
      let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
      let sz: u64 = data.len()
-@@ -2098,11 +2301,11 @@ priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has
+@@ -2098,11 +2289,11 @@ priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has
      val_obj(oid)
  }
  
@@ -5956,7 +6028,7 @@ index 35dccfe..e5ef64c 100644
      let out: Vec<u8> = []
      if val_is_undef(parts_slot) { return .Some(out) }
      let it_opt: Option<Slot> = iter_get_ctx(mut vm, parts_slot, 0u32)
-@@ -2111,7 +2314,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+@@ -2111,7 +2302,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
          let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
          let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
          if pair.1 { break }
@@ -5965,7 +6037,7 @@ index 35dccfe..e5ef64c 100644
          if std_is_blob_obj(mut vm, part) {
              let bs: Slot = std_opt_field(mut vm, part, "_bytes")
              let chunk: Vec<u8> = std_extract_bytes(vm, bs) ?? []
-@@ -2144,7 +2347,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
+@@ -2144,7 +2335,7 @@ priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>>
      .Some(out)
  }
  
@@ -5974,7 +6046,7 @@ index 35dccfe..e5ef64c 100644
      if !is_ctor {
          vm_throw_type(mut vm, "Blob is not callable without new")
          return SLOT_UNDEF
-@@ -2168,7 +2371,7 @@ priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
+@@ -2168,7 +2359,7 @@ priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
      std_make_blob_obj(mut vm, move data, mime, false, "")
  }
  
@@ -5983,7 +6055,7 @@ index 35dccfe..e5ef64c 100644
      if !is_ctor {
          vm_throw_type(mut vm, "File is not callable without new")
          return SLOT_UNDEF
-@@ -2210,7 +2413,7 @@ priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
+@@ -2210,7 +2401,7 @@ priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
      std_make_blob_obj_lm(mut vm, move data, mime, true, fname, has_lm, lm_ms)
  }
  
@@ -5992,7 +6064,7 @@ index 35dccfe..e5ef64c 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let len_i: i64 = data.len().to_i64()
-@@ -2305,7 +2508,7 @@ priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
+@@ -2305,7 +2496,7 @@ priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
  
  /// Serializes a `FormData` object as `multipart/form-data`, returning `(bytes, content_type)`.
  @overflow(wrap)
@@ -6001,7 +6073,7 @@ index 35dccfe..e5ef64c 100644
      let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(12u64)
      let rsl: [u8] = rbuf.slice_mut(0u64, 12u64)
      let rrc: i64 = OsAbi.sys_random(mut rsl)
-@@ -2328,7 +2531,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+@@ -2328,7 +2519,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
          for i in 0..n {
              if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
                  let ename: str = std_multipart_escape_name(pair.0)
@@ -6010,7 +6082,7 @@ index 35dccfe..e5ef64c 100644
                  out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${ename}\"")
                  if std_is_blob_obj(mut vm, val_s) {
                      let fn_slot: Slot = std_opt_field(mut vm, val_s, "name")
-@@ -2358,7 +2561,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
+@@ -2358,7 +2549,7 @@ priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs
      (vec, "multipart/form-data; boundary=${boundary}")
  }
  
@@ -6019,7 +6091,7 @@ index 35dccfe..e5ef64c 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let txt: str = std.text.from_utf8_lossy(data.view_of())
-@@ -2366,14 +2569,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2366,14 +2557,14 @@ priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, val_str(sid))
  }
  
@@ -6036,7 +6108,7 @@ index 35dccfe..e5ef64c 100644
      let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
      let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
      let ab: Slot = std_make_array_buffer(mut vm, move data)
-@@ -2413,7 +2616,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
+@@ -2413,7 +2604,7 @@ priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
      val_obj(oid)
  }
  
@@ -6045,7 +6117,7 @@ index 35dccfe..e5ef64c 100644
      let es: Slot = std_opt_field(mut vm, this_val, "_entries")
      if !val_is_obj(es) { return .None }
      let oid: u64 = val_as_id(es).to_u64()
-@@ -2432,7 +2635,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
+@@ -2432,7 +2623,7 @@ priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
      .Some((kstr, vm.heap.arrays[pp][1u64]))
  }
  
@@ -6054,7 +6126,7 @@ index 35dccfe..e5ef64c 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2447,7 +2650,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
+@@ -2447,7 +2638,7 @@ priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
      SLOT_NULL
  }
  
@@ -6063,7 +6135,7 @@ index 35dccfe..e5ef64c 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2465,7 +2668,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
+@@ -2465,7 +2656,7 @@ priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
      val_obj(out_id)
  }
  
@@ -6072,7 +6144,7 @@ index 35dccfe..e5ef64c 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2480,7 +2683,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
+@@ -2480,7 +2671,7 @@ priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
      SLOT_FALSE
  }
  
@@ -6081,7 +6153,7 @@ index 35dccfe..e5ef64c 100644
      if args.len() < 2u64 {
          vm_throw_type(mut vm, "FormData requires name and value arguments")
          return SLOT_UNDEF
-@@ -2508,8 +2711,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+@@ -2508,8 +2699,9 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
              std_make_blob_obj_lm(mut vm, move raw_b, mime, true, named, has_lm, lm_ms)
          }
      } else {
@@ -6092,7 +6164,7 @@ index 35dccfe..e5ef64c 100644
      }
      let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
      let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
-@@ -2542,7 +2746,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
+@@ -2542,7 +2734,7 @@ priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_
      SLOT_UNDEF
  }
  
@@ -6101,7 +6173,7 @@ index 35dccfe..e5ef64c 100644
      let want: str = if args.len() > 0u64 {
          let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
          match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
-@@ -2560,7 +2764,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
+@@ -2560,7 +2752,7 @@ priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
      SLOT_UNDEF
  }
  
@@ -6110,7 +6182,7 @@ index 35dccfe..e5ef64c 100644
      if args.len() == 0u64 || !ops_is_callable(vm, args[0u64]) {
          vm_throw_type(mut vm, "FormData.forEach expects a callback function")
          return SLOT_UNDEF
-@@ -2583,7 +2787,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot
+@@ -2583,7 +2775,7 @@ priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot
      SLOT_UNDEF
  }
  
@@ -6119,7 +6191,7 @@ index 35dccfe..e5ef64c 100644
      let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
      let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
      if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
-@@ -2729,7 +2933,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
+@@ -2729,7 +2921,7 @@ priv fn std_extract_boundary(ct: str) -> Option<str> {
      .None
  }
  
@@ -6128,7 +6200,7 @@ index 35dccfe..e5ef64c 100644
      if !val_is_obj(this_val) { return "" }
      let hs: Slot = std_opt_field(mut vm, this_val, "headers")
      if !val_is_obj(hs) { return "" }
-@@ -2747,7 +2951,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str
+@@ -2747,7 +2939,7 @@ priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str
      out
  }
  
@@ -6137,7 +6209,7 @@ index 35dccfe..e5ef64c 100644
      if !val_is_obj(this_val) {
          return .Err(std_reject_coded(mut vm, "TypeError", "Invalid Response receiver", ""))
      }
-@@ -2821,7 +3025,7 @@ priv fn std_make_response_obj(
+@@ -2821,7 +3013,7 @@ priv fn std_make_response_obj(
      val_obj(oid)
  }
  
@@ -6146,7 +6218,7 @@ index 35dccfe..e5ef64c 100644
      if val_is_obj(this_val) {
          let soid: u32 = val_as_id(this_val)
          std_set_own_prop(mut vm, soid, "_disturbed", SLOT_TRUE, PROP_HIDDEN)
-@@ -2833,7 +3037,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
+@@ -2833,7 +3025,7 @@ priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -6155,7 +6227,7 @@ index 35dccfe..e5ef64c 100644
      if !val_is_obj(this_val) {
          vm_throw_type(mut vm, "Invalid ReadableStream receiver")
          return SLOT_UNDEF
-@@ -2856,7 +3060,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs {
+@@ -2856,7 +3048,7 @@ priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs {
      val_obj(roid)
  }
  
@@ -6164,7 +6236,7 @@ index 35dccfe..e5ef64c 100644
      let done_s: Slot = std_opt_field(mut vm, this_val, "_done")
      let already_done: bool = val_is_bool(done_s) && val_as_bool(done_s)
      let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
-@@ -2892,7 +3096,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
+@@ -2892,7 +3084,7 @@ priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
      std_resolve_promise(mut vm, val_obj(res_oid))
  }
  
@@ -6173,7 +6245,7 @@ index 35dccfe..e5ef64c 100644
      if val_is_obj(this_val) {
          std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
      }
-@@ -2907,7 +3111,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
+@@ -2907,7 +3099,7 @@ priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps
      std_resolve_promise(mut vm, SLOT_UNDEF)
  }
  
@@ -6182,7 +6254,7 @@ index 35dccfe..e5ef64c 100644
      let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
      if val_is_obj(stream_s) {
          std_set_own_prop(mut vm, val_as_id(stream_s), "locked", SLOT_FALSE, PROP_DEFAULT)
-@@ -2915,24 +3119,38 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
+@@ -2915,24 +3107,38 @@ priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { p
      SLOT_UNDEF
  }
  
@@ -6225,7 +6297,7 @@ index 35dccfe..e5ef64c 100644
          .None => {
              if vm.has_exception {
                  let e: Slot = vm.exception
-@@ -2944,7 +3162,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2944,7 +3150,7 @@ priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      }
  }
  
@@ -6234,7 +6306,7 @@ index 35dccfe..e5ef64c 100644
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
          .Err(rej) => return rej,
-@@ -2953,7 +3171,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
+@@ -2953,7 +3159,7 @@ priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, p
      std_resolve_promise(mut vm, u)
  }
  
@@ -6243,7 +6315,7 @@ index 35dccfe..e5ef64c 100644
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
          .Err(rej) => return rej,
-@@ -2962,7 +3180,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
+@@ -2962,7 +3168,7 @@ priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.
      std_resolve_promise(mut vm, b)
  }
  
@@ -6252,7 +6324,7 @@ index 35dccfe..e5ef64c 100644
      let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
-@@ -2972,7 +3190,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
+@@ -2972,7 +3178,7 @@ priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
      std_resolve_promise(mut vm, blob)
  }
  
@@ -6261,7 +6333,7 @@ index 35dccfe..e5ef64c 100644
      let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
      let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
          .Ok(d) => d,
-@@ -3118,11 +3336,12 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
+@@ -3118,11 +3324,12 @@ priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Hos
      std_resolve_promise(mut vm, fd)
  }
  
@@ -6277,7 +6349,7 @@ index 35dccfe..e5ef64c 100644
      let method: str = "GET"
      let redirect_mode: str = "follow"
      let seal_opt: Option<SealSpec> = .None
-@@ -3155,7 +3374,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3155,7 +3362,7 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          }
          let rs: Slot = std_opt_field(mut vm, init, "redirect")
          if val_is_str(rs) { redirect_mode = str_get_utf8(vm.strs, val_as_id(rs)) }
@@ -6286,7 +6358,7 @@ index 35dccfe..e5ef64c 100644
          if val_is_obj(hs) {
              let hoid: u32 = val_as_id(hs)
              let hk: u8 = vm.heap.objs[hoid.to_u64()].kind
-@@ -3173,17 +3392,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3173,17 +3380,18 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
                      let pr: Prop = vm.heap.objs[hoid.to_u64()].props[i]
                      if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
                      let k: str = str_get_utf8(vm.strs, pr.key)
@@ -6308,7 +6380,7 @@ index 35dccfe..e5ef64c 100644
          if !val_is_nullish(bs_slot) {
              if method == "GET" || method == "HEAD" {
                  return std_reject_coded(mut vm, "TypeError", "A ${method} request has no body.", "")
-@@ -3543,12 +3763,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3543,12 +3751,26 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          let out_hkeys: Vec<str> = resp.header_keys
          let out_hvals: Vec<str> = resp.header_vals
          let out_body: Vec<u8> = resp.body
@@ -6335,7 +6407,7 @@ index 35dccfe..e5ef64c 100644
              let new_body: Vec<u8> = []
              for i in 0..sb.len { new_body.push(sb[i]) }
              out_body = move new_body
-@@ -3566,6 +3800,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
+@@ -3566,6 +3788,15 @@ priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
          let resp_obj: Slot = std_make_response_obj(
              mut vm, resp.status, resp.status_text, final_url, redirected, out_hkeys, out_hvals, move out_body,
          )
@@ -6353,7 +6425,7 @@ index 35dccfe..e5ef64c 100644
  }
 \ No newline at end of file
 diff --git a/psychoscript/src/std_seal.blood b/psychoscript/src/std_seal.blood
-index 4080c27..563733c 100644
+index 4080c27..e0d5124 100644
 --- a/psychoscript/src/std_seal.blood
 +++ b/psychoscript/src/std_seal.blood
 @@ -55,7 +55,8 @@ struct SecretRevealed {
@@ -6366,6 +6438,15 @@ index 4080c27..563733c 100644
      start: u64
      end: u64
  }
+@@ -255,7 +256,7 @@ fn secret_syntax_of_content_type(ct: str) -> (u8, str) {
+     let ess_b: std.bytes.Bytes = std.bytes.Bytes.new()
+     for i in 0..semi { ess_b.push_byte(bs[i]) }
+     let ess: str = std_ascii_lower(std.text.trim(std.text.from_utf8_lossy(ess_b.view_of())))
+-    if ess == "application/json" || std_str_ends_with(ess, "+json") {
++    if ess == "application/json" || std_str_ends_with(ess, "+json") || lbl_str_starts_with(ess, "application/x-amz-json-") {
+         return (SYNTAX_JSON, "")
+     }
+     if ess == "application/x-www-form-urlencoded" {
 diff --git a/psychoscript/src/std_zip.blood b/psychoscript/src/std_zip.blood
 index 3fc9dc6..61f7f07 100644
 --- a/psychoscript/src/std_zip.blood
