@@ -7,12 +7,14 @@ namespace thermite;
 linear enum thermite.WorkerMessage {
     Env { name: str, reply: std.sync.Sink<Option<str>> },
     Exec { cmd: std.sys.Command, reply: std.sync.Sink<Result<std.sys.Output, std.sys.IoError>> },
+    SelfPath { reply: std.sync.Sink<Result<str, std.sys.IoError>> },
     Completed { answer: thermite.DriverAnswer },
 }
 
 shareable service thermite.WorkerMail {
     fn env(name: str) -> Option<str>
     fn exec(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError>
+    fn self_path() -> Result<str, std.sys.IoError>
     fn cached(key: str) -> Option<str>
     fn keep(key: str, code: str)
     fn complete(move answer: thermite.DriverAnswer)
@@ -47,6 +49,13 @@ layer thermite.WorkerInbox: thermite.WorkerMail needs { thermite.PluginBox } {
         let ch = std.sync.Channel.unbounded<Result<std.sys.Output, std.sys.IoError>>()
         thermite_send(inbox, thermite.WorkerMessage.Exec { cmd: cmd.clone(), reply: ch.sink() })
         let res = ch.recv() ?? .Err(std.sys.io(std.sys.IoKind.Invalid, prog))
+        let _ = ch.into_vec()
+        res
+    }
+    fn self_path() -> Result<str, std.sys.IoError> {
+        let ch = std.sync.Channel.unbounded<Result<str, std.sys.IoError>>()
+        thermite_send(inbox, thermite.WorkerMessage.SelfPath { reply: ch.sink() })
+        let res = ch.recv() ?? .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
         let _ = ch.into_vec()
         res
     }
@@ -97,6 +106,7 @@ priv fn thermite_discard_message(move m: thermite.WorkerMessage) {
     match move m {
         thermite.WorkerMessage.Env { name, reply } => reply.release(),
         thermite.WorkerMessage.Exec { cmd, reply } => reply.release(),
+        thermite.WorkerMessage.SelfPath { reply } => reply.release(),
         thermite.WorkerMessage.Completed { answer } => (),
     }
 }
@@ -121,6 +131,12 @@ priv fn thermite_service_message(move msg: thermite.WorkerMessage) -> Option<the
         },
         thermite.WorkerMessage.Exec { cmd, reply } => {
             let res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
+            let _ = reply.send(move res)
+            reply.release()
+            .None
+        },
+        thermite.WorkerMessage.SelfPath { reply } => {
+            let res: Result<str, std.sys.IoError> = try { .Ok(std.sys.Process.self_path()?) } catch { e => .Err(e) }
             let _ = reply.send(move res)
             reply.release()
             .None
@@ -167,7 +183,12 @@ layer thermite.WorkerExecProcess: std.sys.Process needs { thermite.WorkerMail } 
         }
     }
     fn pid() -> u32 { std.os.current_pid() }
-    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn self_path() -> str fails { std.sys.IoError } {
+        match thermite.WorkerMail.self_path() {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+    }
     fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
     fn ignore_sigpipe() { () }
     fn exit(code: u8) { () }

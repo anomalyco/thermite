@@ -1,0 +1,270 @@
+namespace thermite;
+
+priv fn wt_test_make_trailer(payload_len: u64, digest: [u8; 32], magic: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..8 {
+        out.push(((payload_len >> (i * 8)) & 255).to_u8())
+    }
+    for i in 0..32 {
+        out.push(digest[i])
+    }
+    out.push_bytes(std.bytes.of_str(magic))
+    out
+}
+
+priv fn wt_test_bundle_archive(include_bb_cc: bool) -> Vec<u8> {
+    let files: Vec<thermite.PackFile> = [
+        thermite.PackFile { path: "blood", content: std.bytes.of_str("#!/bin/sh\necho blood\n") },
+        thermite.PackFile { path: "bb", content: std.bytes.of_str("#!/bin/sh\necho bb\n") },
+        thermite.PackFile { path: "bbtool", content: std.bytes.of_str("#!/bin/sh\necho bbtool\n") },
+        thermite.PackFile { path: "bld", content: std.bytes.of_str("#!/bin/sh\necho bld\n") },
+        thermite.PackFile { path: "no-clang-stub", content: std.bytes.of_str("#!/bin/sh\nexit 127\n") },
+        thermite.PackFile { path: "std-store/sysroot.k2", content: std.bytes.of_str("sysroot") },
+        thermite.PackFile { path: "manifest.json", content: std.bytes.of_str("{\"schema\":1}\n") },
+    ]
+    if include_bb_cc {
+        files.push(thermite.PackFile { path: "bb-cc", content: std.bytes.of_str("#!/bin/sh\nexec \"$$(dirname \"$$0\")/bbtool\" cc \"$$@\"\n") })
+    }
+    thermite.archive_pack(files, .None)
+}
+
+priv fn wt_test_env_get(env: [(str, str)], key: str) -> Option<str> {
+    for i in 0..env.len() {
+        if env[i].0 == key { return .Some(env[i].1.clone()) }
+    }
+    .None
+}
+
+test "parse_toolchain_trailer accepts valid TMTB0001 and rejects non-matching or corrupt trailers" {
+    let payload = std.bytes.of_str("hello-toolchain")
+    let digest = std.crypto.sha256(payload)
+    let expected_hex = std.enc.hex_32(digest)
+    let tail = wt_test_make_trailer(payload.len(), digest, "TMTB0001")
+    assert tail.len() == 48
+
+    // Valid trailer.
+    let parsed: Option<thermite.ToolchainTrailer> = match thermite.parse_toolchain_trailer(tail.view_of(), 100 + payload.len() + 48) {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+    assert parsed is .Some(_)
+    if parsed is .Some(tr) {
+        assert tr.payload_len == payload.len()
+        assert tr.sha256_hex == expected_hex
+    }
+
+    // Wrong magic -> Ok(None).
+    let other = wt_test_make_trailer(payload.len(), digest, "NOTMAGIC")
+    assert thermite.parse_toolchain_trailer(other.view_of(), 200) is .Ok(.None)
+
+    // Short slice or short file -> Ok(None).
+    assert thermite.parse_toolchain_trailer(tail.view_of()[0..10], 200) is .Ok(.None)
+    assert thermite.parse_toolchain_trailer(tail.view_of(), 47) is .Ok(.None)
+
+    // Zero length or overflowing length -> Err(E_TOOLCHAIN).
+    let zero = wt_test_make_trailer(0, digest, "TMTB0001")
+    assert thermite.parse_toolchain_trailer(zero.view_of(), 200) is .Err(_)
+    let huge = wt_test_make_trailer(1000, digest, "TMTB0001")
+    match thermite.parse_toolchain_trailer(huge.view_of(), 200) {
+        .Err(d) => assert d.code == "E_TOOLCHAIN",
+        .Ok(_) => assert false,
+    }
+}
+
+test "validate_toolchain_url allows https and loopback 127.0.0.1 with port only" {
+    assert thermite.validate_toolchain_url("https://anoma.ly/release/tc.tar.gz") is .Ok(false)
+    assert thermite.validate_toolchain_url("http://127.0.0.1:8080/tc.tar.gz") is .Ok(true)
+    assert thermite.validate_toolchain_url("http://127.0.0.1:12345") is .Ok(true)
+    assert thermite.validate_toolchain_url("http://example.com/tc.tar.gz") is .Err(_)
+    assert thermite.validate_toolchain_url("http://127.0.0.1/tc.tar.gz") is .Err(_)
+    assert thermite.validate_toolchain_url("http://localhost:8080/tc.tar.gz") is .Err(_)
+    assert thermite.validate_toolchain_url("file:///tmp/tc.tar.gz") is .Err(_)
+}
+
+test "extract_toolchain_archive unpacks, materializes bb-cc if omitted, and builds zero-Clang env" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "out/tmp"
+        let seed = std.sys.Fs.temp_seed(base)
+        let root = std.os.temp_name(base, "wt-test", seed.0, seed.1)
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let archive = wt_test_bundle_archive(false)
+        let sha = thermite.sha256_hex(archive.view_of())
+        let cache = thermite.join(root, "cache")
+        let dest = match thermite.extract_toolchain_archive(archive.clone(), sha, cache) {
+            .Ok(d) => d,
+            .Err(e) => { assert false; e.message },
+        }
+        assert std.sys.Fs.exists(thermite.join(dest, ".ready"))?
+        assert std.sys.Fs.exists(thermite.join(dest, "bb-cc"))?
+        assert std.sys.Fs.exists(thermite.join(dest, "std-store/sysroot.k2"))?
+
+        let tc = match thermite.bundled_wasm_toolchain(dest) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; thermite.WasmToolchain { blood_bin: "", env: [], unset_env: [] } },
+        }
+        assert tc.blood_bin == thermite.join(dest, "blood")
+        assert wt_test_env_get(tc.env, "BLOOD_CC") == .Some(thermite.join(dest, "bb-cc"))
+        assert wt_test_env_get(tc.env, "BB_BIN") == .Some(thermite.join(dest, "bb"))
+        assert wt_test_env_get(tc.env, "BB_REAL_CC") == .Some(thermite.join(dest, "no-clang-stub"))
+        assert wt_test_env_get(tc.env, "BLOOD_WASM_LD") == .Some(thermite.join(dest, "bld"))
+        assert wt_test_env_get(tc.env, "BB_CC_OPT") == .Some("O0")
+        assert wt_test_env_get(tc.env, "BLOOD_NO_LTO") == .Some("1")
+        assert wt_test_env_get(tc.env, "BLOOD_NO_VERDICT_CACHE") == .Some("1")
+        assert wt_test_env_get(tc.env, "BLOOD_DEV_CC") == .Some("clang")
+        assert wt_test_env_get(tc.env, "BLOOD_RELEASE_CC") == .Some("clang")
+        assert wt_test_env_get(tc.env, "BLOOD_TEST_CC") == .Some("clang")
+        assert tc.unset_env == ["BLOOD_CPU"]
+
+        // Re-extracting with .ready present skips unpacking even with bogus bytes.
+        let again = thermite.extract_toolchain_archive(std.bytes.of_str("not-gzip"), sha, cache)
+        assert again is .Ok(_)
+    }
+}
+
+test "resolve_embedded_toolchain detects checksum mismatch and extracts valid trailer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "out/tmp"
+        let seed = std.sys.Fs.temp_seed(base)
+        let root = std.os.temp_name(base, "wt-embed", seed.0, seed.1)
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let archive = wt_test_bundle_archive(true)
+        let digest = std.crypto.sha256(archive.view_of())
+        let sha = std.enc.hex_32(digest)
+
+        // Plain binary without trailer -> Ok(None).
+        let plain = thermite.join(root, "plain")
+        std.sys.Fs.write(plain, std.bytes.of_str(std.text.repeat("x", 128)))?
+        assert thermite.resolve_embedded_toolchain(plain) is .Ok(.None)
+
+        // Corrupt payload -> Err(E_TOOLCHAIN).
+        let bad_bin = thermite.join(root, "bad")
+        let bad_bytes: Vec<u8> = std.bytes.of_str("ELF")
+        let corrupt = archive.clone()
+        corrupt[0] = corrupt[0] ^ 1u8
+        bad_bytes.push_bytes(corrupt)
+        bad_bytes.push_bytes(wt_test_make_trailer(archive.len(), digest, "TMTB0001"))
+        std.sys.Fs.write(bad_bin, bad_bytes)?
+        // Ensure we use a fresh XDG_CACHE_HOME-independent check: corrupt digest won't match cached.
+        let bad_digest = std.crypto.sha256(std.bytes.of_str("different"))
+        let bad_bytes2: Vec<u8> = std.bytes.of_str("ELF")
+        bad_bytes2.push_bytes(archive.clone())
+        bad_bytes2.push_bytes(wt_test_make_trailer(archive.len(), bad_digest, "TMTB0001"))
+        std.sys.Fs.write(bad_bin, bad_bytes2)?
+        match thermite.resolve_embedded_toolchain(bad_bin) {
+            .Err(d) => assert d.code == "E_TOOLCHAIN",
+            .Ok(_) => assert false,
+        }
+
+        // Valid embedded binary -> extracts and returns bundled toolchain; clean up cached dir after.
+        let good_bin = thermite.join(root, "good")
+        let good_bytes: Vec<u8> = std.bytes.of_str("ELF")
+        good_bytes.push_bytes(archive.clone())
+        good_bytes.push_bytes(wt_test_make_trailer(archive.len(), digest, "TMTB0001"))
+        std.sys.Fs.write(good_bin, good_bytes)?
+        let cache_root = match tm.host.resolve_thermite_cache_root() {
+            .Ok(r) => thermite.join(r, "toolchain"),
+            .Err(_) => "",
+        }
+        let cached_dest = thermite.join(cache_root, sha)
+        defer { if cache_root.len > 0 { let _ = try std.sys.Fs.remove_tree(cached_dest) } }
+        match thermite.resolve_embedded_toolchain(good_bin) {
+            .Ok(.Some(tc)) => assert tc.blood_bin == thermite.join(cached_dest, "blood"),
+            _ => assert false,
+        }
+    }
+}
+
+priv layer WtFakeEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0..entries.len() {
+            if entries[i].0 == name { return .Some(entries[i].1.clone()) }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0..entries.len() {
+            if entries[i].0 == name { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(entries[i].1))) }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+test "resolve_wasm_toolchain honors BLOOD_BIN, THERMITE_TOOLCHAIN_DIR, THERMITE_TOOLCHAIN_ARCHIVE, URL guard, and E_TOOLCHAIN" {
+    provide { std.sys.Host } {
+        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "out/tmp"
+        let seed = std.sys.Fs.temp_seed(base)
+        let root = std.os.temp_name(base, "wt-resolve", seed.0, seed.1)
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let archive = wt_test_bundle_archive(true)
+        let archive_path = thermite.join(root, "tc.tar.gz")
+        std.sys.Fs.write(archive_path, archive.clone())?
+        let sha = thermite.sha256_hex(archive.view_of())
+        let unpacked = match thermite.extract_toolchain_archive(archive.clone(), sha, thermite.join(root, "pre")) {
+            .Ok(d) => d,
+            .Err(e) => { assert false; e.message },
+        }
+        let xdg = thermite.join(root, "xdg")
+
+        // 1. BLOOD_BIN beats THERMITE_TOOLCHAIN_DIR and inherits caller env.
+        provide { WtFakeEnv([("BLOOD_BIN", "/custom/blood"), ("THERMITE_TOOLCHAIN_DIR", unpacked.clone())]) } {
+            match thermite.resolve_wasm_toolchain() {
+                .Ok(tc) => {
+                    assert tc.blood_bin == "/custom/blood"
+                    assert tc.env.is_empty()
+                    assert tc.unset_env.is_empty()
+                },
+                .Err(_) => assert false,
+            }
+        }
+
+        // 2. THERMITE_TOOLCHAIN_DIR beats THERMITE_TOOLCHAIN_ARCHIVE.
+        provide { WtFakeEnv([("THERMITE_TOOLCHAIN_DIR", unpacked.clone()), ("THERMITE_TOOLCHAIN_ARCHIVE", archive_path.clone())]) } {
+            match thermite.resolve_wasm_toolchain() {
+                .Ok(tc) => {
+                    assert tc.blood_bin == thermite.join(unpacked, "blood")
+                    assert tc.unset_env == ["BLOOD_CPU"]
+                },
+                .Err(_) => assert false,
+            }
+        }
+
+        // 3. THERMITE_TOOLCHAIN_ARCHIVE extracts into $XDG_CACHE_HOME/thermite/toolchain/<sha>.
+        provide { WtFakeEnv([("XDG_CACHE_HOME", xdg.clone()), ("THERMITE_TOOLCHAIN_ARCHIVE", archive_path.clone())]) } {
+            match thermite.resolve_wasm_toolchain() {
+                .Ok(tc) => {
+                    let expected_dir = thermite.join(thermite.join(thermite.join(xdg, "thermite"), "toolchain"), sha)
+                    assert tc.blood_bin == thermite.join(expected_dir, "blood")
+                    assert std.sys.Fs.exists(thermite.join(expected_dir, ".ready"))?
+                },
+                .Err(_) => assert false,
+            }
+        }
+
+        // 6. Non-loopback HTTPS URL without THERMITE_TOOLCHAIN_SHA256 fails E_TOOLCHAIN.
+        provide { WtFakeEnv([("XDG_CACHE_HOME", xdg.clone()), ("THERMITE_TOOLCHAIN_URL", "https://anoma.ly/tc.tar.gz")]) } {
+            match thermite.resolve_wasm_toolchain() {
+                .Err(d) => assert d.code == "E_TOOLCHAIN",
+                .Ok(_) => assert false,
+            }
+        }
+
+        // 7. Empty PATH and no bundle -> E_TOOLCHAIN.
+        provide { WtFakeEnv([("XDG_CACHE_HOME", xdg.clone()), ("PATH", "")]) } {
+            match thermite.resolve_wasm_toolchain() {
+                .Err(d) => assert d.code == "E_TOOLCHAIN",
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}

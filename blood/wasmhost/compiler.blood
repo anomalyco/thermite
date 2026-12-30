@@ -34,6 +34,10 @@ pub struct CompileSpec {
     pub cache_dir: str = ""
     pub wasm_dir: str = ""
     pub blood_bin: str = ""
+    /// Extra `KEY=VALUE` environment overrides applied while preserving the inherited environment.
+    pub env: Vec<(str, str)> = []
+    /// Environment variable names to unset for the compiler invocation (e.g. `BLOOD_CPU`).
+    pub unset_env: Vec<str> = []
 }
 
 @derive(Eq, Show)
@@ -231,10 +235,7 @@ priv fn write_staged_file(base: str, f: SourceFile) -> Result<(), CompileError> 
     .Ok(())
 }
 
-priv fn compile_via_cli(
-    kind: str,
-    spec: CompileSpec,
-) -> Result<CompiledWasm, CompileError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn validate_spec(spec: CompileSpec) -> Result<bool, CompileError> {
     if spec.name.is_empty() {
         return .Err(.InvalidSpec("CompileSpec.name must not be empty"))
     }
@@ -251,42 +252,42 @@ priv fn compile_via_cli(
     for i in 0..spec.workspace_files.len() {
         validate_rel_path(spec.workspace_files[i].rel_path)?
     }
+    .Ok(has_pkg)
+}
 
-    let stage_root = resolve_cache_dir(spec.cache_dir)?
-    let key = compute_cache_key(kind, spec)
-    let artifacts_dir = if !spec.wasm_dir.is_empty() {
-        spec.wasm_dir.clone()
+priv fn resolve_artifacts_dir(spec: CompileSpec, stage_root: str) -> Result<str, CompileError> needs { std.sys.Env } {
+    if !spec.wasm_dir.is_empty() {
+        .Ok(spec.wasm_dir.clone())
     } else if spec.cache_dir.is_empty() {
-        resolve_wasm_cache_dir("")?
+        resolve_wasm_cache_dir("")
     } else {
-        std.path.join(stage_root, "artifacts")
+        .Ok(std.path.join(stage_root, "artifacts"))
     }
+}
+
+/// Return a previously compiled `.wasm` artifact if it already exists in the cache, without
+/// staging files or resolving/invoking the Blood compiler.
+pub fn lookup_cached_wasm(kind: str, spec: CompileSpec) -> Option<CompiledWasm> needs { std.sys.Fs, std.sys.Env } {
+    let .Ok(stage_root) = resolve_cache_dir(spec.cache_dir) else { return .None }
+    let .Ok(artifacts_dir) = resolve_artifacts_dir(spec, stage_root) else { return .None }
+    let key = compute_cache_key(kind, spec)
     let wasm_path = std.path.join(artifacts_dir, "$key.wasm")
     let stage_dir = std.path.join(stage_root, key)
+    if !(std.sys.Fs.exists(wasm_path) ?? false) { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch { _ => return .None }
+    .Some(CompiledWasm {
+        wasm: move bytes,
+        cache_key: key,
+        wasm_path: wasm_path,
+        stage_dir: stage_dir,
+        cached: true,
+    })
+}
 
-    let already_cached: bool = try { std.sys.Fs.exists(wasm_path)? } catch {
-        e => return .Err(io_err(wasm_path, e)),
-    }
-    if already_cached {
-        let bytes: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch {
-            e => return .Err(io_err(wasm_path, e)),
-        }
-        return .Ok(CompiledWasm {
-            wasm: move bytes,
-            cache_key: key,
-            wasm_path: wasm_path,
-            stage_dir: stage_dir,
-            cached: true,
-        })
-    }
-
-    try { std.sys.Fs.make_dir_all(artifacts_dir)? } catch {
-        e => return .Err(io_err(artifacts_dir, e)),
-    }
+priv fn stage_workspace(stage_dir: str, spec: CompileSpec, has_pkg: bool) -> Result<(), CompileError> needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(stage_dir)? } catch {
         e => return .Err(io_err(stage_dir, e)),
     }
-
     if spec.workspace_files.is_empty() {
         let guest_dir = std.path.join(stage_dir, "guest")
         try { std.sys.Fs.make_dir_all(guest_dir)? } catch {
@@ -316,6 +317,113 @@ priv fn compile_via_cli(
             }
         }
     }
+    .Ok(())
+}
+
+/// Build a `std.sys.Command` for `bin` that preserves the inherited environment (including when
+/// forwarded through a worker process whose `Env.vars_bytes()` is empty) while applying
+/// `unset_env` and `env` overrides via POSIX `env`.
+priv fn build_blood_command(bin: str, env: [(str, str)], unset_env: [str]) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } {
+    let unsets: Vec<str> = []
+    for i in 0..unset_env.len() {
+        let name = unset_env[i]
+        if !name.is_empty() { unsets.push(name.clone()) }
+    }
+    if std.sys.Env.var("BLOOD_CPU").is_some() {
+        let has_cpu: bool = false
+        for i in 0..unsets.len() {
+            if unsets[i] == "BLOOD_CPU" { has_cpu = true; break }
+        }
+        if !has_cpu { unsets.push("BLOOD_CPU") }
+    }
+    if !(std.os.target() is .Windows) && (!unsets.is_empty() || !env.is_empty()) {
+        let env_program: str = std.sys.which("env", std.sys.WhichMode.BinaryOnly) ?? "/usr/bin/env"
+        let c = std.sys.command(env_program)
+        for i in 0..unsets.len() {
+            std.sys.arg(mut c, "-u")
+            std.sys.arg(mut c, unsets[i])
+        }
+        for i in 0..env.len() {
+            std.sys.arg(mut c, "${env[i].0}=${env[i].1}")
+        }
+        std.sys.arg(mut c, bin)
+        c
+    } else {
+        std.sys.command(bin)
+    }
+}
+
+/// Stage a `CompileSpec` workspace and run `blood check --offline` on it without emitting Wasm.
+pub fn check_program(spec: CompileSpec) -> Result<(), CompileError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let has_pkg = validate_spec(spec)?
+    let stage_root = resolve_cache_dir(spec.cache_dir)?
+    let key = compute_cache_key("program", spec)
+    let stage_dir = std.path.join(stage_root, key)
+    stage_workspace(stage_dir, spec, has_pkg)?
+
+    let db_dir = std.path.join(std.path.join(stage_dir, ".blood"), "store")
+    let bin: str = if !spec.blood_bin.is_empty() {
+        spec.blood_bin.clone()
+    } else {
+        std.sys.Env.var_non_empty("BLOOD_BIN") ?? "blood"
+    }
+    let cmd = build_blood_command(bin, spec.env, spec.unset_env)
+    std.sys.in_dir(mut cmd, stage_dir)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, db_dir)
+    std.sys.arg(mut cmd, "--no-color")
+    std.sys.arg(mut cmd, "check")
+    std.sys.arg(mut cmd, "--offline")
+
+    let output: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        e => return .Err(io_err(bin, e)),
+    }
+    let exit_code: i32 = match output.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 0 - number.to_i32(),
+        .Unknown => -1,
+    }
+    if exit_code != 0 {
+        return .Err(.BuildFailed {
+            code: exit_code,
+            stdout: output.stdout.clone(),
+            stderr: output.stderr.clone(),
+        })
+    }
+    .Ok(())
+}
+
+priv fn compile_via_cli(
+    kind: str,
+    spec: CompileSpec,
+) -> Result<CompiledWasm, CompileError> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let has_pkg = validate_spec(spec)?
+    let stage_root = resolve_cache_dir(spec.cache_dir)?
+    let key = compute_cache_key(kind, spec)
+    let artifacts_dir = resolve_artifacts_dir(spec, stage_root)?
+    let wasm_path = std.path.join(artifacts_dir, "$key.wasm")
+    let stage_dir = std.path.join(stage_root, key)
+
+    let already_cached: bool = try { std.sys.Fs.exists(wasm_path)? } catch {
+        e => return .Err(io_err(wasm_path, e)),
+    }
+    if already_cached {
+        let bytes: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch {
+            e => return .Err(io_err(wasm_path, e)),
+        }
+        return .Ok(CompiledWasm {
+            wasm: move bytes,
+            cache_key: key,
+            wasm_path: wasm_path,
+            stage_dir: stage_dir,
+            cached: true,
+        })
+    }
+
+    try { std.sys.Fs.make_dir_all(artifacts_dir)? } catch {
+        e => return .Err(io_err(artifacts_dir, e)),
+    }
+    stage_workspace(stage_dir, spec, has_pkg)?
 
     let db_dir = std.path.join(std.path.join(stage_dir, ".blood"), "store")
     let bin: str = if !spec.blood_bin.is_empty() {
@@ -327,16 +435,7 @@ priv fn compile_via_cli(
     let pid: u32 = std.sys.Process.pid()
     let tmp_wasm = "$wasm_path.tmp.$pid"
 
-    let cmd = if !(std.os.target() is .Windows) && std.sys.Env.var("BLOOD_CPU").is_some() {
-        let env_program: str = std.sys.which("env", std.sys.WhichMode.BinaryOnly) ?? "/usr/bin/env"
-        let c = std.sys.command(env_program)
-        std.sys.arg(mut c, "-u")
-        std.sys.arg(mut c, "BLOOD_CPU")
-        std.sys.arg(mut c, bin)
-        c
-    } else {
-        std.sys.command(bin)
-    }
+    let cmd = build_blood_command(bin, spec.env, spec.unset_env)
     std.sys.in_dir(mut cmd, stage_dir)
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, db_dir)

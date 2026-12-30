@@ -405,13 +405,13 @@ priv fn ws_entry_shim(kind: str, pkg_name: str, files: [thermite.EmbeddedFile]) 
     .Ok(.Some((entry_pkg, entry_src)))
 }
 
-priv fn ws_format_compile_error(e: tm.host.CompileError) -> str {
+priv fn ws_format_compile_error(e: tm.host.CompileError, verb: str = "build") -> str {
     match e {
         .InvalidSpec(m) => m.clone(),
         .Io { path, message } => "$path: $message",
         .BuildFailed { code, stdout, stderr } => {
             let detail = if stderr.trim().len > 0 { stderr.trim().clone() } else { stdout.trim().clone() }
-            if detail.len > 0 { "blood build exited with $code:\n$detail" } else { "blood build exited with $code" }
+            if detail.len > 0 { "blood $verb exited with $code:\n$detail" } else { "blood $verb exited with $code" }
         },
     }
 }
@@ -456,12 +456,21 @@ fn thermite.collect_stack_blood_files(stack_dir: str) -> Vec<thermite.EmbeddedFi
     out
 }
 
-/// Stage and compile a `thermite.blood` stack program to `.wasm` via `CliWasmCompiler`.
-fn thermite.compile_wasm_program(
-    ctx: thermite.EvalCtx,
+priv fn ws_find_plugin_by_source(plugins: [thermite.LoadedPlugin], source: str) -> Option<u64> {
+    for i in 0..plugins.len() {
+        if plugins[i].source is .Some(s) {
+            if s == source { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn ws_build_program_spec(
+    stack: str,
+    plugins: [thermite.LoadedPlugin],
     stack_files: [thermite.EmbeddedFile],
     directives: [thermite.BloodPluginDirective],
-) -> Result<Vec<u8>, thermite.Diag> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> Result<tm.host.CompileSpec, thermite.Diag> needs { std.sys.Fs, std.sys.Env } {
     let ws_files: Vec<tm.host.SourceFile> = []
     ws_push_files(mut ws_files, "sdk", thermite.v4_sdk_files())
     ws_push_files(mut ws_files, "sdk-wasm", thermite.v4_sdk_wasm_files())
@@ -470,23 +479,23 @@ fn thermite.compile_wasm_program(
     let dep_names: Vec<str> = []
     let seen_plugins: Vec<str> = []
 
-    // Resolve each declared plugin directive (or, if none, every pinned plugin in ctx).
+    // Resolve each declared plugin directive (or, if none, every pinned plugin).
     let targets: Vec<(str, str, thermite.Plugin)> = []
     if directives.len() > 0 {
         for i in 0..directives.len() {
             let d = directives[i]
-            let key = thermite.ctx_source_key(ctx, "thermite.blood", d.source)
-            let .Some(pi) = thermite.ctx_plugin_by_source(ctx, key) else {
+            let key = thermite.source_key(thermite.join(stack, thermite.parent("thermite.blood")), d.source)
+            let .Some(pi) = ws_find_plugin_by_source(plugins, key) else {
                 return .Err(thermite.Diag.at(
                     thermite.diag("E_PROVIDER_UNLOCKED", "the plugin source ${d.source} has no pin in thermite.lock", "run thermite lock"),
                     "thermite.blood:${d.line}",
                 ))
             }
-            let p = thermite.ctx_plugin(ctx, pi)
-            targets.push((d.alias.clone(), key, p))
+            targets.push((d.alias.clone(), key, plugins[pi].plugin.clone()))
         }
     } else {
-        for lp in ctx.plugins {
+        for i in 0..plugins.len() {
+            let lp = plugins[i]
             if lp.source is .Some(src) {
                 if src.len > 0 {
                     targets.push((lp.plugin.name.clone(), src.clone(), lp.plugin.clone()))
@@ -593,20 +602,59 @@ fn thermite.compile_wasm_program(
     }
     ws_push_text(mut ws_files, "workspace.blood", ws_render_workspace(members))
 
-    let spec = tm.host.CompileSpec {
+    .Ok(tm.host.CompileSpec {
         name: pkg_name,
         files: [],
         workspace_files: move ws_files,
         target_pkg: target_pkg,
         release: true,
+    })
+}
+
+priv fn ws_apply_toolchain(mut spec: tm.host.CompileSpec, tc: thermite.WasmToolchain) {
+    spec.blood_bin = tc.blood_bin.clone()
+    spec.env = tc.env.clone()
+    spec.unset_env = tc.unset_env.clone()
+}
+
+/// Stage and typecheck a `thermite.blood` stack program via `blood check --offline`.
+fn thermite.check_wasm_program(
+    stack: str,
+    plugins: [thermite.LoadedPlugin],
+    stack_files: [thermite.EmbeddedFile],
+    directives: [thermite.BloodPluginDirective],
+) -> Result<(), thermite.Diag> needs { std.sys.Host } {
+    let spec = ws_build_program_spec(stack, plugins, stack_files, directives)?
+    let tc = thermite.resolve_wasm_toolchain()?
+    ws_apply_toolchain(mut spec, tc)
+    match tm.host.check_program(spec) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(thermite.Diag.at(
+            thermite.diag("E_CHECK", "thermite.blood failed typecheck: ${ws_format_compile_error(e, "check")}", "fix the Blood error in thermite.blood"),
+            "thermite.blood",
+        )),
     }
+}
+
+/// Stage and compile a `thermite.blood` stack program to `.wasm` via `CliWasmCompiler`.
+fn thermite.compile_wasm_program(
+    ctx: thermite.EvalCtx,
+    stack_files: [thermite.EmbeddedFile],
+    directives: [thermite.BloodPluginDirective],
+) -> Result<Vec<u8>, thermite.Diag> needs { std.sys.Host } {
+    let spec = ws_build_program_spec(ctx.stack, ctx.plugins, stack_files, directives)?
+    if tm.host.lookup_cached_wasm("program", spec) is .Some(hit) {
+        return .Ok(hit.wasm)
+    }
+    let tc = thermite.resolve_wasm_toolchain()?
+    ws_apply_toolchain(mut spec, tc)
     let compiled = provide { tm.host.CliWasmCompiler } {
         tm.host.WasmCompiler.compile_program(spec)
     }
     match compiled {
         .Ok(c) => .Ok(c.wasm),
         .Err(e) => .Err(thermite.Diag.at(
-            thermite.diag("E_PROGRAM", "failed to compile thermite.blood to Wasm: ${ws_format_compile_error(e)}", "fix the Blood compile error in thermite.blood (and ensure blood and wasm-ld are on PATH)"),
+            thermite.diag("E_PROGRAM", "failed to compile thermite.blood to Wasm: ${ws_format_compile_error(e)}", "fix the Blood compile error in thermite.blood"),
             "thermite.blood",
         )),
     }
@@ -614,7 +662,7 @@ fn thermite.compile_wasm_program(
 
 /// Stage and compile a Blood plugin driver (`plugin.blood` in `plugin.folder`, or an embedded v4
 /// built-in plugin) to `.wasm` via `CliWasmCompiler`.
-fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str> needs { std.sys.Host } {
     let guest_files: Vec<thermite.EmbeddedFile> = []
     let folder_has_blood: bool = plugin.folder.len > 0 && (std.sys.Fs.exists(thermite.join(plugin.folder, "plugin.blood")) ?? false)
     if folder_has_blood {
@@ -671,6 +719,14 @@ fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str>
         target_pkg: target_pkg,
         release: true,
     }
+    if tm.host.lookup_cached_wasm("plugin", spec) is .Some(hit) {
+        return .Ok(hit.wasm)
+    }
+    let tc = match thermite.resolve_wasm_toolchain() {
+        .Ok(t) => t,
+        .Err(d) => return .Err("${d.code}: ${d.message}"),
+    }
+    ws_apply_toolchain(mut spec, tc)
     let compiled = provide { tm.host.CliWasmCompiler } {
         tm.host.WasmCompiler.compile_plugin(spec)
     }

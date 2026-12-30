@@ -2,7 +2,7 @@
 // running through the real `blood/out/thermite` binary.
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import { dirname, join, resolve } from "node:path"
 import test from "node:test"
@@ -28,7 +28,31 @@ function hasTool(name) {
   return r.status === 0 && r.stdout.trim().length > 0
 }
 
-const canCompileWasm = (Boolean(process.env.BLOOD_BIN) || hasTool("blood")) && (Boolean(process.env.BLOOD_WASM_LD) || hasTool("wasm-ld"))
+function hasEmbeddedToolchain(binPath) {
+  try {
+    const st = statSync(binPath)
+    if (st.size < 48) return false
+    const fd = openSync(binPath, "r")
+    try {
+      const buf = Buffer.alloc(8)
+      const n = readSync(fd, buf, 0, 8, st.size - 8)
+      return n === 8 && buf.toString("ascii") === "TMTB0001"
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
+const hasBundledToolchain = hasEmbeddedToolchain(binary)
+  || existsSync(join(dirname(binary), "thermite-toolchain.tar.gz"))
+  || Boolean(process.env.THERMITE_TOOLCHAIN_DIR)
+  || Boolean(process.env.THERMITE_TOOLCHAIN_ARCHIVE)
+  || Boolean(process.env.THERMITE_TOOLCHAIN_URL)
+
+const canCompileWasm = hasBundledToolchain
+  || ((Boolean(process.env.BLOOD_BIN) || hasTool("blood")) && (Boolean(process.env.BLOOD_WASM_LD) || hasTool("wasm-ld")))
 
 function walkFiles(dir) {
   const out = []
@@ -76,6 +100,10 @@ function makeProject(t, label) {
         "BB_CC_EXTRA",
         "BB_CC_LOG",
         "BB_CC_WASM_NO_DEBUG",
+        "THERMITE_TOOLCHAIN_DIR",
+        "THERMITE_TOOLCHAIN_ARCHIVE",
+        "THERMITE_TOOLCHAIN_URL",
+        "THERMITE_TOOLCHAIN_SHA256",
       ].filter(k => process.env[k]).map(k => [k, process.env[k]]),
     ),
   }

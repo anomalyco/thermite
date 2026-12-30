@@ -1,0 +1,417 @@
+namespace thermite;
+
+// Zero-Clang Blood Wasm toolchain resolver and lazy unpacker.
+//
+// Resolution priority:
+//   1. BLOOD_BIN                 explicit compiler binary (inherits caller's BLOOD_*/BB_* env)
+//   2. THERMITE_TOOLCHAIN_DIR    already-unpacked zero-Clang bundle directory
+//   3. THERMITE_TOOLCHAIN_ARCHIVE path to a .tar.gz bundle (cached by SHA-256)
+//   4. Embedded TMTB0001 trailer on std.sys.Process.self_path() (48-byte tail fast path)
+//   5. Sidecar thermite-toolchain.tar.gz beside self_path() (cached by SHA-256)
+//   6. Auto-fetch from THERMITE_TOOLCHAIN_URL (or DEFAULT_TOOLCHAIN_URL when set)
+//   7. `blood` on PATH (for developers with blood + wasm-ld installed)
+
+/// Placeholder release URL for automatic toolchain download; empty until published.
+const thermite.DEFAULT_TOOLCHAIN_URL: str = ""
+
+/// Sidecar archive filename checked beside the running `thermite` executable.
+const thermite.TOOLCHAIN_SIDECAR: str = "thermite-toolchain.tar.gz"
+
+/// Length of the embedded toolchain trailer: u64 LE len (8) + raw SHA-256 (32) + magic (8).
+const thermite.TOOLCHAIN_TRAILER_LEN: u64 = 48
+
+/// Trailing ASCII magic identifying an embedded toolchain bundle.
+const thermite.TOOLCHAIN_MAGIC: str = "TMTB0001"
+
+/// Maximum compressed/downloaded toolchain archive size (256 MiB, matching MAX_UNPACKED).
+const thermite.MAX_TOOLCHAIN_ARCHIVE: u64 = 268435456
+
+/// Resolved Blood compiler binary and environment overrides for compiling Wasm guests.
+struct thermite.WasmToolchain {
+    blood_bin: str
+    env: Vec<(str, str)>
+    unset_env: Vec<str>
+}
+
+/// Parsed 48-byte `TMTB0001` trailer from the end of a standalone `thermite` binary.
+struct thermite.ToolchainTrailer {
+    payload_len: u64
+    sha256_hex: str
+}
+
+priv fn wt_err(message: str, fix: str) -> thermite.Diag {
+    thermite.diag("E_TOOLCHAIN", message, fix)
+}
+
+priv fn wt_is_hex64(s: str) -> bool {
+    if s.len != 64 { return false }
+    for i in 0..64 {
+        let c: u8 = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn wt_is_exec_entry(rel: str) -> bool {
+    rel == "blood"
+        || rel == "bb"
+        || rel == "bbtool"
+        || rel == "bb-cc"
+        || rel == "bld"
+        || rel == "no-clang-stub"
+}
+
+/// Parse the last 48 bytes of a file of length `file_size` as a `TMTB0001` trailer.
+/// Returns `.Ok(.None)` when no trailer magic is present, or `.Err(E_TOOLCHAIN)` when the
+/// magic matches but the recorded payload length cannot fit in the file.
+fn thermite.parse_toolchain_trailer(tail: [u8], file_size: u64) -> Result<Option<thermite.ToolchainTrailer>, thermite.Diag> {
+    if tail.len != thermite.TOOLCHAIN_TRAILER_LEN || file_size < thermite.TOOLCHAIN_TRAILER_LEN {
+        return .Ok(.None)
+    }
+    let magic = std.bytes.of_str(thermite.TOOLCHAIN_MAGIC)
+    for i in 0..8 {
+        if tail[40 + i] != magic[i] { return .Ok(.None) }
+    }
+    let payload_len: u64 = 0
+    for i in 0..8 {
+        payload_len = payload_len | (tail[i].to_u64() << (i * 8))
+    }
+    let max_payload: u64 = file_size - thermite.TOOLCHAIN_TRAILER_LEN
+    if payload_len == 0 || payload_len > max_payload {
+        return .Err(wt_err(
+            "embedded toolchain trailer is corrupt: payload length $payload_len does not fit in $file_size-byte binary",
+            "reinstall thermite or set THERMITE_TOOLCHAIN_DIR / BLOOD_BIN",
+        ))
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        digest[i] = tail[8 + i]
+    }
+    .Ok(.Some(thermite.ToolchainTrailer {
+        payload_len,
+        sha256_hex: std.enc.hex_32(digest),
+    }))
+}
+
+/// Validate a toolchain download URL. Only `https://` and loopback `http://127.0.0.1:<port>`
+/// are accepted. Returns `.Ok(true)` for loopback HTTP and `.Ok(false)` for HTTPS.
+fn thermite.validate_toolchain_url(url: str) -> Result<bool, thermite.Diag> {
+    let trimmed = url.trim()
+    let bad = wt_err(
+        "THERMITE_TOOLCHAIN_URL must start with https:// or http://127.0.0.1:<port>: $trimmed",
+        "use an https:// URL (with THERMITE_TOOLCHAIN_SHA256) or a local http://127.0.0.1:<port> URL",
+    )
+    let parsed = try { http.parse_url(trimmed)? } catch { _ => return .Err(bad) }
+    if trimmed.starts_with("https://") {
+        if parsed.host.len == 0 { return .Err(bad) }
+        return .Ok(false)
+    }
+    if trimmed.starts_with("http://127.0.0.1:") && parsed.host == "127.0.0.1" && parsed.port > 0 {
+        let after = trimmed[17..trimmed.len]
+        let digits: u64 = 0
+        while digits < after.len && after.byte(digits) >= '0' && after.byte(digits) <= '9' {
+            digits += 1
+        }
+        if digits > 0 && (digits == after.len || after.byte(digits) == '/' || after.byte(digits) == '?') {
+            return .Ok(true)
+        }
+    }
+    .Err(bad)
+}
+
+/// Build the `WasmToolchain` environment for an unpacked zero-Clang bundle directory.
+fn thermite.bundled_wasm_toolchain(dir: str) -> Result<thermite.WasmToolchain, thermite.Diag> needs { std.sys.Fs } {
+    for req in ["blood", "bb", "bb-cc", "bld", "no-clang-stub"] {
+        let p = thermite.join(dir, req)
+        let ok = std.sys.Fs.exists(p) ?? false
+        if !ok {
+            return .Err(wt_err(
+                "toolchain bundle at $dir is missing $req",
+                "re-extract the toolchain bundle or point THERMITE_TOOLCHAIN_DIR at a complete bundle",
+            ))
+        }
+    }
+    .Ok(thermite.WasmToolchain {
+        blood_bin: thermite.join(dir, "blood"),
+        env: [
+            ("BLOOD_CC", thermite.join(dir, "bb-cc")),
+            ("BB_BIN", thermite.join(dir, "bb")),
+            ("BB_REAL_CC", thermite.join(dir, "no-clang-stub")),
+            ("BLOOD_WASM_LD", thermite.join(dir, "bld")),
+            ("BB_CC_OPT", "O0"),
+            ("BLOOD_NO_LTO", "1"),
+            ("BLOOD_NO_VERDICT_CACHE", "1"),
+            ("BLOOD_DEV_CC", "clang"),
+            ("BLOOD_RELEASE_CC", "clang"),
+            ("BLOOD_TEST_CC", "clang"),
+        ],
+        unset_env: ["BLOOD_CPU"],
+    })
+}
+
+priv fn wt_cache_root() -> Result<str, thermite.Diag> needs { std.sys.Env } {
+    match tm.host.resolve_thermite_cache_root() {
+        .Ok(root) => .Ok(thermite.join(root, "toolchain")),
+        .Err(_) => .Err(wt_err(
+            "cannot resolve toolchain cache directory: neither XDG_CACHE_HOME nor HOME is set",
+            "set XDG_CACHE_HOME or HOME, or pass an unpacked bundle via THERMITE_TOOLCHAIN_DIR",
+        )),
+    }
+}
+
+priv fn wt_read_exact_at(fd: std.os.Fd, path: str, at: u64, len: u64) -> Result<Vec<u8>, thermite.Diag> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    let got_total: u64 = 0
+    while got_total < len {
+        let got: u64 = try {
+            std.sys.Fs.read_at(fd, at + got_total, len - got_total, mut buf)?
+        } catch {
+            e => return .Err(wt_err("cannot read $path at offset ${at + got_total}: ${thermite.io_text(e)}", "check file permissions or reinstall thermite")),
+        }
+        if got == 0 {
+            return .Err(wt_err("unexpected end of file reading $path at offset ${at + got_total}", "reinstall thermite"))
+        }
+        got_total += got
+    }
+    .Ok(buf.into_vec())
+}
+
+priv fn wt_write_file_mode(path: str, data: [u8], is_exec: bool) -> Result<(), thermite.Diag> needs { std.sys.Fs } {
+    let parent = thermite.parent(path)
+    if parent.len > 0 {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => return .Err(wt_err("cannot create directory $parent: ${thermite.io_text(e)}", "check write permissions on the cache directory")),
+        }
+    }
+    let mode: u32 = if is_exec { 493u32 } else { 420u32 }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+        {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.close(move fd)?
+    } catch {
+        e => return .Err(wt_err("cannot write $path: ${thermite.io_text(e)}", "check write permissions and disk space in the cache directory")),
+    }
+    .Ok(())
+}
+
+/// Extract a `.tar.gz` toolchain archive into `<cache_root>/<sha256>/` atomically.
+fn thermite.extract_toolchain_archive(move gzipped: Vec<u8>, sha256_hex: str, cache_root: str) -> Result<str, thermite.Diag> needs { std.sys.Fs } {
+    let dest = thermite.join(cache_root, sha256_hex)
+    let ready = thermite.join(dest, ".ready")
+    if std.sys.Fs.exists(ready) ?? false {
+        return .Ok(dest)
+    }
+    try { std.sys.Fs.make_dir_all(cache_root)? } catch {
+        e => return .Err(wt_err("cannot create toolchain cache $cache_root: ${thermite.io_text(e)}", "check write permissions on XDG_CACHE_HOME or HOME")),
+    }
+    let archive: thermite.Archive = try { thermite.unpack(move gzipped)? } catch {
+        thermite.ArchiveError { text } => return .Err(wt_err("cannot unpack toolchain archive: $text", "verify the toolchain archive is a valid .tar.gz bundle")),
+    }
+    let strip: u64 = thermite.archive_wrapped(archive)
+    let seed = std.sys.Fs.temp_seed(dest)
+    let tag = if sha256_hex.len >= 12 { sha256_hex[0..12].clone() } else { sha256_hex.clone() }
+    let tmp = std.os.temp_name(cache_root, ".tmp-$tag", seed.0, seed.1)
+    try { std.sys.Fs.make_dir_all(tmp)? } catch {
+        e => return .Err(wt_err("cannot create temp directory $tmp: ${thermite.io_text(e)}", "check write permissions on $cache_root")),
+    }
+
+    let raw: [u8] = archive.tar.view_of()
+    let has_bb_cc: bool = false
+    let has_bbtool: bool = false
+    for f in archive.files {
+        let rel: str = if strip == 1 {
+            let slash = std.text.find_byte_in(f.path, 0, f.path.len, '/')
+            if slash + 1 >= f.path.len { continue }
+            f.path[(slash + 1)..f.path.len].clone()
+        } else {
+            f.path.clone()
+        }
+        if rel == "bb-cc" { has_bb_cc = true }
+        if rel == "bbtool" { has_bbtool = true }
+        let dst = thermite.join(tmp, rel)
+        let is_exec = wt_is_exec_entry(rel)
+        if wt_write_file_mode(dst, raw[f.start..f.end], is_exec) is .Err(d) {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            return .Err(d)
+        }
+    }
+
+    // If an archive carried `bb-cc -> bbtool` as a symlink (which thermite.unpack skips),
+    // materialize the equivalent POSIX wrapper script.
+    if !has_bb_cc && has_bbtool {
+        let wrapper = "#!/bin/sh\nexec \"$$(dirname \"$$0\")/bbtool\" cc \"$$@\"\n"
+        if wt_write_file_mode(thermite.join(tmp, "bb-cc"), std.bytes.of_str(wrapper), true) is .Err(d) {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            return .Err(d)
+        }
+    }
+
+    if thermite.bundled_wasm_toolchain(tmp) is .Err(d) {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        return .Err(d)
+    }
+
+    if wt_write_file_mode(thermite.join(tmp, ".ready"), std.bytes.of_str("$sha256_hex\n"), false) is .Err(d) {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        return .Err(d)
+    }
+
+    // Clear a stale, incomplete destination directory if one exists without `.ready`.
+    if (std.sys.Fs.exists(dest) ?? false) && !(std.sys.Fs.exists(ready) ?? false) {
+        let _ = try std.sys.Fs.remove_tree(dest)
+    }
+
+    try { std.sys.Fs.rename(tmp, dest)? } catch {
+        e => {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            if std.sys.Fs.exists(ready) ?? false {
+                return .Ok(dest)
+            }
+            return .Err(wt_err("cannot move unpacked toolchain into $dest: ${thermite.io_text(e)}", "check write permissions on $cache_root"))
+        },
+    }
+    .Ok(dest)
+}
+
+priv fn wt_from_archive_file(path: str) -> Result<thermite.WasmToolchain, thermite.Diag> needs { std.sys.Fs, std.sys.Env } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        e => return .Err(wt_err("cannot read toolchain archive $path: ${thermite.io_text(e)}", "check that the archive exists and is readable")),
+    }
+    let sha = thermite.sha256_hex(bytes.view_of())
+    let cache_root = wt_cache_root()?
+    let dest = thermite.extract_toolchain_archive(move bytes, sha, cache_root)?
+    thermite.bundled_wasm_toolchain(dest)
+}
+
+/// Check `exe_path` for an embedded `TMTB0001` trailer, reading only the last 48 bytes on the
+/// warm fast path. Returns `.Ok(.None)` if the binary has no embedded trailer.
+fn thermite.resolve_embedded_toolchain(exe_path: str) -> Result<Option<thermite.WasmToolchain>, thermite.Diag> needs { std.sys.Fs, std.sys.Env } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(exe_path)?) } catch { _ => .None }
+    let .Some(st) = st_opt else { return .Ok(.None) }
+    if st.len < thermite.TOOLCHAIN_TRAILER_LEN { return .Ok(.None) }
+
+    let fd = try { std.sys.Fs.open(exe_path, .Read)? } catch { _ => return .Ok(.None) }
+    defer std.sys.close_quiet(move fd)
+
+    let tail = wt_read_exact_at(fd, exe_path, st.len - thermite.TOOLCHAIN_TRAILER_LEN, thermite.TOOLCHAIN_TRAILER_LEN)?
+    let .Some(trailer) = thermite.parse_toolchain_trailer(tail.view_of(), st.len)? else {
+        return .Ok(.None)
+    }
+
+    let cache_root = wt_cache_root()?
+    let dest = thermite.join(cache_root, trailer.sha256_hex)
+    if std.sys.Fs.exists(thermite.join(dest, ".ready")) ?? false {
+        let tc = thermite.bundled_wasm_toolchain(dest)?
+        return .Ok(.Some(tc))
+    }
+
+    let offset = st.len - thermite.TOOLCHAIN_TRAILER_LEN - trailer.payload_len
+    let payload = wt_read_exact_at(fd, exe_path, offset, trailer.payload_len)?
+    let actual_sha = thermite.sha256_hex(payload.view_of())
+    if actual_sha != trailer.sha256_hex {
+        return .Err(wt_err(
+            "embedded toolchain checksum mismatch: expected ${trailer.sha256_hex}, got $actual_sha",
+            "reinstall thermite",
+        ))
+    }
+    let unpacked = thermite.extract_toolchain_archive(move payload, trailer.sha256_hex, cache_root)?
+    let tc = thermite.bundled_wasm_toolchain(unpacked)?
+    .Ok(.Some(tc))
+}
+
+priv fn wt_from_url(url: str) -> Result<thermite.WasmToolchain, thermite.Diag> needs { std.sys.Host } {
+    let trimmed = url.trim().clone()
+    let is_loopback = thermite.validate_toolchain_url(trimmed)?
+    let expected_raw = std.sys.Env.var_non_empty("THERMITE_TOOLCHAIN_SHA256") ?? ""
+    let expected = expected_raw.trim().lower()
+    if expected.len > 0 && !wt_is_hex64(expected) {
+        return .Err(wt_err(
+            "THERMITE_TOOLCHAIN_SHA256 must be a 64-character hex SHA-256 digest",
+            "set THERMITE_TOOLCHAIN_SHA256 to the archive's SHA-256 hex digest",
+        ))
+    }
+    if !is_loopback && expected.len == 0 {
+        return .Err(wt_err(
+            "THERMITE_TOOLCHAIN_SHA256 is required when fetching a toolchain from $trimmed",
+            "set THERMITE_TOOLCHAIN_SHA256 to the expected 64-character SHA-256 hex digest",
+        ))
+    }
+    let cache_root = wt_cache_root()?
+    if expected.len > 0 {
+        let cached = thermite.join(cache_root, expected)
+        if std.sys.Fs.exists(thermite.join(cached, ".ready")) ?? false {
+            return thermite.bundled_wasm_toolchain(cached)
+        }
+    }
+    let bytes: Vec<u8> = try {
+        provide { http.DnsLookup } {
+            thermite.download(trimmed, [], "thermite/${thermite.VERSION}", thermite.MAX_TOOLCHAIN_ARCHIVE)?
+        }
+    } catch {
+        e => return .Err(wt_err(
+            "cannot download toolchain from $trimmed: ${thermite.DownloadError.text(e)}",
+            "check THERMITE_TOOLCHAIN_URL and network connectivity, or supply THERMITE_TOOLCHAIN_ARCHIVE",
+        )),
+    }
+    let actual = thermite.sha256_hex(bytes.view_of())
+    if expected.len > 0 && actual != expected {
+        return .Err(wt_err(
+            "downloaded toolchain checksum mismatch: expected $expected, got $actual",
+            "verify THERMITE_TOOLCHAIN_SHA256 and THERMITE_TOOLCHAIN_URL",
+        ))
+    }
+    let dest = thermite.extract_toolchain_archive(move bytes, actual, cache_root)?
+    thermite.bundled_wasm_toolchain(dest)
+}
+
+/// Resolve the Blood Wasm toolchain in priority order:
+/// BLOOD_BIN -> THERMITE_TOOLCHAIN_DIR -> THERMITE_TOOLCHAIN_ARCHIVE -> embedded TMTB0001 ->
+/// sidecar thermite-toolchain.tar.gz -> THERMITE_TOOLCHAIN_URL / DEFAULT_TOOLCHAIN_URL -> `blood` on PATH.
+fn thermite.resolve_wasm_toolchain() -> Result<thermite.WasmToolchain, thermite.Diag> needs { std.sys.Host } {
+    // 1. Explicit BLOOD_BIN (inherits caller's BLOOD_*/BB_* env).
+    if std.sys.Env.var_non_empty("BLOOD_BIN") is .Some(bin) {
+        return .Ok(thermite.WasmToolchain { blood_bin: bin, env: [], unset_env: [] })
+    }
+
+    // 2. Already-unpacked zero-Clang toolchain directory.
+    if std.sys.Env.var_non_empty("THERMITE_TOOLCHAIN_DIR") is .Some(dir) {
+        return thermite.bundled_wasm_toolchain(dir)
+    }
+
+    // 3. Explicit .tar.gz archive path.
+    if std.sys.Env.var_non_empty("THERMITE_TOOLCHAIN_ARCHIVE") is .Some(archive_path) {
+        return wt_from_archive_file(archive_path)
+    }
+
+    // 4 & 5. Embedded TMTB0001 trailer and sidecar archive next to self_path().
+    let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { _ => .None }
+    if self_opt is .Some(raw_exe) {
+        let exe = std.sys.Fs.resolve(raw_exe) ?? raw_exe.clone()
+        if thermite.resolve_embedded_toolchain(exe)? is .Some(tc) {
+            return .Ok(tc)
+        }
+        let sidecar = thermite.join(thermite.parent(exe), thermite.TOOLCHAIN_SIDECAR)
+        if std.sys.Fs.exists(sidecar) ?? false {
+            return wt_from_archive_file(sidecar)
+        }
+    }
+
+    // 6. Auto-fetch from THERMITE_TOOLCHAIN_URL or DEFAULT_TOOLCHAIN_URL.
+    let url = std.sys.Env.var_non_empty("THERMITE_TOOLCHAIN_URL") ?? thermite.DEFAULT_TOOLCHAIN_URL.clone()
+    if url.trim().len > 0 {
+        return wt_from_url(url)
+    }
+
+    // 7. Fallback: `blood` on PATH.
+    if std.sys.which("blood", std.sys.WhichMode.BinaryOnly) is .Some(path) {
+        return .Ok(thermite.WasmToolchain { blood_bin: path, env: [], unset_env: [] })
+    }
+
+    .Err(wt_err(
+        "no Blood Wasm toolchain found (no embedded bundle, no sidecar ${thermite.TOOLCHAIN_SIDECAR}, and no `blood` on PATH)",
+        "use the standalone thermite binary, place ${thermite.TOOLCHAIN_SIDECAR} beside thermite, set THERMITE_TOOLCHAIN_DIR / THERMITE_TOOLCHAIN_ARCHIVE / THERMITE_TOOLCHAIN_URL, or install blood and wasm-ld on PATH",
+    ))
+}

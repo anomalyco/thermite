@@ -1,0 +1,97 @@
+namespace thermite;
+
+/// thermite check: verify a stack's program without a stage, backend or network.
+/// For `thermite.blood`, stages the workspace and runs `blood check --offline`.
+/// For `thermite.js` / `thermite.ts`, runs `thermite.prepare` on the entry file and its relative imports.
+pub fn thermite.Stack.check(target: thermite.Stack) -> jv.Json needs { std.sys.Host } fails { thermite.Diag } {
+    let dir = target.dir
+    let entry = thermite.entry_of(dir)?
+    let project_opt = thermite.find_project(dir)
+    let stack_name = match project_opt {
+        .Some(root) => thermite.stack_of(dir, root),
+        .None => ".",
+    }
+
+    if entry == "thermite.blood" {
+        let stack_files = thermite.collect_stack_blood_files(dir)
+        let entry_src_opt: Option<str> = .None
+        for f in stack_files {
+            if f.path == entry { entry_src_opt = .Some(f.content.clone()); break }
+        }
+        let .Some(entry_src) = entry_src_opt else {
+            fail thermite.diag("E_NO_PROGRAM", "${thermite.join(dir, entry)} can't be read", "make the file readable")
+        }
+        let directives = match thermite.parse_blood_plugin_directives(entry_src, entry) {
+            .Ok(ds) => ds,
+            .Err(d) => return check_result_failed(stack_name, entry, [d]),
+        }
+        let plugins: Vec<thermite.LoadedPlugin> = if project_opt.is_some() || directives.len() > 0 {
+            let project = thermite.usable_project(dir)?
+            plugin_open_pins(thermite.Store.new(project.root), project.lock, .None)?
+        } else {
+            []
+        }
+        match thermite.check_wasm_program(stack_name, plugins, stack_files, directives) {
+            .Ok(_) => return check_result_ok(stack_name, entry),
+            .Err(d) => {
+                if d.code == "E_CHECK" || d.code == "E_PROGRAM" {
+                    return check_result_failed(stack_name, entry, [d])
+                }
+                fail d
+            },
+        }
+    }
+
+    // JavaScript / TypeScript stack: run `thermite.prepare` on the entry and its relative imports.
+    let diags: Vec<thermite.Diag> = []
+    let queue: Vec<(str, thermite.FileKind)> = [(entry.clone(), thermite.FileKind.Entry)]
+    let seen: Vec<str> = []
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let rel = queue[idx].0.clone()
+        let kind = queue[idx].1
+        idx += 1
+        if thermite.has_str(seen, rel) { continue }
+        seen.push(rel.clone())
+        let full = thermite.join(dir, rel)
+        let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
+        let .Some(src) = src_opt else {
+            if kind is thermite.FileKind.Entry {
+                fail thermite.diag("E_NO_PROGRAM", "$full can't be read", "make the file readable")
+            }
+            continue
+        }
+        let prepared = thermite.prepare(src, rel, kind)
+        for d in prepared.diagnostics { diags.push(d.clone()) }
+        let base = thermite.parent(rel)
+        for imp in prepared.imports {
+            let next = thermite.tidy(if base.len == 0 { imp.clone() } else { thermite.join(base, imp) })
+            if !thermite.has_str(seen, next) {
+                queue.push((next, thermite.FileKind.Module))
+            }
+        }
+    }
+    if diags.len() > 0 {
+        return check_result_failed(stack_name, entry, diags)
+    }
+    check_result_ok(stack_name, entry)
+}
+
+priv fn check_result_ok(stack: str, entry: str) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "ok", jv.b(true))
+    jv.Json.set(mut out, "stack", jv.s(stack))
+    jv.Json.set(mut out, "entry", jv.s(entry))
+    out
+}
+
+priv fn check_result_failed(stack: str, entry: str, diags: Vec<thermite.Diag>) -> jv.Json {
+    let out = jv.obj()
+    jv.Json.set(mut out, "ok", jv.b(false))
+    jv.Json.set(mut out, "stack", jv.s(stack))
+    jv.Json.set(mut out, "entry", jv.s(entry))
+    let items: Vec<jv.Json> = []
+    for d in diags { items.push(thermite.Diag.json(d)) }
+    jv.Json.set(mut out, "diagnostics", jv.list(items))
+    out
+}

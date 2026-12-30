@@ -1,9 +1,9 @@
 usage: thermite <command> [--stage <name>] [--json] [--dir <stack>]
        thermite --help | --version
 
-  init [--ts]             set the directory up as a project: an entry file that runs as it is, thermite.lock,
+  init [--ts | --blood]   set the directory up as a project: an entry file that runs as it is, thermite.lock,
                           local state and the stage dev. In a directory under a project it adds a stack. --ts
-                          writes thermite.ts, whose types are erased before it runs
+                          writes thermite.ts, whose types are erased before it runs; --blood writes thermite.blood
   reference               print the reference for writing a program: what a program can say, on one page
   lock [--update]         pin every plugin the project uses, and fetch the ones that are not here; on the first
                           run, make the project ID and name. A source that is fetched keeps its pin, so every
@@ -14,6 +14,8 @@ usage: thermite <command> [--stage <name>] [--json] [--dir <stack>]
   stage rm <name> [--force]
                           remove a stage and thermite's records of it. A stage that holds resources is refused:
                           --force forgets them and leaves them in the cloud, and deletes nothing there
+  check                   check the stack's program without a stage, backend or network (typechecks
+                          thermite.blood; checks syntax and imports of thermite.js or thermite.ts)
   plan                    evaluate the program for a stage and print the plan
   apply [--plan <id>] [--yes]
                           apply a plan: the one --plan names, or one made on the spot. At a terminal it shows

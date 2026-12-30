@@ -24,6 +24,7 @@ struct tmcli.Args {
     write: bool
     update: bool
     ts: bool
+    blood: bool
     live: bool
     quick: bool
     @cli.Command(last_wins: true) from: Option<str>
@@ -152,7 +153,7 @@ fn tmcli.run(args: tmcli.Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, ther
         return tmcli.EXIT_OK
     }
     if n == 1 && word == "init" {
-        let result = stack.init(args.ts)?
+        let result = stack.init(args.ts, args.blood)?
         if args.json { tmcli.print(result) } else {
             tmcli.say("project ${jv.Json.dig(result, ["project", "name"]).text()} (${jv.Json.dig(result, ["project", "id"]).text()}), stack ${jv.Json.get(result, "stack").text()}")
             for file in thermite.texts(jv.Json.get(result, "wrote")) { tmcli.say("  wrote $file") }
@@ -195,6 +196,26 @@ fn tmcli.run(args: tmcli.Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, ther
         let result = stack.lock(args.update)?
         if args.json { tmcli.print(result) } else { tmcli.render_lock(result) }
         return tmcli.EXIT_OK
+    }
+    if n == 1 && word == "check" {
+        let result = stack.check()?
+        let ok = jv.Json.get(result, "ok").as_bool() == .Some(true)
+        if args.json {
+            tmcli.print(result)
+        } else if ok {
+            tmcli.say("ok: ${jv.Json.get(result, "entry").text()}")
+        } else {
+            for item in jv.Json.get(result, "diagnostics").items {
+                let code = jv.Json.get(item, "code").text()
+                let msg = jv.Json.get(item, "message").text()
+                let at = jv.Json.get(item, "at").as_str()
+                let fix = jv.Json.get(item, "fix").text()
+                let d = thermite.diag(code, msg, fix)
+                let shown = match at { .Some(loc) => thermite.Diag.at(d, loc), .None => d }
+                tmcli.err(thermite.Diag.text(shown))
+            }
+        }
+        return if ok { tmcli.EXIT_OK } else { tmcli.EXIT_FAILED }
     }
     if n == 1 && word == "plan" {
         let made = stage.plan()?

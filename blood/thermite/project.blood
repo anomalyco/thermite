@@ -20,6 +20,9 @@ const thermite.STARTER: str = "// A thermite program: plain JavaScript that decl
 /// The same program as TypeScript: what thermite init --ts writes.
 const thermite.STARTER_TS: str = "// A thermite program: TypeScript that declares what should exist. Its types are taken off before it runs, and\n// nothing is compiled: an enum, a namespace and a constructor parameter that is a field are errors. Running it\n// changes nothing.\n//\n//   thermite plan --stage dev       what an apply would do\n//   thermite apply --stage dev      do it\n//   thermite status --stage dev     the stack's state and its outputs\n//   thermite schema                 the plugins this project pins, and what each has\n//   thermite destroy --stage dev    delete what the stage made\n//   thermite stage new prod         another stage: init made dev\n//   thermite reference              what a program can say, on one page\n//\n// thermite.lock pins the plugins named below: run \"thermite lock\" again when a source changes.\n// State is local, in .thermite/ at the project's root. Keep that folder out of version control.\n\n// The one global a program has.\ndeclare const thermite: any\n\ninterface Greeting {\n  path: string\n  content: string\n}\n\nconst random = thermite.plugin(\"thermite:random\")\nconst file = thermite.plugin(\"thermite:file\")\n\n// A value that doesn't exist until apply flows into what takes it.\nconst generated = random.Id(\"id\", { byteLength: 4 })\n\nconst greeting: Greeting = {\n  path: `out/$${thermite.stage}/hello.txt`,\n  content: `hello from $${thermite.stage}, $${generated.hex}\\n`,\n}\nconst hello = file.File(\"hello\", greeting)\n\n// The entry file exports the stack outputs.\nexport const path = hello.path as string\nexport const id = generated.hex as string\n"
 
+/// The same program as Blood: what thermite init --blood writes.
+const thermite.STARTER_BLOOD: str = "// plugin random \"thermite:random\"\n// plugin file \"thermite:file\"\n//\n// A thermite program: Blood that declares what should exist. Running it changes nothing.\n//\n//   thermite check                  typecheck the program without a stage or network\n//   thermite plan --stage dev       what an apply would do\n//   thermite apply --stage dev      do it\n//   thermite status --stage dev     the stack's state and its outputs\n//   thermite schema                 the plugins this project pins, and what each has\n//   thermite destroy --stage dev    delete what the stage made\n//   thermite stage new prod         another stage: init made dev\n//   thermite reference              what a program can say, on one page\n//\n// thermite.lock pins the plugins named above: run \"thermite lock\" again when a source changes.\n// State is local, in .thermite/ at the project's root. Keep that folder out of version control.\nnamespace stack\n\npub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanError } {\n    let stage = tm.Plan.stage()\n    let r = random.new()\n    let f = file.new()\n\n    // A value that doesn't exist until apply flows into what takes it.\n    let generated = random.id(r, \"id\", random.IdArgs { byte_length: 4u64 })\n\n    let hello = file.file(f, \"hello\", file.FileArgs {\n        path: tm.Ref\"out/$$stage/hello.txt\",\n        content: .Ref(tm.Ref\"hello from $$stage, $${generated.hex}\\n\"),\n    })\n\n    // The entry file returns the stack outputs.\n    tm.json_obj([\n        (\"path\", hello.path.to_wire()),\n        (\"id\", generated.hex.to_wire()),\n    ])\n}\n"
+
 /// The entry files of a stack: one of these.
 fn thermite.project_entries() -> Vec<str> { ["thermite.js", "thermite.ts", "thermite.blood"] }
 
@@ -834,8 +837,11 @@ priv fn thermite_project_identity(lock: thermite.Lock) -> jv.Json {
 /// thermite init: sets a directory up as a project with local state (api.md, section 5.2). It writes an entry file
 /// that runs as it is, pins its plugins in thermite.lock, which gives the project its ID and its name, and keeps the
 /// state folder out of version control. In a directory under a project it adds a stack to that project. It never
-/// overwrites a program. With "ts" the entry file is thermite.ts.
-pub fn thermite.Stack.init(target: thermite.Stack, ts: bool) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup } fails { thermite.Diag } {
+/// overwrites a program. With "ts" the entry file is thermite.ts; with "blood" it is thermite.blood.
+pub fn thermite.Stack.init(target: thermite.Stack, ts: bool, blood: bool = false) -> jv.Json needs { std.sys.Host, thermite.JournalCache, http.HostLookup } fails { thermite.Diag } {
+    if ts && blood {
+        fail thermite.diag("E_USAGE", "pass either --ts or --blood, not both", "run thermite init --ts or thermite init --blood")
+    }
     let dir = target.dir
     for entry in thermite.project_entries() {
         if thermite.store_exists(thermite.join(dir, entry)) {
@@ -846,8 +852,8 @@ pub fn thermite.Stack.init(target: thermite.Stack, ts: bool) -> jv.Json needs { 
     try { std.sys.Fs.make_dir_all(dir)? } catch {
         std.sys.IoError { kind, path } => fail thermite_project_init_failed(dir, std.sys.IoError { kind, path }),
     }
-    let name: str = if ts { "thermite.ts" } else { "thermite.js" }
-    let program: str = if ts { thermite.STARTER_TS } else { thermite.STARTER }
+    let name: str = if blood { "thermite.blood" } else if ts { "thermite.ts" } else { "thermite.js" }
+    let program: str = if blood { thermite.STARTER_BLOOD } else if ts { thermite.STARTER_TS } else { thermite.STARTER }
     let entry: str = thermite.join(dir, name)
     try { std.sys.Fs.write(entry, std.bytes.of_str(program))? } catch {
         std.sys.IoError { kind, path } => fail thermite_project_init_failed(entry, std.sys.IoError { kind, path }),
