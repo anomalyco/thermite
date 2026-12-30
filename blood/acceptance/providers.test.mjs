@@ -5,6 +5,7 @@ import { createHash, createHmac } from "node:crypto"
 import { handle as github } from "../../plugins/github/tests/fake.js"
 import { handle as latitude } from "../../plugins/latitude/tests/fake.js"
 import { handle as cloudflare } from "../../plugins/cloudflare/tests/fake.js"
+import { handle as aws } from "../../plugins/aws/tests/fake.js"
 import { loopback, project } from "./providers-fixture.mjs"
 
 function only(items) {
@@ -323,6 +324,59 @@ sso_role_name = Thermite
     const request = api.calls.find(r => r.method === "POST")
     signed(request, "static", "sts")
   })
+})
+
+test("AWS restXml: CloudFront distribution sends wrapper lists and nested cached methods", async t => {
+  const p = project(t, ["aws"])
+  const api = await loopback(t, (request, state) => aws(request, state))
+  Object.assign(p.env, {
+    AWS_ENDPOINT_URL: api.url,
+    AWS_ACCESS_KEY_ID: "AKIATHERMITEFAKE0001",
+    AWS_SECRET_ACCESS_KEY: "synthetic-key",
+  })
+  await p.start(`${awsSource}
+    const access = aws.cloudfront.OriginAccessControl("site", {
+      name: "thermite-site-access",
+      description: "made by the thermite tests",
+      originAccessControlOriginType: "s3",
+      signingBehavior: "always",
+      signingProtocol: "sigv4",
+    })
+    aws.cloudfront.Distribution("site", {
+      comment: "made by the thermite tests",
+      enabled: true,
+      aliases: ["cdn.example.test"],
+      origins: [{
+        originId: "site-origin",
+        domainName: "site-origin.s3.us-east-1.amazonaws.com",
+        originAccessControlId: access.id,
+        customHeaders: [{ name: "X-Thermite-Test", value: "yes" }],
+        s3OriginConfig: { originAccessIdentity: "" },
+      }],
+      defaultCacheBehavior: {
+        targetOriginId: "site-origin",
+        viewerProtocolPolicy: "redirect-to-https",
+        allowedMethods: ["GET", "HEAD"],
+        cachedMethods: ["GET", "HEAD"],
+        cachePolicyId: "658327ea-f89d-4fab-a63d-7e88639e58f6",
+        compress: true,
+      },
+      restrictions: { geoRestriction: { restrictionType: "none", locations: [] } },
+      viewerCertificate: { cloudfrontDefaultCertificate: true },
+      priceClass: "PriceClass_100",
+    })`)
+  await p.stage("apply")
+  const create = only(api.calls.filter(r => r.method === "POST" && r.path === "/2020-05-31/distribution"))
+  const has = text => assert.ok(create.raw.includes(text), `missing ${text} in ${create.raw}`)
+  has("<Aliases><Quantity>1</Quantity><Items><CNAME>cdn.example.test</CNAME></Items></Aliases>")
+  has("<Origins><Quantity>1</Quantity><Items><Origin><Id>site-origin</Id>")
+  has("<DomainName>site-origin.s3.us-east-1.amazonaws.com</DomainName>")
+  has("<CustomHeaders><Quantity>1</Quantity><Items><OriginCustomHeader><HeaderName>X-Thermite-Test</HeaderName><HeaderValue>yes</HeaderValue></OriginCustomHeader></Items></CustomHeaders>")
+  has("<OriginAccessControlId>origin-")
+  has("<AllowedMethods><Quantity>2</Quantity><Items><Method>GET</Method><Method>HEAD</Method></Items><CachedMethods><Quantity>2</Quantity><Items><Method>GET</Method><Method>HEAD</Method></Items></CachedMethods></AllowedMethods>")
+  has("<Restrictions><GeoRestriction><RestrictionType>none</RestrictionType><Quantity>0</Quantity></GeoRestriction></Restrictions>")
+  await p.stage("destroy")
+  p.checkStore()
 })
 
 test("AWS: resource calls use the account verified for the deployment, not an unrelated environment identity", async t => {

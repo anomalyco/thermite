@@ -150,6 +150,173 @@ export function fromJson(shapes, ref, value, flat) {
 
 // ---- XML -----------------------------------------------------------------------------------------------------------
 
+const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
+
+// The word parts of a member name, so camelCase/PascalCase and model initialisms compare as tokens.
+function xmlNameTokens(text) {
+  return String(text)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.toLowerCase())
+}
+
+function xmlNameScore(member, key) {
+  const left = xmlNameTokens(member)
+  const right = xmlNameTokens(key)
+  if (left.length === 0 || right.length === 0) return 0
+  if (left.join("") === right.join("")) return 1000
+  const ends = (longer, shorter) => shorter.length <= longer.length
+    && shorter.every((part, at) => longer[longer.length - shorter.length + at] === part)
+  if (ends(left, right) || ends(right, left)) return 100 + Math.min(left.length, right.length)
+  const subsequence = (longer, shorter) => {
+    let at = 0
+    for (const part of longer) if (part === shorter[at]) at++
+    return at === shorter.length
+  }
+  if (subsequence(left, right) || subsequence(right, left)) return 50 + Math.min(left.length, right.length)
+  return 0
+}
+
+function resolveXmlMember(members, key, filled) {
+  if (Object.hasOwn(members, key) && !filled.has(key)) return key
+  let best = null
+  let bestScore = 0
+  let ties = 0
+  for (const member of Object.keys(members)) {
+    if (filled.has(member)) continue
+    const score = xmlNameScore(member, key)
+    if (score > bestScore) {
+      best = member
+      bestScore = score
+      ties = 1
+    } else if (score === bestScore && score > 0) {
+      ties++
+    }
+  }
+  return best !== null && ties === 1 ? best : null
+}
+
+// A CloudFront XML wrapper list is a structure of { Quantity, Items: list } (some also carry Enabled or
+// CachedMethods). Pulumi's schema flattens those wrappers to lists/objects, and the factory's prop tree leaves
+// those fields unmapped (or maps Items without Quantity). Normalize values from the Smithy shape before writing:
+// resolve camelCase-shape keys to model member names, wrap flattened arrays as { Quantity, Items }, fill the
+// count/Enabled flags, move flattened sibling fields (cachedMethods) into their wrapper, and omit empty Items
+// where the API says Quantity 0 may omit them.
+function xmlListWrapper(shapes, shape) {
+  if (shape === null || typeof shape !== "object" || shape.t !== "s" || !shape.m) return null
+  if (shape.m.Quantity === undefined || shape.m.Items === undefined) return null
+  const items = shapeOf(shapes, shape.m.Items.s)
+  return items !== null && typeof items === "object" && items.t === "l" ? items : null
+}
+
+function normalizeXmlObject(shapes, shape, value) {
+  const members = shape.m ?? {}
+  const wrapper = xmlListWrapper(shapes, shape)
+  let source = value
+  if (wrapper !== null && Array.isArray(value)) {
+    source = { Items: value }
+    if (members.Enabled !== undefined && source.Enabled === undefined) source.Enabled = value.length > 0
+  }
+  if (!isPlainObject(source)) return {}
+  const out = {}
+  const used = new Set()
+  // Exact model member names win (the factory's respelling trees already emit these).
+  for (const member of Object.keys(members)) {
+    if (Object.hasOwn(source, member) && source[member] !== undefined) {
+      out[member] = source[member]
+      used.add(member)
+    }
+  }
+  // Resolve remaining Pulumi-shaped keys to unfilled model members.
+  let leftovers = []
+  for (const key of Object.keys(source)) {
+    if (used.has(key) || source[key] === undefined) continue
+    const member = resolveXmlMember(members, key, new Set(Object.keys(out)))
+    if (member === null) {
+      leftovers.push([key, source[key]])
+    } else {
+      out[member] = source[key]
+      used.add(key)
+    }
+  }
+  // Some Pulumi fields are flattened out of a child wrapper (DefaultCacheBehavior.cachedMethods belongs in
+  // DefaultCacheBehavior.AllowedMethods.CachedMethods). Move such siblings under the one matching child.
+  const remaining = []
+  for (const [key, item] of leftovers) {
+    const candidates = []
+    for (const child of Object.keys(out)) {
+      const info = members[child]
+      if (info === undefined) continue
+      const target = shapeOf(shapes, info.s)
+      if (target === null || typeof target !== "object" || target.t !== "s" || !target.m) continue
+      const childKey = resolveXmlMember(target.m, key, new Set())
+      if (childKey !== null) candidates.push({ child, childKey, score: xmlNameScore(childKey, key) })
+    }
+    const best = candidates.reduce((top, entry) => entry.score > (top?.score ?? 0) ? entry : top, null)
+    const topCount = candidates.filter((entry) => entry.score === best?.score).length
+    if (best === null || topCount !== 1) {
+      remaining.push([key, item])
+      continue
+    }
+    const childShape = shapeOf(shapes, members[best.child].s)
+    let childValue = out[best.child]
+    if (Array.isArray(childValue)) {
+      if (xmlListWrapper(shapes, childShape) === null) {
+        remaining.push([key, item])
+        continue
+      }
+      childValue = { Quantity: childValue.length, Items: childValue }
+    } else if (isPlainObject(childValue)) {
+      childValue = { ...childValue }
+    } else {
+      remaining.push([key, item])
+      continue
+    }
+    if (Object.hasOwn(childValue, best.childKey) || !isPlainObject(childValue)) {
+      remaining.push([key, item])
+      continue
+    }
+    childValue[best.childKey] = item
+    out[best.child] = childValue
+  }
+  leftovers = remaining
+  if (wrapper !== null) {
+    if (out.Items === undefined && leftovers.length > 0) {
+      const itemShape = shapeOf(shapes, wrapper.i)
+      if (itemShape !== null && typeof itemShape === "object" && itemShape.t === "s" && itemShape.m) {
+        const item = {}
+        let matched = true
+        for (const [key, value] of leftovers) {
+          const member = resolveXmlMember(itemShape.m, key, new Set(Object.keys(item)))
+          if (member === null) {
+            matched = false
+            break
+          }
+          item[member] = value
+        }
+        if (matched) {
+          out.Items = [item]
+          leftovers = []
+        }
+      } else if (leftovers.length === 1 && Array.isArray(leftovers[0][1])) {
+        out.Items = leftovers[0][1]
+        leftovers = []
+      }
+    }
+    if (out.Items !== undefined && !Array.isArray(out.Items)) out.Items = [out.Items]
+    if (out.Quantity === undefined || Array.isArray(out.Items)) {
+      out.Quantity = Array.isArray(out.Items) ? out.Items.length : 0
+    }
+    if (members.Enabled !== undefined && out.Enabled === undefined) {
+      out.Enabled = Array.isArray(out.Items) && out.Items.length > 0
+    }
+    if (Array.isArray(out.Items) && out.Items.length === 0) delete out.Items
+  }
+  return out
+}
+
 // The elements of a value of a shape, under an element named "name".
 function xmlOf(shapes, ref, value, name, namespace) {
   if (value === null || value === undefined) return ""
@@ -164,15 +331,16 @@ function xmlOf(shapes, ref, value, name, namespace) {
     const entries = Object.entries(value).map(([key, item]) => "<entry>" + xmlOf(shapes, "S", key, shape.kx ?? "key") + xmlOf(shapes, shape.v, item, shape.vx ?? "value") + "</entry>").join("")
     return open(name) + entries + "</" + name + ">"
   }
+  const normalized = normalizeXmlObject(shapes, shape, value)
   let inner = ""
   for (const [member, info] of Object.entries(shape.m)) {
-    if (value[member] === undefined || (info.l !== undefined && info.l !== "payload")) continue
+    if (normalized[member] === undefined || (info.l !== undefined && info.l !== "payload")) continue
     const element = info.x ?? member
     const target = shapeOf(shapes, info.s)
     if (info.f === 1 && typeof target === "object" && target.t === "l") {
-      for (const item of value[member]) inner += xmlOf(shapes, target.i, item, element)
-    } else if (info.s === "T") inner += "<" + element + ">" + scalarIn("T", value[member], info.tf, "xml") + "</" + element + ">"
-    else inner += xmlOf(shapes, info.s, value[member], element)
+      for (const item of normalized[member]) inner += xmlOf(shapes, target.i, item, element)
+    } else if (info.s === "T") inner += "<" + element + ">" + scalarIn("T", normalized[member], info.tf, "xml") + "</" + element + ">"
+    else inner += xmlOf(shapes, info.s, normalized[member], element)
   }
   return open(name) + inner + "</" + name + ">"
 }
