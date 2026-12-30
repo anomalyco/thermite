@@ -147,21 +147,21 @@ priv fn kv_destroy(api: CfApi, req: Destroy<KvProps, KvOutputs>) needs { tm.Http
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// resource.blood + @derive(std.Json) + SecretField tests
+// resource.blood + @derive(std.Json) + tm.Secret tests
 // ---------------------------------------------------------------------------
 
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct CredProps {
-    api_token: SecretField
+    api_token: tm.Secret
     @std.Json(omit_empty: true)
     note: Option<str> = .None
     retries: u64 = 3u64
     extra: Option<str> = .None
 }
 
-test "SecretField and @derive(std.Json) Option/default/rename_all" {
-    let p = CredProps { api_token: SecretField.from_id(42u64) }
+test "tm.Secret and @derive(std.Json) Option/default/rename_all" {
+    let p = CredProps { api_token: tm.Secret.from_id(42u64) }
     let wire = std.json.encode(p)
     // `note` has omit_empty so it is omitted; `extra` does not, so it encodes as null.
     assert wire == r#"{"apiToken":{"$secret":42},"retries":3,"extra":null}"#
@@ -172,8 +172,8 @@ test "SecretField and @derive(std.Json) Option/default/rename_all" {
     assert decoded.api_token.to_wire().encode() == r#"{"$secret":42}"#
 
     // Rejects plain string or malformed marker.
-    let bad_str = try { let _ = std.json.decode<SecretField>(r#""nope""#)?; false } catch { _ => true }
-    let bad_extra = try { let _ = std.json.decode<SecretField>(r#"{"$secret":1,"x":2}"#)?; false } catch { _ => true }
+    let bad_str = try { let _ = std.json.decode<tm.Secret>(r#""nope""#)?; false } catch { _ => true }
+    let bad_extra = try { let _ = std.json.decode<tm.Secret>(r#"{"$secret":1,"x":2}"#)?; false } catch { _ => true }
     assert bad_str && bad_extra
 }
 

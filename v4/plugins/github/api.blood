@@ -12,14 +12,14 @@ priv const BACKOFF_MS: u64 = 500u64
 priv const MAX_WAIT_MS: u64 = 20_000u64
 priv const MAX_HOPS: u64 = 5u64
 
-priv struct Api {
+struct Api {
     owner: str
     token: std.json.Value
     via: str
     base: str
 }
 
-priv struct ReqOpts {
+struct ReqOpts {
     json: Option<std.json.Value> = .None
     query: Vec<(str, str)> = []
     accept: Option<str> = .None
@@ -29,36 +29,11 @@ priv struct ReqOpts {
     size: Option<u64> = .None
 }
 
-priv fn typed_err(tag: str, message: str) -> tm.DriverError {
-    tm.DriverError {
-        code: tag.clone(),
-        tag: tag.clone(),
-        message: message.clone(),
-        fix: .None,
-        transient: false,
-    }
-}
+priv fn typed_err(tag: str, message: str) -> tm.DriverError { tm.kit.typed(tag, message) }
+priv fn coded_err(code: str, message: str, fix: Option<str>) -> tm.DriverError { tm.kit.coded(code, message, fix) }
 
-priv fn typed_transient(tag: str, message: str) -> tm.DriverError {
-    tm.DriverError {
-        code: tag.clone(),
-        tag: tag.clone(),
-        message: message.clone(),
-        fix: .None,
-        transient: true,
-    }
-}
-
-priv fn coded_err(code: str, message: str, fix: Option<str>) -> tm.DriverError {
-    tm.DriverError.coded(code, message, fix)
-}
-
-priv fn is_idempotent(method: str) -> bool {
-    method == "GET" || method == "HEAD" || method == "PUT" || method == "PATCH" || method == "DELETE"
-}
-
-priv fn is_moved(status: u64) -> bool {
-    status == 301u64 || status == 302u64 || status == 307u64 || status == 308u64
+priv fn is_moved(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 307u16 || status == 308u16
 }
 
 priv fn is_busy(text: str) -> bool {
@@ -66,36 +41,12 @@ priv fn is_busy(text: str) -> bool {
         || text.contains("lock could not be acquired")
 }
 
-priv fn is_unanswered_error(e: tm.DriverError) -> bool {
-    e.code == "E_HTTP"
-        || e.code == "timed_out"
-        || e.code == "ETIMEDOUT"
-        || e.code == "TimeoutError"
-        || e.code == "unreachable"
-        || e.code == "ECONNREFUSED"
-        || e.code == "ECONNRESET"
-        || e.code == "ENOTFOUND"
-        || e.code == "network_error"
-        || e.message.starts_with("fetch failed")
-}
-
-priv fn find_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
-    for h in headers {
-        if std.text.eq_ignore_ascii_case(h.0, name) {
-            return .Some(h.1.clone())
-        }
-    }
-    .None
-}
-
 /// Credential chain: `config.token`, then `GITHUB_TOKEN`, then `GH_TOKEN`.
 priv fn credentials(config: std.json.Value) -> (std.json.Value, str) needs { tm.Env } fails { tm.DriverError } {
-    if obj_get(config, "token") is .Some(tok) {
+    if tm.kit.get(config, "token") is .Some(tok) {
         if tok.as_str() is .Some(s) {
-            if !s.is_empty() {
-                return (tok, "config token")
-            }
-        } else if is_marker(tok) {
+            if !s.is_empty() { return (tok, "config token") }
+        } else if tm.kit.is_marker(tok) {
             return (tok, "config token")
         }
     }
@@ -104,7 +55,7 @@ priv fn credentials(config: std.json.Value) -> (std.json.Value, str) needs { tm.
             return (sec.to_wire(), "env $name")
         }
     }
-    fail coded_err(
+    fail tm.kit.coded(
         "E_NO_CREDENTIALS",
         "there is no GitHub token: the plugin's config has no token, and neither GITHUB_TOKEN nor GH_TOKEN is set",
         .Some("set GITHUB_TOKEN in the environment, as with GITHUB_TOKEN=$$(gh auth token), or give the plugin token: a secret handle"),
@@ -114,114 +65,59 @@ priv fn credentials(config: std.json.Value) -> (std.json.Value, str) needs { tm.
 priv fn connect(config: std.json.Value) -> Api needs { tm.Env } fails { tm.DriverError } {
     let (token, via) = credentials(config)?
     let raw_base = tm.Env.get("GITHUB_API_URL")? ?? DEFAULT_API
-    let base = strip_trailing_slashes(raw_base)
-    let owner = obj_get_str(config, "owner") ?? ""
-    Api { owner, token, via, base }
+    let owner = tm.json_get_str(config, "owner") ?? ""
+    Api { owner, token, via, base: tm.kit.strip_trailing_slashes(raw_base) }
 }
 
-priv fn api_repo(api: Api, name: str, rest: str) -> str {
-    "/repos/${encode_uri_component(api.owner)}/${encode_uri_component(name)}$rest"
+fn Api.repo(api: Api, name: str, rest: str = "") -> str {
+    "/repos/${tm.kit.encode_uri_component(api.owner)}/${tm.kit.encode_uri_component(name)}$rest"
 }
 
-priv fn said(status: u64, body: std.json.Value) -> str {
-    if !is_plain(body) {
-        return "HTTP $status"
-    }
+priv fn said(status: u16, body: std.json.Value) -> str {
+    if !body.is_object() { return "HTTP $status" }
     let details: Vec<str> = []
-    if obj_get(body, "errors") is .Some(ev) {
+    if tm.kit.get(body, "errors") is .Some(ev) {
         if ev.is_array() {
-            for err in list_items(ev) {
+            for err in tm.kit.items(ev) {
                 if err.as_str() is .Some(s) {
-                    if !s.is_empty() {
-                        details.push(s)
-                    }
-                } else if is_plain(err) {
+                    if !s.is_empty() { details.push(s) }
+                } else if err.is_object() {
                     let parts: Vec<str> = []
                     for field in ["resource", "field", "code", "message"] {
-                        if obj_get_str(err, field) is .Some(p) {
-                            parts.push(p)
-                        }
+                        if tm.json_get_str(err, field) is .Some(p) { parts.push(p) }
                     }
                     let joined = std.text.join(parts, " ")
-                    if !joined.is_empty() {
-                        details.push(joined)
-                    }
+                    if !joined.is_empty() { details.push(joined) }
                 }
             }
         }
     }
-    let msg = obj_get_str(body, "message") ?? ""
-    if details.is_empty() {
-        "$status $msg"
-    } else {
-        "$status $msg (${std.text.join(details, "; ")})"
-    }
+    let msg = tm.json_get_str(body, "message") ?? ""
+    if details.is_empty() { "$status $msg" } else { "$status $msg (${std.text.join(details, "; ")})" }
 }
 
-priv fn failure(
-    what: str,
-    status: u64,
-    headers: Vec<(str, str)>,
-    body: std.json.Value,
-    codes: std.json.Value,
-) -> tm.DriverError {
+priv fn failure(what: str, resp: tm.HttpResponse, body: std.json.Value, codes: std.json.Value) -> tm.DriverError {
+    let status = resp.status
     let message = "GitHub answered $what with ${said(status, body)}"
-    if is_plain(codes) {
-        for pair in obj_entries(codes) {
+    if codes.is_object() {
+        for pair in tm.kit.entries(codes) {
             if message.contains(pair.0) {
-                if pair.1.as_str() is .Some(tag) {
-                    return typed_err(tag, message)
-                }
+                if pair.1.as_str() is .Some(tag) { return tm.kit.typed(tag, message) }
             }
         }
     }
-    if is_busy(message) {
-        return typed_transient("github.Busy", message)
+    if is_busy(message) { return tm.kit.transient("github.Busy", message) }
+    let rem_zero = tm.kit.resp_header(resp, "x-ratelimit-remaining") == .Some("0")
+    let has_retry_after = tm.kit.resp_header(resp, "retry-after") is .Some(_)
+    if status == 429u16 || (status == 403u16 && (rem_zero || has_retry_after)) {
+        return tm.kit.transient("github.RateLimited", message)
     }
-    let rem_zero = find_header(headers, "x-ratelimit-remaining") == .Some("0")
-    let has_retry_after = find_header(headers, "retry-after") is .Some(_)
-    let limited = status == 429u64 || (status == 403u64 && (rem_zero || has_retry_after))
-    if limited { return typed_transient("github.RateLimited", message) }
-    if status >= 500u64 { return typed_transient("github.Unavailable", message) }
-    if status == 401u64 { return typed_err("github.Unauthorized", "$message. The token in use is not one GitHub takes") }
-    if status == 403u64 { return typed_err("github.Forbidden", "$message. The token in use is not allowed to do this: it may lack a scope, such as delete_repo for deleting a repository") }
-    if status == 404u64 { return typed_err("github.NotFound", message) }
-    if status == 409u64 { return typed_err("github.Conflict", message) }
-    typed_err("github.Invalid", message)
-}
-
-priv fn random_jitter() -> f64 needs { tm.Crypto } fails { tm.DriverError } {
-    let bs = tm.Crypto.random_bytes(4u64)?
-    let b0 = if bs.len() > 0u64 { bs[0u64].to_u64() } else { 0u64 }
-    let b1 = if bs.len() > 1u64 { bs[1u64].to_u64() } else { 0u64 }
-    let b2 = if bs.len() > 2u64 { bs[2u64].to_u64() } else { 0u64 }
-    let b3 = if bs.len() > 3u64 { bs[3u64].to_u64() } else { 0u64 }
-    let n = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
-    n.to_f64() / 4294967296.0
-}
-
-priv fn pause_retry(attempt: u64, asked_ms: Option<u64>) needs { tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let jitter = random_jitter()?
-    let shift = if attempt <= 1u64 { 0u64 } else { std.num.min(attempt - 1u64, 20u64) }
-    let factor = 1u64 << shift
-    let backoff = (BACKOFF_MS * factor).to_f64() * (0.5 + jitter)
-    let wait_ms = match asked_ms {
-        .Some(ms) => std.num.min(MAX_WAIT_MS, ms),
-        .None => std.num.min(MAX_WAIT_MS, backoff.to_u64()),
-    }
-    tm.Clock.sleep_ms(wait_ms)?
-}
-
-priv fn build_url(base: str, path: str, query: Vec<(str, str)>) -> str {
-    if query.is_empty() {
-        return "$base$path"
-    }
-    let parts: Vec<str> = Vec.with_capacity<str>(query.len())
-    for pair in query {
-        parts.push("${encode_uri_component(pair.0)}=${encode_uri_component(pair.1)}")
-    }
-    let sep = if path.contains("?") { "&" } else { "?" }
-    "$base$path$sep${std.text.join(parts, "&")}"
+    if status >= 500u16 { return tm.kit.transient("github.Unavailable", message) }
+    if status == 401u16 { return tm.kit.typed("github.Unauthorized", "$message. The token in use is not one GitHub takes") }
+    if status == 403u16 { return tm.kit.typed("github.Forbidden", "$message. The token in use is not allowed to do this: it may lack a scope, such as delete_repo for deleting a repository") }
+    if status == 404u16 { return tm.kit.typed("github.NotFound", message) }
+    if status == 409u16 { return tm.kit.typed("github.Conflict", message) }
+    tm.kit.typed("github.Invalid", message)
 }
 
 /// One HTTP request with retries and same-origin redirect following.
@@ -234,19 +130,19 @@ priv fn api_request(
 ) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let accept = opts.accept ?? "application/vnd.github+json"
     let headers: Vec<(str, std.json.Value)> = [
-        ("authorization", bearer_value(api.token)),
+        tm.kit.bearer_header(api.token),
         ("accept", tm.json_str(accept)),
         ("x-github-api-version", tm.json_str(API_VERSION)),
     ]
     let body: Option<std.json.Value> = match opts.json {
         .Some(jv) => {
             headers.push(("content-type", tm.json_str("application/json")))
-            .Some(encode_json_body(jv))
+            .Some(tm.kit.encode_body(jv))
         }
         .None => .None,
     }
     let what = "$method $path"
-    let url = build_url(api.base, path, opts.query)
+    let url = tm.kit.append_query(api.base, path, opts.query)
     let base_origin = url_origin(api.base)
     let attempt = 1u64
     let hops = 0u64
@@ -259,33 +155,23 @@ priv fn api_request(
             seal: opts.seal.clone(),
             redirect: .Some("manual"),
         }
-        let fetched: Result<tm.HttpResponse, tm.DriverError> = try {
-            .Ok(tm.Http.fetch(req)?)
-        } catch {
-            e => .Err(e)
-        }
+        let fetched: Result<tm.HttpResponse, tm.DriverError> = try { tm.Http.fetch(req)? }
         let resp = match fetched {
             .Ok(r) => r,
             .Err(e) => {
-                if !is_unanswered_error(e) {
-                    fail e
-                }
-                if attempt < MAX_ATTEMPTS && is_idempotent(method) {
-                    pause_retry(attempt, .None)?
+                if !tm.kit.is_unanswered(e) { fail e }
+                if attempt < MAX_ATTEMPTS && tm.kit.is_idempotent(method) {
+                    tm.kit.backoff_sleep(attempt, .None, BACKOFF_MS, MAX_WAIT_MS)?
                     attempt += 1u64
                     continue
                 }
-                fail typed_transient("github.Unavailable", "$what got no answer: ${e.message}")
+                fail tm.kit.transient("github.Unavailable", "$what got no answer: ${e.message}")
             }
         }
-        let status = resp.status.to_u64()
-        let text = match resp.body {
-            .Str { value: s } => s.clone(),
-            .Null => "",
-            _ => resp.body.encode(),
-        }
+        let status = resp.status
+        let text = tm.kit.resp_text(resp)
         if is_moved(status) && hops < MAX_HOPS {
-            if find_header(resp.headers, "location") is .Some(onward) {
+            if tm.kit.resp_header(resp, "location") is .Some(onward) {
                 if resolve_url(url, onward) is .Some(next_url) {
                     if url_origin(next_url) == base_origin && base_origin is .Some(_) {
                         url = next_url
@@ -295,58 +181,61 @@ priv fn api_request(
                 }
             }
         }
-        let occupied = (status == 409u64 || status == 422u64) && is_busy(text)
-        let retry_after = find_header(resp.headers, "retry-after")
-        let exhausted = status == 403u64 && find_header(resp.headers, "x-ratelimit-remaining") == .Some("0")
-        let waits = occupied || status == 429u64 || (status == 403u64 && retry_after is .Some(_)) || exhausted
-        let again = waits || (status >= 500u64 && is_idempotent(method))
+        let occupied = (status == 409u16 || status == 422u16) && is_busy(text)
+        let retry_after = tm.kit.resp_header(resp, "retry-after")
+        let exhausted = status == 403u16 && tm.kit.resp_header(resp, "x-ratelimit-remaining") == .Some("0")
+        let waits = occupied || status == 429u16 || (status == 403u16 && retry_after is .Some(_)) || exhausted
+        let again = waits || (status >= 500u16 && tm.kit.is_idempotent(method))
         let limit = if occupied { MAX_BUSY_ATTEMPTS } else { MAX_ATTEMPTS }
         if again && attempt < limit {
             let asked_ms: Option<u64> = match retry_after {
-                .Some(ra) => parse_seconds_ms(ra),
-                .None => {
-                    if exhausted {
-                        match find_header(resp.headers, "x-ratelimit-reset") {
-                            .Some(rs) => match parse_f64_opt(rs) {
-                                .Some(reset_secs) => {
-                                    let now_secs = tm.Clock.now_ms()?.to_f64() / 1000.0
-                                    let diff = reset_secs - now_secs
-                                    let clamped = if diff <= 0.0 { 0.0 } else { diff * 1000.0 }
-                                    .Some(if clamped >= 1_000_000_000.0 { 1_000_000_000u64 } else { clamped.to_u64() })
-                                }
-                                .None => .None,
-                            },
+                .Some(ra) => tm.kit.parse_retry_after_ms(ra),
+                .None => if exhausted {
+                    match tm.kit.resp_header(resp, "x-ratelimit-reset") {
+                        .Some(rs) => match parse_f64_opt(rs) {
+                            .Some(reset_secs) => {
+                                let diff = reset_secs - (tm.Clock.now_ms()?.to_f64() / 1000.0)
+                                let clamped = if diff <= 0.0 { 0.0 } else { diff * 1000.0 }
+                                .Some(if clamped >= 1_000_000_000.0 { 1_000_000_000u64 } else { clamped.to_u64() })
+                            }
                             .None => .None,
-                        }
-                    } else {
-                        .None
+                        },
+                        .None => .None,
                     }
-                }
+                } else { .None },
             }
-            pause_retry(attempt, asked_ms)?
+            tm.kit.backoff_sleep_ms(attempt, asked_ms, BACKOFF_MS, MAX_WAIT_MS)?
             attempt += 1u64
             continue
         }
-        let parsed: std.json.Value = match resp.body {
-            .Str { value: s } => {
-                if s.is_empty() {
-                    std.json.Value.Null
-                } else {
-                    try { std.json.Value.parse(s)? } catch { _ => std.json.Value.Null }
-                }
-            }
-            .Null => std.json.Value.Null,
-            _ => resp.body.clone(),
+        let parsed = tm.kit.resp_json(resp)
+        if tm.kit.is_ok(status) {
+            return .Some(if parsed.is_null() { tm.kit.empty_obj() } else { parsed })
         }
-        if status >= 200u64 && status <= 299u64 {
-            return .Some(if parsed.is_null() { empty_obj() } else { parsed })
-        }
-        if opts.missing && status == 404u64 {
-            return .None
-        }
-        fail failure(what, status, resp.headers, parsed, opts.codes)
+        if opts.missing && status == 404u16 { return .None }
+        fail failure(what, resp, parsed, opts.codes)
     }
     .None
+}
+
+fn Api.request(
+    api: Api,
+    method: str,
+    path: str,
+    opts: ReqOpts = ReqOpts {},
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    api_request(api, method, path, opts)?
+}
+
+fn Api.get_opt<T: std.Json>(
+    api: Api,
+    path: str,
+    opts: ReqOpts = ReqOpts {},
+) -> Option<T> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let o = opts.clone()
+    o.missing = true
+    let .Some(raw) = api_request(api, "GET", path, o)? else { return .None }
+    .Some(tm.kit.decode_value<T>(raw, path)?)
 }
 
 /// Every item of a GitHub list, paged by `per_page` and `page`.
@@ -362,14 +251,11 @@ priv fn api_list(
     while page <= MAX_PAGES {
         let q: Vec<(str, str)> = []
         for pair in query {
-            if pair.0 != "per_page" && pair.0 != "page" {
-                q.push(pair.clone())
-            }
+            if pair.0 != "per_page" && pair.0 != "page" { q.push(pair.clone()) }
         }
         q.push(("per_page", "$size"))
         q.push(("page", "$page"))
         let page_opts = ReqOpts {
-            json: .None,
             query: q,
             accept: opts.accept.clone(),
             codes: opts.codes.clone(),
@@ -377,33 +263,14 @@ priv fn api_list(
             missing: opts.missing,
             size: opts.size,
         }
-        let ans = api_request(api, "GET", path, page_opts)?
-        let items: Vec<std.json.Value> = match ans {
-            .Some(a) => {
-                if a.is_array() {
-                    list_items(a)
-                } else if is_plain(a) {
-                    let lists: Vec<std.json.Value> = []
-                    for pair in obj_entries(a) {
-                        if pair.1.is_array() {
-                            lists.push(pair.1.clone())
-                        }
-                    }
-                    if lists.len() == 1u64 { list_items(lists[0u64]) } else { [] }
-                } else {
-                    []
-                }
-            }
+        let items = match api_request(api, "GET", path, page_opts)? {
+            .Some(a) => tm.kit.single_list_items(a),
             .None => [],
         }
         let count = items.len()
-        for item in items {
-            all.push(item.clone())
-        }
-        if count < size {
-            return all
-        }
+        for item in move items { all.push(move item) }
+        if count < size { return all }
         page += 1u64
     }
-    fail typed_err("github.Invalid", "GET $path has more than $MAX_PAGES pages")
+    fail tm.kit.typed("github.Invalid", "GET $path has more than $MAX_PAGES pages")
 }

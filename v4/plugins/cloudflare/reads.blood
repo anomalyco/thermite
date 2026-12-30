@@ -1,111 +1,43 @@
 /// Generic handler for factory-generated Cloudflare reads (port of `plugins/cloudflare/lib/reads.js`).
+/// Single-item reads delegate to `tm.kit.rest_read_one`; `many` reads handle Cloudflare's
+/// cursor/page `result_info` pagination and implicit `account.id` filter.
 namespace cloudflare
 
 priv const READS_MAX_PAGES: u64 = 100u64
-
-priv fn reads_placed(driver: std.json.Value, args: std.json.Value) -> std.json.Value {
-    let dargs = obj_get_nonnull(driver, "args") ?? empty_obj()
-    let o = std.json.object()
-    for pair in obj_entries(dargs) {
-        if obj_get_str(pair.1, "param") is .Some(param) {
-            if obj_get_nonnull(args, pair.0) is .Some(av) {
-                o.push(param, av)
-            }
-        }
-    }
-    o.finish()
-}
-
-priv fn reads_result_of(
-    driver: std.json.Value,
-    item: std.json.Value,
-    own: std.json.Value,
-    args: std.json.Value,
-) -> std.json.Value {
-    let fields = obj_get_nonnull(driver, "fields") ?? empty_obj()
-    let o = std.json.object()
-    for pair in obj_entries(fields) {
-        let from = pair.1
-        let val = if obj_get_bool(from, "own") == .Some(true) {
-            own.clone()
-        } else if obj_get_str(from, "arg") is .Some(arg_name) {
-            obj_get_or_null(args, arg_name)
-        } else {
-            let fname = obj_get_str(from, "field") ?? ""
-            match obj_get(item, fname) {
-                .Some(rv) => gen_from_wire(rv, obj_get(from, "tree")),
-                .None => std.json.Value.Null,
-            }
-        }
-        o.push(pair.0.clone(), val)
-    }
-    o.finish()
-}
-
-priv fn reads_one(
-    api: Api,
-    def: std.json.Value,
-    args: std.json.Value,
-    insists: bool,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let driver = obj_get_nonnull(def, "driver") ?? empty_obj()
-    let values = reads_placed(driver, args)
-    let fields = obj_get_nonnull(driver, "fields") ?? empty_obj()
-    let as_driver = obj_set(obj_set(driver, "props", fields), "outputs", empty_obj())
-    let as_def = tm.json_obj([("driver", as_driver), ("outputs", empty_obj())])
-    let lag = if insists { obj_get_u64(driver, "consistency") ?? 0u64 } else { 0u64 }
-    let until = tm.Clock.now_ms()? + lag
-    let item = std.json.Value.Null
-    let pause: u64 = 250u64
-    while true {
-        item = gen_read_item(api, as_def, values)?
-        if !item.is_null() || tm.Clock.now_ms()? + pause > until {
-            break
-        }
-        tm.Clock.sleep_ms(pause)?
-        pause = std.num.min(pause * 2u64, 2000u64)
-    }
-    if item.is_null() { return std.json.Value.Null }
-    let own = match obj_get_str(driver, "own") {
-        .Some(op) => tm.json_str(json_as_text(obj_get_or_null(values, op))),
-        .None => std.json.Value.Null,
-    }
-    reads_result_of(driver, item, own, args)
-}
 
 priv fn reads_many(
     api: Api,
     def: std.json.Value,
     args: std.json.Value,
 ) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let driver = obj_get_nonnull(def, "driver") ?? empty_obj()
-    let values = reads_placed(driver, args)
-    let dargs = obj_get_nonnull(driver, "args") ?? empty_obj()
+    let driver = tm.kit.get_nonnull(def, "driver") ?? tm.kit.empty_obj()
+    let values = tm.kit.rest_read_placed(driver, args)
+    let dargs = tm.kit.get_nonnull(driver, "args") ?? tm.kit.empty_obj()
     let query: Vec<(str, str)> = []
     let wants_acct = false
     let has_acct = false
-    for pair in obj_entries(dargs) {
-        if obj_get_str(pair.1, "query") is .Some(qname) {
+    for pair in tm.kit.entries(dargs) {
+        if tm.json_get_str(pair.1, "query") is .Some(qname) {
             if qname == "account.id" { wants_acct = true }
-            if obj_get_nonnull(args, pair.0) is .Some(av) {
+            if tm.kit.get_nonnull(args, pair.0) is .Some(av) {
                 if qname == "account.id" { has_acct = true }
-                query.push((qname, json_as_text(av)))
+                query.push((qname, tm.kit.as_text(av)))
             }
         }
     }
     if wants_acct && !has_acct && api.has_account {
         query.push(("account.id", api.account.clone()))
     }
-    let .Some(list_op) = gen_op_of(driver, "list") else {
+    let .Some(list_op) = tm.kit.rest_op_of(driver, "list") else {
         fail tm.DriverError.msg("generated read has no list op")
     }
-    let path = gen_fill(api, list_op.path, values)?
-    let paging = obj_get_nonnull(driver, "paging") ?? empty_obj()
-    let p_page = obj_get_str(paging, "page")
-    let p_per_page = obj_get_str(paging, "perPage")
-    let p_max = obj_get_u64(paging, "max")
-    let p_cursor = obj_get_str(paging, "cursor")
-    let codes = codes_from_json(obj_get_nonnull(driver, "errors"))
+    let path = tm.kit.rest_fill(cf_rest_config(api), list_op.path, values)?
+    let paging = tm.kit.get_nonnull(driver, "paging") ?? tm.kit.empty_obj()
+    let p_page = tm.json_get_str(paging, "page")
+    let p_per_page = tm.json_get_str(paging, "perPage")
+    let p_max = tm.json_get_u64(paging, "max")
+    let p_cursor = tm.json_get_str(paging, "cursor")
+    let codes = codes_from_json(tm.kit.get_nonnull(driver, "errors"))
 
     let all: Vec<std.json.Value> = []
     let cursor: Option<str> = .None
@@ -119,17 +51,15 @@ priv fn reads_many(
             if cursor is .Some(cv) { asked.push((ck.clone(), cv.clone())) }
         }
         let env = api_envelope(api, "GET", path, ReqOpts { query: asked, codes: codes.clone() })?
-        let items = list_result_items(env.result)
+        let items = tm.kit.single_list_items(env.result)
         let n = items.len()
-        for it in move items {
-            all.push(move it)
-        }
-        let next_opt: Option<str> = match obj_get_nonnull(env.info, "cursors") {
-            .Some(cs) => match obj_get_str(cs, "after") {
+        for it in move items { all.push(move it) }
+        let next_opt: Option<str> = match tm.kit.get_nonnull(env.info, "cursors") {
+            .Some(cs) => match tm.json_get_str(cs, "after") {
                 .Some(a) => .Some(a),
-                .None => obj_get_str(env.info, "cursor"),
+                .None => tm.json_get_str(env.info, "cursor"),
             },
-            .None => obj_get_str(env.info, "cursor"),
+            .None => tm.json_get_str(env.info, "cursor"),
         }
         if p_cursor is .Some(_) {
             if next_opt is .Some(next) {
@@ -140,30 +70,27 @@ priv fn reads_many(
             }
         }
         if p_page is .None || n == 0u64 { break }
-        let pages_opt: Option<u64> = match obj_get_u64(env.info, "total_pages") {
+        let pages_opt: Option<u64> = match tm.json_get_u64(env.info, "total_pages") {
             .Some(tp) => .Some(tp),
-            .None => match (obj_get_u64(env.info, "total_count"), p_max) {
+            .None => match (tm.json_get_u64(env.info, "total_count"), p_max) {
                 (.Some(tc), .Some(pm)) if pm > 0u64 => .Some((tc + pm - 1u64) / pm),
                 _ => .None,
             },
         }
         let done = match pages_opt {
             .Some(pages) => page >= pages,
-            .None => match p_max {
-                .Some(pm) => n < pm,
-                .None => true,
-            },
+            .None => match p_max { .Some(pm) => n < pm, .None => true },
         }
         if done { break }
     }
-    let id_field = obj_get_str(driver, "idField")
+    let id_field = tm.json_get_str(driver, "idField")
     let out: Vec<std.json.Value> = []
     for it in all {
-        let own = match id_field {
-            .Some(idf) => obj_get_or_null(it, idf),
-            .None => std.json.Value.Null,
+        let own: Option<std.json.Value> = match id_field {
+            .Some(idf) => tm.kit.get_nonnull(it, idf),
+            .None => .None,
         }
-        out.push(reads_result_of(driver, it, own, args))
+        out.push(tm.kit.rest_read_result(driver, it, own, args))
     }
     tm.json_list(out)
 }
@@ -173,15 +100,14 @@ priv fn generated_read_query(
     read_name: str,
     input: std.json.Value,
 ) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let def = obj_get_nonnull(input, "def") ?? empty_obj()
-    let driver = obj_get_nonnull(def, "driver") ?? empty_obj()
-    let args = obj_get_nonnull(input, "args") ?? empty_obj()
-    if obj_get_bool(driver, "many") == .Some(true) {
+    let def = tm.kit.get_nonnull(input, "def") ?? tm.kit.empty_obj()
+    let driver = tm.kit.get_nonnull(def, "driver") ?? tm.kit.empty_obj()
+    let args = tm.kit.get_nonnull(input, "args") ?? tm.kit.empty_obj()
+    if tm.json_get_bool(driver, "many") == .Some(true) {
         return reads_many(api, def, args)?
     }
-    let leaf = match str_rfind_byte(read_name, '.') {
-        .Some(dot) => str_slice(read_name, dot + 1u64, read_name.len()),
-        .None => read_name.clone(),
-    }
-    reads_one(api, def, args, leaf.starts_with("get"))?
+    let parts = std.text.split(read_name, ".")
+    let leaf = if parts.is_empty() { "" } else { parts[parts.len() - 1u64].clone() }
+    let cfg = cf_rest_config(api)
+    provide { CfRest(api) } { tm.kit.rest_read_one(cfg, def, args, leaf.starts_with("get"))? }
 }

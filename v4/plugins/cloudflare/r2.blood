@@ -4,101 +4,111 @@ namespace cloudflare
 priv const R2_DEFAULT_JURISDICTION: str = "default"
 priv const R2_RECREATION_BLOCKED: str = "10073"
 
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct R2Props {
+    name: Option<str> = .None
+    jurisdiction: Option<str> = .None
+    storage_class: Option<str> = .None
+    location: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct R2Outputs {
+    name: Option<str> = .None
+    location: Option<str> = .None
+    jurisdiction: Option<str> = .None
+    @std.Json(alias: "creation_date") creation_date: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct R2Wire {
+    name: Option<str> = .None
+    location: Option<str> = .None
+    jurisdiction: Option<str> = .None
+    storage_class: Option<str> = .None
+    creation_date: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct R2CreateBody {
+    name: str
+    @std.Json(omit_empty: true) location_hint: Option<str> = .None
+    @std.Json(omit_empty: true) storage_class: Option<str> = .None
+}
+
 priv fn r2_physical_of(jurisdiction: str, name: str) -> str {
     if jurisdiction == R2_DEFAULT_JURISDICTION { name.clone() } else { "$jurisdiction/$name" }
 }
 
 priv fn r2_parts(physical: str) -> (str, str) {
-    match str_find_byte(physical, '/') {
-        .Some(at) => (str_slice(physical, 0u64, at), str_slice(physical, at + 1u64, physical.len())),
+    match tm.kit.index_of_byte(physical, '/') {
+        .Some(at) => (tm.kit.slice(physical, 0u64, at), tm.kit.slice(physical, at + 1u64, physical.len())),
         .None => (R2_DEFAULT_JURISDICTION, physical.clone()),
     }
 }
 
 priv fn r2_scope(jurisdiction: str) -> Vec<(str, std.json.Value)> {
-    if jurisdiction == R2_DEFAULT_JURISDICTION {
-        []
-    } else {
-        [("cf-r2-jurisdiction", tm.json_str(jurisdiction))]
-    }
+    if jurisdiction == R2_DEFAULT_JURISDICTION { [] } else { [("cf-r2-jurisdiction", tm.json_str(jurisdiction))] }
 }
 
 priv fn r2_path(api: Api, name: str) -> str {
-    api_in_account(api, "/r2/buckets/${encode_uri_component(name)}")
+    api.in_account("/r2/buckets/${tm.kit.encode_uri_component(name)}")
 }
 
-priv fn r2_outputs(bucket: std.json.Value) -> std.json.Value {
-    tm.json_obj([
-        ("name", obj_get_or_null(bucket, "name")),
-        ("location", obj_get_or_null(bucket, "location")),
-        ("jurisdiction", obj_get_nonnull(bucket, "jurisdiction") ?? tm.json_str(R2_DEFAULT_JURISDICTION)),
-        ("creationDate", obj_get_or_null(bucket, "creation_date")),
-    ])
+priv fn r2_outputs(b: R2Wire) -> R2Outputs {
+    R2Outputs {
+        name: b.name.clone(),
+        location: b.location.clone(),
+        jurisdiction: .Some(b.jurisdiction.clone() ?? R2_DEFAULT_JURISDICTION),
+        creation_date: b.creation_date.clone(),
+    }
 }
 
-priv fn r2_ensure_class(
-    api: Api,
-    jurisdiction: str,
-    bucket: std.json.Value,
-    wanted: Option<str>,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+priv fn r2_ensure_class(api: Api, jurisdiction: str, bucket: R2Wire, wanted: Option<str>) -> R2Wire needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let .Some(w) = wanted else { return bucket.clone() }
-    if obj_get_str(bucket, "storage_class") == .Some(w.clone()) { return bucket.clone() }
+    if bucket.storage_class == .Some(w.clone()) { return bucket.clone() }
     let hdrs = r2_scope(jurisdiction)
     hdrs.push(("cf-r2-storage-class", tm.json_str(w)))
-    let name = obj_get_str(bucket, "name") ?? ""
-    api_request(api, "PATCH", r2_path(api, name), ReqOpts { headers: hdrs })?
+    let raw = api.request("PATCH", r2_path(api, bucket.name.clone() ?? ""), headers: hdrs)?
+    tm.kit.decode_value<R2Wire>(raw, "r2.patched")?
 }
 
 /// Extract the timestamp from `/blocked until (\S+?)\.?$/`.
 priv fn r2_blocked_until(message: str) -> Option<str> {
     let marker = "blocked until "
     let .Some(at) = str_find(message, marker) else { return .None }
-    let rest = str_slice(message, at + marker.len(), message.len())
+    let rest = tm.kit.slice(message, at + marker.len(), message.len())
     if rest.is_empty() { return .None }
     for i in 0u64..rest.len() {
         let b = rest.byte(i)
         if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return .None }
     }
-    let trimmed = strip_trailing_dot(rest)
+    let trimmed = tm.kit.strip_trailing_dot(rest)
     if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
-priv fn r2_post_bucket(
-    api: Api,
-    jurisdiction: str,
-    name: str,
-    props: std.json.Value,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let b = std.json.object()
-    b.push("name", tm.json_str(name))
-    if obj_get(props, "location") is .Some(loc) { b.push("locationHint", loc) }
-    if obj_get(props, "storageClass") is .Some(sc) { b.push("storageClass", sc) }
-    api_request(api, "POST", api_in_account(api, "/r2/buckets"), ReqOpts {
-        headers: r2_scope(jurisdiction),
-        json: .Some(b.finish()),
-        codes: [(R2_RECREATION_BLOCKED, "cloudflare.Conflict")],
+priv fn r2_post_bucket(api: Api, jurisdiction: str, name: str, props: R2Props) -> R2Wire needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let body = tm.kit.encode_value(R2CreateBody {
+        name: name.clone(),
+        location_hint: props.location.clone(),
+        storage_class: props.storage_class.clone(),
     })?
+    let raw = api.request("POST", api.in_account("/r2/buckets"), headers: r2_scope(jurisdiction), json: .Some(body), codes: [(R2_RECREATION_BLOCKED, "cloudflare.Conflict")])?
+    tm.kit.decode_value<R2Wire>(raw, "r2.created")?
 }
 
-priv fn r2_make_bucket(
-    api: Api,
-    jurisdiction: str,
-    name: str,
-    props: std.json.Value,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let first: Result<std.json.Value, tm.DriverError> = try {
-        r2_post_bucket(api, jurisdiction, name, props)?
-    }
+priv fn r2_make_bucket(api: Api, jurisdiction: str, name: str, props: R2Props) -> R2Wire needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let first: Result<R2Wire, tm.DriverError> = try { r2_post_bucket(api, jurisdiction, name, props)? }
     match first {
         .Ok(v) => v,
         .Err(err) => {
-            if err.tag != "cloudflare.Conflict" || !err.message.contains(R2_RECREATION_BLOCKED) {
-                fail err
-            }
+            if err.tag != "cloudflare.Conflict" || !err.message.contains(R2_RECREATION_BLOCKED) { fail err }
             let .Some(until_str) = r2_blocked_until(err.message) else { fail err }
             let now_ms = tm.Clock.now_ms()?.to_i64()
-            let wait_ms: u64 = match parse_iso8601_ms(until_str) {
+            let wait_ms: u64 = match tm.kit.parse_iso8601_ms(until_str) {
                 .Some(until_ms) => {
                     let diff = if until_ms > now_ms { until_ms - now_ms } else { 0i64 }
                     let total = diff + 1000i64
@@ -113,97 +123,76 @@ priv fn r2_make_bucket(
 }
 
 priv fn r2_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get_nonnull(input, "props") ?? empty_obj()
-    let prior = input_prior(input)
-    let physical = obj_get_str(input, "physical") ?? ""
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-
-    if op == "update" {
-        let (jurisdiction, name) = r2_parts(physical)
-        let live = api_request(api, "GET", r2_path(api, name), ReqOpts {
-            headers: r2_scope(jurisdiction),
-            missing: true,
-        })?
-        if live.is_null() {
-            fail coded_err("E_RESOURCE_GONE", "the bucket $name that this update expects no longer exists", .None)
+    let req = tm.kit.decode_apply<R2Props, R2Outputs>(input)?
+    if req.op == .Update {
+        let (jurisdiction, name) = r2_parts(req.physical)
+        let .Some(live) = api.get_opt<R2Wire>(r2_path(api, name), headers: r2_scope(jurisdiction))? else {
+            fail tm.kit.gone("the bucket $name that this update expects no longer exists")
         }
-        let wanted: Option<str> = match obj_get_str(props, "storageClass") {
-            .Some(sc) => .Some(sc),
-            .None => match prior {
-                .Some(pr) => {
-                    let inp = obj_get_nonnull(pr, "inputs") ?? empty_obj()
-                    if obj_has(inp, "storageClass") { .Some("Standard") } else { .None }
-                }
+        let wanted: Option<str> = match req.props.storage_class {
+            .Some(sc) => .Some(sc.clone()),
+            .None => match req.prior {
+                .Some(pr) => match pr.inputs {
+                    .Some(inp) if inp.storage_class is .Some(_) => .Some("Standard"),
+                    _ => .None,
+                },
                 .None => .None,
             },
         }
         let updated = r2_ensure_class(api, jurisdiction, live, wanted)?
-        return apply_result(physical, r2_outputs(updated))
+        return tm.kit.encode_applied(tm.kit.Applied { physical: req.physical, outputs: r2_outputs(updated) })?
     }
-
-    let name = obj_get_str(props, "name") ?? physical.clone()
-    let jurisdiction = obj_get_str(props, "jurisdiction") ?? R2_DEFAULT_JURISDICTION
-    let live = api_request(api, "GET", r2_path(api, name), ReqOpts {
-        headers: r2_scope(jurisdiction),
-        missing: true,
-    })?
-    if !live.is_null() && !recovering {
-        fail coded_err(
-            "E_OWNED",
+    let name = req.props.name.clone() ?? req.physical.clone()
+    let jurisdiction = req.props.jurisdiction.clone() ?? R2_DEFAULT_JURISDICTION
+    let live = api.get_opt<R2Wire>(r2_path(api, name), headers: r2_scope(jurisdiction))?
+    if live is .Some(_) && !req.recovering {
+        fail tm.kit.owned(
             "the account already has a bucket named $name, and this stack didn't make it",
-            .Some("adopt it with the option adopt: \"${r2_physical_of(jurisdiction, name)}\", or give this bucket another name"),
+            "adopt it with the option adopt: \"${r2_physical_of(jurisdiction, name)}\", or give this bucket another name",
         )
     }
-    let bucket = if live.is_null() {
-        r2_make_bucket(api, jurisdiction, name, props)?
-    } else {
-        r2_ensure_class(api, jurisdiction, live, obj_get_str(props, "storageClass"))?
+    let bucket = match live {
+        .None => r2_make_bucket(api, jurisdiction, name, req.props)?,
+        .Some(ex) => r2_ensure_class(api, jurisdiction, ex, req.props.storage_class.clone())?,
     }
-    apply_result(r2_physical_of(jurisdiction, name), r2_outputs(bucket))
+    tm.kit.encode_applied(tm.kit.Applied { physical: r2_physical_of(jurisdiction, name), outputs: r2_outputs(bucket) })?
 }
 
 priv fn r2_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let (jurisdiction, name) = r2_parts(physical)
-    let bucket = api_request(api, "GET", r2_path(api, name), ReqOpts {
-        headers: r2_scope(jurisdiction),
-        missing: true,
-    })?
-    if bucket.is_null() { return std.json.Value.Null }
-    let declared = match input_row(input) {
-        .Some(row) => obj_get_nonnull(row, "inputs") ?? empty_obj(),
-        .None => empty_obj(),
+    let req = tm.kit.decode_read<R2Props, R2Outputs>(input)?
+    let (jurisdiction, name) = r2_parts(req.physical)
+    let .Some(bucket) = api.get_opt<R2Wire>(r2_path(api, name), headers: r2_scope(jurisdiction))? else {
+        return std.json.Value.Null
     }
-    let loc = match obj_get_nonnull(declared, "location") {
-        .Some(dl) => dl,
-        .None => match obj_get(bucket, "location") {
-            .Some(bl) => tm.json_str(ascii_lower_str(json_as_text(bl))),
-            .None => std.json.Value.Null,
+    let decl_loc: Option<str> = match req.row {
+        .Some(row) => match row.inputs { .Some(inp) => inp.location, .None => .None },
+        .None => .None,
+    }
+    let loc: Option<str> = match decl_loc {
+        .Some(dl) => .Some(dl),
+        .None => match bucket.location { .Some(bl) => .Some(tm.kit.ascii_lower(bl)), .None => .None },
+    }
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: req.physical,
+        props: R2Props {
+            name: bucket.name.clone(),
+            jurisdiction: .Some(bucket.jurisdiction.clone() ?? R2_DEFAULT_JURISDICTION),
+            storage_class: bucket.storage_class.clone(),
+            location: loc,
         },
-    }
-    let props = tm.json_obj([
-        ("name", obj_get_or_null(bucket, "name")),
-        ("jurisdiction", obj_get_nonnull(bucket, "jurisdiction") ?? tm.json_str(R2_DEFAULT_JURISDICTION)),
-        ("storageClass", obj_get_or_null(bucket, "storage_class")),
-        ("location", loc),
-    ])
-    read_result(physical, props, r2_outputs(bucket))
+        outputs: r2_outputs(bucket),
+    }))?
 }
 
 priv fn r2_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let (jurisdiction, name) = r2_parts(physical)
+    let req = tm.kit.decode_destroy<R2Props, R2Outputs>(input)?
+    let (jurisdiction, name) = r2_parts(req.physical)
     let res: Result<std.json.Value, tm.DriverError> = try {
-        api_request(api, "DELETE", r2_path(api, name), ReqOpts {
-            headers: r2_scope(jurisdiction),
-            missing: true,
-            codes: [("10008", "cloudflare.r2.BucketNotEmpty")],
-        })?
+        api.request("DELETE", r2_path(api, name), headers: r2_scope(jurisdiction), missing: true, codes: [("10008", "cloudflare.r2.BucketNotEmpty")])?
     }
     if res is .Err(err) {
         if err.tag != "cloudflare.r2.BucketNotEmpty" { fail err }
-        fail typed_err(
+        fail tm.kit.typed(
             err.tag,
             "the bucket $name still holds objects, and Cloudflare deletes a bucket only when it is empty. Delete its objects and run the command again, or keep the bucket with the option retain: true",
         )

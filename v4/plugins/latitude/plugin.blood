@@ -62,21 +62,21 @@ pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, t
     generic_apply(api, input)?
 }
 
-pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
     require_generic_type(input)?
     let config = obj_get(input, "config") ?? empty_obj()
     let api = connect(config)?
     generic_read(api, input)?
 }
 
-pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
     require_generic_type(input)?
     let config = obj_get(input, "config") ?? empty_obj()
     let api = connect(config)?
     generic_destroy(api, input)?
 }
 
-pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
     let read_name = obj_get_str(input, "read") ?? "undefined"
     if !is_generic(input) {
         fail tm.DriverError.msg("the latitude plugin's driver has no read $read_name")

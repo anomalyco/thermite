@@ -143,6 +143,25 @@ fn thermite.v4_sdk_wasm_files() -> Vec<thermite.EmbeddedFile> needs { std.sys.Fs
     thermite.embedded_v4_sdk_wasm()
 }
 
+fn thermite.v4_kit_files() -> Vec<thermite.EmbeddedFile> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("THERMITE_V4_DIR") is .Some(v4dir) {
+        let out: Vec<thermite.EmbeddedFile> = []
+        ws_collect_blood_dir(thermite.join(v4dir, "kit"), "", mut out)
+        if out.len() > 0 { return out }
+    }
+    thermite.embedded_v4_kit()
+}
+
+priv fn ws_needs_kit(files: [tm.host.SourceFile]) -> bool {
+    for i in 0..files.len() {
+        if files[i].rel_path.ends_with("/package.blood") || files[i].rel_path == "package.blood" {
+            let text = std.text.from_utf8_lossy(files[i].content)
+            if text.contains("\"tm.kit\"") { return true }
+        }
+    }
+    false
+}
+
 fn thermite.v4_builtin_plugin_files(name: str) -> Option<Vec<thermite.EmbeddedFile>> needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var_non_empty("THERMITE_V4_DIR") is .Some(v4dir) {
         let dir = thermite.join(thermite.join(v4dir, "plugins"), name)
@@ -568,6 +587,10 @@ fn thermite.compile_wasm_program(
         .Ok(.None) => {},
         .Err(msg) => return .Err(thermite.Diag.at(thermite.diag("E_PROGRAM", msg, "define pub fn plan() in thermite.blood"), "thermite.blood")),
     }
+    if ws_needs_kit(ws_files) {
+        ws_push_files(mut ws_files, "kit", thermite.v4_kit_files())
+        members.push("kit")
+    }
     ws_push_text(mut ws_files, "workspace.blood", ws_render_workspace(members))
 
     let spec = tm.host.CompileSpec {
@@ -634,6 +657,10 @@ fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str>
         },
         .Ok(.None) => {},
         .Err(msg) => return .Err(msg),
+    }
+    if ws_needs_kit(ws_files) {
+        ws_push_files(mut ws_files, "kit", thermite.v4_kit_files())
+        members.push("kit")
     }
     ws_push_text(mut ws_files, "workspace.blood", ws_render_workspace(members))
 

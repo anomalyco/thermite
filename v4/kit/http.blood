@@ -238,3 +238,37 @@ pub fn multipart_body(parts: Vec<Part>) -> std.json.Value {
     }
     tm.json_obj([(r#"$multipart"#, tm.json_list(items))])
 }
+
+/// Parse a numeric `Retry-After` header (seconds) into milliseconds (clamped to 1e9 ms).
+pub fn parse_retry_after_ms(raw: str) -> Option<u64> {
+    let secs = parse_nonneg_secs(raw)?
+    let ms = secs * 1000.0
+    .Some(if ms >= 1_000_000_000.0 { 1_000_000_000u64 } else { ms.to_u64() })
+}
+
+/// Sleep before retrying `attempt` (1-based), honoring an explicit `asked_ms` when present
+/// or falling back to jittered exponential backoff via `backoff_sleep`.
+pub fn backoff_sleep_ms(
+    attempt: u64,
+    asked_ms: Option<u64>,
+    base_ms: u64,
+    max_ms: u64,
+) needs { tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    match asked_ms {
+        .Some(ms) => tm.Clock.sleep_ms(std.num.min(max_ms, ms))?,
+        .None => backoff_sleep(attempt, .None, base_ms, max_ms)?,
+    }
+}
+
+/// Append percent-encoded `query` pairs to `"$base$path"`.
+pub fn append_query(base: str, path: str, query: Vec<(str, str)>) -> str {
+    if query.is_empty() {
+        return "$base$path"
+    }
+    let parts: Vec<str> = Vec.with_capacity<str>(query.len())
+    for pair in query {
+        parts.push("${encode_uri_component(pair.0)}=${encode_uri_component(pair.1)}")
+    }
+    let sep = if path.contains("?") { "&" } else { "?" }
+    "$base$path$sep${std.text.join(parts, "&")}"
+}

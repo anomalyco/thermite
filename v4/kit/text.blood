@@ -212,3 +212,66 @@ pub fn base64_encode_value(v: std.json.Value) -> Option<std.json.Value> needs { 
     }
     .None
 }
+
+/// Return an owned byte-range slice `s[start..end]` (caller ensures valid UTF-8 boundaries).
+pub fn slice(s: str, start: u64, end: u64) -> str {
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+/// Index of the first occurrence of ASCII byte `target` in `s`.
+pub fn index_of_byte(s: str, target: u8) -> Option<u64> {
+    let n = s.len()
+    let at = std.text.find_byte_in(s, 0u64, n, target)
+    if at < n { .Some(at) } else { .None }
+}
+
+/// Strip all trailing `'/'` bytes from `s`.
+pub fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    slice(s, 0u64, end)
+}
+
+/// Strip a single trailing `'.'` byte from `s` if present.
+pub fn strip_trailing_dot(s: str) -> str {
+    let n = s.len()
+    if n > 0u64 && s.byte(n - 1u64) == '.' {
+        slice(s, 0u64, n - 1u64)
+    } else {
+        s.clone()
+    }
+}
+
+/// Case-insensitive comparison of two JSON strings, ignoring a single trailing dot.
+pub fn same_text(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a.as_str(), b.as_str()) {
+        (.Some(sa), .Some(sb)) => strip_trailing_dot(ascii_lower(sa)) == strip_trailing_dot(ascii_lower(sb)),
+        _ => false,
+    }
+}
+
+/// Decode standard Base64 (ignoring ASCII whitespace) into a UTF-8 string.
+pub fn base64_decode_utf8(text: str) -> Option<str> {
+    let cleaned = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != 0x0bu8 && b != 0x0cu8 {
+            cleaned.push_byte(b)
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move cleaned)
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(raw, .Standard)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(bytes) = decoded else { return .None }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        _ => .None
+    }
+}

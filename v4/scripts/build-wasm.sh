@@ -190,6 +190,11 @@ if [ "$HAS_GUEST_PKG" -eq 0 ]; then
   } > "$STAGE/guest/package.blood"
 fi
 
+if find "$STAGE" -name 'package.blood' -type f -exec grep -q '"tm\.kit"' {} +; then
+  copy_blood_tree "$V4_ROOT/kit" "$STAGE/kit"
+  MEMBERS+=("\"kit\"")
+fi
+
 GUEST_SRCS=()
 while IFS= read -r f; do
   GUEST_SRCS+=("$f")

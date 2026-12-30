@@ -52,21 +52,19 @@ pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm
     }
 
     // Plugin sources and pinned commits live in `thermite.lock` (updated via `thermite lock`).
-    let aws_client = aws.new(aws.Config {})
+    let aws_client = aws.new(.{})
     let secret_ver = aws.secretsmanager.get_secret_version(
         aws_client,
-        aws.secretsmanager.GetSecretVersionArgs {
-            secret_id: "shop/$stage/STOREFRONT_TOKEN",
-        },
+        secret_id: "shop/$stage/STOREFRONT_TOKEN",
     )?
     // `secret_string` is a `tm.Secret` handle; raw bytes never enter Wasm memory.
     let storefront_token: tm.Secret = secret_ver.secret_string
 
-    let cf = cloudflare.new(cloudflare.Config {
-        account_id: .Some(target.account_id.clone()),
-    })
+    let cf = cloudflare.new(account_id: .Some(target.account_id.clone()))
 
-    let worker = cloudflare.workers.script(cf, "shop", cloudflare.workers.ScriptProps {
+    let worker = cloudflare.workers.script(
+        cf,
+        "shop",
         name: .Some(tm.Ref"${target.worker}"),
         code: .Some(tm.Plan.asset("./worker").to_wire()),
         compatibility_date: tm.Ref"2026-12-01",
@@ -76,30 +74,32 @@ pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm
             ("COLLECTION", .PlainText { text: tm.Ref"all" }),
             ("CURRENCY", .PlainText { text: tm.Ref"USD" }),
         ]),
-        observability: .Some(cloudflare.workers.ScriptObservability {
-            enabled: tm.Ref.lit<bool>(true),
-        }),
-    })
+        observability: .Some(.{ enabled: tm.Ref.lit<bool>(true) }),
+    )
 
-    let _ = cloudflare.workers.subdomain(cf, "shop", cloudflare.workers.SubdomainProps {
+    let _ = cloudflare.workers.subdomain(
+        cf,
+        "shop",
         script: worker.name,
         enabled: .Some(tm.Ref.lit<bool>(false)),
         previews_enabled: .Some(tm.Ref.lit<bool>(false)),
-    })
+    )
 
-    let zone = cloudflare.zones.get_zone(cf, cloudflare.zones.GetZoneArgs {
-        name: target.zone.clone(),
-    })?
-    let _ = cloudflare.workers.route(cf, "shop", cloudflare.workers.RouteProps {
+    let zone = cloudflare.zones.get_zone(cf, name: target.zone.clone())?
+    let _ = cloudflare.workers.route(
+        cf,
+        "shop",
         zone_id: tm.Ref"${zone.id}",
         pattern: tm.Ref"${target.zone}/shop",
         script: .Some(worker.name),
-    })
-    let _ = cloudflare.workers.route(cf, "shop-pages", cloudflare.workers.RouteProps {
+    )
+    let _ = cloudflare.workers.route(
+        cf,
+        "shop-pages",
         zone_id: tm.Ref"${zone.id}",
         pattern: tm.Ref"${target.zone}/shop/*",
         script: .Some(worker.name),
-    })
+    )
 
     tm.json_obj([
         ("url", tm.json_str("https://${target.zone}/shop")),

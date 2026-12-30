@@ -1,97 +1,90 @@
 /// `github.ActionsVariable` resource (mirrors `plugins/github/lib/variable.js`).
 namespace github
 
-priv fn var_path(repo: RepoHome, name: Option<str>) -> str {
-    match name {
-        .Some(n) => repo_at(repo, "/actions/variables/${encode_uri_component(n)}"),
-        .None => repo_at(repo, "/actions/variables"),
-    }
+@derive(Eq, std.Json)
+priv struct VarProps {
+    repository: Option<str> = .None
+    name: str = ""
+    value: Option<str> = .None
 }
 
-priv fn var_outputs(repo: RepoHome, v: std.json.Value) -> std.json.Value {
-    tm.json_obj([
-        ("createdAt", obj_get_non_null(v, "created_at") ?? std.json.Value.Null),
-        ("repositoryId", repo.id.clone()),
-    ])
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct VarOutputs {
+    created_at: Option<str> = .None
+    repository_id: Option<u64> = .None
 }
 
-priv fn var_apply(
-    api: Api,
-    input: std.json.Value,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get(input, "props") ?? empty_obj()
-    let physical = obj_get_str(input, "physical") ?? ""
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-    let name = if op == "update" { held_split(physical).1 } else { obj_get_str(props, "name") ?? "" }
-    let repo = home(api, input, "the variable $name")?
-    let live_opt = api_request(api, "GET", var_path(repo, .Some(name.clone())), ReqOpts { missing: true })?
-    if op == "update" && live_opt is .None {
-        fail coded_err("E_RESOURCE_GONE", "the variable $name of ${repo.name} that this update expects no longer exists", .None)
+@derive(Eq, std.Json)
+priv struct VarWire {
+    name: Option<str> = .None
+    value: Option<str> = .None
+    created_at: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct VarBody {
+    name: str
+    value: Option<str> = .None
+}
+
+priv fn var_path(repo: RepoHome, name: str = "") -> str {
+    repo_at(repo, if name.is_empty() { "/actions/variables" } else { "/actions/variables/${tm.kit.encode_uri_component(name)}" })
+}
+
+priv fn var_outputs(repo: RepoHome, v: VarWire) -> VarOutputs {
+    VarOutputs { created_at: v.created_at.clone(), repository_id: repo.id }
+}
+
+priv fn var_row_repo_id(row: Option<tm.kit.Prior<VarProps, VarOutputs>>) -> Option<u64> {
+    match row { .Some(r) => match r.outputs { .Some(o) => o.repository_id, .None => .None }, .None => .None }
+}
+
+priv fn var_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let req = tm.kit.decode_apply<VarProps, VarOutputs>(input)?
+    let name = if req.op == .Update { held_split(req.physical).1 } else { req.props.name.clone() }
+    let repo = home_for(api, req.op, req.props.repository.clone() ?? "", req.physical, var_row_repo_id(req.prior), "the variable $name")?
+    let live_opt = api.get_opt<VarWire>(var_path(repo, name))?
+    if req.op == .Update && live_opt is .None {
+        fail tm.kit.gone("the variable $name of ${repo.name} that this update expects no longer exists")
     }
-    if op == "create" && live_opt is .Some(_) && !recovering {
-        fail coded_err(
-            "E_OWNED",
+    if req.op == .Create && live_opt is .Some(_) && !req.recovering {
+        fail tm.kit.owned(
             "the repository ${repo.name} already has a variable named $name, and this stack didn't make it",
-            .Some("adopt it with the option adopt: \"${repo.name}/$name\", or give this variable another name"),
+            "adopt it with the option adopt: \"${repo.name}/$name\", or give this variable another name",
         )
     }
-    let want_val = obj_get(props, "value") ?? std.json.Value.Null
-    if live_opt is .Some(live) {
-        if opt_json_eq(obj_get(live, "value"), .Some(want_val.clone())) {
-            return tm.json_obj([
-                ("physical", tm.json_str("${repo.name}/$name")),
-                ("outputs", var_outputs(repo, live)),
-            ])
-        }
+    if live_opt is .Some(live) && live.value == req.props.value {
+        return tm.kit.encode_applied(tm.kit.Applied { physical: "${repo.name}/$name", outputs: var_outputs(repo, live) })?
     }
-    let payload = tm.json_obj([("name", tm.json_str(name)), ("value", want_val)])
+    let body = tm.kit.encode_value(VarBody { name: name.clone(), value: req.props.value.clone() })?
     if live_opt is .None {
-        let _ = api_request(api, "POST", var_path(repo, .None), ReqOpts { json: .Some(payload) })?
+        let _ = api.request("POST", var_path(repo), json: .Some(body))?
     } else {
-        let _ = api_request(api, "PATCH", var_path(repo, .Some(name.clone())), ReqOpts { json: .Some(payload) })?
+        let _ = api.request("PATCH", var_path(repo, name), json: .Some(body))?
     }
-    let got = api_request(api, "GET", var_path(repo, .Some(name.clone())), ReqOpts {})? ?? empty_obj()
-    tm.json_obj([
-        ("physical", tm.json_str("${repo.name}/$name")),
-        ("outputs", var_outputs(repo, got)),
-    ])
+    let raw = api.request("GET", var_path(repo, name))? ?? tm.kit.empty_obj()
+    let got = tm.kit.decode_value<VarWire>(raw, "variable.get")?
+    tm.kit.encode_applied(tm.kit.Applied { physical: "${repo.name}/$name", outputs: var_outputs(repo, got) })?
 }
 
-priv fn var_read(
-    api: Api,
-    input: std.json.Value,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let (named, name) = held_split(physical)
-    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
-        return std.json.Value.Null
-    }
-    let .Some(v) = api_request(api, "GET", var_path(repo, .Some(name.clone())), ReqOpts { missing: true })? else {
-        return std.json.Value.Null
-    }
-    let declared = declared_by(input)
-    let props = tm.json_obj([
-        ("repository", obj_get_non_null(declared, "repository") ?? tm.json_str(named)),
-        ("name", tm.json_str(name)),
-        ("value", obj_get(v, "value") ?? std.json.Value.Null),
-    ])
-    tm.json_obj([
-        ("physical", tm.json_str(physical)),
-        ("props", props),
-        ("outputs", var_outputs(repo, v)),
-    ])
+priv fn var_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let req = tm.kit.decode_read<VarProps, VarOutputs>(input)?
+    let (named, name) = held_split(req.physical)
+    let .Some(repo) = home_of_id(api, var_row_repo_id(req.row), req.physical)? else { return std.json.Value.Null }
+    let .Some(v) = api.get_opt<VarWire>(var_path(repo, name))? else { return std.json.Value.Null }
+    let repo_prop = match req.declared() { .Some(d) => d.repository ?? named, .None => named }
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: req.physical,
+        props: VarProps { repository: .Some(repo_prop), name, value: v.value.clone() },
+        outputs: var_outputs(repo, v),
+    }))?
 }
 
-priv fn var_destroy(
-    api: Api,
-    input: std.json.Value,
-) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
-        return std.json.Value.Null
-    }
-    let (_, name) = held_split(physical)
-    let _ = api_request(api, "DELETE", var_path(repo, .Some(name)), ReqOpts { missing: true })?
+priv fn var_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let req = tm.kit.decode_destroy<VarProps, VarOutputs>(input)?
+    let .Some(repo) = home_of_id(api, var_row_repo_id(req.row), req.physical)? else { return std.json.Value.Null }
+    let (_, name) = held_split(req.physical)
+    let _ = api.request("DELETE", var_path(repo, name), missing: true)?
     std.json.Value.Null
 }

@@ -2,90 +2,73 @@
 /// (mirrors `plugins/github/lib/held.js`).
 namespace github
 
+@derive(Eq, std.Json)
+priv struct RepoRef {
+    id: Option<u64> = .None
+    name: Option<str> = .None
+    full_name: Option<str> = .None
+}
+
 priv struct RepoHome {
-    id: std.json.Value
+    id: Option<u64>
     name: str
 }
 
+priv fn repo_id_text(id: Option<u64>) -> str {
+    match id { .Some(n) => "$n", .None => "null" }
+}
+
 priv fn repo_at(repo: RepoHome, rest: str) -> str {
-    "/repositories/${json_to_str(repo.id)}$rest"
+    "/repositories/${repo_id_text(repo.id)}$rest"
 }
 
 /// Split `"site/bug"` or `"site/docs/index.md"` at the first `"/"`.
 priv fn held_split(physical: str) -> (str, str) {
-    match index_of_byte(physical, '/') {
-        .Some(at) => {
-            let head: view str = physical[0u64..at]
-            let tail: view str = physical[(at + 1u64)..physical.len()]
-            (head.to_owned(), tail.to_owned())
-        }
+    match tm.kit.index_of_byte(physical, '/') {
+        .Some(at) => (tm.kit.slice(physical, 0u64, at), tm.kit.slice(physical, at + 1u64, physical.len())),
         .None => ("", physical.clone()),
     }
 }
 
-priv fn known_repo_id(row_opt: Option<std.json.Value>) -> Option<std.json.Value> {
-    let row = row_opt?
-    if !is_plain(row) { return .None }
-    let outs = obj_get(row, "outputs")?
-    if !is_plain(outs) { return .None }
-    let rid = obj_get(outs, "repositoryId")?
-    match rid {
-        .Number { .. } => .Some(rid),
-        _ => .None,
-    }
-}
-
-priv fn home(
+priv fn home_for(
     api: Api,
-    input: std.json.Value,
+    op: tm.kit.Op,
+    repo_name: str,
+    physical: str,
+    prior_repo_id: Option<u64>,
     what: str,
 ) -> RepoHome needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get(input, "props") ?? empty_obj()
-    let repo_name = obj_get_str(props, "repository") ?? ""
-    let physical = obj_get_str(input, "physical") ?? ""
-    let .Some(repo) = api_request(api, "GET", api_repo(api, repo_name, ""), ReqOpts { missing: true })? else {
-        fail typed_err("github.NotFound", "there is no repository ${api.owner}/$repo_name for $what")
+    let .Some(repo) = api.get_opt<RepoRef>(api.repo(repo_name))? else {
+        fail tm.kit.typed("github.NotFound", "there is no repository ${api.owner}/$repo_name for $what")
     }
-    let repo_id = obj_get(repo, "id") ?? std.json.Value.Null
-    if op == "update" {
-        let prev_id = known_repo_id(obj_get(input, "prior"))
+    if op == .Update {
+        let prev_id = prior_repo_id
         if prev_id is .None {
             let (old_name, _) = held_split(physical)
-            if api_request(api, "GET", api_repo(api, old_name, ""), ReqOpts { missing: true })? is .Some(before) {
-                prev_id = obj_get(before, "id")
+            if api.get_opt<RepoRef>(api.repo(old_name))? is .Some(before) {
+                prev_id = before.id
             }
         }
-        if prev_id is .Some(pid) {
-            if !json_eq(pid, repo_id) {
-                let full_name = obj_get_str(repo, "full_name") ?? "${api.owner}/$repo_name"
-                fail typed_err(
-                    "github.OtherRepository",
-                    "$what is in the repository with the ID ${json_to_str(pid)}, and the program now names $full_name (ID ${json_to_str(repo_id)}), which is another repository. Nothing moves from one repository to another: declare it under another ID, so that the plan shows this one deleted and a new one made",
-                )
-            }
+        if prev_id is .Some(pid) && repo.id != .Some(pid) {
+            let full_name = repo.full_name ?? "${api.owner}/$repo_name"
+            fail tm.kit.typed(
+                "github.OtherRepository",
+                "$what is in the repository with the ID $pid, and the program now names $full_name (ID ${repo_id_text(repo.id)}), which is another repository. Nothing moves from one repository to another: declare it under another ID, so that the plan shows this one deleted and a new one made",
+            )
         }
     }
-    RepoHome {
-        id: repo_id,
-        name: obj_get_str(repo, "name") ?? repo_name,
-    }
+    RepoHome { id: repo.id, name: repo.name ?? repo_name.clone() }
 }
 
-priv fn home_of_row(
+priv fn home_of_id(
     api: Api,
-    row_opt: Option<std.json.Value>,
+    known_id: Option<u64>,
     physical: str,
 ) -> Option<RepoHome> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    if known_repo_id(row_opt) is .Some(id) {
-        return .Some(RepoHome { id, name: "" })
+    if known_id is .Some(id) {
+        return .Some(RepoHome { id: .Some(id), name: "" })
     }
     let (named, _) = held_split(physical)
-    let .Some(repo) = api_request(api, "GET", api_repo(api, named, ""), ReqOpts { missing: true })? else {
-        return .None
-    }
-    .Some(RepoHome {
-        id: obj_get(repo, "id") ?? std.json.Value.Null,
-        name: obj_get_str(repo, "name") ?? named,
-    })
+    let .Some(repo) = api.get_opt<RepoRef>(api.repo(named))? else { return .None }
+    .Some(RepoHome { id: repo.id, name: repo.name ?? named })
 }

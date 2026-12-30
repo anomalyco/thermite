@@ -5,176 +5,36 @@ namespace aws
 // JSON & wire-marker helpers
 // ---------------------------------------------------------------------------
 
-fn empty_obj() -> std.json.Value {
-    std.json.object().finish()
-}
-
-fn empty_list() -> std.json.Value {
-    tm.json_list([])
-}
-
-fn j_str(s: str) -> std.json.Value {
-    tm.json_str(s)
-}
-
-fn j_bool(b: bool) -> std.json.Value {
-    tm.json_bool(b)
-}
-
-fn j_null() -> std.json.Value {
-    tm.json_null()
-}
-
-fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    tm.json_get_opt(v, key)
-}
-
-fn j_has(v: std.json.Value, key: str) -> bool {
-    v.get_view(key) is .Some(_)
-}
-
-fn j_str_field(v: std.json.Value, key: str) -> Option<str> {
-    tm.json_get_str(v, key)
-}
-
-fn j_bool_field(v: std.json.Value, key: str) -> Option<bool> {
-    tm.json_get_bool(v, key)
-}
-
-fn j_u64_field(v: std.json.Value, key: str) -> Option<u64> {
-    tm.json_get_u64(v, key)
-}
-
-fn j_i64_field(v: std.json.Value, key: str) -> Option<i64> {
-    tm.json_get_i64(v, key)
-}
-
+fn empty_obj() -> std.json.Value { tm.kit.empty_obj() }
+fn empty_list() -> std.json.Value { tm.kit.empty_list() }
+fn j_str(s: str) -> std.json.Value { tm.json_str(s) }
+fn j_bool(b: bool) -> std.json.Value { tm.json_bool(b) }
+fn j_null() -> std.json.Value { tm.json_null() }
+fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> { tm.kit.get(v, key) }
+fn j_has(v: std.json.Value, key: str) -> bool { tm.kit.has(v, key) }
+fn j_str_field(v: std.json.Value, key: str) -> Option<str> { tm.json_get_str(v, key) }
+fn j_bool_field(v: std.json.Value, key: str) -> Option<bool> { tm.json_get_bool(v, key) }
+fn j_u64_field(v: std.json.Value, key: str) -> Option<u64> { tm.json_get_u64(v, key) }
+fn j_i64_field(v: std.json.Value, key: str) -> Option<i64> { tm.json_get_i64(v, key) }
 fn j_f64_field(v: std.json.Value, key: str) -> Option<f64> {
-    match v.get_view(key) {
-        .Some(found) => found.as_f64(),
-        .None => .None,
-    }
+    match v.get_view(key) { .Some(found) => found.as_f64(), .None => .None }
 }
-
-fn j_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
-    let out: Vec<(str, std.json.Value)> = []
-    if v is .Object { keys, values } {
-        let n = std.buf.len(keys)
-        for i in 0u64..n {
-            out.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
-        }
-    }
-    out
-}
-
-fn j_keys(v: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
-    if v is .Object { keys, .. } {
-        let n = std.buf.len(keys)
-        for i in 0u64..n {
-            out.push(std.buf.get(keys, i).clone())
-        }
-    }
-    out
-}
-
-fn j_items(v: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    if v is .List { items } {
-        let n = std.buf.len(items)
-        for i in 0u64..n {
-            out.push(std.buf.get(items, i).clone())
-        }
-    }
-    out
-}
-
+fn j_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> { tm.kit.entries(v) }
+fn j_keys(v: std.json.Value) -> Vec<str> { tm.kit.keys(v) }
+fn j_items(v: std.json.Value) -> Vec<std.json.Value> { tm.kit.items(v) }
 fn j_str_list(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
-    if v is .List { items } {
-        let n = std.buf.len(items)
-        for i in 0u64..n {
-            if std.buf.get(items, i).as_str() is .Some(s) {
-                out.push(s)
-            }
-        }
+    for it in tm.kit.items(v) {
+        if it.as_str() is .Some(s) { out.push(s) }
     }
     out
 }
-
-fn j_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
-    let o = std.json.object()
-    let replaced = false
-    if obj is .Object { keys, values } {
-        let n = std.buf.len(keys)
-        for i in 0u64..n {
-            let k = std.buf.get(keys, i)
-            if k == key {
-                o.push(k, val.clone())
-                replaced = true
-            } else {
-                o.push(k, std.buf.get(values, i).clone())
-            }
-        }
-    }
-    if !replaced {
-        o.push(key, val.clone())
-    }
-    o.finish()
-}
-
-fn j_remove(obj: std.json.Value, key: str) -> std.json.Value {
-    let o = std.json.object()
-    if obj is .Object { keys, values } {
-        let n = std.buf.len(keys)
-        for i in 0u64..n {
-            let k = std.buf.get(keys, i)
-            if k != key {
-                o.push(k, std.buf.get(values, i).clone())
-            }
-        }
-    }
-    o.finish()
-}
-
-fn j_merge(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
-    let cur = base.clone()
-    for pair in j_entries(extra) {
-        cur = j_set(cur, pair.0, pair.1)
-    }
-    cur
-}
-
-fn j_is_number(v: std.json.Value) -> bool {
-    v is .Number { .. }
-}
-
-/// JavaScript-like `String(value)` for scalar JSON values.
-fn j_to_string(v: std.json.Value) -> str {
-    match v {
-        .Null => "null",
-        .Bool { value } => if value { "true" } else { "false" },
-        .Str { value } => value.clone(),
-        .Number { value } => value.text.clone(),
-        _ => v.encode(),
-    }
-}
-
-/// Whether `v` is a JSON object with any key starting with `$` (pending ref, secret, join, json, bytes, asset).
-fn is_marker(v: std.json.Value) -> bool {
-    match v {
-        .Object { keys, .. } => {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                if std.buf.get(keys, i).starts_with(r#"$"#) {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
+fn j_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value { tm.kit.set(obj, key, val) }
+fn j_remove(obj: std.json.Value, key: str) -> std.json.Value { tm.kit.without(obj, key) }
+fn j_merge(base: std.json.Value, extra: std.json.Value) -> std.json.Value { tm.kit.merge(base, extra) }
+fn j_is_number(v: std.json.Value) -> bool { v is .Number { .. } }
+fn j_to_string(v: std.json.Value) -> str { tm.kit.as_text(v) }
+fn is_marker(v: std.json.Value) -> bool { tm.kit.is_marker(v) }
 
 /// Whether `v` is `{"$secret": <u64>}` or `{"$join": [...]}` or `{"$json": ...}` or `{"$bytes": ...}`.
 fn secret_id_of(v: std.json.Value) -> Option<u64> {
@@ -214,44 +74,8 @@ fn is_present_secret(v: std.json.Value) -> bool {
     is_marker(v)
 }
 
-/// Whether `v` contains any `$`-prefixed marker object anywhere inside it.
-fn contains_marker(v: std.json.Value) -> bool {
-    match v {
-        .Object { keys, values } => {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                if std.buf.get(keys, i).starts_with(r#"$"#) {
-                    return true
-                }
-                if contains_marker(std.buf.get(values, i)) {
-                    return true
-                }
-            }
-            false
-        }
-        .List { items } => {
-            let n = std.buf.len(items)
-            for i in 0u64..n {
-                if contains_marker(std.buf.get(items, i)) {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Encode a JSON value as a wire body: plain JSON string when no secret markers are present,
-/// or `{"$json": value}` so the host renders and escapes secrets identically for `sha256_value`
-/// and `HTTP_FETCH`.
-fn encode_json_body(value: std.json.Value) -> std.json.Value {
-    if contains_marker(value) {
-        make_json_wire(value)
-    } else {
-        j_str(value.encode())
-    }
-}
+fn contains_marker(v: std.json.Value) -> bool { tm.kit.has_marker(v) }
+fn encode_json_body(value: std.json.Value) -> std.json.Value { tm.kit.encode_body(value) }
 
 /// Whether a wire body represents the empty byte sequence.
 fn is_empty_wire_body(v: std.json.Value) -> bool {
@@ -439,17 +263,8 @@ fn str_replace_first(s: str, from: str, to: str) -> str {
     }
 }
 
-fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        out.push_byte(std.text.ascii_lower(s.byte(i)))
-    }
-    out.to_str() ?? s.clone()
-}
-
-fn ascii_upper_byte(b: u8) -> u8 {
-    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
-}
+fn ascii_lower_str(s: str) -> str { tm.kit.ascii_lower(s) }
+fn ascii_upper_byte(b: u8) -> u8 { std.text.ascii_upper(b) }
 
 fn capitalize_str(s: str) -> str {
     if s.is_empty() { return "" }
@@ -471,13 +286,7 @@ fn lower_first_str(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-fn strip_trailing_slashes(s: str) -> str {
-    let end = s.len()
-    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
-        end -= 1u64
-    }
-    str_slice(s, 0u64, end)
-}
+fn strip_trailing_slashes(s: str) -> str { tm.kit.strip_trailing_slashes(s) }
 
 fn is_ascii_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
@@ -544,14 +353,7 @@ fn collapse_ws(s: str) -> str {
     out.to_str() ?? trimmed
 }
 
-fn truncate_utf8(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        s.clone()
-    } else {
-        let end = s.floor_char_boundary(max_bytes)
-        str_slice(s, 0u64, end)
-    }
-}
+fn truncate_utf8(s: str, max_bytes: u64) -> str { tm.kit.truncate_utf8(s, max_bytes) }
 
 fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
     ascii_lower_str(hay).contains(ascii_lower_str(needle))
@@ -570,21 +372,7 @@ fn str_cmp(a: str, b: str) -> i32 {
     if an < bn { -1i32 } else if an > bn { 1i32 } else { 0i32 }
 }
 
-fn sort_strings(mut xs: Vec<str>) {
-    let n = xs.len()
-    if n <= 1u64 { return }
-    let i = 1u64
-    while i < n {
-        let key = xs[i].clone()
-        let j = i
-        while j > 0u64 && str_cmp(xs[j - 1u64], key) > 0i32 {
-            xs[j] = xs[j - 1u64].clone()
-            j -= 1u64
-        }
-        xs[j] = key
-        i += 1u64
-    }
-}
+fn sort_strings(mut xs: Vec<str>) { std.slice.sort<str>(mut xs) }
 
 fn sort_str_pairs(mut xs: Vec<(str, str)>) {
     let n = xs.len()
@@ -665,21 +453,8 @@ fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) -> bool {
     }
 }
 
-/// RFC 3986 percent-encoding: leaves `[A-Za-z0-9\-._~]` (and `/` when `keep_slash` is true) intact.
 fn uri_encode(text: str, keep_slash: bool) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    for i in 0u64..text.len() {
-        let b = text.byte(i)
-        let safe = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || (keep_slash && b == 47u8)
-        if safe {
-            out.push_byte(b)
-        } else {
-            out.push_byte(37u8)
-            out.push_byte(hex_upper_digit((b >> 4) & 0x0fu8))
-            out.push_byte(hex_upper_digit(b & 0x0fu8))
-        }
-    }
-    out.to_str() ?? text.clone()
+    if keep_slash { tm.kit.encode_uri_path(text) } else { tm.kit.encode_uri_component(text) }
 }
 
 /// Percent-decode UTF-8 text; returns `text` unchanged on malformed escapes.
@@ -748,13 +523,7 @@ fn resp_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
     .None
 }
 
-/// Extract response body as UTF-8 text (handles both JSON string and pre-parsed JSON values).
-fn resp_body_text(resp: tm.HttpResponse) -> str {
-    match resp.body.as_str() {
-        .Some(s) => s,
-        .None => if resp.body.is_null() { "" } else { resp.body.encode() },
-    }
-}
+fn resp_body_text(resp: tm.HttpResponse) -> str { tm.kit.resp_text(resp) }
 
 /// Extract the 12-digit AWS account ID from an IAM ARN (`arn:aws[a-z-]*:iam::(\d{12}):...`).
 fn extract_arn_account(arn: str) -> Option<str> {
@@ -960,52 +729,15 @@ fn month_from_abbr(s: str) -> Option<u64> {
 fn parse_date_ms(raw: str) -> Option<i64> {
     let s = raw.trim()
     if s.len() >= 10u64 && is_ascii_digit(s.byte(0u64)) && s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8 {
-        let .Some(year) = try_parse_i64(str_slice(s, 0u64, 4u64)) else { return .None }
-        let .Some(month) = try_parse_u64(str_slice(s, 5u64, 7u64)) else { return .None }
-        let .Some(day) = try_parse_u64(str_slice(s, 8u64, 10u64)) else { return .None }
-        if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 { return .None }
         if s.len() == 10u64 {
-            return .Some(days_from_civil(year, month, day) * 86_400_000i64)
+            return tm.kit.parse_iso8601_ms("${s}T00:00:00Z")
         }
-        let sep = s.byte(10u64)
-        if (sep != 84u8 && sep != 116u8 && sep != 32u8) || s.len() < 19u64 { return .None }
-        if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 { return .None }
-        let .Some(hour) = try_parse_u64(str_slice(s, 11u64, 13u64)) else { return .None }
-        let .Some(minute) = try_parse_u64(str_slice(s, 14u64, 16u64)) else { return .None }
-        let .Some(second) = try_parse_u64(str_slice(s, 17u64, 19u64)) else { return .None }
-        let pos = 19u64
-        let millis = 0u64
-        if pos < s.len() && s.byte(pos) == 46u8 {
-            pos += 1u64
-            let start = pos
-            while pos < s.len() && is_ascii_digit(s.byte(pos)) {
-                pos += 1u64
-            }
-            let frac = str_slice(s, start, pos)
-            if frac.len() >= 3u64 {
-                millis = try_parse_u64(str_slice(frac, 0u64, 3u64)) ?? 0u64
-            } else if frac.len() == 2u64 {
-                millis = (try_parse_u64(frac) ?? 0u64) * 10u64
-            } else if frac.len() == 1u64 {
-                millis = (try_parse_u64(frac) ?? 0u64) * 100u64
-            }
+        if tm.kit.parse_iso8601_ms(s) is .Some(ms) { return .Some(ms) }
+        if s.ends_with("UTC") || s.ends_with("GMT") {
+            let stem = str_slice(s, 0u64, s.len() - 3u64).trim()
+            return tm.kit.parse_iso8601_ms("${stem}Z")
         }
-        let tz = str_slice(s, pos, s.len()).trim()
-        let offset_ms = 0i64
-        if tz.is_empty() || tz == "Z" || tz == "z" || tz == "UTC" || tz == "GMT" {
-            offset_ms = 0i64
-        } else if (tz.byte(0u64) == 43u8 || tz.byte(0u64) == 45u8) && (tz.len() == 6u64 || tz.len() == 5u64) {
-            let sign = if tz.byte(0u64) == 43u8 { 1i64 } else { -1i64 }
-            let .Some(oh) = try_parse_u64(str_slice(tz, 1u64, 3u64)) else { return .None }
-            let om_str = if tz.len() == 6u64 { str_slice(tz, 4u64, 6u64) } else { str_slice(tz, 3u64, 5u64) }
-            let .Some(om) = try_parse_u64(om_str) else { return .None }
-            offset_ms = sign * ((oh * 60u64 + om) * 60_000u64).to_i64()
-        } else {
-            return .None
-        }
-        let base = days_from_civil(year, month, day) * 86_400_000i64
-            + ((hour * 3600u64 + minute * 60u64 + second) * 1000u64 + millis).to_i64()
-        return .Some(base - offset_ms)
+        return .None
     }
     // RFC 7231: "Wed, 21 Oct 2015 07:28:00 GMT"
     if s.len() >= 25u64 && s.byte(3u64) == 44u8 && s.byte(4u64) == 32u8 {

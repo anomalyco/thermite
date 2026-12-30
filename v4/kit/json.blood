@@ -239,6 +239,7 @@ priv fn is_marker_key(k: str) -> bool {
         || k == r#"$multipart"#
         || k == r#"$ref"#
         || k == r#"$asset"#
+        || k == r#"$pending"#
 }
 
 /// Whether `v` is directly a Thermite wire marker object (any key in
@@ -338,4 +339,165 @@ pub fn like(declared: std.json.Value, live: std.json.Value) -> std.json.Value {
         }
     }
     o.finish()
+}
+
+/// Direct (non-dotted) key lookup on a JSON object.
+pub fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Direct (non-dotted) non-null key lookup on a JSON object.
+pub fn get_nonnull(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => if x.is_null() { .None } else { .Some(x.to_owned()) },
+        .None => .None,
+    }
+}
+
+/// Whether JSON object `v` contains `key` (even if its value is `null`).
+pub fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+/// Return the keys of a JSON object in insertion order (empty for non-objects).
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys: ks, .. } {
+        let n = std.buf.len(ks)
+        for i in 0u64..n {
+            out.push(std.buf.get(ks, i).clone())
+        }
+    }
+    out
+}
+
+/// Return `(key, value)` pairs of a JSON object in insertion order (empty for non-objects).
+pub fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys: ks, values: vs } {
+        let n = std.buf.len(ks)
+        for i in 0u64..n {
+            out.push((std.buf.get(ks, i).clone(), std.buf.get(vs, i).clone()))
+        }
+    }
+    out
+}
+
+/// Return the elements of a JSON array as a `Vec` (empty for non-arrays).
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items: xs } {
+        let n = std.buf.len(xs)
+        for i in 0u64..n {
+            out.push(std.buf.get(xs, i).clone())
+        }
+    }
+    out
+}
+
+/// Extract list items from an API result: the array itself, or the single array field of an object.
+pub fn single_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_array() {
+        return items(v)
+    }
+    if v.is_object() {
+        let found: Option<std.json.Value> = .None
+        let count: u64 = 0u64
+        for pair in entries(v) {
+            if pair.1.is_array() {
+                found = .Some(pair.1.clone())
+                count += 1u64
+            }
+        }
+        if count == 1u64 {
+            if found is .Some(arr) {
+                return items(arr)
+            }
+        }
+    }
+    []
+}
+
+/// Whether JSON array `v` contains string `needle`.
+pub fn list_contains_str(v: std.json.Value, needle: str) -> bool {
+    if v is .List { items: xs } {
+        let n = std.buf.len(xs)
+        for i in 0u64..n {
+            if std.buf.get(xs, i).as_str() == .Some(needle.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether JSON array `v` contains a value structurally equal to `needle`.
+pub fn list_contains(v: std.json.Value, needle: std.json.Value) -> bool {
+    if v is .List { items: xs } {
+        let n = std.buf.len(xs)
+        for i in 0u64..n {
+            if eq(std.buf.get(xs, i), needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Format a JSON value as plain text (matching JS `String(v)` for scalars, JSON otherwise).
+pub fn as_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => v.encode(),
+    }
+}
+
+/// Structural equality on optional JSON values (`.None != .Some(null)`).
+pub fn opt_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => eq(x, y),
+        _ => false,
+    }
+}
+
+/// Structural equality on optional JSON values treating `.None` and `.Some(null)` as equal.
+pub fn opt_eq_nullish(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    eq(a ?? std.json.Value.Null, b ?? std.json.Value.Null)
+}
+
+/// Whether two JSON arrays contain the same elements when sorted by `as_text`.
+pub fn same_sorted_list(a: std.json.Value, b: std.json.Value) -> bool {
+    if !a.is_array() || !b.is_array() { return false }
+    let va = items(a)
+    let vb = items(b)
+    if va.len() != vb.len() { return false }
+    va.sort_by { x, y => as_text(x).cmp(as_text(y)) }
+    vb.sort_by { x, y => as_text(x).cmp(as_text(y)) }
+    for i in 0u64..va.len() {
+        if !eq(va[i], vb[i]) { return false }
+    }
+    true
+}
+
+/// Return `row.inputs` (refresh) when `row` is an object, else `props` (adopt), else `{}`.
+pub fn declared_by(input: std.json.Value) -> std.json.Value {
+    if get_nonnull(input, "row") is .Some(row) {
+        if row.is_object() {
+            return match get_nonnull(row, "inputs") {
+                .Some(iv) => if iv.is_object() { iv } else { empty_obj() },
+                .None => empty_obj(),
+            }
+        }
+    }
+    match get_nonnull(input, "props") {
+        .Some(p) => if p.is_object() { p } else { empty_obj() },
+        .None => empty_obj(),
+    }
 }

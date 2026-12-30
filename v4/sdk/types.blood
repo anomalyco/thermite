@@ -427,6 +427,52 @@ impl ToJson for Secret {
     fn to_json(x: Secret) -> std.json.Value { Secret.to_wire(x) }
 }
 
+priv fn secret_token_of_value(v: std.json.Value) -> std.json.Token {
+    match v {
+        .Null => .Null,
+        .Bool { value } => if value { .True } else { .False },
+        .Number { .. } => .Number,
+        .Str { .. } => .Str,
+        .List { .. } => .OpenList,
+        .Object { .. } => .Open,
+    }
+}
+
+impl std.Json for Secret {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, r#"{"$secret":"#)
+        std.Json.to_json(x.id, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Secret fails { std.json.Bad } {
+        std.Json.from_json_at<Secret>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Secret fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let v = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        if v.is_object() && v.len() == 1u64 {
+            if json_get_u64(v, r#"$secret"#) is .Some(id) {
+                return Secret.from_id(id)
+            }
+        }
+        fail std.json.Bad {
+            at: start,
+            expected: r#"{"$secret": u64}"#,
+            found: secret_token_of_value(v),
+        }
+    }
+
+    fn absent() -> Secret fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64,
+            expected: r#"{"$secret": u64}"#,
+            found: .Missing,
+        }
+    }
+}
+
 /// Look up a named stack secret via `OP_SECRET_GET`.
 pub fn secret(name: str) -> Secret needs { Plan } {
     Secret.from_id(Plan.secret_get(name))

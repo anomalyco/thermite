@@ -1,4 +1,4 @@
-/// Typed boundary envelopes, `std.Json` <-> `std.json.Value` bridges, `SecretField`,
+/// Typed boundary envelopes, `std.Json` <-> `std.json.Value` bridges,
 /// and standard `tm.DriverError` constructors for handwritten Thermite v4 handlers.
 namespace tm.kit
 
@@ -8,82 +8,6 @@ namespace tm.kit
 pub enum Op {
     Create
     Update
-}
-
-/// Newtype wrapper around `tm.Secret` implementing `std.Json` for the wire marker
-/// `{"$secret": <u64>}` (needed in `tm.kit` because `impl std.Json for tm.Secret`
-/// would be an orphan impl outside `tm`).
-///
-/// Intentionally does NOT implement `Show`, matching `tm.Secret`.
-@derive(Copy, Eq)
-pub struct SecretField {
-    pub secret: tm.Secret
-}
-
-/// Wrap a `tm.Secret` in a `SecretField`.
-pub fn SecretField.new(secret: tm.Secret) -> SecretField {
-    SecretField { secret }
-}
-
-/// Wrap a raw host secret ID in a `SecretField`.
-pub fn SecretField.from_id(id: u64) -> SecretField {
-    SecretField { secret: tm.Secret.from_id(id) }
-}
-
-/// Return the raw host secret ID.
-pub fn SecretField.id(s: SecretField) -> u64 {
-    s.secret.id()
-}
-
-/// Encode as the wire marker `{"$secret": id}`.
-pub fn SecretField.to_wire(s: SecretField) -> std.json.Value {
-    s.secret.to_wire()
-}
-
-priv fn token_of_value(v: std.json.Value) -> std.json.Token {
-    match v {
-        .Null => .Null,
-        .Bool { value } => if value { .True } else { .False },
-        .Number { .. } => .Number,
-        .Str { .. } => .Str,
-        .List { .. } => .OpenList,
-        .Object { .. } => .Open,
-    }
-}
-
-impl std.Json for SecretField {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put(mut out, mut at, r#"{"$secret":"#)
-        std.Json.to_json(x.secret.id(), mut out, mut at)
-        std.json.put(mut out, mut at, "}")
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> SecretField fails { std.json.Bad } {
-        std.Json.from_json_at<SecretField>(bytes, mut at, 0u64)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SecretField fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        let v = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
-        if v.is_object() && v.len() == 1u64 {
-            if tm.json_get_u64(v, r#"$secret"#) is .Some(id) {
-                return SecretField.from_id(id)
-            }
-        }
-        fail std.json.Bad {
-            at: start,
-            expected: r#"{"$secret": u64}"#,
-            found: token_of_value(v),
-        }
-    }
-
-    fn absent() -> SecretField fails { std.json.Bad } {
-        fail std.json.Bad {
-            at: 0u64,
-            expected: r#"{"$secret": u64}"#,
-            found: .Missing,
-        }
-    }
 }
 
 /// Prior state row carried in `apply.prior`, `read.row`, or `destroy.row`.

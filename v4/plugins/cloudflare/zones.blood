@@ -1,11 +1,50 @@
 /// Zones and zone settings (port of `plugins/cloudflare/lib/zones.js`).
 namespace cloudflare
 
+@derive(Eq, std.Json)
+priv struct ZoneProps {
+    name: Option<str> = .None
+    @std.Json(rename: "type") kind: Option<str> = .None
+    paused: Option<bool> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ZoneOutputs {
+    id: Option<str> = .None
+    name_servers: Vec<str> = []
+    @std.Json(alias: "created_on") created_on: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct ZoneAccountRef { id: str }
+
+@derive(Eq, std.Json)
+priv struct ZoneCreateBody {
+    account: ZoneAccountRef
+    name: str
+    @std.Json(rename: "type", omit_empty: true) kind: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct ZonePausedBody { paused: bool }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SettingProps {
+    zone_id: Option<str> = .None
+    setting: Option<str> = .None
+    value: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SettingOutputs {
+    initial_value: std.json.Value = std.json.Value.Null
+}
+
 priv fn zone_codes() -> Vec<(str, str)> {
-    [
-        ("1061", "cloudflare.zones.ZoneExists"),
-        ("1099", "cloudflare.zones.NotRegistered"),
-    ]
+    [("1061", "cloudflare.zones.ZoneExists"), ("1099", "cloudflare.zones.NotRegistered")]
 }
 
 priv fn is_valid_zone_id(s: str) -> bool {
@@ -18,36 +57,28 @@ priv fn is_valid_zone_id(s: str) -> bool {
 
 priv fn zone_of(api: Api, zone_id_val: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let .Some(zone_id) = zone_id_val.as_str() else {
-        fail typed_err("cloudflare.NotFound", "${zone_id_val.encode()} is not a zone ID: read one with zones.getZone({ name }).id")
+        fail tm.kit.typed("cloudflare.NotFound", "${zone_id_val.encode()} is not a zone ID: read one with zones.getZone({ name }).id")
     }
     zone_of_str(api, zone_id)?
 }
 
 priv fn zone_of_str(api: Api, zone_id: str) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     if !is_valid_zone_id(zone_id) {
-        fail typed_err("cloudflare.NotFound", "${tm.json_str(zone_id).encode()} is not a zone ID: read one with zones.getZone({ name }).id")
+        fail tm.kit.typed("cloudflare.NotFound", "${tm.json_str(zone_id).encode()} is not a zone ID: read one with zones.getZone({ name }).id")
     }
     // Cloudflare answers 403 / 9109 for a zone that doesn't exist, as for one the token doesn't reach.
-    let z = api_request(api, "GET", "/zones/$zone_id", ReqOpts {
-        missing: true,
-        codes: [("9109", "cloudflare.NotFound")],
-    })?
-    if z.is_null() {
-        fail typed_err("cloudflare.NotFound", "there is no zone $zone_id")
-    }
-    let owner_opt: Option<str> = match obj_get_nonnull(z, "account") {
-        .Some(acct) => obj_get_str(acct, "id"),
-        .None => .None,
-    }
+    let z = api.request("GET", "/zones/$zone_id", missing: true, codes: [("9109", "cloudflare.NotFound")])?
+    if z.is_null() { fail tm.kit.typed("cloudflare.NotFound", "there is no zone $zone_id") }
+    let owner_opt = tm.kit.str_at(z, "account.id")
     let owner_matches = match owner_opt {
         .Some(ref_owner) => api.has_account && ref_owner == api.account,
         .None => !api.has_account,
     }
     if !owner_matches {
-        let zname = obj_get_str(z, "name") ?? ""
+        let zname = tm.json_get_str(z, "name") ?? ""
         let owner_shown = owner_opt ?? "undefined"
         let api_shown = if api.has_account { api.account.clone() } else { "undefined" }
-        fail typed_err(
+        fail tm.kit.typed(
             "cloudflare.WrongAccount",
             "the zone $zname ($zone_id) is in account $owner_shown, and this instance works in account $api_shown",
         )
@@ -56,29 +87,19 @@ priv fn zone_of_str(api: Api, zone_id: str) -> std.json.Value needs { tm.Http, t
 }
 
 priv fn zone_if_there(api: Api, zone_id: str) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    try {
-        .Some(zone_of_str(api, zone_id)?)
-    } catch {
-        e => {
-            if e.tag == "cloudflare.NotFound" {
-                .None
-            } else {
-                fail e
-            }
-        }
+    try { .Some(zone_of_str(api, zone_id)?) } catch {
+        e => if e.tag == "cloudflare.NotFound" { .None } else { fail e }
     }
 }
 
-priv fn in_zone(zone_id: str, id: str) -> str {
-    "$zone_id/$id"
-}
+priv fn in_zone(zone_id: str, id: str) -> str { "$zone_id/$id" }
 
 priv fn zone_parts(physical: str, what: str) -> (str, str) fails { tm.DriverError } {
-    match str_find_byte(physical, '/') {
+    match tm.kit.index_of_byte(physical, '/') {
         .Some(at) if at > 0u64 && at < physical.len() - 1u64 => {
-            (str_slice(physical, 0u64, at), str_slice(physical, at + 1u64, physical.len()))
+            (tm.kit.slice(physical, 0u64, at), tm.kit.slice(physical, at + 1u64, physical.len()))
         }
-        _ => fail typed_err(
+        _ => fail tm.kit.typed(
             "cloudflare.InvalidRequest",
             "the ID of $what is <zone ID>/<ID>, and this one is ${tm.json_str(physical).encode()}",
         ),
@@ -88,24 +109,19 @@ priv fn zone_parts(physical: str, what: str) -> (str, str) fails { tm.DriverErro
 /// `cloudflare.zones.getZone` and `cloudflare.zones.findZone`.
 priv fn zone_by_name(api: Api, args: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let q: Vec<(str, str)> = []
-    let wanted_name = obj_get_str(args, "name")
+    let wanted_name = tm.json_get_str(args, "name")
     if wanted_name is .Some(n) { q.push(("name", n.clone())) }
     if api.has_account { q.push(("account.id", api.account.clone())) }
-    let found = api_list(api, "/zones", q, ReqOpts {})?
-    for candidate in found {
-        if obj_get_str(candidate, "name") == wanted_name {
-            let acct_id = match obj_get_nonnull(candidate, "account") {
-                .Some(a) => obj_get_or_null(a, "id"),
-                .None => std.json.Value.Null,
-            }
+    for candidate in api.list("/zones", q)? {
+        if tm.json_get_str(candidate, "name") == wanted_name {
             return tm.json_obj([
                 ("id", obj_get_or_null(candidate, "id")),
                 ("name", obj_get_or_null(candidate, "name")),
                 ("status", obj_get_or_null(candidate, "status")),
                 ("type", obj_get_or_null(candidate, "type")),
-                ("paused", tm.json_bool(obj_get_bool(candidate, "paused") == .Some(true))),
-                ("nameServers", obj_get_nonnull(candidate, "name_servers") ?? empty_list()),
-                ("accountId", acct_id),
+                ("paused", tm.json_bool(tm.json_get_bool(candidate, "paused") == .Some(true))),
+                ("nameServers", tm.kit.get_nonnull(candidate, "name_servers") ?? tm.kit.empty_list()),
+                ("accountId", tm.kit.or_null(candidate, "account.id")),
             ])
         }
     }
@@ -114,223 +130,178 @@ priv fn zone_by_name(api: Api, args: std.json.Value) -> std.json.Value needs { t
 
 // ---- cloudflare.zones.Zone -------------------------------------------------
 
-priv fn zone_outputs(z: std.json.Value) -> std.json.Value {
-    tm.json_obj([
-        ("id", obj_get_or_null(z, "id")),
-        ("nameServers", obj_get_nonnull(z, "name_servers") ?? empty_list()),
-        ("createdOn", obj_get_or_null(z, "created_on")),
-    ])
+priv fn zone_outputs(z: std.json.Value) -> ZoneOutputs {
+    let ns: Vec<str> = []
+    if tm.kit.get_nonnull(z, "name_servers") is .Some(nv) {
+        for it in tm.kit.items(nv) { if it.as_str() is .Some(s) { ns.push(s) } }
+    }
+    ZoneOutputs { id: tm.json_get_str(z, "id"), name_servers: ns, created_on: tm.json_get_str(z, "created_on") }
 }
 
 priv fn zone_ensure_paused(api: Api, z: std.json.Value, wanted: Option<bool>) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let .Some(w) = wanted else { return z.clone() }
-    let is_paused = obj_get_bool(z, "paused") == .Some(true)
-    if is_paused == w { return z.clone() }
-    let id = obj_get_str(z, "id") ?? ""
-    api_request(api, "PATCH", "/zones/$id", ReqOpts {
-        json: .Some(tm.json_obj([("paused", tm.json_bool(w))])),
-    })?
+    if (tm.json_get_bool(z, "paused") == .Some(true)) == w { return z.clone() }
+    let id = tm.json_get_str(z, "id") ?? ""
+    let body = tm.kit.encode_value(ZonePausedBody { paused: w })?
+    api.request("PATCH", "/zones/$id", json: .Some(body))?
 }
 
 priv fn zone_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get_nonnull(input, "props") ?? empty_obj()
-    let prior = input_prior(input)
-    let physical = obj_get_str(input, "physical") ?? ""
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-    let name = obj_get_str(props, "name") ?? ""
-
-    if op == "update" {
-        let .Some(live) = zone_if_there(api, physical)? else {
-            fail coded_err("E_RESOURCE_GONE", "the zone $name ($physical) that this update expects no longer exists", .None)
+    let req = tm.kit.decode_apply<ZoneProps, ZoneOutputs>(input)?
+    let name = req.props.name.clone() ?? ""
+    if req.op == .Update {
+        let .Some(live) = zone_if_there(api, req.physical)? else {
+            fail tm.kit.gone("the zone $name (${req.physical}) that this update expects no longer exists")
         }
-        let wanted: Option<bool> = match obj_get_bool(props, "paused") {
+        let wanted: Option<bool> = match req.props.paused {
             .Some(b) => .Some(b),
-            .None => match prior {
-                .Some(pr) => {
-                    let inp = obj_get_nonnull(pr, "inputs") ?? empty_obj()
-                    if obj_has(inp, "paused") { .Some(false) } else { .None }
-                }
+            .None => match req.prior {
+                .Some(pr) => match pr.inputs { .Some(inp) if inp.paused is .Some(_) => .Some(false), _ => .None },
                 .None => .None,
             },
         }
         let updated = zone_ensure_paused(api, live, wanted)?
-        return apply_result(physical, zone_outputs(updated))
+        return tm.kit.encode_applied(tm.kit.Applied { physical: req.physical, outputs: zone_outputs(updated) })?
     }
-
     let q: Vec<(str, str)> = [("name", name.clone())]
     if api.has_account { q.push(("account.id", api.account.clone())) }
-    let list = api_list(api, "/zones", q, ReqOpts {})?
     let there: Option<std.json.Value> = .None
-    for z in list {
-        if obj_get_str(z, "name") == .Some(name.clone()) {
-            there = .Some(z.clone())
-            break
-        }
+    for z in api.list("/zones", q)? {
+        if tm.json_get_str(z, "name") == .Some(name.clone()) { there = .Some(z.clone()); break }
     }
-    if there is .Some(existing_z) {
-        if !recovering {
-            let eid = obj_get_str(existing_z, "id") ?? ""
-            fail coded_err(
-                "E_OWNED",
-                "the account already has the zone $name, and this stack didn't make it",
-                .Some("adopt it with the option adopt: \"$eid\""),
-            )
-        }
+    if there is .Some(ex) && !req.recovering {
+        let eid = tm.json_get_str(ex, "id") ?? ""
+        fail tm.kit.owned("the account already has the zone $name, and this stack didn't make it", "adopt it with the option adopt: \"$eid\"")
     }
     let made = match there {
-        .Some(existing_z) => existing_z,
+        .Some(ex) => ex,
         .None => {
-            let b = std.json.object()
-            b.push("account", tm.json_obj([("id", tm.json_str(api.account))]))
-            b.push("name", tm.json_str(name))
-            if obj_get(props, "type") is .Some(tv) {
-                b.push("type", tv)
-            }
-            api_request(api, "POST", "/zones", ReqOpts {
-                json: .Some(b.finish()),
-                codes: zone_codes(),
+            let body = tm.kit.encode_value(ZoneCreateBody {
+                account: ZoneAccountRef { id: api.account.clone() },
+                name,
+                kind: req.props.kind.clone(),
             })?
+            api.request("POST", "/zones", json: .Some(body), codes: zone_codes())?
         }
     }
-    let z = zone_ensure_paused(api, made, obj_get_bool(props, "paused"))?
-    let zid = obj_get_str(z, "id") ?? ""
-    apply_result(zid, zone_outputs(z))
+    let z = zone_ensure_paused(api, made, req.props.paused)?
+    let out = zone_outputs(z)
+    tm.kit.encode_applied(tm.kit.Applied { physical: out.id.clone() ?? "", outputs: out })?
 }
 
 priv fn zone_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let .Some(z) = zone_if_there(api, physical)? else { return std.json.Value.Null }
-    let props = tm.json_obj([
-        ("name", obj_get_or_null(z, "name")),
-        ("type", obj_get_or_null(z, "type")),
-        ("paused", tm.json_bool(obj_get_bool(z, "paused") == .Some(true))),
-    ])
-    read_result(physical, props, zone_outputs(z))
+    let req = tm.kit.decode_read<ZoneProps, ZoneOutputs>(input)?
+    let .Some(z) = zone_if_there(api, req.physical)? else { return std.json.Value.Null }
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: req.physical,
+        props: ZoneProps {
+            name: tm.json_get_str(z, "name"),
+            kind: tm.json_get_str(z, "type"),
+            paused: .Some(tm.json_get_bool(z, "paused") == .Some(true)),
+        },
+        outputs: zone_outputs(z),
+    }))?
 }
 
 priv fn zone_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    if zone_if_there(api, physical)? is .None { return std.json.Value.Null }
-    let _ = api_request(api, "DELETE", "/zones/$physical", ReqOpts { missing: true })?
+    let req = tm.kit.decode_destroy<ZoneProps, ZoneOutputs>(input)?
+    if zone_if_there(api, req.physical)? is .None { return std.json.Value.Null }
+    let _ = api.request("DELETE", "/zones/${req.physical}", missing: true)?
     std.json.Value.Null
 }
 
 // ---- cloudflare.zones.Setting ----------------------------------------------
 
 priv fn setting_path(zone_id: str, setting_name: str) -> str {
-    "/zones/$zone_id/settings/${encode_uri_component(setting_name)}"
+    "/zones/$zone_id/settings/${tm.kit.encode_uri_component(setting_name)}"
 }
 
 priv fn setting_settled(wanted: std.json.Value, live: std.json.Value) -> bool {
-    json_eq(shape_like(wanted, live), wanted)
+    tm.kit.eq(tm.kit.like(wanted, live), wanted)
 }
 
 priv fn setting_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get_nonnull(input, "props") ?? empty_obj()
-    let prior = input_prior(input)
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-
-    let z = zone_of(api, obj_get_or_null(props, "zoneId"))?
-    let zid = obj_get_str(z, "id") ?? ""
-    let setting_name = obj_get_str(props, "setting") ?? ""
+    let req = tm.kit.decode_apply<SettingProps, SettingOutputs>(input)?
+    let z = zone_of(api, tm.json_opt_str(req.props.zone_id))?
+    let zid = tm.json_get_str(z, "id") ?? ""
+    let setting_name = req.props.setting.clone() ?? ""
     let path = setting_path(zid, setting_name)
-    let live = api_request(api, "GET", path, ReqOpts {})?
+    let live = api.request("GET", path)?
     let live_val = obj_get_or_null(live, "value")
-
-    let kept: Option<std.json.Value> = if op == "update" {
-        match prior {
-            .Some(pr) => match obj_get(pr, "outputs") {
-                .Some(outs) => if is_plain(outs) { obj_get(outs, "initialValue") } else { .None },
-                .None => .None,
-            },
-            .None => .None,
-        }
-    } else {
-        .None
-    }
-    let wanted = rekey_snake(obj_get_or_null(props, "value"))
+    let kept: Option<std.json.Value> = if req.op == .Update {
+        match req.prior_outputs() { .Some(o) => .Some(o.initial_value), .None => .None }
+    } else { .None }
+    let wanted = rekey_snake(req.props.value.clone() ?? std.json.Value.Null)
     let is_settled = setting_settled(wanted, live_val)
-    let unknown = op == "create" && recovering && is_settled
+    let unknown = req.op == .Create && req.recovering && is_settled
     let initial = match kept {
         .Some(k) => k,
         .None => if unknown { std.json.Value.Null } else { rekey_camel(live_val) },
     }
     if !is_settled {
-        let _ = api_request(api, "PATCH", path, ReqOpts {
-            json: .Some(tm.json_obj([("value", wanted)])),
-        })?
+        let _ = api.request("PATCH", path, json: .Some(tm.json_obj([("value", wanted)])))?
     }
-    apply_result(in_zone(zid, setting_name), tm.json_obj([("initialValue", initial)]))
+    tm.kit.encode_applied(tm.kit.Applied {
+        physical: in_zone(zid, setting_name),
+        outputs: SettingOutputs { initial_value: initial },
+    })?
 }
 
 priv fn setting_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let (zone_id, setting_name) = zone_parts(physical, "a zone setting")?
-    let declared = declared_by(input)
-    if obj_get_str(declared, "zoneId") is .Some(dz) {
-        if dz != zone_id { return std.json.Value.Null }
-    }
-    if obj_get_str(declared, "setting") is .Some(ds) {
-        if ds != setting_name { return std.json.Value.Null }
+    let req = tm.kit.decode_read<SettingProps, SettingOutputs>(input)?
+    let (zone_id, setting_name) = zone_parts(req.physical, "a zone setting")?
+    let decl = req.declared()
+    if decl is .Some(d) {
+        if d.zone_id is .Some(dz) && dz != zone_id { return std.json.Value.Null }
+        if d.setting is .Some(ds) && ds != setting_name { return std.json.Value.Null }
     }
     if zone_if_there(api, zone_id)? is .None { return std.json.Value.Null }
-    let live = api_request(api, "GET", setting_path(zone_id, setting_name), ReqOpts { missing: true })?
+    let live = api.request("GET", setting_path(zone_id, setting_name), missing: true)?
     if live.is_null() { return std.json.Value.Null }
     let value = rekey_camel(obj_get_or_null(live, "value"))
-    let kept = match input_row(input) {
-        .Some(row) => match obj_get(row, "outputs") {
-            .Some(outs) => if is_plain(outs) { obj_get_or_null(outs, "initialValue") } else { std.json.Value.Null },
-            .None => std.json.Value.Null,
-        },
+    let kept = match req.row {
+        .Some(r) => match r.outputs { .Some(o) => o.initial_value, .None => std.json.Value.Null },
         .None => std.json.Value.Null,
     }
-    let out_val = match obj_get(declared, "value") {
-        .Some(dv) => shape_like(dv, value),
+    let out_val = match decl {
+        .Some(d) => match d.value { .Some(dv) => tm.kit.like(dv, value), .None => value },
         .None => value,
     }
-    let props = tm.json_obj([
-        ("zoneId", tm.json_str(zone_id)),
-        ("setting", tm.json_str(setting_name)),
-        ("value", out_val),
-    ])
-    read_result(physical, props, tm.json_obj([("initialValue", kept)]))
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: req.physical,
+        props: SettingProps { zone_id: .Some(zone_id), setting: .Some(setting_name), value: .Some(out_val) },
+        outputs: SettingOutputs { initial_value: kept },
+    }))?
 }
 
 priv fn setting_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let (zone_id, setting_name) = zone_parts(physical, "a zone setting")?
-    let initial_opt: Option<std.json.Value> = match input_row(input) {
-        .Some(row) => match obj_get(row, "outputs") {
-            .Some(outs) => if is_plain(outs) { obj_get_nonnull(outs, "initialValue") } else { .None },
-            .None => .None,
-        },
-        .None => .None,
+    let req = tm.kit.decode_destroy<SettingProps, SettingOutputs>(input)?
+    let (zone_id, setting_name) = zone_parts(req.physical, "a zone setting")?
+    let initial = match req.row {
+        .Some(r) => match r.outputs { .Some(o) => o.initial_value, .None => std.json.Value.Null },
+        .None => std.json.Value.Null,
     }
-    let .Some(initial) = initial_opt else { return std.json.Value.Null }
+    if initial.is_null() { return std.json.Value.Null }
     if zone_if_there(api, zone_id)? is .None { return std.json.Value.Null }
     let path = setting_path(zone_id, setting_name)
-    let live = api_request(api, "GET", path, ReqOpts { missing: true })?
+    let live = api.request("GET", path, missing: true)?
     if live.is_null() { return std.json.Value.Null }
     let wanted = rekey_snake(initial)
     if setting_settled(wanted, obj_get_or_null(live, "value")) { return std.json.Value.Null }
-    let _ = api_request(api, "PATCH", path, ReqOpts {
-        json: .Some(tm.json_obj([("value", wanted)])),
-    })?
+    let _ = api.request("PATCH", path, json: .Some(tm.json_obj([("value", wanted)])))?
     std.json.Value.Null
 }
 
 /// `cloudflare.zones.getSetting`.
 priv fn setting_of(api: Api, args: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let z = zone_of(api, obj_get_or_null(args, "zoneId"))?
-    let zid = obj_get_str(z, "id") ?? ""
-    let setting_name = obj_get_str(args, "setting") ?? ""
-    let live = api_request(api, "GET", setting_path(zid, setting_name), ReqOpts { missing: true })?
+    let zid = tm.json_get_str(z, "id") ?? ""
+    let setting_name = tm.json_get_str(args, "setting") ?? ""
+    let live = api.request("GET", setting_path(zid, setting_name), missing: true)?
     if live.is_null() { return std.json.Value.Null }
     tm.json_obj([
         ("id", obj_get_or_null(live, "id")),
         ("value", rekey_camel(obj_get_or_null(live, "value"))),
-        ("editable", tm.json_bool(obj_get_bool(live, "editable") != .Some(false))),
+        ("editable", tm.json_bool(tm.json_get_bool(live, "editable") != .Some(false))),
     ])
 }

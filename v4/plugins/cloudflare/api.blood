@@ -2,110 +2,18 @@
 ///
 /// Raw API tokens never enter Wasm memory: `config.apiToken` and
 /// `CLOUDFLARE_API_TOKEN` are kept as opaque `{"$secret": id}` (or `{"$join": ...}`)
-/// markers and sent as `Authorization: {"$join": ["Bearer ", token]}`.
+/// markers and sent via `tm.kit.bearer_header`.
 namespace cloudflare
 
 priv const CF_API_BASE: str = "https://api.cloudflare.com/client/v4"
 priv const CF_MAX_ATTEMPTS: u64 = 5u64
-priv const CF_BACKOFF_MS: f64 = 400.0
-priv const CF_MAX_WAIT_MS: f64 = 30000.0
+priv const CF_BACKOFF_MS: u64 = 400u64
+priv const CF_MAX_WAIT_MS: u64 = 30_000u64
 priv const CF_MAX_PAGES: u64 = 1000u64
 
-priv fn typed_err(tag: str, message: str) -> tm.DriverError {
-    tm.DriverError {
-        code: tag.clone(),
-        tag: tag.clone(),
-        message: message.clone(),
-        fix: .None,
-        transient: false,
-    }
-}
-
-priv fn typed_transient(tag: str, message: str) -> tm.DriverError {
-    tm.DriverError {
-        code: tag.clone(),
-        tag: tag.clone(),
-        message: message.clone(),
-        fix: .None,
-        transient: true,
-    }
-}
-
-priv fn coded_err(code: str, message: str, fix: Option<str>) -> tm.DriverError {
-    tm.DriverError.coded(code, message, fix)
-}
-
-priv fn is_idempotent(method: str) -> bool {
-    method == "GET" || method == "HEAD" || method == "PUT" || method == "PATCH" || method == "DELETE"
-}
-
-priv fn is_http_ok(status: u16) -> bool {
-    status >= 200u16 && status <= 299u16
-}
-
-priv fn resp_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
-    for h in headers {
-        if std.text.eq_ignore_ascii_case(h.0, name) {
-            return .Some(h.1.clone())
-        }
-    }
-    .None
-}
-
-priv fn resp_body_text(resp: tm.HttpResponse) -> str {
-    match resp.body {
-        .Str { value } => value.clone(),
-        .Null => "",
-        _ => resp.body.encode(),
-    }
-}
-
-priv fn resp_body_bytes(resp: tm.HttpResponse) -> Vec<u8> {
-    if resp.body is .Str { value } {
-        return std.bytes.of_str(value)
-    }
-    if resp.body.get_view(r#"$bytes"#) is .Some(bv) {
-        if bv.as_str() is .Some(b64) {
-            let decoded: Option<Vec<u8>> = try {
-                .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?)
-            } catch {
-                _ => .None,
-            }
-            if decoded is .Some(bs) { return bs }
-        }
-    }
-    if resp.body.is_null() { return [] }
-    std.bytes.of_str(resp.body.encode())
-}
-
-/// Build `"Bearer " + token`, preserving secret-handle markers via `{"$join": ["Bearer ", token]}`.
-priv fn bearer_value(token: std.json.Value) -> std.json.Value {
-    match token.as_str() {
-        .Some(s) => tm.json_str("Bearer $s"),
-        .None => tm.json_obj([
-            (r#"$join"#, tm.json_list([tm.json_str("Bearer "), token.clone()])),
-        ]),
-    }
-}
-
-/// Build one part object for `{"$multipart": [...]}`.
-priv fn multipart_part(
-    name: str,
-    filename: Option<str>,
-    content_type: Option<str>,
-    data: std.json.Value,
-) -> std.json.Value {
-    let o = std.json.object()
-    o.push("name", tm.json_str(name))
-    if filename is .Some(f) {
-        o.push("filename", tm.json_str(f))
-    }
-    if content_type is .Some(ct) {
-        o.push("contentType", tm.json_str(ct))
-    }
-    o.push("data", data)
-    o.finish()
-}
+priv fn typed_err(tag: str, message: str) -> tm.DriverError { tm.kit.typed(tag, message) }
+priv fn typed_transient(tag: str, message: str) -> tm.DriverError { tm.kit.transient(tag, message) }
+priv fn coded_err(code: str, message: str, fix: Option<str>) -> tm.DriverError { tm.kit.coded(code, message, fix) }
 
 priv struct Credentials {
     token: std.json.Value
@@ -114,26 +22,24 @@ priv struct Credentials {
 
 /// Credential chain: `config.apiToken`, then `CLOUDFLARE_API_TOKEN` from `tm.Env.get_secret`.
 priv fn credentials(config: std.json.Value) -> Credentials needs { tm.Env } fails { tm.DriverError } {
-    if obj_get_nonnull(config, "apiToken") is .Some(tok) {
+    if tm.kit.get_nonnull(config, "apiToken") is .Some(tok) {
         if tok.as_str() is .Some(s) {
-            if !s.is_empty() {
-                return Credentials { token: tm.json_str(s), via: "config apiToken" }
-            }
-        } else if is_marker(tok) {
+            if !s.is_empty() { return Credentials { token: tm.json_str(s), via: "config apiToken" } }
+        } else if tm.kit.is_marker(tok) {
             return Credentials { token: tok, via: "config apiToken" }
         }
     }
     if tm.Env.get_secret("CLOUDFLARE_API_TOKEN")? is .Some(sec) {
         return Credentials { token: sec.to_wire(), via: "env CLOUDFLARE_API_TOKEN" }
     }
-    fail coded_err(
+    fail tm.kit.coded(
         "E_NO_CREDENTIALS",
         "there is no Cloudflare API token: the plugin's config has no apiToken, and CLOUDFLARE_API_TOKEN is not set",
         .Some("set CLOUDFLARE_API_TOKEN in the environment, or give the plugin apiToken: a secret handle, such as thermite.secret(\"cloudflare\")"),
     )
 }
 
-priv struct Api {
+struct Api {
     base: str
     account: str
     has_account: bool
@@ -144,22 +50,25 @@ priv struct Api {
 priv fn api_connect(config: std.json.Value) -> Api needs { tm.Env } fails { tm.DriverError } {
     let creds = credentials(config)?
     let raw_base = tm.Env.get("CLOUDFLARE_BASE_URL")? ?? CF_API_BASE
-    let base = strip_trailing_slashes(raw_base)
-    let acct_opt = obj_get_str(config, "accountId")
+    let acct_opt = tm.json_get_str(config, "accountId")
     let has_account = acct_opt is .Some(_)
-    let account = acct_opt ?? ""
-    Api { base, account, has_account, token: creds.token, via: creds.via }
+    Api {
+        base: tm.kit.strip_trailing_slashes(raw_base),
+        account: acct_opt ?? "",
+        has_account,
+        token: creds.token,
+        via: creds.via,
+    }
 }
 
-priv fn api_in_account(api: Api, path: str) -> str {
-    "/accounts/${api.account}$path"
-}
+fn Api.in_account(api: Api, path: str) -> str { "/accounts/${api.account}$path" }
+priv fn api_in_account(api: Api, path: str) -> str { api.in_account(path) }
 
-priv struct ReqOpts {
+struct ReqOpts {
     query: Vec<(str, str)> = []
     headers: Vec<(str, std.json.Value)> = []
     json: Option<std.json.Value> = .None
-    form: Option<Vec<std.json.Value>> = .None
+    form: Option<Vec<tm.kit.Part>> = .None
     seal: Vec<str> = []
     codes: Vec<(str, str)> = []
     missing: bool = false
@@ -181,22 +90,20 @@ priv struct Envelope {
 priv fn codes_from_json(v: Option<std.json.Value>) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if v is .Some(obj) {
-        for pair in obj_entries(obj) {
-            if pair.1.as_str() is .Some(tag) {
-                out.push((pair.0.clone(), tag))
-            }
+        for pair in tm.kit.entries(obj) {
+            if pair.1.as_str() is .Some(tag) { out.push((pair.0.clone(), tag)) }
         }
     }
     out
 }
 
 priv fn error_code_str(err: std.json.Value) -> str {
-    match obj_get(err, "code") {
+    match tm.kit.get(err, "code") {
         .Some(v) => match v.as_i64() {
             .Some(n) => "$n",
             .None => match v.as_u64() {
                 .Some(u) => "$u",
-                .None => json_as_text(v),
+                .None => tm.kit.as_text(v),
             },
         },
         .None => "",
@@ -204,13 +111,11 @@ priv fn error_code_str(err: std.json.Value) -> str {
 }
 
 priv fn format_cf_errors(errors: Vec<std.json.Value>, status: u16) -> str {
-    if errors.is_empty() {
-        return "HTTP $status"
-    }
+    if errors.is_empty() { return "HTTP $status" }
     let parts: Vec<str> = []
     for err in errors {
         let code = error_code_str(err)
-        let msg = obj_get_str(err, "message") ?? json_as_text(obj_get_or_null(err, "message"))
+        let msg = tm.json_get_str(err, "message") ?? tm.kit.as_text(tm.kit.get(err, "message") ?? std.json.Value.Null)
         parts.push("$code $msg")
     }
     std.text.join(parts, "; ")
@@ -221,107 +126,44 @@ priv fn api_failure(what: str, status: u16, errors: Vec<std.json.Value>, codes: 
     for err in errors {
         let ec = error_code_str(err)
         for pair in codes {
-            if pair.0 == ec {
-                return typed_err(pair.1, message)
-            }
+            if pair.0 == ec { return tm.kit.typed(pair.1, message) }
         }
     }
-    if status == 429u16 {
-        return typed_transient("cloudflare.RateLimited", message)
-    }
-    if status >= 500u16 {
-        return typed_transient("cloudflare.Unavailable", message)
-    }
+    if status == 429u16 { return tm.kit.transient("cloudflare.RateLimited", message) }
+    if status >= 500u16 { return tm.kit.transient("cloudflare.Unavailable", message) }
     let auth_code = false
     for err in errors {
         let ec = error_code_str(err)
-        if ec == "10000" || ec == "9109" || ec == "6003" {
-            auth_code = true
-            break
-        }
+        if ec == "10000" || ec == "9109" || ec == "6003" { auth_code = true; break }
     }
     if status == 401u16 || status == 403u16 || auth_code {
-        return typed_err("cloudflare.Unauthorized", "$message. The API token in use is not allowed to do this")
+        return tm.kit.typed("cloudflare.Unauthorized", "$message. The API token in use is not allowed to do this")
     }
-    if status == 404u16 {
-        return typed_err("cloudflare.NotFound", message)
-    }
-    if status == 409u16 {
-        return typed_err("cloudflare.Conflict", message)
-    }
-    typed_err("cloudflare.InvalidRequest", message)
-}
-
-priv fn api_pause(attempt: u64, retry_after: Option<str>) needs { tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let asked_opt: Option<f64> = match retry_after {
-        .Some(ra) => parse_nonneg_f64(ra),
-        .None => .None,
-    }
-    let raw_ms = match asked_opt {
-        .Some(secs) => secs * 1000.0,
-        .None => {
-            let bs = tm.Crypto.random_bytes(4u64)?
-            let r: u64 = if bs.len() >= 4u64 {
-                bs[0u64].to_u64()
-                    | (bs[1u64].to_u64() << 8u64)
-                    | (bs[2u64].to_u64() << 16u64)
-                    | (bs[3u64].to_u64() << 24u64)
-            } else {
-                0u64
-            }
-            let jitter = r.to_f64() / 4294967296.0
-            let shift = if attempt > 1u64 { std.num.min(attempt - 1u64, 20u64) } else { 0u64 }
-            let mult = (1u64 << shift).to_f64()
-            CF_BACKOFF_MS * mult * (0.5 + jitter)
-        }
-    }
-    let wait_ms: u64 = if raw_ms >= CF_MAX_WAIT_MS {
-        30000u64
-    } else if raw_ms <= 0.0 {
-        0u64
-    } else {
-        raw_ms.to_u64()
-    }
-    tm.Clock.sleep_ms(wait_ms)?
-}
-
-priv fn is_unanswered_error(e: tm.DriverError) -> bool {
-    e.transient
-        || e.code == "timed_out"
-        || e.code == "ETIMEDOUT"
-        || e.code == "TimeoutError"
-        || e.code == "unreachable"
-        || e.code == "ECONNREFUSED"
-        || e.code == "ECONNRESET"
-        || e.code == "ENOTFOUND"
-        || e.code == "network_error"
-        || e.code == "fetch_failed"
-        || e.code == "E_HTTP"
-        || e.message.starts_with("fetch failed")
+    if status == 404u16 { return tm.kit.typed("cloudflare.NotFound", message) }
+    if status == 409u16 { return tm.kit.typed("cloudflare.Conflict", message) }
+    tm.kit.typed("cloudflare.InvalidRequest", message)
 }
 
 priv fn build_url(base: str, path: str, query: Vec<(str, str)>) -> str {
     let full = "$base$path"
-    if query.is_empty() {
-        return full
-    }
-    let (prefix, existing_raw) = match str_find_byte(full, '?') {
-        .Some(at) => (str_slice(full, 0u64, at), str_slice(full, at + 1u64, full.len())),
+    if query.is_empty() { return full }
+    let (prefix, existing_raw) = match tm.kit.index_of_byte(full, '?') {
+        .Some(at) => (tm.kit.slice(full, 0u64, at), tm.kit.slice(full, at + 1u64, full.len())),
         .None => (full, ""),
     }
     let pairs: Vec<(str, str)> = []
     if !existing_raw.is_empty() {
         for part in str_split_byte(existing_raw, '&') {
             if part.is_empty() { continue }
-            match str_find_byte(part, '=') {
-                .Some(eq) => pairs.push((str_slice(part, 0u64, eq), str_slice(part, eq + 1u64, part.len()))),
+            match tm.kit.index_of_byte(part, '=') {
+                .Some(eq) => pairs.push((tm.kit.slice(part, 0u64, eq), tm.kit.slice(part, eq + 1u64, part.len()))),
                 .None => pairs.push((part.clone(), "")),
             }
         }
     }
     for q in query {
-        let ek = encode_uri_component(q.0)
-        let ev = encode_uri_component(q.1)
+        let ek = tm.kit.encode_uri_component(q.0)
+        let ev = tm.kit.encode_uri_component(q.1)
         let replaced = false
         for i in 0u64..pairs.len() {
             if pairs[i].0 == ek {
@@ -330,17 +172,11 @@ priv fn build_url(base: str, path: str, query: Vec<(str, str)>) -> str {
                 break
             }
         }
-        if !replaced {
-            pairs.push((ek, ev))
-        }
+        if !replaced { pairs.push((ek, ev)) }
     }
-    if pairs.is_empty() {
-        return prefix
-    }
+    if pairs.is_empty() { return prefix }
     let rendered: Vec<str> = []
-    for p in pairs {
-        rendered.push("${p.0}=${p.1}")
-    }
+    for p in pairs { rendered.push("${p.0}=${p.1}") }
     "$prefix?${std.text.join(rendered, "&")}"
 }
 
@@ -361,17 +197,15 @@ priv fn api_send(
     opts: ReqOpts,
 ) -> SendResult needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let url = build_url(api.base, path, opts.query)
-    let headers: Vec<(str, std.json.Value)> = [("authorization", bearer_value(api.token))]
-    for h in opts.headers {
-        set_header(mut headers, h.0, h.1)
-    }
+    let headers: Vec<(str, std.json.Value)> = [tm.kit.bearer_header(api.token)]
+    for h in opts.headers { set_header(mut headers, h.0, h.1) }
     let body: Option<std.json.Value> = match opts.json {
         .Some(jv) => {
             set_header(mut headers, "content-type", tm.json_str("application/json"))
-            .Some(encode_json_body(jv))
+            .Some(tm.kit.encode_body(jv))
         }
         .None => match opts.form {
-            .Some(parts) => .Some(tm.json_obj([(r#"$multipart"#, tm.json_list(parts))])),
+            .Some(parts) => .Some(tm.kit.multipart_body(parts)),
             .None => .None,
         },
     }
@@ -385,42 +219,31 @@ priv fn api_send(
             body: body.clone(),
             seal: opts.seal.clone(),
         }
-        let fetched: Result<tm.HttpResponse, tm.DriverError> = try {
-            tm.Http.fetch(req)?
-        }
+        let fetched: Result<tm.HttpResponse, tm.DriverError> = try { tm.Http.fetch(req)? }
         let response = match fetched {
             .Ok(r) => r,
             .Err(err) => {
-                if !is_unanswered_error(err) {
-                    fail err
-                }
-                if attempt < CF_MAX_ATTEMPTS && is_idempotent(method) {
-                    api_pause(attempt, .None)?
+                if !tm.kit.is_unanswered(err) { fail err }
+                if attempt < CF_MAX_ATTEMPTS && tm.kit.is_idempotent(method) {
+                    tm.kit.backoff_sleep(attempt, .None, CF_BACKOFF_MS, CF_MAX_WAIT_MS)?
                     attempt += 1u64
                     continue
                 }
-                fail typed_transient("cloudflare.Unavailable", "$what got no answer: ${err.message}")
+                fail tm.kit.transient("cloudflare.Unavailable", "$what got no answer: ${err.message}")
             }
         }
-        let again = response.status == 429u16 || (response.status >= 500u16 && is_idempotent(method))
+        let again = response.status == 429u16 || (response.status >= 500u16 && tm.kit.is_idempotent(method))
         if again && attempt < CF_MAX_ATTEMPTS {
-            let ra = resp_header(response.headers, "retry-after")
-            api_pause(attempt, ra)?
+            tm.kit.backoff_sleep(attempt, tm.kit.resp_header(response, "retry-after"), CF_BACKOFF_MS, CF_MAX_WAIT_MS)?
             attempt += 1u64
             continue
         }
-        if opts.raw && is_http_ok(response.status) {
+        if opts.raw && tm.kit.is_ok(response.status) {
             return SendResult { response, body: std.json.Value.Null }
         }
-        let parsed: std.json.Value = match response.body {
-            .Str { value } => try { std.json.Value.parse(value)? } catch { _ => std.json.Value.Null },
-            .Object { .. } => response.body.clone(),
-            .List { .. } => response.body.clone(),
-            _ => std.json.Value.Null,
-        }
-        return SendResult { response, body: parsed }
+        return SendResult { response, body: tm.kit.resp_json(response) }
     }
-    fail typed_transient("cloudflare.Unavailable", "$what exhausted retries")
+    fail tm.kit.transient("cloudflare.Unavailable", "$what exhausted retries")
 }
 
 priv fn api_envelope(
@@ -432,17 +255,17 @@ priv fn api_envelope(
     let sent = api_send(api, method, path, opts)?
     let status = sent.response.status
     let body = sent.body
-    let errors: Vec<std.json.Value> = match obj_get(body, "errors") {
-        .Some(ev) => if ev.is_array() { list_items(ev) } else { [] },
+    let errors: Vec<std.json.Value> = match tm.kit.get(body, "errors") {
+        .Some(ev) => if ev.is_array() { tm.kit.items(ev) } else { [] },
         .None => [],
     }
-    let success_ok = body.is_null() || obj_get_bool(body, "success") != .Some(false)
-    if is_http_ok(status) && success_ok {
-        let result = match obj_get_nonnull(body, "result") {
+    let success_ok = body.is_null() || tm.json_get_bool(body, "success") != .Some(false)
+    if tm.kit.is_ok(status) && success_ok {
+        let result = match tm.kit.get_nonnull(body, "result") {
             .Some(r) => r,
-            .None => obj_get_nonnull(body, "data") ?? std.json.Value.Null,
+            .None => tm.kit.get_nonnull(body, "data") ?? std.json.Value.Null,
         }
-        let info = obj_get_nonnull(body, "result_info") ?? std.json.Value.Null
+        let info = tm.kit.get_nonnull(body, "result_info") ?? std.json.Value.Null
         return Envelope { response: sent.response, result, info }
     }
     if opts.missing && status == 404u16 {
@@ -457,31 +280,27 @@ priv fn api_request(
     path: str,
     opts: ReqOpts,
 ) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let env = api_envelope(api, method, path, opts)?
-    env.result
+    api_envelope(api, method, path, opts)?.result
 }
 
-/// Extract list items from a Cloudflare list result: the array itself, or the single array field of an object.
-priv fn list_result_items(result: std.json.Value) -> Vec<std.json.Value> {
-    if result.is_array() {
-        return list_items(result)
-    }
-    if is_plain(result) {
-        let found: Option<std.json.Value> = .None
-        let count: u64 = 0u64
-        for pair in obj_entries(result) {
-            if pair.1.is_array() {
-                found = .Some(pair.1.clone())
-                count += 1u64
-            }
-        }
-        if count == 1u64 {
-            if found is .Some(arr) {
-                return list_items(arr)
-            }
-        }
-    }
-    []
+fn Api.request(
+    api: Api,
+    method: str,
+    path: str,
+    opts: ReqOpts = ReqOpts {},
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    api_request(api, method, path, opts)?
+}
+
+fn Api.get_opt<T: std.Json>(
+    api: Api,
+    path: str,
+    opts: ReqOpts = ReqOpts {},
+) -> Option<T> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let o = opts.clone()
+    o.missing = true
+    let raw = api_request(api, "GET", path, o)?
+    if raw.is_null() { .None } else { .Some(tm.kit.decode_value<T>(raw, path)?) }
 }
 
 /// Read every item of a page-numbered Cloudflare list endpoint.
@@ -507,14 +326,12 @@ priv fn api_list(
             size,
         }
         let env = api_envelope(api, "GET", path, page_opts)?
-        let items = list_result_items(env.result)
+        let items = tm.kit.single_list_items(env.result)
         let n = items.len()
-        for item in move items {
-            all.push(move item)
-        }
-        let pages_opt: Option<u64> = match obj_get_u64(env.info, "total_pages") {
+        for item in move items { all.push(move item) }
+        let pages_opt: Option<u64> = match tm.json_get_u64(env.info, "total_pages") {
             .Some(tp) => .Some(tp),
-            .None => match obj_get_u64(env.info, "total_count") {
+            .None => match tm.json_get_u64(env.info, "total_count") {
                 .Some(tc) => .Some((tc + size - 1u64) / size),
                 .None => .None,
             },
@@ -523,9 +340,16 @@ priv fn api_list(
             .Some(pages) => page >= pages,
             .None => n < size,
         }
-        if done {
-            return all
-        }
+        if done { return all }
     }
-    fail typed_err("cloudflare.InvalidRequest", "GET $path has more than $CF_MAX_PAGES pages")
+    fail tm.kit.typed("cloudflare.InvalidRequest", "GET $path has more than $CF_MAX_PAGES pages")
+}
+
+fn Api.list(
+    api: Api,
+    path: str,
+    query: Vec<(str, str)> = [],
+    opts: ReqOpts = ReqOpts {},
+) -> Vec<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    api_list(api, path, query, opts)?
 }

@@ -24,71 +24,23 @@ priv struct ReqOpts {
     missing: bool = false
 }
 
-priv fn typed_err(tag: str, message: str) -> tm.DriverError {
-    tm.DriverError {
-        code: tag.clone(),
-        tag: tag.clone(),
-        message: message.clone(),
-        fix: .None,
-        transient: false,
-    }
-}
-
-priv fn typed_transient(tag: str, message: str) -> tm.DriverError {
-    tm.DriverError {
-        code: tag.clone(),
-        tag: tag.clone(),
-        message: message.clone(),
-        fix: .None,
-        transient: true,
-    }
-}
-
 priv fn coded_err(code: str, message: str, fix: Option<str>) -> tm.DriverError {
-    tm.DriverError.coded(code, message, fix)
-}
-
-priv fn is_idempotent(method: str) -> bool {
-    method == "GET" || method == "HEAD" || method == "PUT" || method == "PATCH" || method == "DELETE"
-}
-
-priv fn is_unanswered_error(e: tm.DriverError) -> bool {
-    e.code == "E_HTTP"
-        || e.code == "timed_out"
-        || e.code == "ETIMEDOUT"
-        || e.code == "TimeoutError"
-        || e.code == "unreachable"
-        || e.code == "ECONNREFUSED"
-        || e.code == "ECONNRESET"
-        || e.code == "ENOTFOUND"
-        || e.code == "network_error"
-        || e.message.starts_with("fetch failed")
-}
-
-priv fn find_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
-    for h in headers {
-        if std.text.eq_ignore_ascii_case(h.0, name) {
-            return .Some(h.1.clone())
-        }
-    }
-    .None
+    tm.kit.coded(code, message, fix)
 }
 
 /// Credential chain: `config.apiToken` (plain non-empty string or secret marker), then `LATITUDESH_AUTH_TOKEN`.
 priv fn credentials(config: std.json.Value) -> (std.json.Value, str) needs { tm.Env } fails { tm.DriverError } {
-    if obj_get(config, "apiToken") is .Some(tok) {
+    if tm.kit.get(config, "apiToken") is .Some(tok) {
         if tok.as_str() is .Some(s) {
-            if !s.is_empty() {
-                return (tok, "config apiToken")
-            }
-        } else if is_marker(tok) {
+            if !s.is_empty() { return (tok, "config apiToken") }
+        } else if tm.kit.is_marker(tok) {
             return (tok, "config apiToken")
         }
     }
     if tm.Env.get_secret("LATITUDESH_AUTH_TOKEN")? is .Some(sec) {
         return (sec.to_wire(), "env LATITUDESH_AUTH_TOKEN")
     }
-    fail coded_err(
+    fail tm.kit.coded(
         "E_NO_CREDENTIALS",
         "there is no Latitude.sh API key: the plugin's config has no apiToken, and LATITUDESH_AUTH_TOKEN is not set",
         .Some("set LATITUDESH_AUTH_TOKEN in the environment to an API key of the team, or give the plugin apiToken: a secret handle, such as thermite.secret(\"latitude\")"),
@@ -98,27 +50,22 @@ priv fn credentials(config: std.json.Value) -> (std.json.Value, str) needs { tm.
 priv fn connect(config: std.json.Value) -> Api needs { tm.Env } fails { tm.DriverError } {
     let (token, via) = credentials(config)?
     let raw_base = tm.Env.get("LATITUDESH_API_URL")? ?? DEFAULT_API
-    let base = strip_trailing_slashes(raw_base)
-    Api { token, via, base }
+    Api { token, via, base: tm.kit.strip_trailing_slashes(raw_base) }
 }
 
 /// What the API said was wrong, in one line: its error objects `{ code, status, title, detail }`.
 priv fn said(status: u64, body: std.json.Value) -> str {
-    let errs = match obj_get(body, "errors") {
-        .Some(e) => if e.is_array() { list_items(e) } else { [] },
+    let errs = match tm.kit.get(body, "errors") {
+        .Some(e) => if e.is_array() { tm.kit.items(e) } else { [] },
         .None => [],
     }
-    if errs.is_empty() {
-        return "HTTP $status"
-    }
+    if errs.is_empty() { return "HTTP $status" }
     let rendered: Vec<str> = []
     for err in errs {
         let parts: Vec<str> = []
         for field in ["code", "title", "detail"] {
-            if obj_get_str(err, field) is .Some(s) {
-                if !s.is_empty() {
-                    parts.push(s)
-                }
+            if tm.json_get_str(err, field) is .Some(s) {
+                if !s.is_empty() { parts.push(s) }
             }
         }
         rendered.push(std.text.join(parts, ": "))
@@ -128,64 +75,38 @@ priv fn said(status: u64, body: std.json.Value) -> str {
 
 priv fn failure(what: str, status: u64, body: std.json.Value, codes: std.json.Value) -> tm.DriverError {
     let message = "Latitude.sh answered $what with $status ${said(status, body)}"
-    if is_plain(codes) {
-        if obj_get(body, "errors") is .Some(ev) {
+    if codes.is_object() {
+        if tm.kit.get(body, "errors") is .Some(ev) {
             if ev.is_array() {
-                for err in list_items(ev) {
-                    let code_key = match obj_get_non_null(err, "code") {
-                        .Some(cv) => json_to_str(cv),
+                for err in tm.kit.items(ev) {
+                    let code_key = match tm.kit.get_nonnull(err, "code") {
+                        .Some(cv) => tm.kit.as_text(cv),
                         .None => "",
                     }
-                    if obj_get_str(codes, code_key) is .Some(tag) {
-                        return typed_err(tag, message)
+                    if tm.json_get_str(codes, code_key) is .Some(tag) {
+                        return tm.kit.typed(tag, message)
                     }
                 }
             }
         }
     }
-    if status == 429u64 { return typed_transient("latitude.RateLimited", message) }
-    if status >= 500u64 { return typed_transient("latitude.Unavailable", message) }
-    if status == 401u64 { return typed_err("latitude.Unauthorized", "$message. The API key in use is not one Latitude.sh takes") }
-    if status == 403u64 { return typed_err("latitude.Forbidden", "$message. The API key in use is not allowed to do this: it may be read-only, or limited to other addresses") }
-    if status == 404u64 { return typed_err("latitude.NotFound", message) }
-    if status == 409u64 { return typed_err("latitude.Conflict", message) }
-    typed_err("latitude.Invalid", message)
-}
-
-priv fn random_jitter() -> f64 needs { tm.Crypto } fails { tm.DriverError } {
-    let bs = tm.Crypto.random_bytes(4u64)?
-    let b0 = if bs.len() > 0u64 { bs[0u64].to_u64() } else { 0u64 }
-    let b1 = if bs.len() > 1u64 { bs[1u64].to_u64() } else { 0u64 }
-    let b2 = if bs.len() > 2u64 { bs[2u64].to_u64() } else { 0u64 }
-    let b3 = if bs.len() > 3u64 { bs[3u64].to_u64() } else { 0u64 }
-    let n = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
-    n.to_f64() / 4294967296.0
-}
-
-priv fn pause_retry(attempt: u64, asked_ms: Option<u64>) needs { tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let jitter = random_jitter()?
-    let shift = if attempt <= 1u64 { 0u64 } else { std.num.min(attempt - 1u64, 20u64) }
-    let factor = 1u64 << shift
-    let backoff = (BACKOFF_MS * factor).to_f64() * (0.5 + jitter)
-    let wait_ms = match asked_ms {
-        .Some(ms) => std.num.min(MAX_WAIT_MS, ms),
-        .None => std.num.min(MAX_WAIT_MS, backoff.to_u64()),
-    }
-    tm.Clock.sleep_ms(wait_ms)?
+    if status == 429u64 { return tm.kit.transient("latitude.RateLimited", message) }
+    if status >= 500u64 { return tm.kit.transient("latitude.Unavailable", message) }
+    if status == 401u64 { return tm.kit.typed("latitude.Unauthorized", "$message. The API key in use is not one Latitude.sh takes") }
+    if status == 403u64 { return tm.kit.typed("latitude.Forbidden", "$message. The API key in use is not allowed to do this: it may be read-only, or limited to other addresses") }
+    if status == 404u64 { return tm.kit.typed("latitude.NotFound", message) }
+    if status == 409u64 { return tm.kit.typed("latitude.Conflict", message) }
+    tm.kit.typed("latitude.Invalid", message)
 }
 
 priv fn retry_after_from_body(parsed: std.json.Value) -> Option<u64> {
-    let .Some(ev) = obj_get(parsed, "errors") else { return .None }
+    let .Some(ev) = tm.kit.get(parsed, "errors") else { return .None }
     if !ev.is_array() { return .None }
-    for err in list_items(ev) {
-        if obj_get(err, "meta") is .Some(meta) {
-            if obj_get(meta, "retry_after") is .Some(ra) {
-                if ra.as_f64() is .Some(secs) {
-                    if secs >= 0.0 && secs == secs {
-                        let ms = secs * 1000.0
-                        return .Some(if ms >= 1_000_000_000.0 { 1_000_000_000u64 } else { ms.to_u64() })
-                    }
-                }
+    for err in tm.kit.items(ev) {
+        if tm.kit.f64_at(err, "meta.retry_after") is .Some(secs) {
+            if secs >= 0.0 && secs == secs {
+                let ms = secs * 1000.0
+                return .Some(if ms >= 1_000_000_000.0 { 1_000_000_000u64 } else { ms.to_u64() })
             }
         }
     }
@@ -194,27 +115,12 @@ priv fn retry_after_from_body(parsed: std.json.Value) -> Option<u64> {
 
 /// Flatten a JSON:API resource `{ id, type, attributes }` into `{ ...attributes, id }`.
 priv fn flat(resource: std.json.Value) -> std.json.Value {
-    if !is_plain(resource) {
-        return resource.clone()
+    if !resource.is_object() { return resource.clone() }
+    let attrs = match tm.kit.get(resource, "attributes") {
+        .Some(a) => if a.is_object() { a } else { tm.kit.empty_obj() },
+        .None => tm.kit.empty_obj(),
     }
-    let attrs = match obj_get(resource, "attributes") {
-        .Some(a) => if is_plain(a) { a } else { empty_obj() },
-        .None => empty_obj(),
-    }
-    let id = obj_get(resource, "id") ?? std.json.Value.Null
-    obj_set(attrs, "id", id)
-}
-
-priv fn build_url(base: str, path: str, query: Vec<(str, str)>) -> str {
-    if query.is_empty() {
-        return "$base$path"
-    }
-    let parts: Vec<str> = Vec.with_capacity<str>(query.len())
-    for pair in query {
-        parts.push("${encode_uri_component(pair.0)}=${encode_uri_component(pair.1)}")
-    }
-    let sep = if path.contains("?") { "&" } else { "?" }
-    "$base$path$sep${std.text.join(parts, "&")}"
+    tm.kit.set(attrs, "id", tm.kit.get(resource, "id") ?? std.json.Value.Null)
 }
 
 /// One HTTP request with retries. Returns `.None` when `opts.missing` is true and status is 404.
@@ -224,16 +130,16 @@ priv fn api_request(
     path: str,
     opts: ReqOpts,
 ) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let url = build_url(api.base, path, opts.query)
+    let url = tm.kit.append_query(api.base, path, opts.query)
     let headers: Vec<(str, std.json.Value)> = [
-        ("authorization", bearer_value(api.token)),
+        tm.kit.bearer_header(api.token),
         ("accept", tm.json_str("application/vnd.api+json")),
         ("api-version", tm.json_str(API_VERSION)),
     ]
     let body: Option<std.json.Value> = match opts.json {
         .Some(jv) => {
             headers.push(("content-type", tm.json_str("application/json")))
-            .Some(encode_json_body(jv))
+            .Some(tm.kit.encode_body(jv))
         }
         .None => .None,
     }
@@ -247,57 +153,38 @@ priv fn api_request(
             body: body.clone(),
             seal: opts.seal.clone(),
         }
-        let fetched: Result<tm.HttpResponse, tm.DriverError> = try {
-            .Ok(tm.Http.fetch(req)?)
-        } catch {
-            e => .Err(e)
-        }
+        let fetched: Result<tm.HttpResponse, tm.DriverError> = try { tm.Http.fetch(req)? }
         let resp = match fetched {
             .Ok(r) => r,
             .Err(e) => {
-                if !is_unanswered_error(e) {
-                    fail e
-                }
-                if attempt < MAX_ATTEMPTS && is_idempotent(method) {
-                    pause_retry(attempt, .None)?
+                if !tm.kit.is_unanswered(e) { fail e }
+                if attempt < MAX_ATTEMPTS && tm.kit.is_idempotent(method) {
+                    tm.kit.backoff_sleep(attempt, .None, BACKOFF_MS, MAX_WAIT_MS)?
                     attempt += 1u64
                     continue
                 }
-                fail typed_transient("latitude.Unavailable", "$what got no answer: ${e.message}")
+                fail tm.kit.transient("latitude.Unavailable", "$what got no answer: ${e.message}")
             }
         }
-        let status = resp.status.to_u64()
-        let parsed: std.json.Value = match resp.body {
-            .Str { value: text } => {
-                if text.is_empty() {
-                    std.json.Value.Null
-                } else {
-                    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
-                }
-            }
-            .Null => std.json.Value.Null,
-            _ => resp.body.clone(),
-        }
-        let again = status == 429u64 || (status >= 500u64 && is_idempotent(method))
+        let parsed = tm.kit.resp_json(resp)
+        let again = resp.status == 429u16 || (resp.status >= 500u16 && tm.kit.is_idempotent(method))
         if again && attempt < MAX_ATTEMPTS {
             let asked: Option<u64> = match retry_after_from_body(parsed) {
                 .Some(ms) => .Some(ms),
-                .None => match find_header(resp.headers, "retry-after") {
-                    .Some(h) => parse_seconds_ms(h),
+                .None => match tm.kit.resp_header(resp, "retry-after") {
+                    .Some(h) => tm.kit.parse_retry_after_ms(h),
                     .None => .None,
                 },
             }
-            pause_retry(attempt, asked)?
+            tm.kit.backoff_sleep_ms(attempt, asked, BACKOFF_MS, MAX_WAIT_MS)?
             attempt += 1u64
             continue
         }
-        if status >= 200u64 && status <= 299u64 {
-            return .Some(if parsed.is_null() { empty_obj() } else { parsed })
+        if tm.kit.is_ok(resp.status) {
+            return .Some(if parsed.is_null() { tm.kit.empty_obj() } else { parsed })
         }
-        if opts.missing && status == 404u64 {
-            return .None
-        }
-        fail failure(what, status, parsed, opts.codes)
+        if opts.missing && resp.status == 404u16 { return .None }
+        fail failure(what, resp.status.to_u64(), parsed, opts.codes)
     }
     .None
 }
@@ -310,24 +197,17 @@ priv fn api_one(
     opts: ReqOpts,
 ) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let .Some(answer) = api_request(api, method, path, opts)? else { return .None }
-    let data: Option<std.json.Value> = match obj_get(answer, "data") {
+    let data: Option<std.json.Value> = match tm.kit.get(answer, "data") {
         .Some(dv) => {
             if dv.is_array() {
-                match dv.at_view(0u64) {
-                    .Some(first) => .Some(first.to_owned()),
-                    .None => .None,
-                }
-            } else if dv.is_null() {
-                .None
-            } else {
-                .Some(dv)
-            }
+                match dv.at_view(0u64) { .Some(first) => .Some(first.to_owned()), .None => .None }
+            } else if dv.is_null() { .None } else { .Some(dv) }
         }
         .None => .None,
     }
     match data {
         .Some(d) => .Some(flat(d)),
-        .None => if method == "GET" { .None } else { .Some(empty_obj()) },
+        .None => if method == "GET" { .None } else { .Some(tm.kit.empty_obj()) },
     }
 }
 
@@ -345,14 +225,11 @@ priv fn api_list(
     while page <= MAX_PAGES {
         let q: Vec<(str, str)> = []
         for pair in query {
-            if pair.0 != "page[size]" && pair.0 != "page[number]" {
-                q.push(pair.clone())
-            }
+            if pair.0 != "page[size]" && pair.0 != "page[number]" { q.push(pair.clone()) }
         }
         q.push(("page[size]", "$PAGE_SIZE"))
         q.push(("page[number]", "$page"))
         let page_opts = ReqOpts {
-            json: .None,
             query: q,
             codes: opts.codes.clone(),
             seal: opts.seal.clone(),
@@ -360,29 +237,23 @@ priv fn api_list(
         }
         let ans = api_request(api, "GET", path, page_opts)?
         let items = match ans {
-            .Some(a) => match obj_get(a, "data") {
-                .Some(dv) => if dv.is_array() { list_items(dv) } else { [] },
+            .Some(a) => match tm.kit.get(a, "data") {
+                .Some(dv) => if dv.is_array() { tm.kit.items(dv) } else { [] },
                 .None => [],
             },
             .None => [],
         }
-        if items.is_empty() {
-            return all
-        }
-        let head_id = obj_get_non_null(items[0u64], "id")
+        if items.is_empty() { return all }
+        let head_id = tm.kit.get_nonnull(items[0u64], "id")
         if page == 1u64 {
             first_id = head_id
         } else if first_id is .Some(fid) {
             if head_id is .Some(hid) {
-                if json_eq(fid, hid) {
-                    return all
-                }
+                if tm.kit.eq(fid, hid) { return all }
             }
         }
-        for item in items {
-            all.push(flat(item))
-        }
+        for item in items { all.push(flat(item)) }
         page += 1u64
     }
-    fail typed_err("latitude.Invalid", "GET $path has more than $MAX_PAGES pages")
+    fail tm.kit.typed("latitude.Invalid", "GET $path has more than $MAX_PAGES pages")
 }

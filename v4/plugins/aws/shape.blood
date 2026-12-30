@@ -5,56 +5,8 @@ fn is_plain(v: std.json.Value) -> bool {
     v.is_object()
 }
 
-/// Cut `live` down to the fields declared in `declared`.
-fn shape_like(declared: std.json.Value, live: std.json.Value) -> std.json.Value {
-    if declared.is_array() && live.is_array() {
-        let d_items = j_items(declared)
-        let l_items = j_items(live)
-        let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(l_items.len())
-        for i in 0u64..l_items.len() {
-            if i < d_items.len() {
-                out.push(shape_like(d_items[i], l_items[i]))
-            } else {
-                out.push(l_items[i].clone())
-            }
-        }
-        return tm.json_list(out)
-    }
-    if !is_plain(declared) || is_marker(declared) || !is_plain(live) {
-        return live.clone()
-    }
-    let o = std.json.object()
-    for pair in j_entries(declared) {
-        match j_get(live, pair.0) {
-            .Some(lv) => o.push(pair.0, shape_like(pair.1, lv)),
-            .None => o.push(pair.0, j_null()),
-        }
-    }
-    o.finish()
-}
-
-fn canonical_json(v: std.json.Value) -> std.json.Value {
-    if v.is_array() {
-        let items = j_items(v)
-        let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
-        for item in items {
-            out.push(canonical_json(item))
-        }
-        return tm.json_list(out)
-    }
-    if !is_plain(v) {
-        return v.clone()
-    }
-    let keys = j_keys(v)
-    sort_strings(mut keys)
-    let o = std.json.object()
-    for k in keys {
-        if j_get(v, k) is .Some(val) {
-            o.push(k, canonical_json(val))
-        }
-    }
-    o.finish()
-}
+fn shape_like(declared: std.json.Value, live: std.json.Value) -> std.json.Value { tm.kit.like(declared, live) }
+fn canonical_json(v: std.json.Value) -> std.json.Value { tm.kit.canonical(v) }
 
 fn canonical_text(v: std.json.Value) -> str {
     canonical_json(v).encode()
@@ -126,15 +78,7 @@ fn parsed_if_json(v: std.json.Value) -> std.json.Value {
     }
 }
 
-/// What a read compares live state against: `input.row.inputs` for refresh, else `input.props ?? {}`.
-fn declared_by(input: std.json.Value) -> std.json.Value {
-    if j_get(input, "row") is .Some(row) {
-        if !row.is_null() {
-            return j_get(row, "inputs") ?? empty_obj()
-        }
-    }
-    j_get(input, "props") ?? empty_obj()
-}
+fn declared_by(input: std.json.Value) -> std.json.Value { tm.kit.declared_by(input) }
 
 fn shape_equal(a: std.json.Value, b: std.json.Value) -> bool {
     canonical_text(a) == canonical_text(b)

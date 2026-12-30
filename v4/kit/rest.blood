@@ -1,0 +1,1598 @@
+/// Shared factory-driven generic REST CRUD, waiter, recovery, wire-respelling,
+/// and generated-read engine for Thermite v4 plugins (Cloudflare, GitHub, Latitude).
+///
+/// Providers supply a `RestConfig` plus a parameterized `layer` implementing
+/// `RestBackend` for their HTTP transport, body envelope, and field codecs.
+namespace tm.kit
+
+/// Parsed `"METHOD /path/{param}"` operation string from `driver.ops`.
+pub struct RestOp {
+    pub method: str
+    pub path: str
+}
+
+/// Request options passed from the generic REST engine to `RestBackend`.
+pub struct RestReq {
+    pub json: Option<std.json.Value> = .None
+    pub codes: std.json.Value = std.json.Value.Null
+    pub seal: Vec<str> = []
+    pub missing: bool = false
+    pub page_size: Option<u64> = .None
+}
+
+/// Distinguishes create, update (with optional collection ID), and setting-restore writes.
+pub enum RestWriteKind {
+    Create
+    Update { id: Option<str> }
+    RestoreSetting
+}
+
+/// Provider-specific configuration for the shared generic REST engine.
+pub struct RestConfig {
+    pub plugin: str
+    pub label: str
+    pub scope_params: Vec<str> = []
+    pub scope_value: str = ""
+    pub encode_scope: bool = true
+    pub delete_scope_key: Option<str> = .None
+    pub singleton_physical: str = "account"
+    pub seal_prefix: str = r#"$."#
+    pub not_found_tag: str
+    pub conflict_tag: str
+    pub failed_tag: str
+    pub timeout_tag: str
+    pub timeout_suffix: str = ""
+    pub recover_min_ms: u64 = 0u64
+    pub recover_default_ms: u64 = 5_000u64
+    pub recover_max_pause_ms: u64 = 4_000u64
+    pub absent_after_unwrap: bool = false
+    pub skip_empty_destroy: bool = true
+    pub default_id_field: str = "id"
+}
+
+/// Provider hooks invoked by `rest_apply`, `rest_read`, `rest_destroy`, and `rest_query`.
+pub service RestBackend {
+    fn request(method: str, path: str, opts: RestReq) -> Option<std.json.Value> fails { tm.DriverError }
+    fn request_raw(path: str) -> Option<str> fails { tm.DriverError }
+    fn list(path: str, query: Vec<(str, str)>, opts: RestReq) -> Vec<std.json.Value> fails { tm.DriverError }
+    fn send_write(
+        def: std.json.Value,
+        method: str,
+        path: str,
+        values: std.json.Value,
+        props: std.json.Value,
+        body: std.json.Value,
+        kind: RestWriteKind,
+    ) -> Option<std.json.Value> fails { tm.DriverError }
+    fn encode_field(wire: std.json.Value, value: std.json.Value) -> std.json.Value
+    fn decode_field(
+        driver: std.json.Value,
+        prop: str,
+        wire: std.json.Value,
+        raw: std.json.Value,
+        declared: Option<std.json.Value>,
+    ) -> std.json.Value
+    fn unwrap_item(driver: std.json.Value, answer: std.json.Value) -> Option<std.json.Value>
+}
+
+priv struct Resemble {
+    same: bool
+    told: bool
+    missing: bool
+}
+
+priv struct FoundItem {
+    item: std.json.Value
+    own: Option<std.json.Value>
+}
+
+/// Parse `"METHOD /path"` (defaulting method to `"GET"` when no space is present).
+pub fn rest_parse_op(text: str) -> RestOp {
+    match index_of_byte(text, ' ') {
+        .Some(at) => RestOp {
+            method: slice(text, 0u64, at),
+            path: slice(text, at + 1u64, text.len()),
+        },
+        .None => RestOp { method: "GET", path: text.clone() },
+    }
+}
+
+/// Look up and parse `driver.ops[name]`.
+pub fn rest_op_of(driver: std.json.Value, name: str) -> Option<RestOp> {
+    let ops = get_nonnull(driver, "ops")?
+    let text = tm.json_get_str(ops, name)?
+    .Some(rest_parse_op(text))
+}
+
+/// Extract `{param}` placeholder names from a path template in order.
+pub fn rest_path_params(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i = 0u64
+    while i < n {
+        if path.byte(i) == '{' {
+            let j = i + 1u64
+            while j < n && path.byte(j) != '}' { j += 1u64 }
+            if j < n && j > i + 1u64 {
+                out.push(slice(path, i + 1u64, j))
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn tree_is_empty(tree_opt: Option<std.json.Value>) -> bool {
+    match tree_opt {
+        .None => true,
+        .Some(t) => t.is_null() || t.as_i64() == .Some(0i64),
+    }
+}
+
+/// Respell a program value for the wire according to its schema `tree`.
+pub fn rest_to_wire(value: std.json.Value, tree_opt: Option<std.json.Value>) -> std.json.Value {
+    if value.is_null() || tree_is_empty(tree_opt) { return value.clone() }
+    let .Some(tree) = tree_opt else { return value.clone() }
+    if value is .List { items: xs } {
+        let .Some(lt) = get(tree, "l") else { return value.clone() }
+        let out: buf<std.json.Value> = std.buf.new()
+        let n = std.buf.len(xs)
+        for i in 0u64..n {
+            std.buf.push(mut out, rest_to_wire(std.buf.get(xs, i), .Some(lt.clone())))
+        }
+        return std.json.Value.List { items: out }
+    }
+    if !value.is_object() || is_marker(value) { return value.clone() }
+    let m_opt = get(tree, "m")
+    let o_opt = get(tree, "o")
+    let out = std.json.object()
+    for pair in entries(value) {
+        if m_opt is .Some(mt) {
+            out.push(pair.0.clone(), rest_to_wire(pair.1, .Some(mt.clone())))
+        } else if o_opt is .Some(ot) {
+            match get(ot, pair.0) {
+                .Some(spec) if spec.is_array() && spec.len() >= 2u64 => {
+                    let wk = match spec.at_view(0u64) { .Some(x) => x.as_str() ?? pair.0.clone(), .None => pair.0.clone() }
+                    let inner: Option<std.json.Value> = match spec.at_view(1u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+                    out.push(wk, rest_to_wire(pair.1, inner))
+                }
+                _ => out.push(pair.0.clone(), pair.1.clone()),
+            }
+        } else {
+            out.push(pair.0.clone(), pair.1.clone())
+        }
+    }
+    out.finish()
+}
+
+/// Respell a wire value into program spelling according to its schema `tree`.
+pub fn rest_from_wire(value: std.json.Value, tree_opt: Option<std.json.Value>) -> std.json.Value {
+    if value.is_null() || tree_is_empty(tree_opt) { return value.clone() }
+    let .Some(tree) = tree_opt else { return value.clone() }
+    if value is .List { items: xs } {
+        let .Some(lt) = get(tree, "l") else { return value.clone() }
+        let out: buf<std.json.Value> = std.buf.new()
+        let n = std.buf.len(xs)
+        for i in 0u64..n {
+            std.buf.push(mut out, rest_from_wire(std.buf.get(xs, i), .Some(lt.clone())))
+        }
+        return std.json.Value.List { items: out }
+    }
+    if !value.is_object() { return value.clone() }
+    let m_opt = get(tree, "m")
+    let back = Map.new<str, (str, std.json.Value)>()
+    if get_nonnull(tree, "o") is .Some(ot) {
+        for pair in entries(ot) {
+            if pair.1.is_array() && pair.1.len() >= 2u64 {
+                let wk = match pair.1.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                let inner = match pair.1.at_view(1u64) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+                back.insert(wk, (pair.0.clone(), inner))
+            }
+        }
+    }
+    let out = std.json.object()
+    for pair in entries(value) {
+        if m_opt is .Some(mt) {
+            out.push(pair.0.clone(), rest_from_wire(pair.1, .Some(mt.clone())))
+        } else if back.lookup_str(pair.0) is .Some(mapped) {
+            out.push(mapped.0, rest_from_wire(pair.1, .Some(mapped.1)))
+        } else {
+            out.push(pair.0.clone(), pair.1.clone())
+        }
+    }
+    out.finish()
+}
+
+/// Default `unwrap_item` for REST APIs supporting `answer.{wrap, first, root}`.
+pub fn rest_unwrap_item(driver: std.json.Value, answer: std.json.Value) -> Option<std.json.Value> {
+    if answer.is_null() { return .None }
+    if get_nonnull(driver, "answer") is .Some(ac) {
+        if tm.json_get_str(ac, "wrap") is .Some(wrap) {
+            if answer.is_object() {
+                return get_nonnull(answer, wrap)
+            }
+        }
+        if tm.json_get_bool(ac, "first") == .Some(true) && answer.is_array() {
+            return match answer.at_view(0u64) {
+                .Some(first) => if first.is_null() { .None } else { .Some(first.to_owned()) },
+                .None => .None,
+            }
+        }
+        if tm.json_get_str(ac, "root") is .Some(root) {
+            let dprops = get_nonnull(driver, "props") ?? empty_obj()
+            let field = match get_nonnull(dprops, root) {
+                .Some(w) => tm.json_get_str(w, "field") ?? root,
+                .None => root,
+            }
+            return .Some(tm.json_obj([(field, answer.clone())]))
+        }
+    }
+    .Some(answer.clone())
+}
+
+/// Extract `body[driver.props[bodyShape.root].field]` when `bodyShape.root` is set.
+pub fn rest_root_body(driver: std.json.Value, body: std.json.Value) -> Option<std.json.Value> {
+    let bs = get_nonnull(driver, "bodyShape")?
+    let root = tm.json_get_str(bs, "root")?
+    let dprops = get_nonnull(driver, "props") ?? empty_obj()
+    if get_nonnull(dprops, root) is .Some(wire) {
+        if tm.json_get_str(wire, "field") is .Some(field) {
+            return .Some(get_nonnull(body, field) ?? empty_list())
+        }
+    }
+    .Some(empty_list())
+}
+
+/// Collect JSONPath seal expressions for every secret output in `def`.
+pub fn rest_sealed_paths(cfg: RestConfig, def: std.json.Value) -> Vec<str> {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let douts = get_nonnull(driver, "outputs") ?? empty_obj()
+    let outs = get_nonnull(def, "outputs") ?? empty_obj()
+    let paths: Vec<str> = []
+    for pair in entries(douts) {
+        if pair.1.as_str() is .Some(field) {
+            if !field.starts_with(r#"$"#) {
+                if get_nonnull(outs, pair.0) is .Some(spec) {
+                    if tm.json_get_bool(spec, "secret") == .Some(true) {
+                        paths.push("${cfg.seal_prefix}$field")
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+priv fn rest_req(cfg: RestConfig, def: std.json.Value, missing: bool, json_body: Option<std.json.Value>) -> RestReq {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    RestReq {
+        json: json_body.clone(),
+        codes: get_nonnull(driver, "errors") ?? empty_obj(),
+        seal: rest_sealed_paths(cfg, def),
+        missing,
+    }
+}
+
+priv fn places_of(cfg: RestConfig, driver: std.json.Value) -> Vec<str> {
+    let .Some(read_op) = rest_op_of(driver, "read") else { return [] }
+    let out: Vec<str> = []
+    for p in rest_path_params(read_op.path) {
+        if !cfg.scope_params.contains(p) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn from_physical(cfg: RestConfig, driver: std.json.Value, physical: str) -> std.json.Value {
+    let places = places_of(cfg, driver)
+    let parts = std.text.split(physical, "/")
+    let o = std.json.object()
+    let np = places.len()
+    for at in 0u64..np {
+        let param = places[at].clone()
+        if at == np - 1u64 {
+            let tail: Vec<str> = []
+            for j in at..parts.len() {
+                tail.push(parts[j].clone())
+            }
+            o.push(param, tm.json_str(std.text.join(tail, "/")))
+        } else if at < parts.len() {
+            o.push(param, tm.json_str(parts[at].clone()))
+        }
+    }
+    o.finish()
+}
+
+priv fn physical_of(cfg: RestConfig, driver: std.json.Value, values: std.json.Value) -> str {
+    let places = places_of(cfg, driver)
+    if places.is_empty() { return cfg.singleton_physical.clone() }
+    let parts: Vec<str> = []
+    for param in places {
+        parts.push(match get(values, param) {
+            .Some(v) => as_text(v),
+            .None => "undefined",
+        })
+    }
+    std.text.join(parts, "/")
+}
+
+/// Fill `{param}` placeholders in `path` using `cfg.scope_params` and `values`.
+pub fn rest_fill(cfg: RestConfig, path: str, values: std.json.Value) -> str fails { tm.DriverError } {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let n = path.len()
+    let i = 0u64
+    while i < n {
+        if path.byte(i) == '{' {
+            let j = i + 1u64
+            while j < n && path.byte(j) != '}' { j += 1u64 }
+            if j < n && j > i + 1u64 {
+                let param = slice(path, i + 1u64, j)
+                if cfg.scope_params.contains(param) {
+                    let sv = if cfg.encode_scope { encode_uri_component(cfg.scope_value) } else { cfg.scope_value.clone() }
+                    out.push_str(sv)
+                } else {
+                    let .Some(val) = get_nonnull(values, param) else {
+                        fail tm.DriverError.msg("the ${cfg.plugin} plugin can't fill $param of $path: a patch of the generated layer is missing")
+                    }
+                    out.push_str(encode_uri_component(as_text(val)))
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(path.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn field_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    let cur = value.clone()
+    for step in std.text.split(path, ".") {
+        if !cur.is_object() { return .None }
+        let .Some(next) = get(cur, step) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+priv fn replace_template(tmpl: str, values: std.json.Value, dotted: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let n = tmpl.len()
+    let i = 0u64
+    while i < n {
+        if tmpl.byte(i) == '{' {
+            let j = i + 1u64
+            while j < n && tmpl.byte(j) != '}' { j += 1u64 }
+            if j < n && j > i + 1u64 {
+                let key = slice(tmpl, i + 1u64, j)
+                let found = if dotted { field_at(values, key) } else { get(values, key) }
+                out.push_str(match found { .Some(v) => as_text(v), .None => "undefined" })
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(tmpl.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+priv fn filled_in(value: std.json.Value, values: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items: xs } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            let n = std.buf.len(xs)
+            for i in 0u64..n {
+                std.buf.push(mut out, filled_in(std.buf.get(xs, i), values))
+            }
+            std.json.Value.List { items: out }
+        }
+        .Object { .. } => {
+            let o = std.json.object()
+            for pair in entries(value) {
+                o.push(pair.0.clone(), filled_in(pair.1, values))
+            }
+            o.finish()
+        }
+        .Str { value: s } => {
+            if s.len() >= 3u64 && s.byte(0u64) == '{' && s.byte(s.len() - 1u64) == '}' {
+                let inner = slice(s, 1u64, s.len() - 1u64)
+                if index_of_byte(inner, '}') is .None {
+                    return get(values, inner) ?? std.json.Value.Null
+                }
+            }
+            tm.json_str(replace_template(s, values, false))
+        }
+        _ => value.clone(),
+    }
+}
+
+priv fn placed(driver: std.json.Value, props: std.json.Value) -> std.json.Value {
+    let dprops = get_nonnull(driver, "props") ?? empty_obj()
+    let o = std.json.object()
+    for pair in entries(dprops) {
+        if tm.json_get_str(pair.1, "param") is .Some(param) {
+            if get(props, pair.0) is .Some(val) {
+                o.push(param, val)
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn body_of(
+    driver: std.json.Value,
+    props: std.json.Value,
+    chosen: Option<std.json.Value>,
+    before: std.json.Value,
+) -> std.json.Value needs { RestBackend } {
+    let dprops = get_nonnull(driver, "props") ?? empty_obj()
+    let name_prop = tm.json_get_str(driver, "name")
+    let o = std.json.object()
+    for pair in entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        let .Some(field) = tm.json_get_str(wire, "field") else { continue }
+        let val = get(props, prop)
+        if val is .None && name_prop == .Some(prop.clone()) {
+            val = chosen.clone()
+        }
+        if val is .None && has(before, prop) {
+            val = get(wire, "default")
+        }
+        if val is .Some(v) {
+            o.push(field, RestBackend.encode_field(wire, v))
+        }
+    }
+    o.finish()
+}
+
+priv fn outputs_of(
+    def: std.json.Value,
+    item: Option<std.json.Value>,
+    own: Option<std.json.Value>,
+    initial: Option<std.json.Value>,
+    prior: Option<std.json.Value>,
+) -> std.json.Value {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let douts = get_nonnull(driver, "outputs") ?? empty_obj()
+    let outs = get_nonnull(def, "outputs") ?? empty_obj()
+    let prior_outs: Option<std.json.Value> = match prior {
+        .Some(pr) => get_nonnull(pr, "outputs"),
+        .None => .None,
+    }
+    let o = std.json.object()
+    for pair in entries(douts) {
+        let out_name = pair.0
+        let field = pair.1.as_str() ?? ""
+        let val: Option<std.json.Value> = if field == r#"$own"# {
+            own.clone()
+        } else if field == r#"$initial"# {
+            initial.clone()
+        } else {
+            match item {
+                .Some(it) => get(it, field),
+                .None => .None,
+            }
+        }
+        let missing = match val { .None => true, .Some(v) => v.is_null() }
+        if missing {
+            let is_sec = match get_nonnull(outs, out_name) {
+                .Some(spec) => tm.json_get_bool(spec, "secret") == .Some(true),
+                .None => false,
+            }
+            if is_sec {
+                if prior_outs is .Some(po) {
+                    if get(po, out_name) is .Some(prev) {
+                        val = .Some(prev)
+                    }
+                }
+            }
+        }
+        o.push(out_name, val ?? std.json.Value.Null)
+    }
+    o.finish()
+}
+
+priv fn absent(driver: std.json.Value, answer: std.json.Value) -> bool {
+    let .Some(ac) = get_nonnull(driver, "answer") else { return false }
+    if get_nonnull(ac, "missing") is .Some(miss) {
+        if list_contains(miss, answer) { return true }
+    }
+    if get_nonnull(ac, "missingWhen") is .Some(mw) {
+        if answer.is_object() {
+            if tm.json_get_str(mw, "field") is .Some(field) {
+                if get_nonnull(mw, "values") is .Some(vals) {
+                    if get(answer, field) is .Some(actual) {
+                        if list_contains(vals, actual) { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fields_read(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    item_opt: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { RestBackend } fails { tm.DriverError } {
+    let .Some(item) = item_opt else { return .None }
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let .Some(reads) = get_nonnull(driver, "fieldReads") else { return .Some(item.clone()) }
+    if !reads.is_object() { return .Some(item.clone()) }
+    let out = item.clone()
+    for pair in entries(reads) {
+        let .Some(text) = pair.1.as_str() else { continue }
+        let p = rest_fill(cfg, rest_parse_op(text).path, values)?
+        let got = RestBackend.request("GET", p, rest_req(cfg, def, true, .None))?
+        out = set(out, pair.0, got ?? std.json.Value.Null)
+    }
+    .Some(out)
+}
+
+/// Read one resource item, honoring `answer.fromList`, `answer.raw`, `answer.missing*`, and `fieldReads`.
+pub fn rest_read_item(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+) -> Option<std.json.Value> needs { RestBackend } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let ans_spec = get_nonnull(driver, "answer") ?? empty_obj()
+    if tm.json_get_bool(ans_spec, "fromList") == .Some(true) {
+        let .Some(list_op) = rest_op_of(driver, "list") else { return .None }
+        let own_param = tm.json_get_str(driver, "own") ?? ""
+        let id_field = tm.json_get_str(driver, "idField") ?? cfg.default_id_field.clone()
+        let own_str = match get(values, own_param) { .Some(v) => as_text(v), .None => "undefined" }
+        let list_path = rest_fill(cfg, list_op.path, without(values, own_param))?
+        let res: Result<Vec<std.json.Value>, tm.DriverError> = try {
+            RestBackend.list(list_path, [], rest_req(cfg, def, false, .None))?
+        }
+        let xs = match res {
+            .Ok(v) => v,
+            .Err(e) => {
+                if e.tag == cfg.not_found_tag { return .None }
+                fail e
+            }
+        }
+        for it in xs {
+            let it_id = match get(it, id_field) { .Some(v) => as_text(v), .None => "undefined" }
+            if it_id == own_str {
+                if absent(driver, it) { return .None }
+                return .Some(it.clone())
+            }
+        }
+        return .None
+    }
+    let .Some(read_op) = rest_op_of(driver, "read") else { return .None }
+    let path = rest_fill(cfg, read_op.path, values)?
+    if tm.json_get_str(ans_spec, "raw") is .Some(raw_prop) {
+        let .Some(text) = RestBackend.request_raw(path)? else { return .None }
+        let dprops = get_nonnull(driver, "props") ?? empty_obj()
+        let field = match get_nonnull(dprops, raw_prop) {
+            .Some(w) => tm.json_get_str(w, "field") ?? raw_prop,
+            .None => raw_prop,
+        }
+        return fields_read(cfg, def, values, .Some(tm.json_obj([(field, tm.json_str(text))])))?
+    }
+    let res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        RestBackend.request("GET", path, rest_req(cfg, def, true, .None))?
+    }
+    let answer = match res {
+        .Ok(a) => a,
+        .Err(e) => {
+            if e.tag == cfg.not_found_tag { return .None }
+            fail e
+        }
+    }
+    let .Some(ans) = answer else { return .None }
+    if cfg.absent_after_unwrap {
+        let .Some(item) = RestBackend.unwrap_item(driver, ans) else { return .None }
+        if absent(driver, item) { return .None }
+        fields_read(cfg, def, values, .Some(item))?
+    } else {
+        if absent(driver, ans) { return .None }
+        fields_read(cfg, def, values, RestBackend.unwrap_item(driver, ans))?
+    }
+}
+
+priv fn finished(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    answer: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let .Some(work) = get_nonnull(driver, "async") else { return answer.clone() }
+    let .Some(ans) = answer else { return .None }
+    if !ans.is_object() { return .Some(ans.clone()) }
+    let answers_field = tm.json_get_str(work, "answers") ?? ""
+    let .Some(id_val) = get_nonnull(ans, answers_field) else { return .Some(ans.clone()) }
+    let op_path = rest_parse_op(tm.json_get_str(work, "path") ?? "").path
+    let ps = rest_path_params(op_path)
+    let last_param = if ps.is_empty() { "id" } else { ps[ps.len() - 1u64].clone() }
+    let at_path = rest_fill(cfg, op_path, set(values, last_param, id_val.clone()))?
+    let timeout_ms = tm.json_get_u64(work, "timeoutMs") ?? 600_000u64
+    let field = tm.json_get_str(work, "field") ?? ""
+    let ready = get_nonnull(work, "ready") ?? empty_list()
+    let failed = get_nonnull(work, "failed") ?? empty_list()
+    let resource = tm.json_get_str(driver, "resource") ?? ""
+    let id_str = as_text(id_val)
+    let until = tm.Clock.now_ms()? + timeout_ms
+    let pause = 250u64
+    while true {
+        let operation = RestBackend.request("GET", at_path, rest_req(cfg, def, false, .None))? ?? std.json.Value.Null
+        let state = get(operation, field) ?? std.json.Value.Null
+        if list_contains(ready, state) { return .None }
+        let state_str = as_text(state)
+        if list_contains(failed, state) {
+            let err_json = (get(operation, "error") ?? std.json.Value.Null).encode()
+            fail typed(cfg.failed_tag, "$resource: ${cfg.label}'s operation $id_str ended as $state_str: $err_json")
+        }
+        if tm.Clock.now_ms()? + pause > until {
+            fail transient(cfg.timeout_tag, "$resource: ${cfg.label}'s operation $id_str is still $state_str after $timeout_ms ms")
+        }
+        tm.Clock.sleep_ms(pause)?
+        pause = std.num.min(pause * 2u64, 5_000u64)
+    }
+    .None
+}
+
+priv fn read_after(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+) -> Option<std.json.Value> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let until = tm.Clock.now_ms()? + (tm.json_get_u64(driver, "consistency") ?? 0u64)
+    let pause = 250u64
+    while true {
+        let item = rest_read_item(cfg, def, values)?
+        if item is .Some(_) || tm.Clock.now_ms()? + pause > until {
+            return item
+        }
+        tm.Clock.sleep_ms(pause)?
+        pause = std.num.min(pause * 2u64, 2_000u64)
+    }
+    .None
+}
+
+priv fn set_nested(into: std.json.Value, steps: Vec<str>, depth: u64, val: std.json.Value) -> std.json.Value {
+    let step = steps[depth].clone()
+    if depth + 1u64 == steps.len() {
+        return set(into, step, val)
+    }
+    let child = match get(into, step) {
+        .Some(c) if c.is_object() => c,
+        _ => empty_obj(),
+    }
+    set(into, step, set_nested(child, steps, depth + 1u64, val))
+}
+
+priv fn seen(wire: std.json.Value, declared: std.json.Value, live: std.json.Value) -> std.json.Value {
+    let .Some(wof) = get_nonnull(wire, "writeOnlyFields") else { return live.clone() }
+    if !wof.is_array() || !declared.is_object() || !live.is_object() { return live.clone() }
+    let out = live.clone()
+    for pv in items(wof) {
+        if pv.as_str() is .Some(path) {
+            if field_at(declared, path) is .Some(dv) {
+                let steps = std.text.split(path, ".")
+                if !steps.is_empty() {
+                    out = set_nested(out, steps, 0u64, dv)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn live_field(
+    driver: std.json.Value,
+    prop: str,
+    wire: std.json.Value,
+    item: std.json.Value,
+    declared: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { RestBackend } {
+    let field = tm.json_get_str(wire, "field") ?? ""
+    let .Some(raw) = get(item, field) else { return .None }
+    .Some(RestBackend.decode_field(driver, prop, wire, raw, declared))
+}
+
+priv fn shows(driver: std.json.Value, item: std.json.Value, props: std.json.Value) -> bool needs { RestBackend } {
+    let dprops = get_nonnull(driver, "props") ?? empty_obj()
+    for pair in entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        if tm.json_get_str(wire, "field") is .None { continue }
+        if tm.json_get_bool(wire, "writeOnly") == .Some(true) { continue }
+        let .Some(decl) = get(props, prop) else { continue }
+        let .Some(lf) = live_field(driver, prop, wire, item, .Some(decl.clone())) else { return false }
+        let live = seen(wire, decl, lf)
+        if !eq(like(decl, live), decl) { return false }
+    }
+    true
+}
+
+priv fn caught_up(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    item_opt: Option<std.json.Value>,
+    props: std.json.Value,
+) -> Option<std.json.Value> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let .Some(consistency) = tm.json_get_u64(driver, "consistency") else { return item_opt.clone() }
+    if consistency == 0u64 { return item_opt.clone() }
+    let .Some(init_item) = item_opt else { return .None }
+    if shows(driver, init_item, props) { return .Some(init_item.clone()) }
+    let until = tm.Clock.now_ms()? + consistency
+    let current = init_item.clone()
+    let pause = 500u64
+    while tm.Clock.now_ms()? + pause <= until {
+        tm.Clock.sleep_ms(pause)?
+        if rest_read_item(cfg, def, values)? is .Some(fresh) { current = fresh }
+        if shows(driver, current, props) { return .Some(current) }
+        pause = std.num.min(pause * 2u64, 4_000u64)
+    }
+    .Some(current)
+}
+
+priv fn settled(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    item_opt: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let .Some(waiter) = get_nonnull(driver, "waiter") else { return item_opt.clone() }
+    let timeout_ms = tm.json_get_u64(waiter, "timeoutMs") ?? 600_000u64
+    let field = tm.json_get_str(waiter, "field") ?? ""
+    let ready = get_nonnull(waiter, "ready") ?? empty_list()
+    let failed = get_nonnull(waiter, "failed") ?? empty_list()
+    let resource = tm.json_get_str(driver, "resource") ?? ""
+    let until = tm.Clock.now_ms()? + timeout_ms
+    let current = item_opt.clone()
+    let pause = 500u64
+    while true {
+        let state_opt: Option<std.json.Value> = match current {
+            .Some(c) => get(c, field),
+            .None => .None,
+        }
+        if state_opt is .Some(st) {
+            if list_contains(ready, st) { return current }
+            if list_contains(failed, st) {
+                fail typed(cfg.failed_tag, "$resource ended as ${as_text(st)}")
+            }
+        }
+        if tm.Clock.now_ms()? > until {
+            let st_str = match state_opt { .Some(s) => as_text(s), .None => "undefined" }
+            fail transient(cfg.timeout_tag, "$resource is still $st_str after $timeout_ms ms${cfg.timeout_suffix}")
+        }
+        tm.Clock.sleep_ms(pause)?
+        if rest_read_item(cfg, def, values)? is .Some(fresh) { current = .Some(fresh) }
+        pause = std.num.min(pause * 2u64, 10_000u64)
+    }
+    current
+}
+
+priv fn transient_tags(def: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if get_nonnull(def, "errors") is .Some(errs) {
+        for e in items(errs) {
+            if e.is_object() && tm.json_get_bool(e, "transient") == .Some(true) {
+                if tm.json_get_str(e, "tag") is .Some(tag) {
+                    out.push(tag)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn retried_write(
+    cfg: RestConfig,
+    def: std.json.Value,
+    op: RestOp,
+    values: std.json.Value,
+    props: std.json.Value,
+    body: std.json.Value,
+    kind: RestWriteKind,
+) -> Option<std.json.Value> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let path = rest_fill(cfg, op.path, values)?
+    let tags = transient_tags(def)
+    if tags.is_empty() {
+        return RestBackend.send_write(def, op.method, path, values, props, body, kind)?
+    }
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let until = tm.Clock.now_ms()? + (tm.json_get_u64(driver, "consistency") ?? 10_000u64)
+    let pause = 500u64
+    while true {
+        let res: Result<Option<std.json.Value>, tm.DriverError> = try {
+            RestBackend.send_write(def, op.method, path, values, props, body, kind.clone())?
+        }
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !tags.contains(e.tag) || tm.Clock.now_ms()? + pause > until {
+                    fail e
+                }
+                tm.Clock.sleep_ms(pause)?
+                pause = std.num.min(pause * 2u64, 4_000u64)
+            }
+        }
+    }
+    .None
+}
+
+priv fn telling(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => !value.is_empty(),
+        .List { items: xs } => std.buf.len(xs) > 0u64,
+        .Object { keys: ks, .. } => std.buf.len(ks) > 0u64,
+        _ => false,
+    }
+}
+
+priv fn resembles(driver: std.json.Value, item: std.json.Value, props: std.json.Value) -> Resemble needs { RestBackend } {
+    let dprops = get_nonnull(driver, "props") ?? empty_obj()
+    let told = false
+    let missing = false
+    for pair in entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        let .Some(field) = tm.json_get_str(wire, "field") else { continue }
+        if tm.json_get_bool(wire, "writeOnly") == .Some(true) { continue }
+        let .Some(decl) = get(props, prop) else { continue }
+        if is_marker(decl) { continue }
+        let .Some(raw) = get(item, field) else {
+            missing = true
+            continue
+        }
+        let lf = RestBackend.decode_field(driver, prop, wire, raw, .Some(decl.clone()))
+        let live = seen(wire, decl, lf)
+        if !eq(like(decl, live), decl) {
+            return Resemble { same: false, told: false, missing: false }
+        }
+        if telling(decl) { told = true }
+    }
+    Resemble { same: true, told, missing }
+}
+
+priv fn name_field_of(driver: std.json.Value) -> Option<str> {
+    let name_prop = tm.json_get_str(driver, "name")?
+    let dprops = get_nonnull(driver, "props")?
+    let wire = get_nonnull(dprops, name_prop)?
+    tm.json_get_str(wire, "field")
+}
+
+priv fn existing(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    body: std.json.Value,
+    props: std.json.Value,
+    recovering: bool,
+    old_opt: Option<str>,
+) -> Option<FoundItem> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let kind = tm.json_get_str(driver, "kind") ?? ""
+    let named = tm.json_get_bool(driver, "named") == .Some(true)
+    let own_param = tm.json_get_str(driver, "own") ?? ""
+    let id_field = tm.json_get_str(driver, "idField") ?? cfg.default_id_field.clone()
+    if kind == "collection" && named {
+        let own: Option<std.json.Value> = match get_nonnull(body, id_field) {
+            .Some(v) => .Some(v),
+            .None => match name_field_of(driver) {
+                .Some(nf) => get_nonnull(body, nf),
+                .None => .None,
+            },
+        }
+        let next_vals = match own {
+            .Some(ov) => set(values, own_param, ov),
+            .None => values.clone(),
+        }
+        let .Some(item) = rest_read_item(cfg, def, next_vals)? else { return .None }
+        return .Some(FoundItem { item, own })
+    }
+    if kind != "collection" {
+        let .Some(item) = rest_read_item(cfg, def, values)? else { return .None }
+        return .Some(FoundItem { item, own: .None })
+    }
+    let .Some(list_op) = rest_op_of(driver, "list") else { return .None }
+    let identity = get_nonnull(driver, "identity")
+    if identity is .None && (!recovering || has(driver, "unrecoverable")) {
+        return .None
+    }
+    let query: Vec<(str, str)> = []
+    if identity is .Some(ident) {
+        if get_nonnull(ident, "query") is .Some(iq) {
+            for pair in entries(iq) {
+                if pair.1.as_str() is .Some(tmpl) {
+                    query.push((pair.0.clone(), replace_template(tmpl, body, true)))
+                }
+            }
+        }
+    }
+    let lopts = rest_req(cfg, def, false, .None)
+    lopts.page_size = tm.json_get_u64(driver, "pageSize")
+    let raw_items = RestBackend.list(rest_fill(cfg, list_op.path, values)?, query, lopts)?
+    let xs: Vec<std.json.Value> = []
+    for it in raw_items {
+        let keep = match old_opt {
+            .None => true,
+            .Some(old_id) => {
+                let cur_id = match get(it, id_field) { .Some(v) => as_text(v), .None => "undefined" }
+                cur_id != old_id
+            }
+        }
+        if keep { xs.push(it.clone()) }
+    }
+    if identity is .Some(ident) {
+        let fields = match get_nonnull(ident, "fields") { .Some(fv) => items(fv), .None => [] }
+        for it in xs {
+            let all_same = true
+            for f in fields {
+                let (ip, bp) = match f.as_str() {
+                    .Some(s) => (s.clone(), s),
+                    .None => (tm.json_get_str(f, "item") ?? "", tm.json_get_str(f, "body") ?? ""),
+                }
+                if !opt_eq(field_at(it, ip), field_at(body, bp)) {
+                    all_same = false
+                    break
+                }
+            }
+            if all_same {
+                let own_val = get(it, id_field)
+                let next_vals = match own_val {
+                    .Some(ov) => set(values, own_param, ov),
+                    .None => values.clone(),
+                }
+                let .Some(item) = read_after(cfg, def, next_vals)? else { return .None }
+                return .Some(FoundItem { item, own: own_val })
+            }
+        }
+        return .None
+    }
+    let found: Vec<std.json.Value> = []
+    for it in xs {
+        let verdict = resembles(driver, it, props)
+        if !verdict.same { continue }
+        let own_val = get(it, id_field)
+        let next_vals = match own_val {
+            .Some(ov) => set(values, own_param, ov),
+            .None => values.clone(),
+        }
+        let .Some(whole) = read_after(cfg, def, next_vals)? else { continue }
+        if verdict.missing { verdict = resembles(driver, whole, props) }
+        if verdict.same && verdict.told { found.push(whole) }
+    }
+    if found.len() > 1u64 {
+        let ids: Vec<str> = []
+        for it in found {
+            ids.push(match get(it, id_field) { .Some(v) => as_text(v), .None => "undefined" })
+        }
+        let resource = tm.json_get_str(driver, "resource") ?? ""
+        fail typed(
+            cfg.conflict_tag,
+            "$resource: a run before this one was interrupted creating it, and ${found.len()} items are what it would have made (${std.text.join(ids, ", ")}), so which one it made can't be told. Adopt the one this stack made with the option adopt, or delete the others, and run again",
+        )
+    }
+    if found.is_empty() { return .None }
+    let first = found[0u64].clone()
+    let own_val = get(first, id_field)
+    .Some(FoundItem { item: first, own: own_val })
+}
+
+priv fn listed_id(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    body: std.json.Value,
+    props: std.json.Value,
+) -> Option<std.json.Value> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let until = tm.Clock.now_ms()? + (tm.json_get_u64(driver, "consistency") ?? 10_000u64)
+    let pause = 250u64
+    while true {
+        if existing(cfg, def, values, body, props, true, .None)? is .Some(ex) {
+            return ex.own
+        }
+        if tm.Clock.now_ms()? + pause > until { return .None }
+        tm.Clock.sleep_ms(pause)?
+        pause = std.num.min(pause * 2u64, 2_000u64)
+    }
+    .None
+}
+
+priv fn recovered(
+    cfg: RestConfig,
+    def: std.json.Value,
+    values: std.json.Value,
+    body: std.json.Value,
+    props: std.json.Value,
+    recovering: bool,
+    old_opt: Option<str>,
+) -> Option<FoundItem> needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let there = existing(cfg, def, values, body, props, recovering, old_opt)?
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let kind = tm.json_get_str(driver, "kind") ?? ""
+    let named = tm.json_get_bool(driver, "named") == .Some(true)
+    let has_ident = get_nonnull(driver, "identity") is .Some(_)
+    let findable = kind == "collection" && !named && rest_op_of(driver, "list") is .Some(_)
+        && (has_ident || !has(driver, "unrecoverable"))
+    if !findable || !recovering { return there }
+    let base_lag = if cfg.recover_min_ms > 0u64 {
+        std.num.max(tm.json_get_u64(driver, "consistency") ?? 0u64, cfg.recover_min_ms)
+    } else {
+        tm.json_get_u64(driver, "consistency") ?? cfg.recover_default_ms
+    }
+    let until = tm.Clock.now_ms()? + base_lag
+    let pause = 500u64
+    while there is .None && tm.Clock.now_ms()? + pause <= until {
+        tm.Clock.sleep_ms(pause)?
+        there = existing(cfg, def, values, body, props, recovering, old_opt)?
+        pause = std.num.min(pause * 2u64, cfg.recover_max_pause_ms)
+    }
+    there
+}
+
+priv fn unwrap_opt(driver: std.json.Value, ans: Option<std.json.Value>) -> Option<std.json.Value> needs { RestBackend } {
+    match ans {
+        .Some(a) => RestBackend.unwrap_item(driver, a),
+        .None => .None,
+    }
+}
+
+priv fn rest_update(
+    cfg: RestConfig,
+    def: std.json.Value,
+    input: std.json.Value,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let props = get_nonnull(input, "props") ?? empty_obj()
+    let prior = get_nonnull(input, "prior")
+    let physical = tm.json_get_str(input, "physical") ?? ""
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let kind = tm.json_get_str(driver, "kind") ?? ""
+    let resource = tm.json_get_str(driver, "resource") ?? ""
+    let own_param = tm.json_get_str(driver, "own") ?? ""
+    let values = merge(from_physical(cfg, driver, physical), placed(driver, props))
+    let .Some(live) = read_after(cfg, def, values)? else {
+        fail gone("the $resource $physical that this update expects no longer exists")
+    }
+    let upd_op = rest_op_of(driver, "update")
+    let has_upd_op = upd_op is .Some(_)
+    let op_opt: Option<RestOp> = match upd_op {
+        .Some(u) => .Some(u),
+        .None => if kind == "collection" { .None } else { rest_op_of(driver, "create") },
+    }
+    let item: Option<std.json.Value> = .Some(live.clone())
+    if op_opt is .Some(op) {
+        let chosen: Option<std.json.Value> = match name_field_of(driver) {
+            .Some(nf) => get(live, nf),
+            .None => .None,
+        }
+        let before = match prior {
+            .Some(pr) => get_nonnull(pr, "inputs") ?? empty_obj(),
+            .None => empty_obj(),
+        }
+        let body = body_of(driver, props, chosen, before)
+        if has_upd_op {
+            if get_nonnull(driver, "updateFields") is .Some(uf) {
+                if uf.is_array() {
+                    let filtered = std.json.object()
+                    for pair in entries(body) {
+                        if list_contains_str(uf, pair.0) {
+                            filtered.push(pair.0, pair.1)
+                        }
+                    }
+                    body = filtered.finish()
+                }
+            }
+            if tm.json_get_bool(driver, "updateChanged") == .Some(true) {
+                let dprops = get_nonnull(driver, "props") ?? empty_obj()
+                let moved: Vec<str> = []
+                for pair in entries(dprops) {
+                    if tm.json_get_str(pair.1, "field") is .Some(field) {
+                        if !opt_eq_nullish(get(props, pair.0), get(before, pair.0)) {
+                            moved.push(field)
+                        }
+                    }
+                }
+                let filtered = std.json.object()
+                for pair in entries(body) {
+                    if moved.contains(pair.0) {
+                        filtered.push(pair.0, pair.1)
+                    }
+                }
+                body = filtered.finish()
+            }
+        }
+        let wkind: RestWriteKind = if has_upd_op {
+            let id_opt: Option<str> = if kind == "collection" {
+                match get_nonnull(values, own_param) { .Some(ov) => .Some(as_text(ov)), .None => .None }
+            } else {
+                .None
+            }
+            .Update { id: id_opt }
+        } else {
+            .Create
+        }
+        let raw = retried_write(cfg, def, op, values, props, body, wkind)?
+        let changed = unwrap_opt(driver, finished(cfg, def, values, raw)?)
+        let after: Option<std.json.Value> = match read_after(cfg, def, values)? {
+            .Some(r) => .Some(r),
+            .None => changed,
+        }
+        item = caught_up(cfg, def, values, settled(cfg, def, values, after)?, props)?
+    }
+    let own: Option<std.json.Value> = if kind == "collection" {
+        match get_nonnull(values, own_param) { .Some(v) => .Some(tm.json_str(as_text(v))), .None => .None }
+    } else {
+        .None
+    }
+    let initial: Option<std.json.Value> = if kind == "setting" {
+        match prior {
+            .Some(pr) => match get_nonnull(pr, "outputs") {
+                .Some(po) => get(po, "initialValue"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("outputs", outputs_of(def, item, own, initial, prior)),
+    ])
+}
+
+priv fn rest_create(
+    cfg: RestConfig,
+    def: std.json.Value,
+    input: std.json.Value,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let props = get_nonnull(input, "props") ?? empty_obj()
+    let chosen = get_nonnull(input, "physical")
+    let recovering = tm.json_get_bool(input, "recovering") == .Some(true)
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let kind = tm.json_get_str(driver, "kind") ?? ""
+    let named = tm.json_get_bool(driver, "named") == .Some(true)
+    let resource = tm.json_get_str(driver, "resource") ?? ""
+    let own_param = tm.json_get_str(driver, "own") ?? ""
+    let id_field = tm.json_get_str(driver, "idField") ?? cfg.default_id_field.clone()
+    let values = placed(driver, props)
+    let body = body_of(driver, props, chosen, empty_obj())
+    if kind == "collection" && named && get_nonnull(body, id_field) is .None {
+        if name_field_of(driver) is .Some(nf) {
+            if get(body, nf) is .Some(nv) {
+                body = set(body, id_field, nv)
+            }
+        }
+    }
+    let declared = match tm.json_get_str(driver, "name") {
+        .Some(np) if !has(props, np) => match chosen {
+            .Some(c) => set(props, np, c),
+            .None => props.clone(),
+        },
+        _ => props.clone(),
+    }
+    let old_opt: Option<str> = match get_nonnull(input, "prior") {
+        .Some(pr) => match get_nonnull(pr, "outputs") {
+            .Some(po) => match get_nonnull(po, "id") {
+                .Some(idv) => .Some(as_text(idv)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let there = recovered(cfg, def, values, body, declared, recovering, old_opt)?
+    if kind == "setting" {
+        let before = match there { .Some(t) => t.item.clone(), .None => empty_obj() }
+        let init_obj = std.json.object()
+        for field in keys(body) {
+            init_obj.push(field.clone(), get(before, field) ?? std.json.Value.Null)
+        }
+        let initial: Option<std.json.Value> = .Some(init_obj.finish())
+        if recovering {
+            if there is .Some(t) {
+                if shows(driver, t.item, props) {
+                    initial = .None
+                }
+            }
+        }
+        let .Some(op) = rest_op_of(driver, "create") else {
+            fail tm.DriverError.msg("the ${cfg.plugin} plugin has no create op for $resource")
+        }
+        let raw = retried_write(cfg, def, op, values, props, body, .Create)?
+        let _ = finished(cfg, def, values, raw)?
+        let after = read_after(cfg, def, values)?
+        let item = caught_up(cfg, def, values, settled(cfg, def, values, after)?, props)?
+        return tm.json_obj([
+            ("physical", tm.json_str(physical_of(cfg, driver, values))),
+            ("outputs", outputs_of(def, item, .None, initial, .None)),
+        ])
+    }
+    if there is .Some(t) {
+        let own_values = if kind == "collection" {
+            match t.own { .Some(ov) => set(values, own_param, ov), .None => values.clone() }
+        } else {
+            values.clone()
+        }
+        let phys = physical_of(cfg, driver, own_values)
+        if !recovering {
+            fail owned(
+                "$resource $phys already exists, and this stack didn't make it",
+                "adopt it with the option adopt: \"$phys\", or give it another name",
+            )
+        }
+        if shows(driver, t.item, declared) {
+            let item = match rest_read_item(cfg, def, own_values)? {
+                .Some(r) => r,
+                .None => t.item,
+            }
+            let own_out: Option<std.json.Value> = if kind == "collection" {
+                match t.own { .Some(ov) => .Some(tm.json_str(as_text(ov))), .None => .None }
+            } else {
+                .None
+            }
+            return tm.json_obj([
+                ("physical", tm.json_str(phys)),
+                ("outputs", outputs_of(def, .Some(item), own_out, .None, .None)),
+            ])
+        }
+        let upd_input = set(set(input, "physical", tm.json_str(phys)), "prior", std.json.Value.Null)
+        return rest_update(cfg, def, upd_input)?
+    }
+    let .Some(op) = rest_op_of(driver, "create") else {
+        fail tm.DriverError.msg("the ${cfg.plugin} plugin has no create op for $resource")
+    }
+    let raw = retried_write(cfg, def, op, values, props, body, .Create)?
+    let made = unwrap_opt(driver, finished(cfg, def, values, raw)?)
+    if kind != "collection" {
+        let after: Option<std.json.Value> = match read_after(cfg, def, values)? {
+            .Some(r) => .Some(r),
+            .None => made.clone(),
+        }
+        let item = caught_up(cfg, def, values, settled(cfg, def, values, after)?, props)?
+        let made_prior = tm.json_obj([("outputs", outputs_of(def, made, .None, .None, .None))])
+        return tm.json_obj([
+            ("physical", tm.json_str(physical_of(cfg, driver, values))),
+            ("outputs", outputs_of(def, item, .None, .None, .Some(made_prior))),
+        ])
+    }
+    let own: Option<std.json.Value> = if named {
+        get_nonnull(body, id_field)
+    } else {
+        match made { .Some(m) => get_nonnull(m, id_field), .None => .None }
+    }
+    if own is .None && tm.json_get_str(driver, "idFrom") == .Some("list") {
+        own = listed_id(cfg, def, values, body, props)?
+    }
+    let .Some(own_val) = own else {
+        fail tm.DriverError.msg("${cfg.label} answered the create of $resource without $id_field: the factory's id patch for it is missing")
+    }
+    if own_val.is_null() {
+        fail tm.DriverError.msg("${cfg.label} answered the create of $resource without $id_field: the factory's id patch for it is missing")
+    }
+    let own_values = set(values, own_param, own_val.clone())
+    let after: Option<std.json.Value> = match read_after(cfg, def, own_values)? {
+        .Some(r) => .Some(r),
+        .None => made.clone(),
+    }
+    let item = caught_up(cfg, def, own_values, settled(cfg, def, own_values, after)?, props)?
+    let merged = merge(made.clone() ?? empty_obj(), item ?? empty_obj())
+    let own_str_val = tm.json_str(as_text(own_val))
+    let made_prior = tm.json_obj([("outputs", outputs_of(def, made, .Some(own_str_val.clone()), .None, .None))])
+    tm.json_obj([
+        ("physical", tm.json_str(physical_of(cfg, driver, own_values))),
+        ("outputs", outputs_of(def, .Some(merged), .Some(own_str_val), .None, .Some(made_prior))),
+    ])
+}
+
+/// Apply (create or update) a factory-generated REST resource.
+pub fn rest_apply(
+    cfg: RestConfig,
+    input: std.json.Value,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let def = get_nonnull(input, "def") ?? empty_obj()
+    if tm.json_get_str(input, "op") == .Some("update") {
+        return rest_update(cfg, def, input)?
+    }
+    rest_create(cfg, def, input)?
+}
+
+/// Read (refresh or adopt) a factory-generated REST resource.
+pub fn rest_read(
+    cfg: RestConfig,
+    input: std.json.Value,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let def = get_nonnull(input, "def") ?? empty_obj()
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let kind = tm.json_get_str(driver, "kind") ?? ""
+    let own_param = tm.json_get_str(driver, "own") ?? ""
+    let physical = tm.json_get_str(input, "physical") ?? ""
+    let values = from_physical(cfg, driver, physical)
+    let declared = declared_by(input)
+    let dprops = get_nonnull(driver, "props") ?? empty_obj()
+    if kind != "collection" {
+        for pair in entries(dprops) {
+            if tm.json_get_str(pair.1, "param") is .Some(param) {
+                if tm.json_get_str(declared, pair.0) is .Some(ds) {
+                    if get(values, param) is .Some(vv) {
+                        if ds != as_text(vv) { return std.json.Value.Null }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(item) = read_after(cfg, def, values)? else { return std.json.Value.Null }
+    let decl_keys = keys(declared)
+    let names = if !decl_keys.is_empty() { decl_keys } else { keys(dprops) }
+    let norm = get_nonnull(driver, "normalize") ?? empty_obj()
+    let out_props = std.json.object()
+    for prop in names {
+        let .Some(wire) = get_nonnull(dprops, prop) else { continue }
+        let decl_opt = get(declared, prop)
+        if tm.json_get_str(wire, "param") is .Some(param) {
+            let v = match get_nonnull(values, param) {
+                .Some(vv) => vv,
+                .None => decl_opt ?? std.json.Value.Null,
+            }
+            out_props.push(prop, v)
+            continue
+        }
+        if tm.json_get_bool(wire, "writeOnly") == .Some(true) {
+            if decl_opt is .Some(dv) { out_props.push(prop, dv) }
+            continue
+        }
+        let live_opt = live_field(driver, prop, wire, item, decl_opt.clone())
+        if live_opt is .None && decl_opt is .None { continue }
+        let value = match decl_opt {
+            .None => live_opt ?? std.json.Value.Null,
+            .Some(dv) => match live_opt {
+                .Some(lv) => like(dv, seen(wire, dv, lv)),
+                .None => std.json.Value.Null,
+            },
+        }
+        if tm.json_get_str(norm, prop) is .Some(respelled) {
+            if decl_opt is .Some(dv) {
+                if respelled == "as-declared" {
+                    value = dv
+                } else if (respelled == "lowercase" || respelled == "no-trailing-dot") && same_text(dv, value) {
+                    value = dv
+                } else if respelled == "sorted" && same_sorted_list(value, dv) {
+                    value = dv
+                }
+            }
+        }
+        out_props.push(prop, value)
+    }
+    let own: Option<std.json.Value> = if kind == "collection" {
+        match get_nonnull(values, own_param) { .Some(v) => .Some(tm.json_str(as_text(v))), .None => .None }
+    } else {
+        .None
+    }
+    let row = get_nonnull(input, "row")
+    let initial: Option<std.json.Value> = if kind == "setting" {
+        match row {
+            .Some(r) => match get_nonnull(r, "outputs") {
+                .Some(ro) => get(ro, "initialValue"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("props", out_props.finish()),
+        ("outputs", outputs_of(def, .Some(item), own, initial, row)),
+    ])
+}
+
+/// Destroy (or restore initial value for `setting`) a factory-generated REST resource.
+pub fn rest_destroy(
+    cfg: RestConfig,
+    input: std.json.Value,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let def = get_nonnull(input, "def") ?? empty_obj()
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let kind = tm.json_get_str(driver, "kind") ?? ""
+    let physical = tm.json_get_str(input, "physical") ?? ""
+    let values = from_physical(cfg, driver, physical)
+    if cfg.skip_empty_destroy {
+        for param in places_of(cfg, driver) {
+            match get(values, param) {
+                .None => return std.json.Value.Null,
+                .Some(v) => if v.as_str() == .Some("") { return std.json.Value.Null },
+            }
+        }
+    }
+    if kind == "setting" {
+        let init_opt: Option<std.json.Value> = match get_nonnull(input, "row") {
+            .Some(r) => match get_nonnull(r, "outputs") {
+                .Some(ro) => get(ro, "initialValue"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let .Some(init_val) = init_opt else { return std.json.Value.Null }
+        if !init_val.is_object() { return std.json.Value.Null }
+        let op_opt: Option<RestOp> = match rest_op_of(driver, "update") {
+            .Some(u) => .Some(u),
+            .None => rest_op_of(driver, "create"),
+        }
+        let .Some(op) = op_opt else { return std.json.Value.Null }
+        let b = std.json.object()
+        let count = 0u64
+        for pair in entries(init_val) {
+            if !pair.1.is_null() {
+                b.push(pair.0, pair.1)
+                count += 1u64
+            }
+        }
+        if count > 0u64 {
+            let path = rest_fill(cfg, op.path, values)?
+            let _ = RestBackend.send_write(def, op.method, path, values, empty_obj(), b.finish(), .RestoreSetting)?
+        }
+        return std.json.Value.Null
+    }
+    let .Some(op) = rest_op_of(driver, "delete") else { return std.json.Value.Null }
+    let carried: Option<std.json.Value> = match get_nonnull(driver, "bodies") {
+        .Some(bodies) => match get(bodies, "delete") {
+            .Some(tmpl) => {
+                let tv = match cfg.delete_scope_key {
+                    .Some(k) => set(values, k, tm.json_str(cfg.scope_value)),
+                    .None => values.clone(),
+                }
+                .Some(filled_in(tmpl, tv))
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let path = rest_fill(cfg, op.path, values)?
+    let res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        let ans = RestBackend.request(op.method, path, rest_req(cfg, def, true, carried))?
+        finished(cfg, def, values, ans)?
+    }
+    if res is .Err(e) {
+        if e.tag == cfg.not_found_tag { return std.json.Value.Null }
+        let check: Result<Option<std.json.Value>, tm.DriverError> = try {
+            rest_read_item(cfg, def, values)?
+        }
+        if check is .Ok(found) {
+            if found is .None { return std.json.Value.Null }
+        }
+        fail e
+    }
+    std.json.Value.Null
+}
+
+// ---------------------------------------------------------------------------
+// Shared factory-generated read helpers (`reads.blood`)
+// ---------------------------------------------------------------------------
+
+/// Extract path-parameter values from a generated read's `args`.
+pub fn rest_read_placed(driver: std.json.Value, args: std.json.Value) -> std.json.Value {
+    let dargs = get_nonnull(driver, "args") ?? empty_obj()
+    let o = std.json.object()
+    for pair in entries(dargs) {
+        if tm.json_get_str(pair.1, "param") is .Some(param) {
+            if get_nonnull(args, pair.0) is .Some(val) {
+                o.push(param, val)
+            }
+        }
+    }
+    o.finish()
+}
+
+/// Shape one raw item into a generated read's declared `driver.fields`.
+pub fn rest_read_result(
+    driver: std.json.Value,
+    item: std.json.Value,
+    own: Option<std.json.Value>,
+    args: std.json.Value,
+) -> std.json.Value {
+    let fields = get_nonnull(driver, "fields") ?? empty_obj()
+    let o = std.json.object()
+    for pair in entries(fields) {
+        let from = pair.1
+        let val: Option<std.json.Value> = if tm.json_get_bool(from, "own") == .Some(true) {
+            own.clone()
+        } else if tm.json_get_str(from, "arg") is .Some(arg_name) {
+            get(args, arg_name)
+        } else {
+            let field = tm.json_get_str(from, "field") ?? ""
+            match get(item, field) {
+                .Some(raw) => .Some(rest_from_wire(raw, get(from, "tree"))),
+                .None => .None,
+            }
+        }
+        o.push(pair.0, val ?? std.json.Value.Null)
+    }
+    o.finish()
+}
+
+/// Execute a single-item factory-generated read (`get*` / `find*`).
+pub fn rest_read_one(
+    cfg: RestConfig,
+    def: std.json.Value,
+    args: std.json.Value,
+    insists: bool,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let values = rest_read_placed(driver, args)
+    let fields = get_nonnull(driver, "fields") ?? empty_obj()
+    let as_driver = set(set(driver, "props", fields), "outputs", empty_obj())
+    let as_def = tm.json_obj([("driver", as_driver), ("outputs", empty_obj())])
+    let lag = if insists { tm.json_get_u64(driver, "consistency") ?? 0u64 } else { 0u64 }
+    let until = tm.Clock.now_ms()? + lag
+    let item: Option<std.json.Value> = .None
+    let pause = 250u64
+    while true {
+        item = rest_read_item(cfg, as_def, values)?
+        if item is .Some(_) || tm.Clock.now_ms()? + pause > until { break }
+        tm.Clock.sleep_ms(pause)?
+        pause = std.num.min(pause * 2u64, 2_000u64)
+    }
+    let .Some(found) = item else { return std.json.Value.Null }
+    let own: Option<std.json.Value> = match tm.json_get_str(driver, "own") {
+        .Some(own_param) => .Some(tm.json_str(match get(values, own_param) {
+            .Some(v) => as_text(v),
+            .None => "undefined",
+        })),
+        .None => .None,
+    }
+    rest_read_result(driver, found, own, args)
+}
+
+/// Execute a factory-generated read (`many` via `RestBackend.list`, or single-item via `rest_read_one`).
+pub fn rest_query(
+    cfg: RestConfig,
+    input: std.json.Value,
+    read_name: str,
+) -> std.json.Value needs { RestBackend, tm.Clock } fails { tm.DriverError } {
+    let def = get_nonnull(input, "def") ?? empty_obj()
+    let driver = get_nonnull(def, "driver") ?? empty_obj()
+    let args = get_nonnull(input, "args") ?? empty_obj()
+    if tm.json_get_bool(driver, "many") == .Some(true) {
+        let values = rest_read_placed(driver, args)
+        let query: Vec<(str, str)> = []
+        let dargs = get_nonnull(driver, "args") ?? empty_obj()
+        for pair in entries(dargs) {
+            if tm.json_get_str(pair.1, "query") is .Some(qname) {
+                if get_nonnull(args, pair.0) is .Some(val) {
+                    query.push((qname, as_text(val)))
+                }
+            }
+        }
+        let .Some(list_op) = rest_op_of(driver, "list") else {
+            fail tm.DriverError.msg("the ${cfg.plugin} plugin read has no list op")
+        }
+        let opts = RestReq { codes: get_nonnull(driver, "errors") ?? empty_obj() }
+        let xs = RestBackend.list(rest_fill(cfg, list_op.path, values)?, query, opts)?
+        let id_field = tm.json_get_str(driver, "idField")
+        let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(xs.len())
+        for it in xs {
+            let own: Option<std.json.Value> = match id_field {
+                .Some(idf) => get_nonnull(it, idf),
+                .None => .None,
+            }
+            out.push(rest_read_result(driver, it, own, args))
+        }
+        return tm.json_list(out)
+    }
+    let parts = std.text.split(read_name, ".")
+    let leaf = if parts.is_empty() { "" } else { parts[parts.len() - 1u64].clone() }
+    rest_read_one(cfg, def, args, leaf.starts_with("get"))?
+}

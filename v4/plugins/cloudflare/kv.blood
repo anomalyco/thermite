@@ -1,95 +1,83 @@
 /// `cloudflare.kv.Namespace` (port of `plugins/cloudflare/lib/kv.js`).
 namespace cloudflare
 
-priv fn kv_codes() -> Vec<(str, str)> {
-    [("10014", "cloudflare.kv.TitleTaken")]
+@derive(Eq, Show, std.Json)
+priv struct KvProps {
+    title: Option<str> = .None
 }
 
-priv fn kv_path(api: Api, id: Option<str>) -> str {
-    match id {
-        .Some(s) => api_in_account(api, "/storage/kv/namespaces/$s"),
-        .None => api_in_account(api, "/storage/kv/namespaces"),
-    }
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct KvOutputs {
+    id: Option<str> = .None
+    title: Option<str> = .None
+    @std.Json(alias: "supports_url_encoding")
+    supports_url_encoding: Option<bool> = .None
 }
 
-priv fn kv_outputs(ns: std.json.Value) -> std.json.Value {
-    map_outputs(ns, spec_fields("cloudflare.kv.Namespace").outputs)
+@derive(Eq, Show, std.Json)
+priv struct KvTitleBody { title: str }
+
+priv fn kv_codes() -> Vec<(str, str)> { [("10014", "cloudflare.kv.TitleTaken")] }
+
+priv fn kv_path(api: Api, id: str = "") -> str {
+    api.in_account(if id.is_empty() { "/storage/kv/namespaces" } else { "/storage/kv/namespaces/$id" })
 }
 
 priv fn kv_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get_nonnull(input, "props") ?? empty_obj()
-    let prior = input_prior(input)
-    let physical = obj_get_str(input, "physical") ?? ""
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-
-    if op == "update" {
-        let live = api_request(api, "GET", kv_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
-        if live.is_null() {
-            fail coded_err("E_RESOURCE_GONE", "the KV namespace $physical that this update expects no longer exists", .None)
+    let req = tm.kit.decode_apply<KvProps, KvOutputs>(input)?
+    if req.op == .Update {
+        let live_raw = api.request("GET", kv_path(api, req.physical), missing: true)?
+        if live_raw.is_null() {
+            fail tm.kit.gone("the KV namespace ${req.physical} that this update expects no longer exists")
         }
-        let title_opt: Option<str> = match obj_get_str(props, "title") {
-            .Some(t) => .Some(t),
-            .None => match prior {
-                .Some(pr) => match obj_get_nonnull(pr, "outputs") {
-                    .Some(outs) => obj_get_str(outs, "title"),
-                    .None => .None,
-                },
-                .None => .None,
-            },
+        let live = tm.kit.decode_value<KvOutputs>(live_raw, "kv.live")?
+        let title_opt: Option<str> = match req.props.title {
+            .Some(t) => .Some(t.clone()),
+            .None => match req.prior_outputs() { .Some(o) => o.title, .None => .None },
         }
-        let current = live
-        if title_opt is .Some(title) {
-            if obj_get_str(current, "title") != .Some(title.clone()) {
-                let updated = api_request(api, "PUT", kv_path(api, .Some(physical.clone())), ReqOpts {
-                    json: .Some(tm.json_obj([("title", tm.json_str(title))])),
-                    codes: kv_codes(),
-                })?
-                current = obj_merge(current, updated)
-            }
-        }
-        return apply_result(physical, kv_outputs(current))
+        let out = if title_opt is .Some(t) && live.title != .Some(t.clone()) {
+            let body = tm.kit.encode_value(KvTitleBody { title: t })?
+            let updated = api.request("PUT", kv_path(api, req.physical), json: .Some(body), codes: kv_codes())?
+            tm.kit.decode_value<KvOutputs>(tm.kit.merge(live_raw, updated), "kv.updated")?
+        } else { live }
+        return tm.kit.encode_applied(tm.kit.Applied { physical: req.physical, outputs: out })?
     }
-
-    let title = obj_get_str(props, "title") ?? physical.clone()
-    let list = api_list(api, kv_path(api, .None), [], ReqOpts {})?
-    let there: Option<std.json.Value> = .None
-    for ns in list {
-        if obj_get_str(ns, "title") == .Some(title.clone()) {
-            there = .Some(ns.clone())
-            break
-        }
+    let title = req.props.title.clone() ?? req.physical.clone()
+    let there: Option<KvOutputs> = .None
+    for raw in api.list(kv_path(api))? {
+        let ns = tm.kit.decode_value<KvOutputs>(raw, "kv.item")?
+        if ns.title == .Some(title.clone()) { there = .Some(ns); break }
     }
-    if there is .Some(existing_ns) {
-        if !recovering {
-            let eid = obj_get_str(existing_ns, "id") ?? ""
-            fail coded_err(
-                "E_OWNED",
-                "the account already has a KV namespace titled $title, and this stack didn't make it",
-                .Some("adopt it with the option adopt: \"$eid\", or give this namespace another title"),
-            )
-        }
+    if there is .Some(ex) && !req.recovering {
+        let eid = ex.id ?? ""
+        fail tm.kit.owned(
+            "the account already has a KV namespace titled $title, and this stack didn't make it",
+            "adopt it with the option adopt: \"$eid\", or give this namespace another title",
+        )
     }
     let ns = match there {
-        .Some(existing_ns) => existing_ns,
-        .None => api_request(api, "POST", kv_path(api, .None), ReqOpts {
-            json: .Some(tm.json_obj([("title", tm.json_str(title))])),
-            codes: kv_codes(),
-        })?,
+        .Some(ex) => ex,
+        .None => {
+            let body = tm.kit.encode_value(KvTitleBody { title })?
+            tm.kit.decode_value<KvOutputs>(api.request("POST", kv_path(api), json: .Some(body), codes: kv_codes())?, "kv.created")?
+        }
     }
-    let id = obj_get_str(ns, "id") ?? ""
-    apply_result(id, kv_outputs(ns))
+    tm.kit.encode_applied(tm.kit.Applied { physical: ns.id.clone() ?? "", outputs: ns })?
 }
 
 priv fn kv_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let ns = api_request(api, "GET", kv_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
-    if ns.is_null() { return std.json.Value.Null }
-    read_result(physical, tm.json_obj([("title", obj_get_or_null(ns, "title"))]), kv_outputs(ns))
+    let req = tm.kit.decode_read<KvProps, KvOutputs>(input)?
+    let .Some(ns) = api.get_opt<KvOutputs>(kv_path(api, req.physical))? else { return std.json.Value.Null }
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: req.physical,
+        props: KvProps { title: ns.title.clone() },
+        outputs: ns,
+    }))?
 }
 
 priv fn kv_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let _ = api_request(api, "DELETE", kv_path(api, .Some(physical)), ReqOpts { missing: true })?
+    let req = tm.kit.decode_destroy<KvProps, KvOutputs>(input)?
+    let _ = api.request("DELETE", kv_path(api, req.physical), missing: true)?
     std.json.Value.Null
 }

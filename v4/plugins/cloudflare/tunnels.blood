@@ -4,220 +4,180 @@ namespace cloudflare
 
 priv const TUNNEL_NOWHERE: str = "http_status:404"
 
-priv fn tunnel_codes() -> Vec<(str, str)> {
-    [
-        ("1013", "cloudflare.tunnels.NameTaken"),
-        ("1022", "cloudflare.tunnels.InUse"),
-    ]
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TunnelProps {
+    name: Option<str> = .None
+    config_src: Option<str> = .None
+    @std.Json(omit_empty: true) tunnel_secret: Option<tm.Secret> = .None
 }
 
-priv fn tunnel_missing_codes() -> Vec<(str, str)> {
-    [("1002", "cloudflare.NotFound")]
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TunnelOutputs {
+    id: Option<str> = .None
+    name: Option<str> = .None
+    cname: str = ""
+    token: Option<tm.Secret> = .None
+    @std.Json(alias: "created_at") created_at: Option<str> = .None
 }
+
+@derive(Eq, std.Json)
+priv struct TunnelBody {
+    @std.Json(omit_empty: true) name: Option<str> = .None
+    @std.Json(omit_empty: true) config_src: Option<str> = .None
+    @std.Json(omit_empty: true) tunnel_secret: Option<tm.Secret> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TunnelConfigProps {
+    tunnel_id: str = ""
+    ingress: Option<Vec<std.json.Value>> = .None
+    catch_all: Option<str> = .None
+    origin_request: Option<std.json.Value> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct EmptyOutputs {}
+
+priv fn tunnel_codes() -> Vec<(str, str)> {
+    [("1013", "cloudflare.tunnels.NameTaken"), ("1022", "cloudflare.tunnels.InUse")]
+}
+
+priv fn tunnel_missing_codes() -> Vec<(str, str)> { [("1002", "cloudflare.NotFound")] }
 
 priv fn tunnel_delete_codes() -> Vec<(str, str)> {
-    [
-        ("1013", "cloudflare.tunnels.NameTaken"),
-        ("1022", "cloudflare.tunnels.InUse"),
-        ("1002", "cloudflare.NotFound"),
-    ]
+    [("1013", "cloudflare.tunnels.NameTaken"), ("1022", "cloudflare.tunnels.InUse"), ("1002", "cloudflare.NotFound")]
 }
 
-priv fn tunnel_sealed() -> Vec<str> {
-    [r#"$.result.token"#, r#"$.result.credentials_file"#]
-}
+priv fn tunnel_sealed() -> Vec<str> { [r#"$.result.token"#, r#"$.result.credentials_file"#] }
+priv fn tunnel_list_sealed() -> Vec<str> { [r#"$.result[*].token"#, r#"$.result[*].credentials_file"#] }
 
-priv fn tunnel_list_sealed() -> Vec<str> {
-    [r#"$.result[*].token"#, r#"$.result[*].credentials_file"#]
-}
-
-priv fn tunnel_path(api: Api, id: Option<str>, rest: str) -> str {
-    match id {
-        .Some(s) => api_in_account(api, "/cfd_tunnel/${encode_uri_component(s)}$rest"),
-        .None => api_in_account(api, "/cfd_tunnel$rest"),
-    }
+priv fn tunnel_path(api: Api, id: str = "", rest: str = "") -> str {
+    api.in_account(if id.is_empty() { "/cfd_tunnel$rest" } else { "/cfd_tunnel/${tm.kit.encode_uri_component(id)}$rest" })
 }
 
 priv fn tunnel_of(api: Api, id: str) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
     let res: Result<std.json.Value, tm.DriverError> = try {
-        api_request(api, "GET", tunnel_path(api, .Some(id.clone()), ""), ReqOpts {
-            missing: true,
-            codes: tunnel_missing_codes(),
-            seal: tunnel_sealed(),
-        })?
+        api.request("GET", tunnel_path(api, id), missing: true, codes: tunnel_missing_codes(), seal: tunnel_sealed())?
     }
     let t = match res {
         .Ok(v) => v,
-        .Err(err) => {
-            if err.tag == "cloudflare.NotFound" { return .None }
-            fail err
-        }
+        .Err(err) => if err.tag == "cloudflare.NotFound" { return .None } else { fail err },
     }
-    if t.is_null() || obj_get_nonnull(t, "deleted_at") is .Some(_) {
-        return .None
-    }
+    if t.is_null() || tm.kit.get_nonnull(t, "deleted_at") is .Some(_) { return .None }
     .Some(t)
 }
 
 priv fn tunnels_named(api: Api, name: str) -> Vec<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let list = api_list(
-        api,
-        tunnel_path(api, .None, ""),
-        [("name", name.clone()), ("is_deleted", "false")],
-        ReqOpts { seal: tunnel_list_sealed() },
-    )?
     let out: Vec<std.json.Value> = []
-    for t in list {
-        if obj_get_str(t, "name") == .Some(name.clone()) && obj_get_nonnull(t, "deleted_at") is .None {
+    for t in api.list(tunnel_path(api), [("name", name.clone()), ("is_deleted", "false")], seal: tunnel_list_sealed())? {
+        if tm.json_get_str(t, "name") == .Some(name.clone()) && tm.kit.get_nonnull(t, "deleted_at") is .None {
             out.push(t.clone())
         }
     }
     out
 }
 
-priv fn tunnel_cname(id: str) -> str {
-    "$id.cfargotunnel.com"
+priv fn tunnel_cname(id: str) -> str { "$id.cfargotunnel.com" }
+
+priv fn tunnel_token_of(api: Api, id: str) -> Option<tm.Secret> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let raw = api.request("GET", tunnel_path(api, id, "/token"), seal: [r#"$.result"#])?
+    if raw.is_null() { .None } else { .Some(tm.kit.decode_value<tm.Secret>(raw, "tunnel.token")?) }
 }
 
-priv fn tunnel_token_of(api: Api, id: str) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    api_request(api, "GET", tunnel_path(api, .Some(id.clone()), "/token"), ReqOpts {
-        seal: [r#"$.result"#],
-    })?
+priv fn tunnel_config_src(t: std.json.Value) -> str {
+    tm.json_get_str(t, "config_src") ?? (if tm.json_get_bool(t, "remote_config") == .Some(true) { "cloudflare" } else { "local" })
 }
 
-priv fn tunnel_config_src(t: std.json.Value) -> std.json.Value {
-    match obj_get_nonnull(t, "config_src") {
-        .Some(cs) => cs,
-        .None => tm.json_str(if obj_get_bool(t, "remote_config") == .Some(true) { "cloudflare" } else { "local" }),
+priv fn tunnel_outputs(t: std.json.Value, token: Option<tm.Secret>) -> TunnelOutputs {
+    let id = tm.json_get_str(t, "id")
+    TunnelOutputs {
+        id: id.clone(),
+        name: tm.json_get_str(t, "name"),
+        cname: tunnel_cname(id ?? ""),
+        token,
+        created_at: tm.json_get_str(t, "created_at"),
     }
-}
-
-priv fn tunnel_outputs(t: std.json.Value, token: std.json.Value) -> std.json.Value {
-    let id = obj_get_str(t, "id") ?? ""
-    tm.json_obj([
-        ("id", obj_get_or_null(t, "id")),
-        ("name", obj_get_or_null(t, "name")),
-        ("cname", tm.json_str(tunnel_cname(id))),
-        ("token", token.clone()),
-        ("createdAt", obj_get_or_null(t, "created_at")),
-    ])
 }
 
 priv fn tunnel_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get_nonnull(input, "props") ?? empty_obj()
-    let prior = input_prior(input)
-    let physical = obj_get_str(input, "physical") ?? ""
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-
-    if op == "update" {
-        let .Some(live) = tunnel_of(api, physical)? else {
-            fail coded_err("E_RESOURCE_GONE", "the tunnel $physical that this update expects no longer exists", .None)
+    let req = tm.kit.decode_apply<TunnelProps, TunnelOutputs>(input)?
+    if req.op == .Update {
+        let .Some(live) = tunnel_of(api, req.physical)? else {
+            fail tm.kit.gone("the tunnel ${req.physical} that this update expects no longer exists")
         }
-        let name_opt: Option<str> = match obj_get_str(props, "name") {
-            .Some(n) => .Some(n),
-            .None => match prior {
-                .Some(pr) => match obj_get(pr, "outputs") {
-                    .Some(outs) => if is_plain(outs) { obj_get_str(outs, "name") } else { .None },
-                    .None => .None,
-                },
-                .None => .None,
-            },
+        let name_opt: Option<str> = match req.props.name {
+            .Some(n) => .Some(n.clone()),
+            .None => match req.prior_outputs() { .Some(o) => o.name, .None => .None },
         }
-        let changed = std.json.object()
-        let has_change = false
-        if name_opt is .Some(n) {
-            if obj_get_str(live, "name") != .Some(n.clone()) {
-                changed.push("name", tm.json_str(n))
-                has_change = true
-            }
+        let new_name: Option<str> = match name_opt {
+            .Some(n) if tm.json_get_str(live, "name") != .Some(n.clone()) => .Some(n),
+            _ => .None,
         }
-        if obj_get(props, "tunnelSecret") is .Some(ts) {
-            changed.push("tunnel_secret", ts)
-            has_change = true
-        }
-        let current = if has_change {
-            let patched = api_request(api, "PATCH", tunnel_path(api, .Some(physical.clone()), ""), ReqOpts {
-                json: .Some(changed.finish()),
-                codes: tunnel_codes(),
-                seal: tunnel_sealed(),
-            })?
-            obj_merge(live, patched)
-        } else {
-            live
-        }
-        let tok = tunnel_token_of(api, physical)?
-        return apply_result(physical, tunnel_outputs(current, tok))
+        let current = if new_name is .Some(_) || req.props.tunnel_secret is .Some(_) {
+            let body = tm.kit.encode_value(TunnelBody { name: new_name, tunnel_secret: req.props.tunnel_secret })?
+            let patched = api.request("PATCH", tunnel_path(api, req.physical), json: .Some(body), codes: tunnel_codes(), seal: tunnel_sealed())?
+            tm.kit.merge(live, patched)
+        } else { live }
+        let tok = tunnel_token_of(api, req.physical)?
+        return tm.kit.encode_applied(tm.kit.Applied { physical: req.physical, outputs: tunnel_outputs(current, tok) })?
     }
-
-    let name = obj_get_str(props, "name") ?? physical.clone()
+    let name = req.props.name.clone() ?? req.physical.clone()
     let matches = tunnels_named(api, name)?
     let there: Option<std.json.Value> = if matches.is_empty() { .None } else { .Some(matches[0u64].clone()) }
-    if there is .Some(existing_t) {
-        if !recovering {
-            let eid = obj_get_str(existing_t, "id") ?? ""
-            fail coded_err(
-                "E_OWNED",
-                "the account already has a tunnel named $name, and this stack didn't make it",
-                .Some("adopt it with the option adopt: \"$eid\", or give this tunnel another name"),
-            )
-        }
+    if there is .Some(ex) && !req.recovering {
+        let eid = tm.json_get_str(ex, "id") ?? ""
+        fail tm.kit.owned(
+            "the account already has a tunnel named $name, and this stack didn't make it",
+            "adopt it with the option adopt: \"$eid\", or give this tunnel another name",
+        )
     }
     let t = match there {
-        .Some(existing_t) => existing_t,
+        .Some(ex) => ex,
         .None => {
-            let b = std.json.object()
-            b.push("name", tm.json_str(name))
-            if obj_get(props, "configSrc") is .Some(cs) { b.push("config_src", cs) }
-            if obj_get(props, "tunnelSecret") is .Some(ts) { b.push("tunnel_secret", ts) }
-            api_request(api, "POST", tunnel_path(api, .None, ""), ReqOpts {
-                json: .Some(b.finish()),
-                codes: tunnel_codes(),
-                seal: tunnel_sealed(),
+            let body = tm.kit.encode_value(TunnelBody {
+                name: .Some(name),
+                config_src: req.props.config_src.clone(),
+                tunnel_secret: req.props.tunnel_secret,
             })?
+            api.request("POST", tunnel_path(api), json: .Some(body), codes: tunnel_codes(), seal: tunnel_sealed())?
         }
     }
-    let tid = obj_get_str(t, "id") ?? ""
+    let tid = tm.json_get_str(t, "id") ?? ""
     let tok = tunnel_token_of(api, tid)?
-    apply_result(tid, tunnel_outputs(t, tok))
+    tm.kit.encode_applied(tm.kit.Applied { physical: tid, outputs: tunnel_outputs(t, tok) })?
 }
 
 priv fn tunnel_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    let .Some(t) = tunnel_of(api, physical)? else { return std.json.Value.Null }
-    let props = tm.json_obj([
-        ("name", obj_get_or_null(t, "name")),
-        ("configSrc", tunnel_config_src(t)),
-    ])
-    let tok = tunnel_token_of(api, physical)?
-    read_result(physical, props, tunnel_outputs(t, tok))
+    let req = tm.kit.decode_read<TunnelProps, TunnelOutputs>(input)?
+    let .Some(t) = tunnel_of(api, req.physical)? else { return std.json.Value.Null }
+    let tok = tunnel_token_of(api, req.physical)?
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: req.physical,
+        props: TunnelProps { name: tm.json_get_str(t, "name"), config_src: .Some(tunnel_config_src(t)) },
+        outputs: tunnel_outputs(t, tok),
+    }))?
 }
 
 priv fn tunnel_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let physical = obj_get_str(input, "physical") ?? ""
-    if tunnel_of(api, physical)? is .None { return std.json.Value.Null }
-    let path = tunnel_path(api, .Some(physical.clone()), "")
+    let req = tm.kit.decode_destroy<TunnelProps, TunnelOutputs>(input)?
+    if tunnel_of(api, req.physical)? is .None { return std.json.Value.Null }
+    let path = tunnel_path(api, req.physical)
     let first: Result<std.json.Value, tm.DriverError> = try {
-        api_request(api, "DELETE", path, ReqOpts {
-            missing: true,
-            codes: tunnel_delete_codes(),
-            seal: tunnel_sealed(),
-        })?
+        api.request("DELETE", path, missing: true, codes: tunnel_delete_codes(), seal: tunnel_sealed())?
     }
     if first is .Err(err) {
         if err.tag == "cloudflare.NotFound" { return std.json.Value.Null }
         if err.tag != "cloudflare.tunnels.InUse" { fail err }
-        let _ = api_request(api, "DELETE", tunnel_path(api, .Some(physical.clone()), "/connections"), ReqOpts { missing: true })?
+        let _ = api.request("DELETE", tunnel_path(api, req.physical, "/connections"), missing: true)?
         let second: Result<std.json.Value, tm.DriverError> = try {
-            api_request(api, "DELETE", path, ReqOpts {
-                missing: true,
-                codes: tunnel_delete_codes(),
-                seal: tunnel_sealed(),
-            })?
+            api.request("DELETE", path, missing: true, codes: tunnel_delete_codes(), seal: tunnel_sealed())?
         }
         if second is .Err(again) {
             if again.tag != "cloudflare.tunnels.InUse" { fail again }
-            fail typed_err(again.tag, "the tunnel $physical still has connections: stop the cloudflared that runs it, and run the command again")
+            fail tm.kit.typed(again.tag, "the tunnel ${req.physical} still has connections: stop the cloudflared that runs it, and run the command again")
         }
     }
     std.json.Value.Null
@@ -225,142 +185,115 @@ priv fn tunnel_destroy(api: Api, input: std.json.Value) -> std.json.Value needs 
 
 // ---- cloudflare.tunnels.Config ---------------------------------------------
 
-priv fn tunnel_config_path(api: Api, id: str) -> str {
-    tunnel_path(api, .Some(id.clone()), "/configurations")
-}
+priv fn tunnel_config_path(api: Api, id: str) -> str { tunnel_path(api, id, "/configurations") }
 
-priv fn tunnel_config_body(props: std.json.Value) -> std.json.Value {
-    let ingress = match obj_get(props, "ingress") {
-        .Some(iv) => list_items(iv),
-        .None => [],
-    }
-    let catch_all = obj_get_nonnull(props, "catchAll") ?? tm.json_str(TUNNEL_NOWHERE)
-    ingress.push(tm.json_obj([("service", catch_all)]))
+priv fn tunnel_config_body(props: TunnelConfigProps) -> std.json.Value {
+    let ingress = props.ingress.clone() ?? []
+    let catch_all = props.catch_all.clone() ?? TUNNEL_NOWHERE
+    ingress.push(tm.json_obj([("service", tm.json_str(catch_all))]))
     let cfg = std.json.object()
     cfg.push("ingress", tm.json_list(ingress))
-    if obj_get(props, "originRequest") is .Some(orig) {
-        cfg.push("originRequest", orig)
-    }
+    if props.origin_request is .Some(orig) { cfg.push("originRequest", orig) }
     tm.json_obj([("config", cfg.finish())])
 }
 
-priv fn tunnel_rules_of(cfg: std.json.Value) -> (Vec<std.json.Value>, std.json.Value) {
-    let ingress = match obj_get(cfg, "ingress") {
-        .Some(iv) => if iv.is_array() { list_items(iv) } else { [] },
-        .None => [],
+priv fn tunnel_rules_of(cfg: std.json.Value) -> (Vec<std.json.Value>, Option<str>) {
+    let ingress = match tm.kit.get(cfg, "ingress") {
+        .Some(iv) if iv.is_array() => tm.kit.items(iv),
+        _ => [],
     }
-    if ingress.is_empty() {
-        return ([], std.json.Value.Null)
-    }
+    if ingress.is_empty() { return ([], .None) }
     let last = ingress[ingress.len() - 1u64].clone()
-    let open = !obj_has(last, "hostname") && !obj_has(last, "path")
-    if open {
+    if !tm.kit.has(last, "hostname") && !tm.kit.has(last, "path") {
         let head: Vec<std.json.Value> = []
-        for i in 0u64..(ingress.len() - 1u64) {
-            head.push(ingress[i].clone())
-        }
-        (head, obj_get_or_null(last, "service"))
+        for i in 0u64..(ingress.len() - 1u64) { head.push(ingress[i].clone()) }
+        (head, tm.json_get_str(last, "service"))
     } else {
-        (ingress, std.json.Value.Null)
+        (ingress, .None)
     }
 }
 
 priv fn tunnel_config_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let op = obj_get_str(input, "op") ?? ""
-    let props = obj_get_nonnull(input, "props") ?? empty_obj()
-    let recovering = obj_get_bool(input, "recovering") == .Some(true)
-    let id = obj_get_str(props, "tunnelId") ?? ""
-
+    let req = tm.kit.decode_apply<TunnelConfigProps, EmptyOutputs>(input)?
+    let id = req.props.tunnel_id.clone()
     if tunnel_of(api, id)? is .None {
-        if op == "update" {
-            fail coded_err("E_RESOURCE_GONE", "the tunnel $id whose configuration this update expects no longer exists", .None)
+        if req.op == .Update {
+            fail tm.kit.gone("the tunnel $id whose configuration this update expects no longer exists")
         }
-        fail typed_err("cloudflare.NotFound", "there is no tunnel $id to configure")
+        fail tm.kit.typed("cloudflare.NotFound", "there is no tunnel $id to configure")
     }
-    let live = api_request(api, "GET", tunnel_config_path(api, id), ReqOpts { missing: true })?
-    let live_cfg_opt: Option<std.json.Value> = if live.is_null() {
-        .None
-    } else {
-        match obj_get(live, "config") {
-            .Some(c) => if is_plain(c) { .Some(c) } else { .None },
-            .None => .None,
-        }
+    let live = api.request("GET", tunnel_config_path(api, id), missing: true)?
+    let live_cfg: Option<std.json.Value> = match tm.kit.get_nonnull(live, "config") {
+        .Some(c) if c.is_object() => .Some(c),
+        _ => .None,
     }
-    let has_ingress = match live_cfg_opt {
-        .Some(c) => match obj_get(c, "ingress") { .Some(iv) => iv.is_array(), .None => false },
+    let has_ingress = match live_cfg {
+        .Some(c) => match tm.kit.get(c, "ingress") { .Some(iv) => iv.is_array(), .None => false },
         .None => false,
     }
-    if op == "update" && !has_ingress {
-        fail coded_err("E_RESOURCE_GONE", "the configuration of the tunnel $id that this update expects no longer exists", .None)
+    if req.op == .Update && !has_ingress {
+        fail tm.kit.gone("the configuration of the tunnel $id that this update expects no longer exists")
     }
-    let rules = match live_cfg_opt {
-        .Some(c) => tunnel_rules_of(c).0,
-        .None => [],
-    }
-    if op == "create" && !rules.is_empty() && !recovering {
+    let rules = match live_cfg { .Some(c) => tunnel_rules_of(c).0, .None => [] }
+    if req.op == .Create && !rules.is_empty() && !req.recovering {
         let count = rules.len()
         let plural = if count == 1u64 { "" } else { "s" }
-        fail coded_err(
-            "E_OWNED",
+        fail tm.kit.owned(
             "the tunnel $id already has a configuration with $count rule$plural, and this stack didn't write it",
-            .Some("adopt it with the option adopt: \"$id\""),
+            "adopt it with the option adopt: \"$id\"",
         )
     }
-    let _ = api_request(api, "PUT", tunnel_config_path(api, id), ReqOpts {
-        json: .Some(tunnel_config_body(props)),
-    })?
-    apply_result(id, empty_obj())
+    let _ = api.request("PUT", tunnel_config_path(api, id), json: .Some(tunnel_config_body(req.props)))?
+    tm.kit.encode_applied(tm.kit.Applied { physical: id, outputs: EmptyOutputs {} })?
 }
 
 priv fn tunnel_config_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let id = obj_get_str(input, "physical") ?? ""
+    let req = tm.kit.decode_read<TunnelConfigProps, EmptyOutputs>(input)?
+    let id = req.physical.clone()
     if tunnel_of(api, id)? is .None { return std.json.Value.Null }
-    let live = api_request(api, "GET", tunnel_config_path(api, id), ReqOpts { missing: true })?
-    if live.is_null() { return std.json.Value.Null }
-    let .Some(cfg) = obj_get(live, "config") else { return std.json.Value.Null }
-    if !is_plain(cfg) { return std.json.Value.Null }
-    let .Some(iv) = obj_get(cfg, "ingress") else { return std.json.Value.Null }
+    let live = api.request("GET", tunnel_config_path(api, id), missing: true)?
+    let .Some(cfg) = tm.kit.get_nonnull(live, "config") else { return std.json.Value.Null }
+    if !cfg.is_object() { return std.json.Value.Null }
+    let .Some(iv) = tm.kit.get(cfg, "ingress") else { return std.json.Value.Null }
     if !iv.is_array() { return std.json.Value.Null }
-    let declared = declared_by(input)
+    let decl = req.declared()
     let (ingress_vec, catch_all) = tunnel_rules_of(cfg)
     let ingress_val = tm.json_list(ingress_vec)
-    let origin = obj_get_nonnull(cfg, "originRequest") ?? empty_obj()
-    let out_ingress = match obj_get(declared, "ingress") {
-        .Some(di) => shape_like(di, ingress_val),
-        .None => ingress_val,
+    let origin = tm.kit.get_nonnull(cfg, "originRequest") ?? tm.kit.empty_obj()
+    let out_ingress = match decl {
+        .Some(d) => match d.ingress { .Some(di) => tm.kit.items(tm.kit.like(tm.json_list(di), ingress_val)), .None => tm.kit.items(ingress_val) },
+        .None => tm.kit.items(ingress_val),
     }
-    let out_origin = match obj_get(declared, "originRequest") {
-        .Some(do_) => shape_like(do_, origin),
+    let out_origin = match decl {
+        .Some(d) => match d.origin_request { .Some(do_) => tm.kit.like(do_, origin), .None => origin },
         .None => origin,
     }
-    let props = tm.json_obj([
-        ("tunnelId", tm.json_str(id)),
-        ("ingress", out_ingress),
-        ("catchAll", catch_all),
-        ("originRequest", out_origin),
-    ])
-    read_result(id, props, empty_obj())
+    tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
+        physical: id.clone(),
+        props: TunnelConfigProps { tunnel_id: id, ingress: .Some(out_ingress), catch_all, origin_request: .Some(out_origin) },
+        outputs: EmptyOutputs {},
+    }))?
 }
 
 priv fn tunnel_config_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let id = obj_get_str(input, "physical") ?? ""
-    if tunnel_of(api, id)? is .None { return std.json.Value.Null }
-    let _ = api_request(api, "DELETE", tunnel_config_path(api, id), ReqOpts { missing: true })?
+    let req = tm.kit.decode_destroy<TunnelConfigProps, EmptyOutputs>(input)?
+    if tunnel_of(api, req.physical)? is .None { return std.json.Value.Null }
+    let _ = api.request("DELETE", tunnel_config_path(api, req.physical), missing: true)?
     std.json.Value.Null
 }
 
 /// `cloudflare.tunnels.getTunnel` and `cloudflare.tunnels.findTunnel`.
 priv fn tunnel_by_name(api: Api, args: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
-    let name = obj_get_str(args, "name") ?? ""
+    let name = tm.json_get_str(args, "name") ?? ""
     let matches = tunnels_named(api, name)?
     if matches.is_empty() { return std.json.Value.Null }
     let t = matches[0u64].clone()
-    let id = obj_get_str(t, "id") ?? ""
+    let id = tm.json_get_str(t, "id") ?? ""
     tm.json_obj([
         ("id", obj_get_or_null(t, "id")),
         ("name", obj_get_or_null(t, "name")),
         ("status", obj_get_or_null(t, "status")),
-        ("configSrc", tunnel_config_src(t)),
+        ("configSrc", tm.json_str(tunnel_config_src(t))),
         ("cname", tm.json_str(tunnel_cname(id))),
     ])
 }
