@@ -50,6 +50,10 @@ pub const JOIN_KEY: str = "$$join"
 pub const JSON_KEY: str = "$$json"
 /// Canonical JSON marker key for a plan-time ref (`{"$ref": id}`).
 pub const REF_KEY: str = "$$ref"
+/// Canonical JSON marker key for raw base64-encoded bytes (`{"$bytes": "<base64>"}`).
+pub const BYTES_KEY: str = "$$bytes"
+/// Canonical JSON marker key for a host-rendered multipart/form-data body (`{"$multipart": [...]}`).
+pub const MULTIPART_KEY: str = "$$multipart"
 
 pub fn json_str(s: str) -> std.json.Value {
     .Str { value: s.clone() }

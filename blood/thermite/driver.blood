@@ -57,7 +57,7 @@ struct thermite.PluginBoxState {
 
 /// The plugin of the run being made, as a layer holds it (Blood keeps a layer's state in a mutex): the host of a plugin
 /// run reads its modules through it.
-service thermite.PluginBox {
+shareable service thermite.PluginBox {
     fn set(run: thermite.PluginRun);
     fn current() -> thermite.PluginRun;
     fn cached(key: str) -> Option<str>;
@@ -363,6 +363,9 @@ fn thermite.call_driver(plugin: thermite.Plugin, cwd: str, function: str, fallba
 
 /// call_driver for an operation with a timeout of its own (D40), in milliseconds.
 fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str, fallback: Option<str>, input: jv.Json, timeout_ms: Option<u64>) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
+    if thermite.should_use_wasm_driver(plugin, cwd) {
+        return thermite.call_wasm_driver(plugin, cwd, function, fallback, input, timeout_ms)?
+    }
     if !thermite.Plugin.has_module(plugin, "driver.js") {
         fail thermite.DriverError.Bug { message: "plugin ${plugin.name} has no driver.js" }
     }

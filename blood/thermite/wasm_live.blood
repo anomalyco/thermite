@@ -1,0 +1,1019 @@
+namespace thermite;
+
+// Live host service layers for running Blood Wasm plugin drivers in `tm.host.DriverSession`,
+// plus the `thermite.HandleStore` <-> `tm.host.SecretVault` bridge and `call_wasm_driver`.
+
+const thermite.WASM_HTTP_MAX_BYTES: u64 = 67_108_864u64 // 64 MiB
+const thermite.WASM_HTTP_MAX_REDIRECTS: u64 = 20u64
+const thermite.WASM_MAX_RANDOM_BYTES: u64 = 65_536u64
+const thermite.WASM_MAX_SECRET_LEN: u64 = 4_096u64
+const thermite.WASM_DEFAULT_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Convert a `jv.Json` value to `std.json.Value` via its JSON encoding.
+fn thermite.jv_to_std_json(v: jv.Json) -> std.json.Value {
+    let text = jv.Json.write(v)
+    try { std.json.Value.parse(text)? } catch { _ => .Null }
+}
+
+/// Convert a `std.json.Value` to `jv.Json` via its JSON encoding.
+fn thermite.std_json_to_jv(v: std.json.Value) -> jv.Json {
+    let text = v.encode()
+    try { jv.parse(text)? } catch { _ => jv.null() }
+}
+
+/// Bidirectional mapping between v3 string secret handle IDs (`local:x`, `out:...`, `sealed:0`,
+/// `derived:...`) and v4 `tm.host.SecretVault` `u64` handle IDs for one Wasm invocation.
+struct thermite.WasmSecretBridge {
+    to_v4: Map<str, u64>
+    to_v3: Map<u64, str>
+    allowed: Vec<u64>
+}
+
+fn thermite.WasmSecretBridge.new() -> thermite.WasmSecretBridge {
+    thermite.WasmSecretBridge {
+        to_v4: Map.new<str, u64>(),
+        to_v3: Map.new<u64, str>(),
+        allowed: [],
+    }
+}
+
+priv fn wl_json_escape_bytes(raw: Vec<u8>) -> Vec<u8> {
+    let text = std.text.from_utf8_lossy(raw)
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, text)
+    let bs = std.bytes.Bytes.into_vec(move quoted)
+    if bs.len() <= 2u64 { return [] }
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len() - 2u64)
+    for i in 1u64..(bs.len() - 1u64) { out.push(bs[i]) }
+    out
+}
+
+/// Load a v3 secret handle ID (with optional `json` escaping layers) into `vault`, returning its `u64` ID.
+fn thermite.WasmSecretBridge.import_id(
+    mut b: thermite.WasmSecretBridge,
+    mut vault: tm.host.SecretVault,
+    v3_id: str,
+    layers: u64,
+) -> u64 needs { thermite.HandleStore } {
+    let cache_key = if layers == 0 { v3_id.clone() } else { "$v3_id#j$layers" }
+    if b.to_v4.lookup(cache_key) is .Some(existing) {
+        return existing
+    }
+    let id: u64 = match thermite.HandleStore.value(v3_id) {
+        .Some(raw0) => {
+            let raw = raw0
+            for _ in 0..layers { raw = wl_json_escape_bytes(raw) }
+            vault.put(raw)
+        },
+        .None => vault.put_pending(v3_id),
+    }
+    b.to_v4.insert(cache_key, id)
+    if layers == 0 {
+        b.to_v3.insert(id, v3_id.clone())
+    }
+    b.allowed.push(id)
+    id
+}
+
+/// Convert a v3 plan-form `jv.Json` into a v4 wire `std.json.Value`, loading secret handles into `vault`.
+fn thermite.WasmSecretBridge.import_value(
+    mut b: thermite.WasmSecretBridge,
+    mut vault: tm.host.SecretVault,
+    value: jv.Json,
+) -> std.json.Value needs { thermite.HandleStore } {
+    if jv.Json.is_arr(value) {
+        let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(value.items.len())
+        for item in value.items {
+            items.push(thermite.WasmSecretBridge.import_value(mut b, mut vault, item))
+        }
+        return tm.host.json_list(move items)
+    }
+    if !jv.Json.is_obj(value) {
+        return thermite.jv_to_std_json(value)
+    }
+    if thermite.as_secret(value) is .Some(v3_id) {
+        let layers = thermite.json_layers(value)
+        let sid = thermite.WasmSecretBridge.import_id(mut b, mut vault, v3_id, layers)
+        return tm.host.json_secret_ref(sid)
+    }
+    let join = jv.Json.get(value, "$$join")
+    if jv.Json.is_arr(join) {
+        let parts: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(join.items.len())
+        for part in join.items {
+            if thermite.as_secret(part) is .Some(v3_id) {
+                let layers = thermite.json_layers(part)
+                let sid = thermite.WasmSecretBridge.import_id(mut b, mut vault, v3_id, layers)
+                parts.push(tm.host.json_secret_ref(sid))
+            } else if part.as_str() is .Some(lit) {
+                parts.push(tm.host.json_str(lit))
+            } else {
+                parts.push(thermite.WasmSecretBridge.import_value(mut b, mut vault, part))
+            }
+        }
+        let o = std.json.object()
+        o.push("$$join", tm.host.json_list(move parts))
+        return o.finish()
+    }
+    let o = std.json.object()
+    for i in 0..value.keys.len() {
+        let k = value.keys[i]
+        let v = thermite.WasmSecretBridge.import_value(mut b, mut vault, value.items[i])
+        o.push(k, v)
+    }
+    o.finish()
+}
+
+priv fn wl_export_secret_id(
+    mut b: thermite.WasmSecretBridge,
+    vault: tm.host.SecretVault,
+    scope: tm.host.SecretScope,
+    sid: u64,
+) -> Result<str, str> needs { thermite.HandleStore } {
+    if !scope.contains(sid) {
+        return .Err("driver returned out-of-scope secret handle $sid")
+    }
+    if b.to_v3.lookup(sid) is .Some(existing) {
+        return .Ok(existing)
+    }
+    let bytes = match vault.get_bytes_scoped(sid, scope) {
+        .Ok(bs) => bs,
+        .Err(e) => return .Err(e.message()),
+    }
+    let (_tok, sealed_id) = thermite.HandleStore.seal_handle_id(bytes)
+    b.to_v3.insert(sid, sealed_id.clone())
+    b.to_v4.insert(sealed_id.clone(), sid)
+    .Ok(sealed_id)
+}
+
+/// Convert a v4 driver return value back into v3 plan-form `jv.Json`, exporting newly minted
+/// `SecretVault` handles into `thermite.HandleStore` as `sealed:<n>`.
+fn thermite.WasmSecretBridge.export_driver_value(
+    mut b: thermite.WasmSecretBridge,
+    vault: tm.host.SecretVault,
+    scope: tm.host.SecretScope,
+    value: std.json.Value,
+) -> Result<jv.Json, str> needs { thermite.HandleStore } {
+    match value {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let out: Vec<jv.Json> = Vec.with_capacity<jv.Json>(n)
+            for i in 0..n {
+                out.push(thermite.WasmSecretBridge.export_driver_value(mut b, vault, scope, std.buf.get(items, i))?)
+            }
+            .Ok(jv.list(out))
+        },
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            if n == 1u64 {
+                let k = std.buf.get(keys, 0u64)
+                let inner = std.buf.get(values, 0u64)
+                if k == "$$secret" {
+                    let .Some(sid) = inner.as_u64() else {
+                        return .Err("driver returned invalid $$secret marker")
+                    }
+                    let v3_id = wl_export_secret_id(mut b, vault, scope, sid)?
+                    return .Ok(thermite.secret_marker(v3_id))
+                }
+                if k == "$$join" {
+                    let .List { items } = inner else {
+                        return .Err("driver returned invalid $$join marker")
+                    }
+                    let parts: Vec<jv.Json> = []
+                    for i in 0..std.buf.len(items) {
+                        let it = std.buf.get(items, i)
+                        if it.as_str() is .Some(s) {
+                            parts.push(jv.s(s))
+                        } else if it.is_object() && it.len() == 1u64 {
+                            if tm.host.json_field_str(it, "lit") is .Some(s) {
+                                parts.push(jv.s(s))
+                            } else if tm.host.json_field_u64(it, "$$secret") is .Some(sid) {
+                                parts.push(thermite.secret_marker(wl_export_secret_id(mut b, vault, scope, sid)?))
+                            } else if tm.host.json_field_u64(it, "secret") is .Some(sid) {
+                                parts.push(thermite.secret_marker(wl_export_secret_id(mut b, vault, scope, sid)?))
+                            } else {
+                                return .Err("driver returned invalid $$join part")
+                            }
+                        } else {
+                            return .Err("driver returned invalid $$join part")
+                        }
+                    }
+                    let o = jv.obj()
+                    jv.Json.set(mut o, "$$join", jv.list(parts))
+                    return .Ok(o)
+                }
+            }
+            let out = jv.obj()
+            for i in 0..n {
+                let k = std.buf.get(keys, i)
+                if k == "$$secret" || k == "$$pending" || k == "$$join" || k == "$$sealed" || k == "$$from" || k == "$$t" || k == "$$n" {
+                    return .Err("driver returned a reserved marker key: $k")
+                }
+                let child = thermite.WasmSecretBridge.export_driver_value(mut b, vault, scope, std.buf.get(values, i))?
+                jv.Json.set(mut out, k, child)
+            }
+            .Ok(out)
+        },
+        _ => .Ok(thermite.std_json_to_jv(value)),
+    }
+}
+
+// ---- LiveHostHttp -----------------------------------------------------------
+
+priv fn wl_parse_method(m: str) -> Option<http.Method> {
+    if m == "GET" { return .Some(http.Method.Get) }
+    if m == "HEAD" { return .Some(http.Method.Head) }
+    if m == "POST" { return .Some(http.Method.Post) }
+    if m == "PUT" { return .Some(http.Method.Put) }
+    if m == "PATCH" { return .Some(http.Method.Patch) }
+    if m == "DELETE" { return .Some(http.Method.Delete) }
+    if m == "OPTIONS" { return .Some(http.Method.Options) }
+    .None
+}
+
+priv fn wl_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn wl_url_origin(url: str) -> str {
+    let .Some(scheme_end) = thermite.find_from(url, "://", 0) else { return "" }
+    let after = scheme_end + 3
+    let slash = std.text.find_byte_in(url, after, url.len, '/')
+    let q = std.text.find_byte_in(url, after, url.len, '?')
+    let end = if slash < q { slash } else { q }
+    wl_ascii_lower(url[0..end])
+}
+
+priv fn wl_resolve_redirect(base_url: str, location: str) -> str {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.clone()
+    }
+    let origin = wl_url_origin(base_url)
+    if location.starts_with("/") {
+        return "$origin$location"
+    }
+    "$origin/$location"
+}
+
+priv fn wl_is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn wl_convert_headers(hdrs: http.ClientHeaders) -> Vec<tm.host.HttpHeader> {
+    let entries = hdrs.entries()
+    let out: Vec<tm.host.HttpHeader> = Vec.with_capacity<tm.host.HttpHeader>(entries.len())
+    for i in 0..entries.len() {
+        out.push(tm.host.HttpHeader {
+            name: wl_ascii_lower(entries[i].name),
+            value: std.text.from_utf8_lossy(entries[i].value),
+        })
+    }
+    out
+}
+
+priv fn wl_http_fetch_once(
+    method: http.Method,
+    url: str,
+    headers: [tm.host.HttpHeader],
+    body: [u8],
+    timeout_ms: u32,
+) -> Result<tm.host.HttpResponse, tm.host.HostError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let ch = http.ClientHeaders.new()
+    let has_ua: bool = false
+    for i in 0..headers.len() {
+        if wl_ascii_lower(headers[i].name) == "user-agent" { has_ua = true }
+        try { ch.append(headers[i].name, headers[i].value)? } catch {
+            _ => return .Err(tm.host.HostError.new("invalid_header", "invalid HTTP header '${headers[i].name}'")),
+        }
+    }
+    if !has_ua {
+        let _ = try ch.append("user-agent", "thermite/${thermite.VERSION}")
+    }
+    let cbody: http.ClientBody = if body.len() == 0 {
+        http.ClientBody.Empty
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(body.len())
+        for i in 0..body.len() { copy.push(body[i]) }
+        http.ClientBody.Bytes { data: move copy }
+    }
+    let total_ms: u64 = if timeout_ms == 0u32 { 30_000u64 } else { timeout_ms.to_u64() }
+    let creq = http.ClientRequest {
+        method,
+        url: url.clone(),
+        headers: move ch,
+        body: move cbody,
+        timeout: http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms, idle_ms: 0 },
+        max_response_bytes: thermite.WASM_HTTP_MAX_BYTES,
+    }
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let res: Result<http.ClientResponse, http.ClientError> = provide { http.DnsLookup } {
+        try { .Ok(thermite.http_fetch(creq, cfg)?) } catch { e => .Err(e) }
+    }
+    match res {
+        .Ok(r) => .Ok(tm.host.HttpResponse {
+            status: r.status,
+            headers: wl_convert_headers(r.headers),
+            body: r.body,
+        }),
+        .Err(err) => match err {
+            http.ClientError.Response { status, headers: rh, body: rb, kind, .. } => match kind {
+                http.ResponseError.Status => .Ok(tm.host.HttpResponse {
+                    status,
+                    headers: wl_convert_headers(rh),
+                    body: rb,
+                }),
+                http.ResponseError.BodyTooLarge { .. } => .Err(tm.host.HostError.new("body_too_large", "HTTP response body exceeded limit")),
+                _ => .Err(tm.host.HostError.new("unreachable", "malformed HTTP response")),
+            },
+            http.ClientError.Request { kind, .. } => match kind {
+                http.RequestError.Timeout { .. } => .Err(tm.host.HostError.new("timed_out", "HTTP request timed out after $total_ms ms")),
+                http.RequestError.InvalidUrl { detail } => .Err(tm.host.HostError.new("invalid_url", detail)),
+                http.RequestError.InvalidHeader { .. } => .Err(tm.host.HostError.new("invalid_header", "invalid HTTP request header")),
+                http.RequestError.Tls { .. } => .Err(tm.host.HostError.new("tls_error", "TLS handshake or certificate error")),
+                http.RequestError.Connect { .. }
+                    | http.RequestError.Dns { .. }
+                    | http.RequestError.Transport { .. }
+                    | http.RequestError.BodyRead { .. } => .Err(tm.host.HostError.new("unreachable", "HTTP endpoint unreachable")),
+                _ => .Err(tm.host.HostError.new("unreachable", "HTTP request failed")),
+            },
+        },
+    }
+}
+
+layer thermite.LiveHostHttp: tm.host.HostHttp needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn fetch(req: tm.host.HttpRequest) -> Result<tm.host.HttpResponse, tm.host.HostError> {
+        let .Some(m0) = wl_parse_method(req.method) else {
+            return .Err(tm.host.HostError.new("invalid_method", "unsupported HTTP method '${req.method}'"))
+        }
+        let mode = req.redirect.clone() ?? "follow"
+        let method = m0
+        let url = req.url.clone()
+        let headers = req.headers.clone()
+        let body = req.body.clone()
+        let hops: u64 = 0
+        loop {
+            let resp = wl_http_fetch_once(method, url, headers, body, req.timeout_ms)?
+            if !wl_is_redirect_status(resp.status) || mode == "manual" {
+                return .Ok(resp)
+            }
+            if mode == "error" {
+                return .Err(tm.host.HostError.new("redirect", "HTTP redirect (${resp.status}) refused"))
+            }
+            let loc_opt: Option<str> = .None
+            for h in resp.headers {
+                if wl_ascii_lower(h.name) == "location" {
+                    loc_opt = .Some(h.value.clone())
+                    break
+                }
+            }
+            let .Some(loc) = loc_opt else { return .Ok(resp) }
+            if hops >= thermite.WASM_HTTP_MAX_REDIRECTS {
+                return .Err(tm.host.HostError.new("too_many_redirects", "exceeded ${thermite.WASM_HTTP_MAX_REDIRECTS} HTTP redirects"))
+            }
+            let next_url = wl_resolve_redirect(url, loc)
+            if wl_url_origin(next_url) != wl_url_origin(url) {
+                let kept: Vec<tm.host.HttpHeader> = []
+                for h in headers {
+                    let ln = wl_ascii_lower(h.name)
+                    if ln != "authorization" && ln != "cookie" && ln != "proxy-authorization" {
+                        kept.push(h.clone())
+                    }
+                }
+                headers = move kept
+            }
+            if resp.status == 303u16 || ((resp.status == 301u16 || resp.status == 302u16) && method is http.Method.Post) {
+                method = http.Method.Get
+                body = []
+                let kept: Vec<tm.host.HttpHeader> = []
+                for h in headers {
+                    let ln = wl_ascii_lower(h.name)
+                    if ln != "content-length" && ln != "content-type" {
+                        kept.push(h.clone())
+                    }
+                }
+                headers = move kept
+            }
+            url = next_url
+            hops += 1
+        }
+    }
+}
+
+// ---- LiveHostCrypto ---------------------------------------------------------
+
+priv fn wl_random_bytes(n: u64) -> Result<Vec<u8>, tm.host.HostError> needs { std.sys.Random } {
+    if n == 0 { return .Ok([]) }
+    if n > thermite.WASM_MAX_RANDOM_BYTES {
+        return .Err(tm.host.HostError.new("E_BAD_REQUEST", "random_bytes len $n exceeds ${thermite.WASM_MAX_RANDOM_BYTES}"))
+    }
+    try {
+        .Ok(std.sys.Random.bytes(n)?)
+    } catch {
+        _ => .Err(tm.host.HostError.new("E_CRYPTO", "OS random generator failed")),
+    }
+}
+
+layer thermite.LiveHostCrypto: tm.host.HostCrypto needs { std.sys.Random } {
+    fn call(req: std.json.Value) -> Result<std.json.Value, tm.host.HostError> {
+        let op = tm.host.json_field_str(req, "op") ?? ""
+        if op == "random_bytes" {
+            let n = tm.host.json_field_u64(req, "len") ?? 0u64
+            let bs = wl_random_bytes(n)?
+            return .Ok(tm.host.json_str(std.enc.base64_str(bs, .Standard)))
+        }
+        if op == "random_uuid" {
+            let bs = wl_random_bytes(16u64)?
+            return .Ok(tm.host.json_str(tm.host.format_uuid_v4(bs)))
+        }
+        if op == "random_secret" {
+            let len = tm.host.json_field_u64(req, "len") ?? 0u64
+            if len > thermite.WASM_MAX_SECRET_LEN {
+                return .Err(tm.host.HostError.new("E_BAD_REQUEST", "random_secret len $len exceeds ${thermite.WASM_MAX_SECRET_LEN}"))
+            }
+            let alpha_raw = tm.host.json_field_str(req, "alphabet") ?? ""
+            let alpha = if alpha_raw.len == 0 { thermite.WASM_DEFAULT_ALPHABET } else { alpha_raw }
+            let alen: u64 = alpha.len
+            if alen == 0 || alen > 256u64 {
+                return .Err(tm.host.HostError.new("E_BAD_REQUEST", "random_secret alphabet must be 1..256 ASCII bytes"))
+            }
+            // Unbiased rejection sampling over [0, 256).
+            let limit: u64 = 256u64 - (256u64 % alen)
+            let out = std.bytes.Bytes.with_capacity(len)
+            while out.len() < len {
+                let need = (len - out.len()) * 2u64 + 16u64
+                let chunk_n = if need > 1024u64 { 1024u64 } else { need }
+                let pool = wl_random_bytes(chunk_n)?
+                for i in 0..pool.len() {
+                    if out.len() >= len { break }
+                    let v = pool[i].to_u64()
+                    if v < limit {
+                        out.push_byte(alpha.byte(v % alen))
+                    }
+                }
+            }
+            return .Ok(tm.host.json_str(std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))))
+        }
+        if op == "sha1" {
+            let d = tm.host.json_field_str(req, "data") ?? ""
+            return .Ok(tm.host.json_str(tm.host.sha1_hex(std.bytes.of_str(d))))
+        }
+        if op == "sha256" {
+            let d = tm.host.json_field_str(req, "data") ?? ""
+            return .Ok(tm.host.json_str(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(d)))))
+        }
+        .Err(tm.host.HostError.new("E_CRYPTO", "unsupported crypto op: $op"))
+    }
+}
+
+// ---- LiveHostFs -------------------------------------------------------------
+
+priv fn wl_io_error(e: std.sys.IoError) -> tm.host.HostError {
+    let code: str = match e.kind {
+        .NotFound => "not_found",
+        .Denied | .NotPermitted => "EACCES",
+        .IsDir => "EISDIR",
+        .NotDir => "ENOTDIR",
+        .Exists => "EEXIST",
+        .NotEmpty => "ENOTEMPTY",
+        .TimedOut => "timed_out",
+        .Invalid => "EINVAL",
+        _ => "E_FS",
+    }
+    tm.host.HostError.new(code, "${e.path}: ${thermite.io_text(e)}")
+}
+
+priv fn wl_resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.len == 0 {
+        return path.clone()
+    }
+    thermite.join(cwd, path)
+}
+
+priv fn wl_file_kind_label(k: std.sys.FileKind) -> str {
+    match k {
+        .File => "file",
+        .Dir => "directory",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+}
+
+priv fn wl_write_with_mode(full: str, bytes: [u8], mode: u64) -> Result<(), tm.host.HostError> needs { std.sys.Fs } {
+    let create_mode: u32 = (mode & 511u64).to_u32()
+    let (pid, seq) = std.sys.Fs.temp_seed("tm")
+    let tmp = "$full.tm-$pid-$seq.tmp"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, create_mode)?
+    } catch {
+        e => return .Err(wl_io_error(e)),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if write_res is .Err(e) {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(wl_io_error(e))
+    }
+    if close_res is .Err(e) {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(wl_io_error(e))
+    }
+    try { std.sys.Fs.rename(tmp, full)? } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(tmp)
+            return .Err(wl_io_error(e))
+        },
+    }
+    .Ok(())
+}
+
+layer thermite.LiveHostFs(cwd: str): tm.host.HostFs needs { std.sys.Fs } {
+    fn call(req: std.json.Value) -> Result<std.json.Value, tm.host.HostError> {
+        let op = tm.host.json_field_str(req, "op") ?? ""
+        let .Some(raw_path) = tm.host.json_field_str(req, "path") else {
+            return .Err(tm.host.HostError.new("E_BAD_REQUEST", "fs.$op requires 'path'"))
+        }
+        let full = wl_resolve_path(cwd, raw_path)
+
+        if op == "stat" {
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(full)?) } catch { e => .Err(e) }
+            let o = std.json.object()
+            match st_res {
+                .Ok(st) => {
+                    let is_dir = st.kind is std.sys.FileKind.Dir
+                    o.push("exists", tm.host.json_bool(true))
+                    o.push("kind", tm.host.json_str(wl_file_kind_label(st.kind)))
+                    o.push("isDir", tm.host.json_bool(is_dir))
+                    o.push("size", tm.host.json_u64(st.len))
+                    o.push("mode", tm.host.json_u64((st.mode & 4095u16).to_u64()))
+                    return .Ok(o.finish())
+                },
+                .Err(e) => {
+                    if e.kind is std.sys.IoKind.NotFound {
+                        o.push("exists", tm.host.json_bool(false))
+                        o.push("kind", tm.host.json_str("other"))
+                        o.push("isDir", tm.host.json_bool(false))
+                        o.push("size", tm.host.json_u64(0u64))
+                        o.push("mode", tm.host.json_u64(0u64))
+                        return .Ok(o.finish())
+                    }
+                    return .Err(wl_io_error(e))
+                },
+            }
+        }
+
+        if op == "read" {
+            let bs: Vec<u8> = try { std.sys.Fs.read(full)? } catch { e => return .Err(wl_io_error(e)) }
+            let text: str = try { std.text.from_utf8(bs)? } catch {
+                _ => return .Err(tm.host.HostError.new("invalid_utf8", "$raw_path is not valid UTF-8")),
+            }
+            return .Ok(tm.host.json_str(text))
+        }
+
+        if op == "read_bytes" {
+            let bs: Vec<u8> = try { std.sys.Fs.read(full)? } catch { e => return .Err(wl_io_error(e)) }
+            return .Ok(tm.host.json_str(std.enc.base64_str(bs, .Standard)))
+        }
+
+        if op == "write" {
+            let bytes: Vec<u8> = if tm.host.json_field_str(req, "contentBase64") is .Some(b64) {
+                try { std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)? } catch {
+                    _ => return .Err(tm.host.HostError.new("E_BAD_REQUEST", "invalid contentBase64")),
+                }
+            } else {
+                std.bytes.of_str(tm.host.json_field_str(req, "content") ?? "")
+            }
+            let parent_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { _ => .None }
+            if parent_opt is .Some(parent) {
+                if parent.len > 0 {
+                    try { std.sys.Fs.make_dir_all(parent)? } catch { e => return .Err(wl_io_error(e)) }
+                }
+            }
+            if tm.host.json_field_u64(req, "mode") is .Some(mode) {
+                wl_write_with_mode(full, bytes, mode)?
+            } else {
+                try { std.sys.Fs.write(full, bytes)? } catch { e => return .Err(wl_io_error(e)) }
+            }
+            return .Ok(.Null)
+        }
+
+        if op == "list" {
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(full)? } catch { e => return .Err(wl_io_error(e)) }
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(entries.len())
+            for e in entries {
+                let eo = std.json.object()
+                eo.push("name", tm.host.json_str(e.name))
+                eo.push("kind", tm.host.json_str(wl_file_kind_label(e.kind)))
+                out.push(eo.finish())
+            }
+            return .Ok(tm.host.json_list(move out))
+        }
+
+        if op == "remove" {
+            try { std.sys.Fs.remove(full)? } catch {
+                e => {
+                    if e.kind is std.sys.IoKind.NotFound { return .Ok(.Null) }
+                    return .Err(wl_io_error(e))
+                },
+            }
+            return .Ok(.Null)
+        }
+
+        .Err(tm.host.HostError.new("E_FS", "unsupported fs op: $op"))
+    }
+}
+
+// ---- LiveHostEnv ------------------------------------------------------------
+
+layer thermite.LiveHostEnv: tm.host.HostEnv needs { std.sys.Env } {
+    fn get(name: str) -> Option<str> {
+        std.sys.Env.var(name)
+    }
+}
+
+// ---- LiveHostProcess --------------------------------------------------------
+
+priv fn wl_signal_name(sig: u32) -> str {
+    if sig == 1u32 { return "SIGHUP" }
+    if sig == 2u32 { return "SIGINT" }
+    if sig == 3u32 { return "SIGQUIT" }
+    if sig == 6u32 { return "SIGABRT" }
+    if sig == 9u32 { return "SIGKILL" }
+    if sig == 13u32 { return "SIGPIPE" }
+    if sig == 14u32 { return "SIGALRM" }
+    if sig == 15u32 { return "SIGTERM" }
+    "SIG$sig"
+}
+
+layer thermite.LiveHostProcess(default_cwd: str): tm.host.HostProcess needs { std.sys.Process } {
+    fn exec(req: std.json.Value) -> Result<std.json.Value, tm.host.HostError> {
+        let .Some(cmd_val) = tm.host.json_field_cloned(req, "command") else {
+            return .Err(tm.host.HostError.new("E_BAD_REQUEST", "process.exec requires 'command'"))
+        }
+        let .List { items } = cmd_val else {
+            return .Err(tm.host.HostError.new("E_BAD_REQUEST", "process.exec 'command' must be an array"))
+        }
+        let n = std.buf.len(items)
+        if n == 0 {
+            return .Err(tm.host.HostError.new("E_BAD_REQUEST", "process.exec 'command' must not be empty"))
+        }
+        let .Some(program) = std.buf.get(items, 0u64).as_str() else {
+            return .Err(tm.host.HostError.new("E_BAD_REQUEST", "process.exec command[0] must be a string"))
+        }
+        let args: Vec<str> = Vec.with_capacity<str>(n - 1u64)
+        for i in 1u64..n {
+            args.push(std.buf.get(items, i).as_str() ?? "")
+        }
+        let cwd = match tm.host.json_field_str(req, "cwd") {
+            .Some(c) if c.len > 0 => wl_resolve_path(default_cwd, c),
+            _ => default_cwd.clone(),
+        }
+        let env_opt: Option<Vec<str>> = if tm.host.json_field_cloned(req, "env") is .Some(ev) {
+            let entries: Vec<str> = []
+            if ev is .List { items: eitems } {
+                for i in 0..std.buf.len(eitems) {
+                    let pair = std.buf.get(eitems, i)
+                    if pair.is_array() && pair.len() >= 2u64 {
+                        let k = match pair.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                        let v = match pair.at_view(1u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                        entries.push("$k=$v")
+                    }
+                }
+            }
+            .Some(move entries)
+        } else {
+            .None
+        }
+        let timeout_ms = tm.host.json_field_u64(req, "timeoutMs") ?? 0u64
+        let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
+            timeout_ms * 1_000_000u64
+        } else {
+            0u64
+        }
+        let cmd = std.sys.Command {
+            program,
+            args: move args,
+            cwd,
+            env: move env_opt,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns,
+        }
+        let stdin_opt = tm.host.json_field_str(req, "stdin")
+        let ran: Result<std.sys.Output, std.sys.IoError> = match stdin_opt {
+            .Some(stdin_text) if stdin_text.len > 0 => {
+                let opts = std.sys.SpawnOptions {
+                    stdin: std.sys.StdinMode.Pipe,
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Capture,
+                    own_group: false,
+                    reset_sigpipe: true,
+                }
+                try {
+                    let child = std.sys.spawn_io(cmd, opts)?
+                    let _ = try child.write_all(std.bytes.of_str(stdin_text))
+                    child.close_stdin()
+                    .Ok(child.close()?)
+                } catch {
+                    e => .Err(e),
+                }
+            },
+            _ => try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) },
+        }
+        let output = match ran {
+            .Ok(o) => o,
+            .Err(e) => return .Err(wl_io_error(e)),
+        }
+        if output.timed_out {
+            return .Err(tm.host.HostError.new("timed_out", "process timed out after $timeout_ms ms"))
+        }
+        let o = std.json.object()
+        match output.status {
+            .Code { code } => o.push("code", tm.host.json_i64(code.to_i64())),
+            .Signal { number } => {
+                o.push("code", .Null)
+                o.push("signal", tm.host.json_str(wl_signal_name(number.to_u32())))
+            },
+            .Unknown => o.push("code", .Null),
+        }
+        o.push("stdout", tm.host.json_str(output.stdout))
+        o.push("stderr", tm.host.json_str(output.stderr))
+        .Ok(o.finish())
+    }
+}
+
+// ---- LiveHostClock ----------------------------------------------------------
+
+layer thermite.LiveHostClock: tm.host.HostClock needs { std.sys.Clock } {
+    fn now_ms() -> i64 {
+        thermite.now_ms().to_i64()
+    }
+    fn sleep_ms(ms: u64) {
+        let capped = if ms > 3_600_000u64 { 3_600_000u64 } else { ms }
+        std.sys.Clock.sleep(std.time.Duration { ns: (capped * 1_000_000u64).to_i64() })
+    }
+}
+
+// ---- LiveHostZip ------------------------------------------------------------
+
+layer thermite.LiveHostZip: tm.host.HostZip {
+    fn call(req: std.json.Value) -> Result<std.json.Value, tm.host.HostError> {
+        let op = tm.host.json_field_str(req, "op") ?? ""
+        if op == "create" {
+            let .Some(ev) = tm.host.json_field_cloned(req, "entries") else {
+                return .Err(tm.host.HostError.new("E_BAD_REQUEST", "zip.create requires 'entries'"))
+            }
+            let .List { items } = ev else {
+                return .Err(tm.host.HostError.new("E_BAD_REQUEST", "zip.create 'entries' must be an array"))
+            }
+            let arch = zip.Archive.new()
+            for i in 0..std.buf.len(items) {
+                let entry = std.buf.get(items, i)
+                let path = match tm.host.json_field_str(entry, "path") {
+                    .Some(p) => p,
+                    .None => tm.host.json_field_str(entry, "name") ?? "",
+                }
+                let data: Vec<u8> = if tm.host.json_field_str(entry, "dataBase64") is .Some(b64) {
+                    try { std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)? } catch {
+                        _ => return .Err(tm.host.HostError.new("E_BAD_REQUEST", "invalid dataBase64 in zip entry '$path'")),
+                    }
+                } else {
+                    std.bytes.of_str(tm.host.json_field_str(entry, "data") ?? "")
+                }
+                let method = if (tm.host.json_field_str(entry, "method") ?? "deflated") == "stored" {
+                    zip.Method.Stored
+                } else {
+                    zip.Method.Deflated
+                }
+                try { arch.put(path, data, method)? } catch {
+                    _ => return .Err(tm.host.HostError.new("E_ZIP", "failed to add zip entry '$path'")),
+                }
+            }
+            let bytes = arch.to_bytes()
+            let o = std.json.object()
+            o.push("$$bytes", tm.host.json_str(std.enc.base64_str(bytes, .Standard)))
+            return .Ok(o.finish())
+        }
+        if op == "read" {
+            let b64_opt: Option<str> = match tm.host.json_field_str(req, "dataBase64") {
+                .Some(s) => .Some(s),
+                .None => match tm.host.json_field_str(req, "$$bytes") {
+                    .Some(s) => .Some(s),
+                    .None => tm.host.json_field_str(req, "data"),
+                },
+            }
+            let .Some(b64) = b64_opt else {
+                return .Err(tm.host.HostError.new("E_BAD_REQUEST", "zip.read requires 'dataBase64' or '$$bytes'"))
+            }
+            let raw: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)? } catch {
+                _ => return .Err(tm.host.HostError.new("E_BAD_REQUEST", "invalid base64 zip archive")),
+            }
+            let opts = zip.Options.default()
+            let arch = try { zip.Archive.from_bytes_with(raw, opts)? } catch {
+                _ => return .Err(tm.host.HostError.new("E_ZIP", "invalid or unsupported zip archive")),
+            }
+            let entries = arch.entries()
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(entries.len())
+            for i in 0..entries.len() {
+                let plain: Vec<u8> = try { arch.bytes_at(i, opts)? } catch {
+                    _ => return .Err(tm.host.HostError.new("E_ZIP", "failed to inflate zip entry '${entries[i].path}'")),
+                }
+                let eo = std.json.object()
+                eo.push("path", tm.host.json_str(entries[i].path))
+                eo.push("size", tm.host.json_u64(plain.len()))
+                eo.push("dataBase64", tm.host.json_str(std.enc.base64_str(plain, .Standard)))
+                out.push(eo.finish())
+            }
+            return .Ok(tm.host.json_list(move out))
+        }
+        .Err(tm.host.HostError.new("E_ZIP", "unsupported zip op: $op"))
+    }
+}
+
+// ---- Wasm driver dispatch ---------------------------------------------------
+
+/// Whether `call_driver_within` should execute `plugin` as a Blood Wasm driver in `bwasm`.
+fn thermite.should_use_wasm_driver(plugin: thermite.Plugin, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if plugin.folder.len > 0 && (std.sys.Fs.exists(thermite.join(plugin.folder, "plugin.blood")) ?? false) {
+        return true
+    }
+    if !thermite.is_v4_builtin_name(plugin.name) {
+        return false
+    }
+    let is_builtin = plugin.source == "thermite:${plugin.name}"
+        || (plugin.source.len == 0 && thermite.builtin_by_hash(plugin.hash).is_some())
+    if !is_builtin {
+        return false
+    }
+    if (std.sys.Env.var("THERMITE_WASM_DRIVERS") ?? "") == "1" {
+        return true
+    }
+    let force_js = std.sys.Env.var("THERMITE_JS_DRIVERS") ?? ""
+    if force_js.len > 0 && force_js != "0" {
+        return false
+    }
+    cwd.len > 0 && (std.sys.Fs.exists(thermite.join(cwd, "thermite.blood")) ?? false)
+}
+
+priv fn wl_driver_caps_for(plugin: thermite.Plugin) -> tm.host.DriverCaps {
+    if plugin.name == "random" && (plugin.source == "thermite:random" || plugin.source.len == 0) {
+        return tm.host.DriverCaps { crypto: true }
+    }
+    if plugin.name == "file" && (plugin.source == "thermite:file" || plugin.source.len == 0) {
+        return tm.host.DriverCaps { fs: true }
+    }
+    if plugin.name == "http" && (plugin.source == "thermite:http" || plugin.source.len == 0) {
+        return tm.host.DriverCaps { http: true }
+    }
+    if plugin.name == "command" && (plugin.source == "thermite:command" || plugin.source.len == 0) {
+        return tm.host.DriverCaps { process: true, env: true }
+    }
+    if plugin.name == "build" && (plugin.source == "thermite:build" || plugin.source.len == 0) {
+        return tm.host.DriverCaps { fs: true, process: true, env: true }
+    }
+    tm.host.DriverCaps.all()
+}
+
+priv enum WlCallResult {
+    Ok(jv.Json),
+    UnknownFn(str),
+    Err(thermite.DriverError),
+}
+
+priv fn wl_invoke_once(
+    plugin: thermite.Plugin,
+    wasm: [u8],
+    cwd: str,
+    fn_name: str,
+    input: jv.Json,
+) -> WlCallResult needs { thermite.HandleStore, std.sys.Host } {
+    let vault = tm.host.SecretVault.new()
+    let bridge = thermite.WasmSecretBridge.new()
+    let v4_input = thermite.WasmSecretBridge.import_value(mut bridge, mut vault, input)
+    let req_obj = std.json.object()
+    req_obj.push("fn", tm.host.json_str(fn_name))
+    req_obj.push("input", v4_input)
+    let req_bytes = std.bytes.of_str(req_obj.finish().encode())
+
+    let caps = wl_driver_caps_for(plugin)
+    let session = tm.host.DriverSession.new(caps, move vault, bridge.allowed)
+    let limits = tm.host.Limits {
+        fuel: 500_000_000u64,
+        max_memory_pages: 2048u32,
+        max_payload_bytes: 16_777_216u64,
+    }
+    let run_res = provide {
+        thermite.LiveHostHttp,
+        thermite.LiveHostCrypto,
+        thermite.LiveHostFs(cwd),
+        thermite.LiveHostEnv,
+        thermite.LiveHostProcess(cwd),
+        thermite.LiveHostClock,
+        thermite.LiveHostZip,
+    } {
+        session.run(wasm, req_bytes, limits)
+    }
+    let out = match run_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            if e is .OutOfFuel { .. } {
+                return .Err(thermite.DriverError.Coded {
+                    code: "E_TIMEOUT",
+                    message: "plugin.blood of plugin ${plugin.name} exhausted its Wasm fuel budget",
+                    fix: .None,
+                })
+            }
+            return .Err(thermite.DriverError.Bug {
+                message: "plugin.blood of plugin ${plugin.name}: ${e.code()}: $e",
+            })
+        },
+    }
+    match out.status {
+        .Ok => {
+            let parsed: std.json.Value = if out.output.is_empty() {
+                .Null
+            } else {
+                try { std.json.Value.parse_bytes(out.output)? } catch {
+                    bad => return .Err(thermite.DriverError.Bug {
+                        message: "plugin.blood of plugin ${plugin.name} returned invalid JSON: ${bad.format()}",
+                    }),
+                }
+            }
+            match thermite.WasmSecretBridge.export_driver_value(mut bridge, session.vault, session.scope, parsed) {
+                .Ok(jv_out) => .Ok(jv_out),
+                .Err(msg) => .Err(thermite.DriverError.Bug { message: "plugin ${plugin.name}: $msg" }),
+            }
+        },
+        .Error => {
+            let parsed: std.json.Value = try { std.json.Value.parse_bytes(out.output)? } catch { _ => .Null }
+            let code = tm.host.json_field_str(parsed, "code") ?? ""
+            let tag = tm.host.json_field_str(parsed, "tag") ?? ""
+            let message = tm.host.json_field_str(parsed, "message") ?? std.text.from_utf8_lossy(out.output)
+            let fix = tm.host.json_field_str(parsed, "fix")
+            let transient = tm.host.json_field_bool(parsed, "transient") ?? false
+            if code == "unknown_fn" {
+                return .UnknownFn(message)
+            }
+            if code.starts_with("E_") {
+                return .Err(thermite.DriverError.Coded { code, message, fix })
+            }
+            if tag.len > 0 {
+                return .Err(thermite.DriverError.Typed { tag, message, transient })
+            }
+            .Err(thermite.DriverError.Bug { message })
+        },
+        _ => .Err(thermite.DriverError.Bug {
+            message: "plugin.blood of plugin ${plugin.name} returned unexpected status ${out.status}",
+        }),
+    }
+}
+
+/// Compile (with caching) and run a Blood Wasm plugin driver function in `bwasm`.
+fn thermite.call_wasm_driver(
+    plugin: thermite.Plugin,
+    cwd: str,
+    function: str,
+    fallback: Option<str>,
+    input: jv.Json,
+    _timeout_ms: Option<u64>,
+) -> jv.Json needs { thermite.HandleStore, std.sys.Host } fails { thermite.DriverError } {
+    let wasm = match thermite.compile_wasm_driver(plugin) {
+        .Ok(bs) => bs,
+        .Err(msg) => fail thermite.DriverError.Bug { message: msg },
+    }
+    let candidates: Vec<str> = [function.clone()]
+    // Built-in v4 plugins dispatch reads under the qualified read name (e.g. "file.getFile", "http.get").
+    if jv.Json.get(input, "read").as_str() is .Some(qread) {
+        if qread.len > 0 && !thermite.has_str(candidates, qread) {
+            candidates.push(qread)
+        }
+    }
+    if fallback is .Some(fb) {
+        if fb.len > 0 && !thermite.has_str(candidates, fb) {
+            candidates.push(fb.clone())
+        }
+    }
+    let last_msg: str = "the driver of plugin ${plugin.name} exports no function $function"
+    for fn_name in candidates {
+        match wl_invoke_once(plugin, wasm, cwd, fn_name, input) {
+            .Ok(v) => return v,
+            .UnknownFn(m) => { last_msg = m },
+            .Err(e) => fail e,
+        }
+    }
+    fail thermite.DriverError.Bug { message: last_msg }
+}

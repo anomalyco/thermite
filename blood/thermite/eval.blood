@@ -313,6 +313,9 @@ fn thermite.entry_of(stack_dir: str) -> str needs { std.sys.Host } fails { therm
     if found.len() == 0 {
         fail thermite.diag("E_NO_PROGRAM", "$stack_dir has no thermite.js or thermite.ts", "run the command in a stack's directory: one with a thermite.js")
     }
+    if thermite.has_str(found, "thermite.blood") {
+        fail thermite.diag("E_ENTRY_AMBIGUOUS", "$stack_dir has multiple entry files (${std.text.join(found, ", ")}): a stack has one entry file", "keep only one entry file")
+    }
     fail thermite.diag("E_ENTRY_AMBIGUOUS", "$stack_dir has a thermite.js and a thermite.ts: a stack has one entry file", "remove one of the two")
 }
 
@@ -1011,6 +1014,11 @@ fn thermite.run_pass(input: thermite.PassInput) -> thermite.PassOutput needs { t
             thermite.EvalBox.put(w)
             return out
         },
+    }
+    if name == "thermite.blood" {
+        let wout = thermite.run_wasm_pass(mut w, input, name)
+        thermite.EvalBox.put(w)
+        return wout
     }
     let entry: thermite.Prepared = match thermite.ctx_file(mut w.ctx, name, thermite.FileKind.Entry) {
         .Some(e) => e,

@@ -78,6 +78,8 @@ pub struct PlanConfig {
     pub known_outputs: Map<str, std.json.Value>
     /// Optional per-resource-type output field names for allocating pending per-field `Ref`s.
     pub output_fields: Map<str, Vec<str>>
+    /// Optional per-resource-type secret output field names for allocating pending `Secret` handles.
+    pub secret_output_fields: Map<str, Vec<str>>
     /// Optional per-path precomputed asset hashes.
     pub asset_hashes: Map<str, str>
     /// Optional external stack outputs keyed by `"<path>:<stage>"`.
@@ -91,6 +93,7 @@ pub fn PlanConfig.new(stage: str) -> PlanConfig {
         stage: stage.clone(),
         known_outputs: Map.new<str, std.json.Value>(),
         output_fields: Map.new<str, Vec<str>>(),
+        secret_output_fields: Map.new<str, Vec<str>>(),
         asset_hashes: Map.new<str, str>(),
         external_stack_outputs: Map.new<str, std.json.Value>(),
         read_cache: Map.new<str, std.json.Value>(),
@@ -107,6 +110,7 @@ pub struct PlanSession {
     priv next_asset_id: u64
     pub known_outputs: Map<str, std.json.Value>
     pub output_fields: Map<str, Vec<str>>
+    pub secret_output_fields: Map<str, Vec<str>>
     pub asset_hashes: Map<str, str>
     pub external_stack_outputs: Map<str, std.json.Value>
     pub declarations: Vec<Declaration>
@@ -132,6 +136,7 @@ pub fn PlanSession.new(stage: str) -> PlanSession {
         next_asset_id: 1u64,
         known_outputs: Map.new<str, std.json.Value>(),
         output_fields: Map.new<str, Vec<str>>(),
+        secret_output_fields: Map.new<str, Vec<str>>(),
         asset_hashes: Map.new<str, str>(),
         external_stack_outputs: Map.new<str, std.json.Value>(),
         declarations: [],
@@ -152,6 +157,7 @@ pub fn PlanSession.from_config(cfg: PlanConfig, assumptions: [(u64, bool)]) -> P
     let s = PlanSession.new(cfg.stage)
     s.known_outputs = cfg.known_outputs.clone()
     s.output_fields = cfg.output_fields.clone()
+    s.secret_output_fields = cfg.secret_output_fields.clone()
     s.asset_hashes = cfg.asset_hashes.clone()
     s.external_stack_outputs = cfg.external_stack_outputs.clone()
     s.read_cache = cfg.read_cache.clone()
@@ -253,6 +259,27 @@ pub fn PlanSession.add_pending_ref(mut s: PlanSession, producer: Option<str>) ->
         push_unique_str(mut prods, p)
     }
     alloc_ref(mut s, .None, move prods)
+}
+
+/// Whether the innermost component frame currently has an active (un-exited) cut.
+pub fn PlanSession.is_cut_active(s: PlanSession) -> bool {
+    top_cut_active(s)
+}
+
+/// Current slash-joined component path (empty string at root).
+pub fn PlanSession.current_component_name(s: PlanSession) -> str {
+    current_component(s)
+}
+
+/// All `scope_deps` accumulated from enclosing component frames (including the current frame).
+pub fn PlanSession.scope_deps_all(s: PlanSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.component_stack.len() {
+        for j in 0..s.component_stack[i].scope_deps.len() {
+            push_unique_str(mut out, s.component_stack[i].scope_deps[j])
+        }
+    }
+    out
 }
 
 priv fn collect_input_ref_deps(s: PlanSession, v: std.json.Value, mut deps: Vec<str>) {
@@ -449,6 +476,16 @@ pub fn PlanSession.dispatch(mut s: PlanSession, op: i32, req_bytes: [u8]) -> Dis
                         ro.push(REF_KEY, json_u64(fid))
                         outputs_obj.push(fk, ro.finish())
                     }
+                }
+            }
+        }
+        if s.secret_output_fields.lookup(kind) is .Some(sfields) {
+            for i in 0..sfields.len() {
+                let fk = sfields[i]
+                if !seen_fields.contains(fk) {
+                    let _ = seen_fields.insert(fk.clone())
+                    let sid = s.vault.put_pending("$key.$fk")
+                    outputs_obj.push(fk, json_secret_ref(sid))
                 }
             }
         }
@@ -930,6 +967,7 @@ pub fn plan_with_reads(
         stage: cfg.stage.clone(),
         known_outputs: cfg.known_outputs.clone(),
         output_fields: cfg.output_fields.clone(),
+        secret_output_fields: cfg.secret_output_fields.clone(),
         asset_hashes: cfg.asset_hashes.clone(),
         external_stack_outputs: cfg.external_stack_outputs.clone(),
         read_cache: cfg.read_cache.clone(),

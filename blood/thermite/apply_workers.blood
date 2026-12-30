@@ -162,7 +162,7 @@ priv fn thermite_pool(n: u64, input: std.sync.Channel<thermite.DriverWork>, mut 
         progress
     } else {
         scope {
-            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, std.sys.Signals.Live, rt.PsBackend } {
+            let task = provide { thermite.WorkerEnv, thermite.WorkerExecProcess, thermite.WorkerTty, std.sys.Signals.Live, rt.PsBackend } {
                 fork { thermite_worker(input) }
             }
             let progress = thermite_pool(n - 1, input, mut run, m, mut approved, previews, mut reads, mut initial)

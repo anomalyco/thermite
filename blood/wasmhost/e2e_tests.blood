@@ -65,7 +65,7 @@ priv layer E2eCrypto: HostCrypto, E2eCryptoCtl {
         std.sync.Shared.with_mutex(state) { mut st => (st.last_len, st.last_alpha.clone()) }
     }
 
-    fn call(req: std.json.Value) -> Result<std.json.Value, str> {
+    fn call(req: std.json.Value) -> Result<std.json.Value, HostError> {
         let op = json_field_str(req, "op") ?? ""
         if op == "sha256" {
             let d = json_field_str(req, "data") ?? ""
@@ -98,7 +98,7 @@ priv layer E2eCrypto: HostCrypto, E2eCryptoCtl {
             // Return raw text; DriverSession MUST seal it into SecretVault before replying to Wasm.
             return .Ok(json_str(raw))
         }
-        .Err("unsupported crypto op: $op")
+        .Err(HostError.new("E_CRYPTO", "unsupported crypto op: $op"))
     }
 }
 
@@ -128,7 +128,7 @@ priv layer E2eFs: HostFs, E2eFsCtl {
         }
     }
 
-    fn call(req: std.json.Value) -> Result<std.json.Value, str> {
+    fn call(req: std.json.Value) -> Result<std.json.Value, HostError> {
         let op = json_field_str(req, "op") ?? ""
         let path = json_field_str(req, "path") ?? ""
         if op == "stat" {
@@ -156,14 +156,14 @@ priv layer E2eFs: HostFs, E2eFsCtl {
             let found = std.sync.Shared.with_mutex(state) { mut st => st.files.lookup(path) }
             return match found {
                 .Some(n) => .Ok(json_str(n.content)),
-                .None => .Err("ENOENT: $path"),
+                .None => .Err(HostError.new("not_found", "ENOENT: $path")),
             }
         }
         if op == "read_bytes" {
             let found = std.sync.Shared.with_mutex(state) { mut st => st.files.lookup(path) }
             return match found {
                 .Some(n) => .Ok(json_str(std.enc.base64_str(std.bytes.of_str(n.content), .Standard))),
-                .None => .Err("ENOENT: $path"),
+                .None => .Err(HostError.new("not_found", "ENOENT: $path")),
             }
         }
         if op == "write" {
@@ -183,7 +183,7 @@ priv layer E2eFs: HostFs, E2eFsCtl {
         if op == "list" {
             return .Ok(json_list([]))
         }
-        .Err("unsupported fs op: $op")
+        .Err(HostError.new("E_FS", "unsupported fs op: $op"))
     }
 }
 
@@ -199,6 +199,7 @@ priv layer E2eClock: HostClock {
     fn now_ms() -> i64 {
         1_700_000_000_123i64
     }
+    fn sleep_ms(_ms: u64) {}
 }
 
 priv layer E2eStackReadResolver: ReadResolver {

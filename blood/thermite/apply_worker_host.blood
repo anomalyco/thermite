@@ -6,11 +6,13 @@ namespace thermite;
 // coordinator stops on a failed checkpoint. No driver code or network IO runs here.
 linear enum thermite.WorkerMessage {
     Env { name: str, reply: std.sync.Sink<Option<str>> },
+    Exec { cmd: std.sys.Command, reply: std.sync.Sink<Result<std.sys.Output, std.sys.IoError>> },
     Completed { answer: thermite.DriverAnswer },
 }
 
-service thermite.WorkerMail {
+shareable service thermite.WorkerMail {
     fn env(name: str) -> Option<str>
+    fn exec(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError>
     fn cached(key: str) -> Option<str>
     fn keep(key: str, code: str)
     fn complete(move answer: thermite.DriverAnswer)
@@ -39,6 +41,14 @@ layer thermite.WorkerInbox: thermite.WorkerMail needs { thermite.PluginBox } {
             if cache.len() < 256 { let _ = cache.put(name.clone(), value.clone()) }
         })
         value
+    }
+    fn exec(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError> {
+        let prog = cmd.program.clone()
+        let ch = std.sync.Channel.unbounded<Result<std.sys.Output, std.sys.IoError>>()
+        thermite_send(inbox, thermite.WorkerMessage.Exec { cmd: cmd.clone(), reply: ch.sink() })
+        let res = ch.recv() ?? .Err(std.sys.io(std.sys.IoKind.Invalid, prog))
+        let _ = ch.into_vec()
+        res
     }
     // The command's synchronized source cache is keyed by plugin hash and path.
     // A read during planning may already have prepared the driver's modules.
@@ -86,6 +96,7 @@ priv fn thermite_release_inbox(move ch: std.sync.Channel<thermite.WorkerMessage>
 priv fn thermite_discard_message(move m: thermite.WorkerMessage) {
     match move m {
         thermite.WorkerMessage.Env { name, reply } => reply.release(),
+        thermite.WorkerMessage.Exec { cmd, reply } => reply.release(),
         thermite.WorkerMessage.Completed { answer } => (),
     }
 }
@@ -100,11 +111,17 @@ priv fn thermite_send(ch: std.sync.Channel<thermite.WorkerMessage>, move msg: th
     }
 }
 
-priv fn thermite_service_message(move msg: thermite.WorkerMessage) -> Option<thermite.DriverAnswer> needs { std.sys.Env } {
+priv fn thermite_service_message(move msg: thermite.WorkerMessage) -> Option<thermite.DriverAnswer> needs { std.sys.Env, std.sys.Process } {
     match move msg {
         thermite.WorkerMessage.Completed { answer } => .Some(move answer),
         thermite.WorkerMessage.Env { name, reply } => {
             let _ = reply.send(std.sys.Env.var(name))
+            reply.release()
+            .None
+        },
+        thermite.WorkerMessage.Exec { cmd, reply } => {
+            let res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
+            let _ = reply.send(move res)
             reply.release()
             .None
         },
@@ -132,6 +149,22 @@ layer thermite.WorkerEnv: std.sys.Env needs { thermite.WorkerMail } {
 layer thermite.WorkerProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    fn pid() -> u32 { std.os.current_pid() }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { () }
+}
+
+/// Worker-safe `std.sys.Process` that forwards `run_status` to the coordinator over `WorkerMail`
+/// (used for compiling Blood Wasm drivers on demand and for `LiveHostProcess`).
+layer thermite.WorkerExecProcess: std.sys.Process needs { thermite.WorkerMail } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        match thermite.WorkerMail.exec(cmd) {
+            .Ok(out) => out,
+            .Err(e) => fail e,
+        }
     }
     fn pid() -> u32 { std.os.current_pid() }
     fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }

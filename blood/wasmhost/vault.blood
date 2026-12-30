@@ -427,6 +427,17 @@ priv fn render_bytes_inner(v: SecretVault, value: std.json.Value, scope: Option<
                     let rendered = render_json_inner(v, inner, scope)?
                     return .Ok(std.bytes.of_str(rendered.encode()))
                 }
+                if k == BYTES_KEY {
+                    let .Some(b64) = inner.as_str() else {
+                        return .Err(.InvalidExpr("$$bytes value must be a base64 string"))
+                    }
+                    let decoded: Vec<u8> = try {
+                        std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+                    } catch {
+                        _ => return .Err(.InvalidExpr("$$bytes value is not valid standard base64")),
+                    }
+                    return .Ok(move decoded)
+                }
             }
             let rendered = render_json_inner(v, value, scope)?
             .Ok(std.bytes.of_str(rendered.encode()))
@@ -566,5 +577,237 @@ pub fn dispatch_secret_transform(mut v: SecretVault, req: std.json.Value, mut sc
     match res {
         .Ok(new_id) => reply_ok(json_secret_ref(new_id)),
         .Err(e) => reply_err(e.code(), e.message(), "ensure the secret handle is valid and the transform is supported"),
+    }
+}
+/// Rendered RFC 2046 `multipart/form-data` payload and its boundary token.
+@derive(Eq, Show)
+pub struct RenderedMultipart {
+    pub boundary: str
+    pub body: Vec<u8>
+}
+
+priv struct MultipartItem {
+    name: str
+    filename: Option<str>
+    content_type: Option<str>
+    data: Vec<u8>
+}
+
+priv fn escape_quoted_param(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0x22u8 || b == 0x5cu8 {
+            out.push_byte(0x5cu8)
+            out.push_byte(b)
+        } else if b == 0x0du8 || b == 0x0au8 {
+            // Strip CR/LF from header parameters to prevent header injection.
+            out.push_byte(0x20u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn strip_crlf(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b != 0x0du8 && b != 0x0au8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Render `{"$multipart": [{"name", "filename"?, "contentType"?, "data"}, ...]}`'s array into
+/// an RFC 2046 `multipart/form-data` byte body with a deterministic, collision-free boundary.
+/// Every part's `data` is rendered via `SecretVault` under `scope` without exposing secrets to Wasm.
+pub fn SecretVault.render_multipart_scoped(
+    v: SecretVault,
+    parts_val: std.json.Value,
+    scope: SecretScope,
+) -> Result<RenderedMultipart, VaultError> {
+    let .List { items } = parts_val else {
+        return .Err(.InvalidExpr("$$multipart value must be a JSON array"))
+    }
+    let n: u64 = std.buf.len(items)
+    let rendered: Vec<MultipartItem> = Vec.with_capacity<MultipartItem>(n)
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("thermite-multipart-v1"))
+    let sc_opt: Option<SecretScope> = .Some(scope.clone())
+    for i in 0..n {
+        let entry = std.buf.get(items, i)
+        if !entry.is_object() {
+            return .Err(.InvalidExpr("$$multipart entry $i must be an object"))
+        }
+        let .Some(name) = json_field_str(entry, "name") else {
+            return .Err(.InvalidExpr("$$multipart entry $i requires 'name'"))
+        }
+        let filename: Option<str> = json_field_str(entry, "filename")
+        let content_type: Option<str> = match json_field_str(entry, "contentType") {
+            .Some(ct) => .Some(ct),
+            .None => json_field_str(entry, "content_type"),
+        }
+        let data_val = json_field_cloned(entry, "data") ?? .Null
+        let data = render_bytes_inner(v, data_val, sc_opt)?
+        h.update(std.bytes.of_str(name))
+        h.update([0u8])
+        let len_b = std.bytes.Bytes.new()
+        len_b.push_u64_le(data.len())
+        h.update(len_b.view_of())
+        h.update(data)
+        rendered.push(MultipartItem {
+            name: move name,
+            filename: move filename,
+            content_type: move content_type,
+            data: move data,
+        })
+    }
+    let seed_hex = std.enc.hex_32(h.finish())
+    let base = "----thermite-${seed_hex[0..24]}"
+    let boundary: str = base.clone()
+    let attempt: u64 = 0u64
+    loop {
+        let needle = std.bytes.of_str(boundary)
+        let hit: bool = false
+        for i in 0..rendered.len() {
+            if bytes_contains(rendered[i].data, needle) {
+                hit = true
+                break
+            }
+        }
+        if !hit { break }
+        attempt += 1u64
+        boundary = "$base-$attempt"
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..rendered.len() {
+        let part = rendered[i]
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        out.push_str(escape_quoted_param(part.name))
+        out.push_byte(0x22u8)
+        if part.filename is .Some(fname) {
+            out.push_str("; filename=\"")
+            out.push_str(escape_quoted_param(fname))
+            out.push_byte(0x22u8)
+        }
+        out.push_str("\r\n")
+        if part.content_type is .Some(ct) {
+            out.push_str("Content-Type: ")
+            out.push_str(strip_crlf(ct))
+            out.push_str("\r\n")
+        }
+        out.push_str("\r\n")
+        out.push_bytes(part.data)
+        out.push_str("\r\n")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    .Ok(RenderedMultipart {
+        boundary: move boundary,
+        body: std.bytes.Bytes.into_vec(move out),
+    })
+}
+
+/// Returns true if `value` contains any `{"$secret": id}` (or `{"secret": id}` inside `{"$join": [...]}`).
+pub fn json_contains_secret(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            if n == 1u64 {
+                let k = std.buf.get(keys, 0u64)
+                let inner = std.buf.get(values, 0u64)
+                if k == SECRET_KEY && inner.as_u64().is_some() {
+                    return true
+                }
+                if k == JOIN_KEY {
+                    if inner is .List { items } {
+                        for i in 0..std.buf.len(items) {
+                            let it = std.buf.get(items, i)
+                            if it.is_object() && it.len() == 1u64 && json_field_u64(it, "secret").is_some() {
+                                return true
+                            }
+                            if json_contains_secret(it) {
+                                return true
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+            for i in 0..n {
+                if json_contains_secret(std.buf.get(values, i)) {
+                    return true
+                }
+            }
+            false
+        },
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                if json_contains_secret(std.buf.get(items, i)) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Collect raw non-empty bytes of every in-scope secret handle referenced inside `value`
+/// (used to redact secrets rendered into subprocess `env`/`stdin` from `stdout`/`stderr`).
+pub fn SecretVault.collect_secret_bytes_scoped(
+    v: SecretVault,
+    value: std.json.Value,
+    scope: SecretScope,
+    mut out: Vec<Vec<u8>>,
+) {
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            if n == 1u64 {
+                let k = std.buf.get(keys, 0u64)
+                let inner = std.buf.get(values, 0u64)
+                if k == SECRET_KEY {
+                    if inner.as_u64() is .Some(id) {
+                        if v.get_bytes_scoped(id, scope) is .Ok(bs) {
+                            if !bs.is_empty() { out.push(move bs) }
+                        }
+                    }
+                    return
+                }
+                if k == JOIN_KEY {
+                    if inner is .List { items } {
+                        for i in 0..std.buf.len(items) {
+                            let it = std.buf.get(items, i)
+                            if it.is_object() && it.len() == 1u64 {
+                                if json_field_u64(it, "secret") is .Some(id) {
+                                    if v.get_bytes_scoped(id, scope) is .Ok(bs) {
+                                        if !bs.is_empty() { out.push(move bs) }
+                                    }
+                                    continue
+                                }
+                            }
+                            v.collect_secret_bytes_scoped(it, scope, mut out)
+                        }
+                    }
+                    return
+                }
+            }
+            for i in 0..n {
+                v.collect_secret_bytes_scoped(std.buf.get(values, i), scope, mut out)
+            }
+        },
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                v.collect_secret_bytes_scoped(std.buf.get(items, i), scope, mut out)
+            }
+        },
+        _ => {},
     }
 }

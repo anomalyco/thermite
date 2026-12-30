@@ -37,6 +37,7 @@ struct thermite.Prepared {
 /// Prepares one file. A file that doesn't parse comes back unchanged with an E_SYNTAX diagnostic. A TypeScript file
 /// has its types erased first, in place, so every line stays where it was (typescript.blood).
 fn thermite.prepare(source: str, file: str, kind: thermite.FileKind) -> thermite.Prepared {
+    if file.ends_with(".blood") { return thermite.prepare_blood(source, file) }
     if !thermite.is_typescript(file) { return thermite_source_prepare_js(source, file, kind) }
     try {
         let p = thermite.js_new(source, true)

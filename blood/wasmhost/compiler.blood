@@ -24,9 +24,16 @@ pub struct CompileSpec {
     pub name: str
     pub files: Vec<SourceFile>
     pub deps: Vec<CompileDep> = []
+    /// Optional full staged workspace files (relative to `stage_dir`, including `workspace.blood`).
+    /// When non-empty, `files` are written under `stage_dir/guest/` (if any) and `workspace_files`
+    /// are written directly under `stage_dir/` without synthesizing a default `workspace.blood`.
+    pub workspace_files: Vec<SourceFile> = []
+    /// Optional package name passed to `blood build` (defaults to `name`).
+    pub target_pkg: str = ""
     pub release: bool = false
     pub cache_dir: str = ""
-    pub blood_bin: str = "blood"
+    pub wasm_dir: str = ""
+    pub blood_bin: str = ""
 }
 
 @derive(Eq, Show)
@@ -79,6 +86,27 @@ priv fn hash_bytes(mut h: std.crypto.Sha256, bs: [u8]) {
     h.update(bs)
 }
 
+priv fn hash_file_list(mut h: std.crypto.Sha256, files: [SourceFile]) {
+    let paths: Vec<str> = Vec.with_capacity<str>(files.len())
+    for i in 0..files.len() {
+        paths.push(files[i].rel_path.clone())
+    }
+    paths.sort()
+    let count_buf = std.bytes.Bytes.new()
+    count_buf.push_u64_le(paths.len())
+    h.update(count_buf.view_of())
+    for i in 0..paths.len() {
+        let p = paths[i]
+        for j in 0..files.len() {
+            if files[j].rel_path == p {
+                hash_str(mut h, files[j].rel_path)
+                hash_bytes(mut h, files[j].content)
+                break
+            }
+        }
+    }
+}
+
 /// Compute a deterministic SHA-256 hex content key for a `CompileSpec`.
 pub fn compute_cache_key(kind: str, spec: CompileSpec) -> str {
     let h = std.crypto.Sha256.new()
@@ -88,25 +116,7 @@ pub fn compute_cache_key(kind: str, spec: CompileSpec) -> str {
     hash_str(mut h, if spec.release { "release" } else { "dev" })
     hash_str(mut h, "${THERMITE_ABI_VERSION}")
 
-    // Sort file indices by rel_path for order-independent keys.
-    let paths: Vec<str> = Vec.with_capacity<str>(spec.files.len())
-    for i in 0..spec.files.len() {
-        paths.push(spec.files[i].rel_path.clone())
-    }
-    paths.sort()
-    let count_buf = std.bytes.Bytes.new()
-    count_buf.push_u64_le(paths.len())
-    h.update(count_buf.view_of())
-    for i in 0..paths.len() {
-        let p = paths[i]
-        for j in 0..spec.files.len() {
-            if spec.files[j].rel_path == p {
-                hash_str(mut h, spec.files[j].rel_path)
-                hash_bytes(mut h, spec.files[j].content)
-                break
-            }
-        }
-    }
+    hash_file_list(mut h, spec.files)
 
     let dep_names: Vec<str> = Vec.with_capacity<str>(spec.deps.len())
     for i in 0..spec.deps.len() {
@@ -127,23 +137,44 @@ pub fn compute_cache_key(kind: str, spec: CompileSpec) -> str {
         }
     }
 
+    if !spec.workspace_files.is_empty() || !spec.target_pkg.is_empty() {
+        hash_str(mut h, spec.target_pkg)
+        hash_file_list(mut h, spec.workspace_files)
+    }
+
     let digest: [u8; 32] = h.finish()
     std.enc.hex_32(digest)
 }
 
-/// Resolve the staging/artifact cache directory:
+/// Resolve the base Thermite cache directory (`$XDG_CACHE_HOME/thermite` or `$HOME/.cache/thermite`).
+pub fn resolve_thermite_cache_root() -> Result<str, CompileError> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
+        return .Ok(std.path.join(xdg, "thermite"))
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Ok(std.path.join(std.path.join(home, ".cache"), "thermite"))
+    }
+    .Err(.InvalidSpec("cannot resolve cache dir: set cache_dir, XDG_CACHE_HOME, or HOME"))
+}
+
+/// Resolve the staging cache directory:
 /// explicit `override_dir`, else `$XDG_CACHE_HOME/thermite/stage`, else `$HOME/.cache/thermite/stage`.
 pub fn resolve_cache_dir(override_dir: str) -> Result<str, CompileError> needs { std.sys.Env } {
     if !override_dir.is_empty() {
         return .Ok(override_dir.clone())
     }
-    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
-        return .Ok(std.path.join(std.path.join(xdg, "thermite"), "stage"))
+    let root = resolve_thermite_cache_root()?
+    .Ok(std.path.join(root, "stage"))
+}
+
+/// Resolve the compiled `.wasm` artifact cache directory:
+/// explicit `override_dir`, else `$XDG_CACHE_HOME/thermite/wasm`, else `$HOME/.cache/thermite/wasm`.
+pub fn resolve_wasm_cache_dir(override_dir: str) -> Result<str, CompileError> needs { std.sys.Env } {
+    if !override_dir.is_empty() {
+        return .Ok(override_dir.clone())
     }
-    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        return .Ok(std.path.join(std.path.join(std.path.join(home, ".cache"), "thermite"), "stage"))
-    }
-    .Err(.InvalidSpec("cannot resolve cache dir: set cache_dir, XDG_CACHE_HOME, or HOME"))
+    let root = resolve_thermite_cache_root()?
+    .Ok(std.path.join(root, "wasm"))
 }
 
 /// Render the hidden `workspace.blood` staged for a guest build.
@@ -183,7 +214,21 @@ pub fn render_staged_package(spec: CompileSpec) -> str {
 }
 
 priv fn io_err(path: str, e: std.sys.IoError) -> CompileError {
-    .Io { path: path.clone(), message: "io error on ${e.path}" }
+    .Io { path: path.clone(), message: "io error on ${e.path}: ${e.kind.message()}" }
+}
+
+priv fn write_staged_file(base: str, f: SourceFile) -> Result<(), CompileError> needs { std.sys.Fs } {
+    let dst = std.path.join(base, f.rel_path)
+    let parent_opt: Option<str> = try { Option.Some(std.path.parent(dst)?) } catch { _ => Option.None }
+    if parent_opt is .Some(parent) {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            e => return .Err(io_err(parent, e)),
+        }
+    }
+    try { std.sys.Fs.write(dst, f.content.clone())? } catch {
+        e => return .Err(io_err(dst, e)),
+    }
+    .Ok(())
 }
 
 priv fn compile_via_cli(
@@ -193,7 +238,7 @@ priv fn compile_via_cli(
     if spec.name.is_empty() {
         return .Err(.InvalidSpec("CompileSpec.name must not be empty"))
     }
-    if spec.files.is_empty() {
+    if spec.files.is_empty() && spec.workspace_files.is_empty() {
         return .Err(.InvalidSpec("CompileSpec.files must not be empty"))
     }
     let has_pkg: bool = false
@@ -203,12 +248,21 @@ priv fn compile_via_cli(
             has_pkg = true
         }
     }
+    for i in 0..spec.workspace_files.len() {
+        validate_rel_path(spec.workspace_files[i].rel_path)?
+    }
 
-    let cache_root = resolve_cache_dir(spec.cache_dir)?
+    let stage_root = resolve_cache_dir(spec.cache_dir)?
     let key = compute_cache_key(kind, spec)
-    let artifacts_dir = std.path.join(cache_root, "artifacts")
+    let artifacts_dir = if !spec.wasm_dir.is_empty() {
+        spec.wasm_dir.clone()
+    } else if spec.cache_dir.is_empty() {
+        resolve_wasm_cache_dir("")?
+    } else {
+        std.path.join(stage_root, "artifacts")
+    }
     let wasm_path = std.path.join(artifacts_dir, "$key.wasm")
-    let stage_dir = std.path.join(std.path.join(cache_root, "work"), key)
+    let stage_dir = std.path.join(stage_root, key)
 
     let already_cached: bool = try { std.sys.Fs.exists(wasm_path)? } catch {
         e => return .Err(io_err(wasm_path, e)),
@@ -226,52 +280,65 @@ priv fn compile_via_cli(
         })
     }
 
-    let guest_dir = std.path.join(stage_dir, "guest")
     try { std.sys.Fs.make_dir_all(artifacts_dir)? } catch {
         e => return .Err(io_err(artifacts_dir, e)),
     }
-    try { std.sys.Fs.make_dir_all(guest_dir)? } catch {
-        e => return .Err(io_err(guest_dir, e)),
+    try { std.sys.Fs.make_dir_all(stage_dir)? } catch {
+        e => return .Err(io_err(stage_dir, e)),
     }
 
-    let ws_path = std.path.join(stage_dir, "workspace.blood")
-    try { std.sys.write_text(ws_path, render_staged_workspace())? } catch {
-        e => return .Err(io_err(ws_path, e)),
-    }
-    if !has_pkg {
-        let pkg_path = std.path.join(guest_dir, "package.blood")
-        try { std.sys.write_text(pkg_path, render_staged_package(spec))? } catch {
-            e => return .Err(io_err(pkg_path, e)),
+    if spec.workspace_files.is_empty() {
+        let guest_dir = std.path.join(stage_dir, "guest")
+        try { std.sys.Fs.make_dir_all(guest_dir)? } catch {
+            e => return .Err(io_err(guest_dir, e)),
         }
-    }
-
-    for i in 0..spec.files.len() {
-        let dst = std.path.join(guest_dir, spec.files[i].rel_path)
-        let parent_opt: Option<str> = try { Option.Some(std.path.parent(dst)?) } catch { _ => Option.None }
-        if parent_opt is .Some(parent) {
-            try { std.sys.Fs.make_dir_all(parent)? } catch {
-                e => return .Err(io_err(parent, e)),
+        let ws_path = std.path.join(stage_dir, "workspace.blood")
+        try { std.sys.write_text(ws_path, render_staged_workspace())? } catch {
+            e => return .Err(io_err(ws_path, e)),
+        }
+        if !has_pkg {
+            let pkg_path = std.path.join(guest_dir, "package.blood")
+            try { std.sys.write_text(pkg_path, render_staged_package(spec))? } catch {
+                e => return .Err(io_err(pkg_path, e)),
             }
         }
-        try { std.sys.Fs.write(dst, spec.files[i].content.clone())? } catch {
-            e => return .Err(io_err(dst, e)),
+        for i in 0..spec.files.len() {
+            write_staged_file(guest_dir, spec.files[i])?
+        }
+    } else {
+        for i in 0..spec.workspace_files.len() {
+            write_staged_file(stage_dir, spec.workspace_files[i])?
+        }
+        if !spec.files.is_empty() {
+            let guest_dir = std.path.join(stage_dir, "guest")
+            for i in 0..spec.files.len() {
+                write_staged_file(guest_dir, spec.files[i])?
+            }
         }
     }
 
     let db_dir = std.path.join(std.path.join(stage_dir, ".blood"), "store")
-    let bin = if spec.blood_bin.is_empty() { "blood" } else { spec.blood_bin.clone() }
+    let bin: str = if !spec.blood_bin.is_empty() {
+        spec.blood_bin.clone()
+    } else {
+        std.sys.Env.var_non_empty("BLOOD_BIN") ?? "blood"
+    }
+    let target_pkg: str = if !spec.target_pkg.is_empty() { spec.target_pkg.clone() } else { spec.name.clone() }
+    let pid: u32 = std.sys.Process.pid()
+    let tmp_wasm = "$wasm_path.tmp.$pid"
+
     let cmd = std.sys.command(bin)
     std.sys.in_dir(mut cmd, stage_dir)
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, db_dir)
     std.sys.arg(mut cmd, "build")
-    std.sys.arg(mut cmd, spec.name)
+    std.sys.arg(mut cmd, target_pkg)
     std.sys.arg(mut cmd, "--target")
     std.sys.arg(mut cmd, "wasm32-unknown-unknown")
     std.sys.arg(mut cmd, "--emit")
     std.sys.arg(mut cmd, "cdylib")
     std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, wasm_path)
+    std.sys.arg(mut cmd, tmp_wasm)
     std.sys.arg(mut cmd, if spec.release { "--release" } else { "--dev" })
 
     let output: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
@@ -283,11 +350,21 @@ priv fn compile_via_cli(
         .Unknown => -1,
     }
     if exit_code != 0 {
+        let _ = try std.sys.Fs.remove(tmp_wasm)
         return .Err(.BuildFailed {
             code: exit_code,
             stdout: output.stdout.clone(),
             stderr: output.stderr.clone(),
         })
+    }
+
+    try { std.sys.Fs.rename(tmp_wasm, wasm_path)? } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(tmp_wasm)
+            // If another concurrent process won the race and wrote wasm_path, read it.
+            let exists_now = std.sys.Fs.exists(wasm_path) ?? false
+            if !exists_now { return .Err(io_err(wasm_path, e)) }
+        },
     }
 
     let bytes: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch {

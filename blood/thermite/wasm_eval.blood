@@ -1,0 +1,886 @@
+namespace thermite;
+
+// Evaluating a `thermite.blood` stack program in `bwasm` via `tm.host.Invocation` + `tm.host.PlanSession`,
+// bridging `OP_INSTANCE`, `OP_DECLARE`, `OP_READ`, `OP_SECRET_GET`, `OP_ASSET`, and `OP_STACK_OUTPUTS`
+// directly into Thermite's existing `World` / `h_*` engine helpers so `plan`, `apply`, `destroy`,
+// `refresh`, `status`, boolean-cut previews, scoped component cuts, and read-round batching all work
+// through the exact existing engine.
+
+priv const WE_AT_STACK: str = "Error: at\n    at thermite.blood:1:1"
+
+priv struct WeState {
+    session: tm.host.PlanSession
+    /// v3 plan-form JSON expression for every `Ref` ID allocated in `session`.
+    ref_exprs: Map<u64, jv.Json>
+    /// Bidirectional secret handle mapping (`PlanSession.vault` u64 <-> v3 handle ID).
+    secret_to_v3: Map<u64, str>
+    v3_to_secret: Map<str, u64>
+    /// Producer resource keys for pending or derived secret handles.
+    secret_deps: Map<u64, Vec<str>>
+    /// `// plugin <alias> "<source>"` directives declared in `thermite.blood`.
+    directives: Vec<thermite.BloodPluginDirective>
+    /// Next index into `w.input.assumptions` for boolean-cut previews.
+    assumption_idx: u64
+}
+
+priv fn we_new(stage: str, move directives: Vec<thermite.BloodPluginDirective>) -> WeState {
+    WeState {
+        session: tm.host.PlanSession.new(stage),
+        ref_exprs: Map.new<u64, jv.Json>(),
+        secret_to_v3: Map.new<u64, str>(),
+        v3_to_secret: Map.new<str, u64>(),
+        secret_deps: Map.new<u64, Vec<str>>(),
+        directives,
+        assumption_idx: 0u64,
+    }
+}
+
+priv fn we_import_secret(mut st: WeState, v3_id: str, producers: [str]) -> u64 needs { thermite.HandleStore } {
+    if st.v3_to_secret.lookup(v3_id) is .Some(existing) {
+        return existing
+    }
+    let sid: u64 = match thermite.HandleStore.value(v3_id) {
+        .Some(bs) => st.session.vault.put(bs),
+        .None => st.session.vault.put_pending(v3_id),
+    }
+    st.v3_to_secret.insert(v3_id.clone(), sid)
+    st.secret_to_v3.insert(sid, v3_id.clone())
+    if producers.len() > 0 {
+        let ps: Vec<str> = []
+        for i in 0..producers.len() { thermite.set_insert(mut ps, producers[i]) }
+        st.secret_deps.insert(sid, move ps)
+    }
+    sid
+}
+
+priv fn we_register_derived_secret(mut st: WeState, sid: u64, v3_id: str, deps: Vec<str>) needs { thermite.HandleStore } {
+    st.secret_to_v3.insert(sid, v3_id.clone())
+    st.v3_to_secret.insert(v3_id.clone(), sid)
+    if deps.len() > 0 {
+        st.secret_deps.insert(sid, deps.clone())
+    }
+    let pin = jv.obj()
+    jv.Json.set(mut pin, "by", jv.s("fingerprint"))
+    match st.session.vault.get_bytes(sid) {
+        .Ok(bs) => {
+            if thermite.HandleStore.key_scope().is_none() {
+                let _ = thermite.HandleStore.put(v3_id, bs, pin)
+            } else {
+                // Keep lazy key semantics if no key was loaded yet (e.g. joining only literals).
+                let (_tok, _tmp) = thermite.HandleStore.seal_handle_id(bs.clone())
+                thermite.HandleStore.rename(_tmp, v3_id)
+            }
+        },
+        .Err(_) => {
+            thermite.HandleStore.declare(v3_id, .None, pin)
+        },
+    }
+}
+
+priv fn we_secret_v3_id(st: WeState, sid: u64, mut from: Vec<str>) -> Result<str, str> {
+    let .Some(v3_id) = st.secret_to_v3.lookup(sid) else {
+        return .Err("unknown secret handle $sid")
+    }
+    if st.secret_deps.lookup(sid) is .Some(ds) {
+        thermite.set_extend(mut from, ds)
+    }
+    .Ok(v3_id)
+}
+
+priv fn we_ref_to_v3(st: WeState, rid: u64, mut from: Vec<str>) -> Result<jv.Json, str> {
+    if st.session.refs.get_view(rid) is .Some(entry) {
+        for i in 0..entry.producers.len() {
+            thermite.set_insert(mut from, entry.producers[i])
+        }
+    }
+    if st.ref_exprs.lookup(rid) is .Some(expr) {
+        return .Ok(expr)
+    }
+    if st.session.refs.get_view(rid) is .Some(entry) {
+        return match entry.value {
+            .Some(v) => .Ok(thermite.std_json_to_jv(v)),
+            .None => {
+                let label = if entry.producers.len() > 0 { "${entry.producers[0]}.ref$rid" } else { "ref:$rid" }
+                .Ok(thermite.pending_marker(label))
+            },
+        }
+    }
+    .Err("unknown ref handle $rid")
+}
+
+priv fn we_push_join_part(mut parts: Vec<jv.Json>, item: jv.Json) {
+    if jv.Json.is_obj(item) {
+        let inner = jv.Json.get(item, "$$join")
+        if jv.Json.is_arr(inner) {
+            for p in inner.items { parts.push(p.clone()) }
+            return
+        }
+    }
+    parts.push(item.clone())
+}
+
+priv fn we_finish_join(parts: Vec<jv.Json>) -> jv.Json {
+    let any_marker: bool = false
+    for p in parts {
+        if !jv.Json.is_str(p) { any_marker = true; break }
+    }
+    if !any_marker {
+        let s: str = ""
+        for p in parts { s.push(p.as_str() ?? "") }
+        return jv.s(s)
+    }
+    // Collapse adjacent string literals and drop empty literals.
+    let merged: Vec<jv.Json> = []
+    for p in parts {
+        if p.as_str() is .Some(txt) {
+            if txt.len == 0 { continue }
+            if merged.len() > 0 {
+                let last_i = merged.len() - 1
+                if merged[last_i].as_str() is .Some(prev) {
+                    merged[last_i] = jv.s("$prev$txt")
+                    continue
+                }
+            }
+            merged.push(jv.s(txt))
+        } else {
+            merged.push(p.clone())
+        }
+    }
+    if merged.len() == 1 { return merged[0].clone() }
+    let o = jv.obj()
+    jv.Json.set(mut o, "$$join", jv.list(merged))
+    o
+}
+
+/// Convert a v4 wire `std.json.Value` (containing `{"$ref": id}`, `{"$secret": id}`, `{"$join": [...]}`)
+/// into v3 plan-form `jv.Json`, recording producer resource keys in `from`.
+priv fn we_to_v3(st: WeState, v: std.json.Value, mut from: Vec<str>) -> Result<jv.Json, str> {
+    match v {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let out: Vec<jv.Json> = Vec.with_capacity<jv.Json>(n)
+            for i in 0..n {
+                out.push(we_to_v3(st, std.buf.get(items, i), mut from)?)
+            }
+            .Ok(jv.list(out))
+        },
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            if n == 1u64 {
+                let k = std.buf.get(keys, 0u64)
+                let inner = std.buf.get(values, 0u64)
+                if k == "$$ref" {
+                    let .Some(rid) = inner.as_u64() else { return .Err("$$ref must be a u64") }
+                    return we_ref_to_v3(st, rid, mut from)
+                }
+                if k == "$$secret" {
+                    let .Some(sid) = inner.as_u64() else { return .Err("$$secret must be a u64") }
+                    let v3_id = we_secret_v3_id(st, sid, mut from)?
+                    return .Ok(thermite.secret_marker(v3_id))
+                }
+                if k == "$$join" {
+                    let .List { items } = inner else { return .Err("$$join must be an array") }
+                    let parts: Vec<jv.Json> = []
+                    for i in 0..std.buf.len(items) {
+                        let it = std.buf.get(items, i)
+                        if it.as_str() is .Some(txt) {
+                            parts.push(jv.s(txt))
+                        } else if it.is_object() && it.len() == 1u64 {
+                            if tm.host.json_field_str(it, "lit") is .Some(txt) {
+                                parts.push(jv.s(txt))
+                            } else if tm.host.json_field_u64(it, "ref") is .Some(rid) {
+                                let rv = we_ref_to_v3(st, rid, mut from)?
+                                we_push_join_part(mut parts, rv)
+                            } else if tm.host.json_field_u64(it, "$$ref") is .Some(rid) {
+                                let rv = we_ref_to_v3(st, rid, mut from)?
+                                we_push_join_part(mut parts, rv)
+                            } else if tm.host.json_field_u64(it, "secret") is .Some(sid) {
+                                let v3_id = we_secret_v3_id(st, sid, mut from)?
+                                parts.push(thermite.secret_marker(v3_id))
+                            } else if tm.host.json_field_u64(it, "$$secret") is .Some(sid) {
+                                let v3_id = we_secret_v3_id(st, sid, mut from)?
+                                parts.push(thermite.secret_marker(v3_id))
+                            } else {
+                                let cv = we_to_v3(st, it, mut from)?
+                                we_push_join_part(mut parts, cv)
+                            }
+                        } else {
+                            let cv = we_to_v3(st, it, mut from)?
+                            we_push_join_part(mut parts, cv)
+                        }
+                    }
+                    return .Ok(we_finish_join(parts))
+                }
+            }
+            let out = jv.obj()
+            for i in 0..n {
+                let k = std.buf.get(keys, i)
+                let child = we_to_v3(st, std.buf.get(values, i), mut from)?
+                jv.Json.set(mut out, k, child)
+            }
+            .Ok(out)
+        },
+        _ => .Ok(thermite.std_json_to_jv(v)),
+    }
+}
+
+/// Convert a v3 plan-form `jv.Json` (e.g. a read result or cross-stack output) into v4 `std.json.Value`,
+/// importing any `{"$secret": v3_id}` into `st.session.vault`.
+priv fn we_from_v3(mut st: WeState, v: jv.Json) -> std.json.Value needs { thermite.HandleStore } {
+    if jv.Json.is_arr(v) {
+        let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(v.items.len())
+        for it in v.items { items.push(we_from_v3(mut st, it)) }
+        return tm.host.json_list(move items)
+    }
+    if !jv.Json.is_obj(v) {
+        return thermite.jv_to_std_json(v)
+    }
+    if thermite.as_secret(v) is .Some(v3_id) {
+        let sid = we_import_secret(mut st, v3_id, [])
+        return tm.host.json_secret_ref(sid)
+    }
+    let o = std.json.object()
+    for i in 0..v.keys.len() {
+        o.push(v.keys[i], we_from_v3(mut st, v.items[i]))
+    }
+    o.finish()
+}
+
+/// Resolve the `plugin` string passed to `OP_INSTANCE` (e.g. `"builtin:random"`, `"thermite:random"`,
+/// `"aws"`, `"cloudflare"`, or a directive alias/source) to a source string accepted by `h_plugin`.
+priv fn we_resolve_plugin_source(ctx: thermite.EvalCtx, directives: [thermite.BloodPluginDirective], raw: str) -> str {
+    let norm = if raw.starts_with("builtin:") {
+        "thermite:${raw[8..raw.len]}"
+    } else {
+        raw.clone()
+    }
+    for i in 0..directives.len() {
+        if directives[i].alias == norm || directives[i].source == norm {
+            return directives[i].source.clone()
+        }
+    }
+    let key = thermite.ctx_source_key(ctx, "thermite.blood", norm)
+    if thermite.ctx_plugin_by_source(ctx, key).is_some() {
+        return norm
+    }
+    for lp in ctx.plugins {
+        if lp.plugin.name == norm {
+            if lp.source is .Some(s) {
+                return s.clone()
+            }
+        }
+    }
+    norm
+}
+
+priv fn we_abort_raise(mut w: thermite.World, move r: thermite.Raise) -> tm.host.DispatchOutcome {
+    w.state.raised = .Some(move r)
+    .Abort { code: "E_RAISED", message: "pass stopped" }
+}
+
+priv fn we_dispatch(
+    mut w: thermite.World,
+    mut st: WeState,
+    op: i32,
+    req_bytes: [u8],
+) -> tm.host.DispatchOutcome needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
+    if op == tm.host.OP_DECLARE || op == tm.host.OP_READ || op == tm.host.OP_REF_GET
+        || op == tm.host.OP_INSTANCE || op == tm.host.OP_COMPONENT_ENTER {
+        if st.session.is_cut_active() {
+            let comp = st.session.current_component_name()
+            let label = if comp.len == 0 { "<root>" } else { comp.clone() }
+            return .AbortCutSwallowed {
+                op,
+                component: comp,
+                message: "E_CUT_SWALLOWED: guest called opcode $op while a cut was active in $label",
+            }
+        }
+    }
+
+    let req: std.json.Value = match tm.host.parse_req_json(req_bytes) {
+        .Ok(v) => v,
+        .Err(msg) => return .Reply(tm.host.reply_err("E_BAD_JSON", msg, "send valid UTF-8 JSON")),
+    }
+
+    if op == tm.host.OP_INSTANCE {
+        let raw_plugin = tm.host.json_field_str(req, "plugin") ?? ""
+        let source = we_resolve_plugin_source(w.ctx, st.directives, raw_plugin)
+        let cfg_v4 = tm.host.json_field_cloned(req, "config") ?? std.json.object().finish()
+        let from: Vec<str> = []
+        let cfg_jv = match we_to_v3(st, cfg_v4, mut from) {
+            .Ok(v) => v,
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check plugin config", .Some("thermite.blood"))),
+        }
+        w.state.crossing = []
+        let res: jv.Json = try {
+            thermite.h_plugin(mut w, [jv.s(source), cfg_jv, jv.b(true), jv.s(WE_AT_STACK)])?
+        } catch {
+            r => return we_abort_raise(mut w, r),
+        }
+        let inst_id = jv.Json.get(res, "id").as_str() ?? ""
+        if from.len() > 0 {
+            if thermite.PassState.instance(w.state, inst_id) is .Some(idx) {
+                thermite.set_extend(mut w.state.instances[idx].deps, from)
+            }
+        }
+        return .Reply(tm.host.reply_ok(tm.host.json_str(inst_id)))
+    }
+
+    if op == tm.host.OP_DECLARE {
+        let inst_id = tm.host.json_field_str(req, "instance") ?? ""
+        let type_name = match tm.host.json_field_str(req, "type") {
+            .Some(t) => t,
+            .None => tm.host.json_field_str(req, "kind") ?? "",
+        }
+        let id = match tm.host.json_field_str(req, "id") {
+            .Some(i) => i,
+            .None => tm.host.json_field_str(req, "name") ?? "",
+        }
+        let props_v4 = match tm.host.json_field_cloned(req, "props") {
+            .Some(p) => p,
+            .None => tm.host.json_field_cloned(req, "inputs") ?? std.json.object().finish(),
+        }
+        let opts_v4 = tm.host.json_field_cloned(req, "options") ?? std.json.object().finish()
+        let from: Vec<str> = []
+        let props_jv = match we_to_v3(st, props_v4, mut from) {
+            .Ok(v) => v,
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource props", .Some("thermite.blood"))),
+        }
+        let opts_jv = match we_to_v3(st, opts_v4, mut from) {
+            .Ok(v) => v,
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource options", .Some("thermite.blood"))),
+        }
+        thermite.set_extend(mut from, st.session.scope_deps_all())
+
+        w.state.crossing = []
+        let res: jv.Json = try {
+            thermite.h_declare(mut w, [jv.s(inst_id), jv.s(type_name), jv.s(id), props_jv, opts_jv, jv.s(WE_AT_STACK)])?
+        } catch {
+            r => return we_abort_raise(mut w, r),
+        }
+        let key = jv.Json.get(res, "key").as_str() ?? ""
+        if w.state.decls.len() > 0 {
+            let last = w.state.decls.len() - 1
+            if w.state.decls[last].key == key {
+                thermite.set_extend(mut w.state.decls[last].deps, from)
+                thermite.set_remove(mut w.state.decls[last].deps, key)
+            }
+        }
+
+        let planned = thermite.planned_get(w.state.planned, key) ?? thermite.planned_none()
+        let outputs_obj = std.json.object()
+        let all_known: bool = true
+        let known_obj = std.json.object()
+        for i in 0..planned.outputs.keys.len() {
+            let fk = planned.outputs.keys[i]
+            let fv = planned.outputs.items[i]
+            if thermite.as_pending(fv) is .Some(pref) {
+                all_known = false
+                let fid = st.session.add_pending_ref(.Some(key.clone()))
+                st.ref_exprs.insert(fid, thermite.pending_marker(pref))
+                let ro = std.json.object()
+                ro.push("$$ref", tm.host.json_u64(fid))
+                outputs_obj.push(fk, ro.finish())
+            } else if thermite.as_secret(fv) is .Some(v3_sid) {
+                let sid = we_import_secret(mut st, v3_sid, [key.clone()])
+                outputs_obj.push(fk, tm.host.json_secret_ref(sid))
+                known_obj.push(fk, tm.host.json_secret_ref(sid))
+            } else {
+                let sv = we_from_v3(mut st, fv)
+                let fid = st.session.add_known_ref(sv.clone(), .Some(key.clone()))
+                st.ref_exprs.insert(fid, fv.clone())
+                let ro = std.json.object()
+                ro.push("$$ref", tm.host.json_u64(fid))
+                outputs_obj.push(fk, ro.finish())
+                known_obj.push(fk, sv)
+            }
+        }
+        let root_ref: u64 = if all_known {
+            st.session.add_known_ref(known_obj.finish(), .Some(key.clone()))
+        } else {
+            let rid = st.session.add_pending_ref(.Some(key.clone()))
+            st.ref_exprs.insert(rid, thermite.pending_marker(key))
+            rid
+        }
+        let out = std.json.object()
+        out.push("key", tm.host.json_str(key))
+        out.push("ref", tm.host.json_u64(root_ref))
+        out.push("outputs", outputs_obj.finish())
+        return .Reply(tm.host.reply_ok(out.finish()))
+    }
+
+    if op == tm.host.OP_READ {
+        let inst_id = tm.host.json_field_str(req, "instance") ?? ""
+        let type_name = match tm.host.json_field_str(req, "name") {
+            .Some(n) => n,
+            .None => tm.host.json_field_str(req, "type") ?? "",
+        }
+        let args_v4 = match tm.host.json_field_cloned(req, "args") {
+            .Some(a) => a,
+            .None => tm.host.json_field_cloned(req, "inputs") ?? std.json.object().finish(),
+        }
+        let from: Vec<str> = []
+        let args_jv = match we_to_v3(st, args_v4, mut from) {
+            .Ok(v) => v,
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check read arguments", .Some("thermite.blood"))),
+        }
+        w.state.crossing = []
+        let ans: jv.Json = try {
+            thermite.h_read(mut w, [jv.s(inst_id), jv.s(type_name), args_jv, jv.s(WE_AT_STACK)])?
+        } catch {
+            r => return we_abort_raise(mut w, r),
+        }
+        let val = jv.Json.get(ans, "value")
+        if thermite.as_pending(val) is .Some(pref) {
+            if pref.starts_with("read!:") {
+                let rid = pref[6..pref.len].clone()
+                let o = std.json.object()
+                o.push("id", tm.host.json_str(rid))
+                o.push("read", tm.host.json_str(rid))
+                o.push("type", tm.host.json_str(type_name))
+                return .Reply(tm.host.reply_wait(o.finish()))
+            }
+            return we_abort_raise(mut w, thermite.Raise.Cut { cut: thermite.Cut {
+                at: "thermite.blood",
+                kind: "plain",
+                why: "read $type_name depends on a value known after apply",
+                needs: [pref.clone()],
+                producers: thermite.PassState.producers(w.state, pref),
+            } })
+        }
+        return .Reply(tm.host.reply_ok(we_from_v3(mut st, val)))
+    }
+
+    if op == tm.host.OP_COMPONENT_ENTER {
+        let id = match tm.host.json_field_str(req, "id") {
+            .Some(i) => i,
+            .None => tm.host.json_field_str(req, "name") ?? "",
+        }
+        let opts = jv.obj()
+        if tm.host.json_field_str(req, "renamedFrom") is .Some(rf) {
+            jv.Json.set(mut opts, "renamedFrom", jv.s(rf))
+        }
+        w.state.crossing = []
+        try {
+            let _ = thermite.h_component_enter(mut w, [jv.s(id), opts, jv.s(WE_AT_STACK)])?
+        } catch {
+            r => return we_abort_raise(mut w, r),
+        }
+        return st.session.dispatch(op, req_bytes)
+    }
+
+    if op == tm.host.OP_COMPONENT_EXIT {
+        let outcome = st.session.dispatch(op, req_bytes)
+        if outcome is .Reply(_) && w.state.frames.len() > 0 {
+            let _ = try w.state.frames.pop()
+        }
+        return outcome
+    }
+
+    if op == tm.host.OP_SECRET_GET {
+        let name = tm.host.json_field_str(req, "name") ?? ""
+        w.state.crossing = []
+        let marker: jv.Json = try {
+            thermite.h_secret(mut w, [jv.s(name), jv.s(WE_AT_STACK)])?
+        } catch {
+            r => return we_abort_raise(mut w, r),
+        }
+        let v3_id = thermite.as_secret(marker) ?? "local:$name"
+        let sid = we_import_secret(mut st, v3_id, [])
+        return .Reply(tm.host.reply_ok(tm.host.json_secret_ref(sid)))
+    }
+
+    if op == tm.host.OP_SECRET_JOIN {
+        let deps: Vec<str> = []
+        let recipe = jv.arr()
+        if tm.host.json_field_cloned(req, "parts") is .Some(pv) {
+            if pv is .List { items } {
+                for i in 0..std.buf.len(items) {
+                    let it = std.buf.get(items, i)
+                    if it.as_str() is .Some(s) {
+                        recipe.items.push(jv.s("l:$s"))
+                    } else if tm.host.json_field_str(it, "lit") is .Some(s) {
+                        recipe.items.push(jv.s("l:$s"))
+                    } else if tm.host.json_field_u64(it, "secret") is .Some(sid) {
+                        let vid = st.secret_to_v3.lookup(sid) ?? "s:$sid"
+                        if st.secret_deps.lookup(sid) is .Some(ds) { thermite.set_extend(mut deps, ds) }
+                        recipe.items.push(jv.s("s:$vid"))
+                    } else if tm.host.json_field_u64(it, "$$secret") is .Some(sid) {
+                        let vid = st.secret_to_v3.lookup(sid) ?? "s:$sid"
+                        if st.secret_deps.lookup(sid) is .Some(ds) { thermite.set_extend(mut deps, ds) }
+                        recipe.items.push(jv.s("s:$vid"))
+                    } else if tm.host.json_field_u64(it, "ref") is .Some(rid) {
+                        let rv = match we_ref_to_v3(st, rid, mut deps) { .Ok(v) => v, .Err(_) => jv.null() }
+                        recipe.items.push(rv)
+                    } else if tm.host.json_field_u64(it, "$$ref") is .Some(rid) {
+                        let rv = match we_ref_to_v3(st, rid, mut deps) { .Ok(v) => v, .Err(_) => jv.null() }
+                        recipe.items.push(rv)
+                    }
+                }
+            }
+        }
+        let outcome = st.session.dispatch(op, req_bytes)
+        if outcome is .Reply(bs) {
+            if (try std.json.Value.parse_bytes(bs)) is .Ok(rep) {
+                if tm.host.json_field_cloned(rep, "ok") is .Some(okv) {
+                    if tm.host.extract_secret_handle(okv) is .Some(new_sid) {
+                        let v3_id = "derived:join:${thermite.short(thermite.digest(recipe), 16)}"
+                        we_register_derived_secret(mut st, new_sid, v3_id, deps)
+                    }
+                }
+            }
+        }
+        return outcome
+    }
+
+    if op == tm.host.OP_SECRET_TRANSFORM {
+        let parent_sid: Option<u64> = match tm.host.json_field_cloned(req, "id") {
+            .Some(iv) => tm.host.extract_secret_handle(iv),
+            .None => match tm.host.json_field_cloned(req, "secret") {
+                .Some(sv) => tm.host.extract_secret_handle(sv),
+                .None => .None,
+            },
+        }
+        let xop = tm.host.json_field_str(req, "op") ?? ""
+        let outcome = st.session.dispatch(op, req_bytes)
+        if outcome is .Reply(bs) {
+            if (try std.json.Value.parse_bytes(bs)) is .Ok(rep) {
+                if tm.host.json_field_cloned(rep, "ok") is .Some(okv) {
+                    if tm.host.extract_secret_handle(okv) is .Some(new_sid) {
+                        let deps: Vec<str> = []
+                        let parent_v3 = match parent_sid {
+                            .Some(ps) => {
+                                if st.secret_deps.lookup(ps) is .Some(ds) { thermite.set_extend(mut deps, ds) }
+                                st.secret_to_v3.lookup(ps) ?? "s:$ps"
+                            },
+                            .None => "unknown",
+                        }
+                        let v3_id = "derived:$xop:$parent_v3"
+                        we_register_derived_secret(mut st, new_sid, v3_id, deps)
+                    }
+                }
+            }
+        }
+        return outcome
+    }
+
+    if op == tm.host.OP_ASSET {
+        let path = tm.host.json_field_str(req, "path") ?? ""
+        w.state.crossing = []
+        let marker: jv.Json = try {
+            thermite.h_asset(mut w, [jv.s(path), jv.s(WE_AT_STACK)])?
+        } catch {
+            r => return we_abort_raise(mut w, r),
+        }
+        let hash = jv.Json.get(marker, "hash").as_str() ?? ""
+        let o = std.json.object()
+        o.push("id", tm.host.json_u64(1u64))
+        o.push("path", tm.host.json_str(path))
+        o.push("hash", tm.host.json_str(hash))
+        return .Reply(tm.host.reply_ok(o.finish()))
+    }
+
+    if op == tm.host.OP_STACK_OUTPUTS {
+        if tm.host.json_field_str(req, "path") is .Some(path) {
+            let stg = tm.host.json_field_str(req, "stage") ?? w.ctx.stage.clone()
+            let opts = jv.obj()
+            jv.Json.set(mut opts, "stage", jv.s(stg))
+            w.state.crossing = []
+            let res: jv.Json = try {
+                thermite.h_outputs(mut w, [jv.s(path), opts, jv.s(WE_AT_STACK)])?
+            } catch {
+                r => return we_abort_raise(mut w, r),
+            }
+            let prod_id = jv.Json.get(res, "id").as_str() ?? ""
+            let vals = jv.Json.get(res, "values")
+            for i in 0..vals.keys.len() {
+                try {
+                    let _ = thermite.h_output_used(mut w, [jv.s(prod_id), jv.s(vals.keys[i])])?
+                } catch {
+                    r => return we_abort_raise(mut w, r),
+                }
+            }
+            return .Reply(tm.host.reply_ok(we_from_v3(mut st, vals)))
+        }
+        return st.session.dispatch(op, req_bytes)
+    }
+
+    if op == tm.host.OP_REF_LIT {
+        let outcome = st.session.dispatch(op, req_bytes)
+        if outcome is .Reply(bs) {
+            if (try std.json.Value.parse_bytes(bs)) is .Ok(rep) {
+                if tm.host.json_field_u64(rep, "ok") is .Some(rid) {
+                    let val = tm.host.json_field_cloned(req, "value") ?? .Null
+                    st.ref_exprs.insert(rid, thermite.std_json_to_jv(val))
+                }
+            }
+        }
+        return outcome
+    }
+
+    if op == tm.host.OP_REF_JOIN {
+        let outcome = st.session.dispatch(op, req_bytes)
+        if outcome is .Reply(bs) {
+            if (try std.json.Value.parse_bytes(bs)) is .Ok(rep) {
+                if tm.host.json_field_u64(rep, "ok") is .Some(rid) {
+                    let parts: Vec<jv.Json> = []
+                    let dummy_from: Vec<str> = []
+                    if tm.host.json_field_cloned(req, "parts") is .Some(pv) {
+                        if pv is .List { items } {
+                            for i in 0..std.buf.len(items) {
+                                let it = std.buf.get(items, i)
+                                if it.as_str() is .Some(txt) {
+                                    parts.push(jv.s(txt))
+                                } else if tm.host.json_field_str(it, "lit") is .Some(txt) {
+                                    parts.push(jv.s(txt))
+                                } else {
+                                    let pr: Option<u64> = match tm.host.json_field_u64(it, "$$ref") {
+                                        .Some(r) => .Some(r),
+                                        .None => tm.host.json_field_u64(it, "ref"),
+                                    }
+                                    if pr is .Some(sub_id) {
+                                        if we_ref_to_v3(st, sub_id, mut dummy_from) is .Ok(rv) {
+                                            we_push_join_part(mut parts, rv)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    st.ref_exprs.insert(rid, we_finish_join(parts))
+                }
+            }
+        }
+        return outcome
+    }
+
+    if op == tm.host.OP_REF_GET {
+        let kind = tm.host.json_field_str(req, "kind") ?? "value"
+        let rid_opt: Option<u64> = match tm.host.json_field_u64(req, "ref") {
+            .Some(r) => .Some(r),
+            .None => tm.host.json_field_u64(req, "id"),
+        }
+        if (kind == "bool" || kind == "is_some") && rid_opt is .Some(rid) {
+            let is_pending = match st.session.refs.get_view(rid) {
+                .Some(e) => e.value.is_none(),
+                .None => false,
+            }
+            if is_pending {
+                let already: bool = false
+                for a in st.session.assumptions { if a.0 == rid { already = true } }
+                if !already && st.assumption_idx < w.input.assumptions.len() {
+                    let ans = w.input.assumptions[st.assumption_idx]
+                    st.assumption_idx += 1u64
+                    st.session.assumptions.push((rid, ans))
+                    w.state.assumed.push(thermite.Assumed { at: "thermite.blood#ref$rid", value: ans })
+                }
+            }
+        }
+        return st.session.dispatch(op, req_bytes)
+    }
+
+    st.session.dispatch(op, req_bytes)
+}
+
+priv fn we_cut_from_record(st: WeState, rec: tm.host.CutRecord) -> thermite.Cut {
+    let needs: Vec<str> = []
+    if st.ref_exprs.lookup(rec.ref_id) is .Some(expr) {
+        let refs = thermite.refs_of(expr)
+        for p in refs.pending { thermite.set_insert(mut needs, p) }
+    }
+    if needs.len() == 0 {
+        needs.push("ref:${rec.ref_id}")
+    }
+    let is_bool = rec.kind == "bool" || rec.kind == "is_some"
+    let where_str = if rec.component.len > 0 { "thermite.blood (${rec.component})" } else { "thermite.blood" }
+    let why = if rec.component.len > 0 {
+        "component '${rec.component}' called .get() on a value known after apply"
+    } else {
+        "program called .get() on a value known after apply"
+    }
+    let prods: Vec<str> = []
+    for p in rec.producers { thermite.set_insert(mut prods, p) }
+    thermite.Cut {
+        at: where_str,
+        kind: if is_bool { "boolean" } else { "plain" },
+        why,
+        needs,
+        producers: prods,
+    }
+}
+
+priv fn we_record_stack_files(mut ctx: thermite.EvalCtx, files: [thermite.EmbeddedFile]) {
+    for i in 0..files.len() {
+        let name = files[i].path
+        let have: bool = false
+        for f in ctx.files { if f.name == name { have = true; break } }
+        if have { continue }
+        let prepared = thermite.prepare_blood(files[i].content, name)
+        let pos: u64 = 0
+        while pos < ctx.files.len() && thermite.cmp_str(ctx.files[pos].name, name) is Ordering.Less { pos += 1 }
+        let _ = try ctx.files.insert(pos, thermite.FileEntry { name: name.clone(), prepared })
+    }
+}
+
+/// Execute one planning pass of a `thermite.blood` stack program inside `bwasm`.
+fn thermite.run_wasm_pass(
+    mut w: thermite.World,
+    input: thermite.PassInput,
+    entry_name: str,
+) -> thermite.PassOutput needs { thermite.HandleStore, thermite.PluginBox, rt.Backend, std.sys.Host, thermite.JournalCache } {
+    let out = thermite.pass_output_none()
+    let stack_files = thermite.collect_stack_blood_files(w.ctx.stack_dir)
+    let entry_src_opt: Option<str> = .None
+    for f in stack_files {
+        if f.path == entry_name { entry_src_opt = .Some(f.content.clone()); break }
+    }
+    let .Some(entry_src) = entry_src_opt else {
+        out.diagnostics.push(thermite.diag("E_NO_PROGRAM", "${thermite.join(w.ctx.stack_dir, entry_name)} can't be read", "make the file readable"))
+        return out
+    }
+    we_record_stack_files(mut w.ctx, stack_files)
+
+    let directives = match thermite.parse_blood_plugin_directives(entry_src, entry_name) {
+        .Ok(ds) => ds,
+        .Err(d) => {
+            out.diagnostics.push(d)
+            return out
+        },
+    }
+
+    let wasm = match thermite.compile_wasm_program(w.ctx, stack_files, directives) {
+        .Ok(bs) => bs,
+        .Err(d) => {
+            out.diagnostics.push(d)
+            return out
+        },
+    }
+
+    w.input = input.clone()
+    w.state = thermite.pass_state_empty()
+    w.entry_name = entry_name.clone()
+    w.entry_code = entry_src
+
+    let st = we_new(w.ctx.stage, move directives)
+    let limits = tm.host.Limits {
+        fuel: 200_000_000u64,
+        max_memory_pages: 2048u32,
+        max_payload_bytes: 16_777_216u64,
+    }
+    let inv = match tm.host.Invocation.start(wasm, [], limits) {
+        .Ok(i) => i,
+        .Err(e) => {
+            out.diagnostics.push(thermite.Diag.at(thermite.diag(e.code(), "$e", "check thermite.blood"), entry_name))
+            return out
+        },
+    }
+
+    let run_out: Option<tm.host.RunOutput> = .None
+    let run_err: Option<tm.host.RunError> = .None
+    loop {
+        let ev = match inv.next() {
+            .Ok(e) => e,
+            .Err(err) => {
+                run_err = .Some(err)
+                break
+            },
+        }
+        match move ev {
+            .Finished(ro) => {
+                if ro.status is .Ok && st.session.is_cut_active() {
+                    run_err = .Some(.CutSwallowed {
+                        op: 0,
+                        component: st.session.current_component_name(),
+                        message: "E_CUT_SWALLOWED: tm_run returned OK while a cut was still active",
+                    })
+                } else {
+                    run_out = .Some(move ro)
+                }
+                break
+            },
+            .HostCall { op, req } => {
+                let outcome = we_dispatch(mut w, mut st, op, req)
+                if inv.apply_outcome(move outcome) is .Err(err) {
+                    run_err = .Some(err)
+                    break
+                }
+            },
+        }
+    }
+    inv.close()
+
+    for d in w.state.diagnostics { out.diagnostics.push(d.clone()) }
+
+    if w.state.raised is .Some(r) {
+        match r {
+            thermite.Raise.Cut { cut } => { out.cut = .Some(cut.clone()) },
+            thermite.Raise.Diag { diag } => out.diagnostics.push(diag.clone()),
+            thermite.Raise.Wait => (),
+        }
+    } else if run_err is .Some(err) {
+        out.diagnostics.push(thermite.Diag.at(thermite.diag(err.code(), "$err", "fix the error in thermite.blood"), entry_name))
+    } else if run_out is .Some(ro) {
+        match ro.status {
+            .Error => {
+                let parsed: std.json.Value = try { std.json.Value.parse_bytes(ro.output)? } catch { _ => .Null }
+                let code = tm.host.json_field_str(parsed, "code") ?? "E_PROGRAM"
+                let msg = tm.host.json_field_str(parsed, "message") ?? std.text.from_utf8_lossy(ro.output)
+                let fix = tm.host.json_field_str(parsed, "fix") ?? "fix the error in thermite.blood"
+                out.diagnostics.push(thermite.Diag.at(thermite.diag(code, msg, fix), entry_name))
+            },
+            .Wait => (),
+            .Cut => {
+                if st.session.cuts.len() > 0 {
+                    out.cut = .Some(we_cut_from_record(st, st.session.cuts[0]))
+                } else {
+                    out.cut = .Some(thermite.Cut {
+                        at: entry_name.clone(),
+                        kind: "plain",
+                        why: "program stopped on a value known after apply",
+                        needs: [],
+                        producers: [],
+                    })
+                }
+            },
+            .Ok => {
+                if st.session.cuts.len() > 0 {
+                    // One or more scoped `tm.component` cuts fired; siblings were still declared,
+                    // and the plan is incomplete until the cut's producers land.
+                    out.cut = .Some(we_cut_from_record(st, st.session.cuts[0]))
+                } else if !ro.output.is_empty() {
+                    let parsed: std.json.Value = try { std.json.Value.parse_bytes(ro.output)? } catch { _ => .Null }
+                    let dummy_from: Vec<str> = []
+                    match we_to_v3(st, parsed, mut dummy_from) {
+                        .Ok(v3) => {
+                            let decorated = thermite.decorate(v3)
+                            if jv.Json.is_obj(decorated) {
+                                out.outputs = .Some(decorated)
+                            } else if jv.Json.is_null(decorated) {
+                                out.outputs = .Some(jv.obj())
+                            } else {
+                                out.diagnostics.push(thermite.Diag.at(
+                                    thermite.diag("E_OUTPUTS", "plan() must return a JSON object of named stack outputs", "return tm.json_obj([...])"),
+                                    entry_name,
+                                ))
+                            }
+                        },
+                        .Err(m) => out.diagnostics.push(thermite.Diag.at(thermite.diag("E_OUTPUTS", m, "check returned stack outputs"), entry_name)),
+                    }
+                } else {
+                    out.outputs = .Some(jv.obj())
+                }
+            },
+        }
+    }
+
+    out.instances = w.state.instances.clone()
+    out.decls = w.state.decls.clone()
+    out.planned = w.state.planned.clone()
+    out.read_requests = w.state.read_requests.clone()
+    out.adopt_requests = w.state.adopt_requests.clone()
+    out.reads_used = w.state.reads_used.clone()
+    out.outputs_used = w.state.outputs_used.clone()
+    out.stacks_read = w.state.stacks_read.clone()
+    out.assumed = w.state.assumed.clone()
+    out
+}

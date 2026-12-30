@@ -1,0 +1,198 @@
+/// Unit tests for Thermite v4 `wasmhost` host-side contracts:
+/// `$bytes`, `$multipart`, structured `HostError`, `OP_CRYPTO` (`sha1`, `sha256`,
+/// `hmac_sha256` sealed chaining, `sealed_box`), `OP_FS` (`read_secret`, `read_sealed`,
+/// `read_ini_sealed`), and `OP_PROCESS_EXEC` (`seal` + fail-closed + `[REDACTED]`).
+namespace tm.host
+
+priv layer CtCrypto: HostCrypto {
+    fn call(req: std.json.Value) -> Result<std.json.Value, HostError> {
+        let op = json_field_str(req, "op") ?? ""
+        if op == "random_bytes" {
+            let n = json_field_u64(req, "len") ?? 0u64
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                out.push(((i * 7u64 + 3u64) % 256u64).to_u8())
+            }
+            return .Ok(json_str(std.enc.base64_str(out, .Standard)))
+        }
+        .Err(HostError.new("E_CRYPTO", "unsupported: $op"))
+    }
+}
+
+priv layer CtFs: HostFs {
+    fn call(req: std.json.Value) -> Result<std.json.Value, HostError> {
+        let op = json_field_str(req, "op") ?? ""
+        let path = json_field_str(req, "path") ?? ""
+        if path == "missing.txt" {
+            return .Err(HostError.new("not_found", "no such file"))
+        }
+        if path == "denied.txt" {
+            return .Err(HostError.new("EACCES", "permission denied"))
+        }
+        let content: str = if path == "secret.bin" {
+            "raw-file-secret-99"
+        } else if path == "creds.json" {
+            "{\"user\":\"alice\",\"a\":{\"b\":\"tok-1\"},\"c\":{\"d\":\"tok-2\"},\"e\":{\"f\":\"tok-3\"}}"
+        } else if path == "bad.json" {
+            "{not valid json"
+        } else if path == "creds.ini" {
+            "# comment\n; semicolon\n\n[default]\naws_access_key_id = AKIA123\nAWS_SECRET_ACCESS_KEY = s3cr3t-key\ns3 =\n  max_concurrent_requests = 20\n  signature_version = s3v4\n[profile dev]\nregion = us-east-1\n"
+        } else {
+            return .Err(HostError.new("not_found", "unknown: $path"))
+        }
+        if op == "read" {
+            return .Ok(json_str(content))
+        }
+        if op == "read_bytes" {
+            return .Ok(json_str(std.enc.base64_str(std.bytes.of_str(content), .Standard)))
+        }
+        .Err(HostError.new("E_FS", "unsupported: $op"))
+    }
+}
+
+priv layer CtProc: HostProcess {
+    fn exec(req: std.json.Value) -> Result<std.json.Value, HostError> {
+        let mode = json_field_str(req, "cwd") ?? "ok"
+        let o = std.json.object()
+        if mode == "json" {
+            o.push("code", json_i64(0i64))
+            o.push("stdout", json_str("{\"AccessKeyId\":\"AKIA\",\"SecretAccessKey\":\"proc-secret-xyz\"}"))
+            o.push("stderr", json_str("warn: leaked env-secret-abc"))
+            return .Ok(o.finish())
+        }
+        if mode == "badjson" {
+            o.push("code", json_i64(0i64))
+            o.push("stdout", json_str("not-json"))
+            o.push("stderr", json_str(""))
+            return .Ok(o.finish())
+        }
+        o.push("code", json_i64(0i64))
+        o.push("stdout", json_str("hello env-secret-abc and stdin-secret-def"))
+        o.push("stderr", json_str("err env-secret-abc"))
+        .Ok(o.finish())
+    }
+}
+
+priv fn ct_reply_json(out: DispatchOutcome) -> std.json.Value {
+    match out {
+        .Reply(bs) => try { std.json.Value.parse_bytes(bs)? } catch { _ => .Null },
+        _ => .Null,
+    }
+}
+
+test "vault renders $bytes and $multipart with secrets" {
+    let v = SecretVault.new()
+    let sid = v.put_str("top-secret-val")
+    let scope = SecretScope.from_ids([sid])
+
+    let b_val = std.json.Value.parse("{\"$$bytes\":\"AAEC/w==\"}")?
+    let rendered = v.render_scoped(b_val, scope)?
+    assert rendered == [0u8, 1u8, 2u8, 255u8]
+
+    let mp_req = std.json.Value.parse("[{\"name\":\"metadata\",\"contentType\":\"application/json\",\"data\":{\"$$json\":{\"token\":{\"$$secret\":1}}}},{\"name\":\"worker.js\",\"filename\":\"worker.js\",\"contentType\":\"application/javascript\",\"data\":{\"$$bytes\":\"aGk=\"}}]")?
+    let mp = v.render_multipart_scoped(mp_req, scope)?
+    assert mp.boundary.starts_with("----thermite-")
+    let body_text = std.text.from_utf8(mp.body)?
+    assert body_text.contains("name=\"metadata\"")
+    assert body_text.contains("{\"token\":\"top-secret-val\"}")
+    assert body_text.contains("filename=\"worker.js\"")
+    assert body_text.contains("\r\n\r\nhi\r\n")
+    assert body_text.ends_with("--${mp.boundary}--\r\n")
+}
+
+test "driver_session crypto sha1, sha256, hmac_sha256 sealed chain, and sealed_box" {
+    let v = SecretVault.new()
+    let k0 = v.put_str("AWS4wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")
+    let msg_id = v.put_str("github-secret-payload")
+    let s = DriverSession.new(DriverCaps.all(), move v, [k0, msg_id])
+
+    provide { HostHttp.Deny, CtCrypto, HostFs.Deny, HostEnv.Empty, HostProcess.Deny, HostClock.Zero, HostZip.Deny } {
+        // sha1("abc") == a9993e364706816aba3e25717850c26c9cd0d89d
+        let r1 = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"sha1\",\"data\":\"abc\"}")))
+        assert json_field_str(r1, "ok") == .Some("a9993e364706816aba3e25717850c26c9cd0d89d")
+
+        // sha256 on $bytes("abc" = "YWJj")
+        let r2 = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"sha256\",\"data\":{\"$$bytes\":\"YWJj\"}}")))
+        assert json_field_str(r2, "ok") == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        // AWS SigV4 official test vector: kDate -> kRegion -> kService -> kSigning
+        let d1 = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"hmac_sha256\",\"key\":{\"$$secret\":1},\"data\":\"20150830\",\"seal\":true}")))
+        let k_date = extract_secret_handle(json_field_cloned(d1, "ok") ?? .Null) ?? 0u64
+        assert k_date > 0u64
+        let d2 = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"hmac_sha256\",\"key\":{\"$$secret\":$k_date},\"data\":\"us-east-1\",\"seal\":true}")))
+        let k_reg = extract_secret_handle(json_field_cloned(d2, "ok") ?? .Null) ?? 0u64
+        let d3 = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"hmac_sha256\",\"key\":{\"$$secret\":$k_reg},\"data\":\"iam\",\"seal\":true}")))
+        let k_svc = extract_secret_handle(json_field_cloned(d3, "ok") ?? .Null) ?? 0u64
+        let d4 = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"hmac_sha256\",\"key\":{\"$$secret\":$k_svc},\"data\":\"aws4_request\"}")))
+        assert json_field_str(d4, "ok") == .Some("c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9")
+
+        // sealed_box roundtrip
+        let sk: Vec<u8> = Vec.filled(32u64, 0x42u8)
+        let pk = x25519_public(sk)
+        let pk_b64 = std.enc.base64_str(pk, .Standard)
+        let sb = ct_reply_json(s.dispatch(OP_CRYPTO, std.bytes.of_str("{\"op\":\"sealed_box\",\"publicKey\":\"$pk_b64\",\"message\":{\"$$secret\":2}}")))
+        let ct_b64 = json_field_str(sb, "ok") ?? ""
+        let ct = std.enc.base64_decode_vec(std.bytes.of_str(ct_b64), .Standard)?
+        let opened = sealed_box_open(sk, ct) ?? []
+        assert std.text.from_utf8(opened)? == "github-secret-payload"
+    }
+}
+
+test "driver_session fs sealed reads, structured error codes, and process seal/redaction" {
+    let v = SecretVault.new()
+    let e_id = v.put_str("env-secret-abc")
+    let i_id = v.put_str("stdin-secret-def")
+    let s = DriverSession.new(DriverCaps.all(), move v, [e_id, i_id])
+
+    provide { HostHttp.Deny, CtCrypto, CtFs, HostEnv.Empty, CtProc, HostClock.Zero, HostZip.Deny } {
+        // Structured error codes preserved
+        let nf = ct_reply_json(s.dispatch(OP_FS, std.bytes.of_str("{\"op\":\"read\",\"path\":\"missing.txt\"}")))
+        assert json_field_str(json_field_cloned(nf, "err") ?? .Null, "code") == .Some("not_found")
+        let ac = ct_reply_json(s.dispatch(OP_FS, std.bytes.of_str("{\"op\":\"read\",\"path\":\"denied.txt\"}")))
+        assert json_field_str(json_field_cloned(ac, "err") ?? .Null, "code") == .Some("EACCES")
+
+        // read_secret
+        let rs = ct_reply_json(s.dispatch(OP_FS, std.bytes.of_str("{\"op\":\"read_secret\",\"path\":\"secret.bin\"}")))
+        let rsid = extract_secret_handle(json_field_cloned(rs, "ok") ?? .Null) ?? 0u64
+        assert std.text.from_utf8(s.vault.get_bytes_scoped(rsid, s.scope)?)? == "raw-file-secret-99"
+
+        // read_sealed supports $.a.b, c.d, /e/f
+        let rj = ct_reply_json(s.dispatch(OP_FS, std.bytes.of_str("{\"op\":\"read_sealed\",\"path\":\"creds.json\",\"seal\":[\"$$.a.b\",\"c.d\",\"/e/f\"]}")))
+        let rj_enc = rj.encode()
+        assert !rj_enc.contains("tok-1") && !rj_enc.contains("tok-2") && !rj_enc.contains("tok-3")
+        assert rj_enc.contains("alice")
+
+        // read_sealed fails closed on invalid JSON
+        let rb = ct_reply_json(s.dispatch(OP_FS, std.bytes.of_str("{\"op\":\"read_sealed\",\"path\":\"bad.json\",\"seal\":[\"a\"]}")))
+        assert json_field_str(json_field_cloned(rb, "err") ?? .Null, "code") == .Some("E_SEAL_INVALID_JSON")
+
+        // read_ini_sealed
+        let ri = ct_reply_json(s.dispatch(OP_FS, std.bytes.of_str("{\"op\":\"read_ini_sealed\",\"path\":\"creds.ini\",\"secretKeys\":[\"aws_secret_access_key\"]}")))
+        let ri_ok = json_field_cloned(ri, "ok") ?? .Null
+        let ri_enc = ri_ok.encode()
+        assert !ri_enc.contains("s3cr3t-key")
+        let def_sec = json_field_cloned(ri_ok, "default") ?? .Null
+        assert json_field_str(def_sec, "aws_access_key_id") == .Some("AKIA123")
+        assert json_field_str(def_sec, "s3") == .Some("max_concurrent_requests = 20\nsignature_version = s3v4")
+        let ini_sid = extract_secret_handle(json_field_cloned(def_sec, "aws_secret_access_key") ?? .Null) ?? 0u64
+        assert std.text.from_utf8(s.vault.get_bytes_scoped(ini_sid, s.scope)?)? == "s3cr3t-key"
+
+        // process exec redaction
+        let p1 = ct_reply_json(s.dispatch(OP_PROCESS_EXEC, std.bytes.of_str("{\"command\":[\"echo\"],\"cwd\":\"ok\",\"env\":[[\"K\",{\"$$secret\":1}]],\"stdin\":{\"$$secret\":2}}")))
+        let p1_ok = json_field_cloned(p1, "ok") ?? .Null
+        assert json_field_str(p1_ok, "stdout") == .Some("hello [REDACTED] and [REDACTED]")
+        assert json_field_str(p1_ok, "stderr") == .Some("err [REDACTED]")
+
+        // process exec seal + stderr redaction
+        let p2 = ct_reply_json(s.dispatch(OP_PROCESS_EXEC, std.bytes.of_str("{\"command\":[\"aws\"],\"cwd\":\"json\",\"env\":[[\"K\",{\"$$secret\":1}]],\"seal\":[\"$$.SecretAccessKey\"]}")))
+        let p2_ok = json_field_cloned(p2, "ok") ?? .Null
+        let p2_out = json_field_str(p2_ok, "stdout") ?? ""
+        assert !p2_out.contains("proc-secret-xyz")
+        assert p2_out.contains("$$secret")
+        assert json_field_str(p2_ok, "stderr") == .Some("warn: leaked [REDACTED]")
+
+        // process exec seal fails closed on invalid JSON when exit code == 0
+        let p3 = ct_reply_json(s.dispatch(OP_PROCESS_EXEC, std.bytes.of_str("{\"command\":[\"aws\"],\"cwd\":\"badjson\",\"seal\":[\"SecretAccessKey\"]}")))
+        assert json_field_str(json_field_cloned(p3, "err") ?? .Null, "code") == .Some("E_SEAL_INVALID_JSON")
+    }
+}

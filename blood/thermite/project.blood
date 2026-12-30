@@ -21,7 +21,7 @@ const thermite.STARTER: str = "// A thermite program: plain JavaScript that decl
 const thermite.STARTER_TS: str = "// A thermite program: TypeScript that declares what should exist. Its types are taken off before it runs, and\n// nothing is compiled: an enum, a namespace and a constructor parameter that is a field are errors. Running it\n// changes nothing.\n//\n//   thermite plan --stage dev       what an apply would do\n//   thermite apply --stage dev      do it\n//   thermite status --stage dev     the stack's state and its outputs\n//   thermite schema                 the plugins this project pins, and what each has\n//   thermite destroy --stage dev    delete what the stage made\n//   thermite stage new prod         another stage: init made dev\n//   thermite reference              what a program can say, on one page\n//\n// thermite.lock pins the plugins named below: run \"thermite lock\" again when a source changes.\n// State is local, in .thermite/ at the project's root. Keep that folder out of version control.\n\n// The one global a program has.\ndeclare const thermite: any\n\ninterface Greeting {\n  path: string\n  content: string\n}\n\nconst random = thermite.plugin(\"thermite:random\")\nconst file = thermite.plugin(\"thermite:file\")\n\n// A value that doesn't exist until apply flows into what takes it.\nconst generated = random.Id(\"id\", { byteLength: 4 })\n\nconst greeting: Greeting = {\n  path: `out/$${thermite.stage}/hello.txt`,\n  content: `hello from $${thermite.stage}, $${generated.hex}\\n`,\n}\nconst hello = file.File(\"hello\", greeting)\n\n// The entry file exports the stack outputs.\nexport const path = hello.path as string\nexport const id = generated.hex as string\n"
 
 /// The entry files of a stack: one of these.
-fn thermite.project_entries() -> Vec<str> { ["thermite.js", "thermite.ts"] }
+fn thermite.project_entries() -> Vec<str> { ["thermite.js", "thermite.ts", "thermite.blood"] }
 
 /// One pin of thermite.lock.
 struct thermite.Pin {
@@ -267,7 +267,7 @@ priv fn thermite_project_program_files(folder: str, mut out: Vec<str>) needs { s
             if thermite_project_boundary(path) || thermite.store_is_file(thermite.join(path, thermite.LOCK_FILE)) { continue }
             if thermite.store_is_file(thermite.join(path, "manifest.json")) { continue }
             thermite_project_program_files(path, mut out)
-        } else if name.ends_with(".js") || (thermite.project_is_typescript(name) && !name.ends_with(".d.ts")) {
+        } else if name == "thermite.blood" || name.ends_with(".js") || (thermite.project_is_typescript(name) && !name.ends_with(".d.ts")) {
             out.push(path)
         }
     }
@@ -752,10 +752,11 @@ pub fn thermite.Stack.lock(target: thermite.Stack, update: bool) -> jv.Json need
     for file in files {
         let text: Option<str> = thermite.store_read_text(file) ?? .None
         let source: str = match text { .Some(t) => t.clone(), .None => continue }
+        let is_blood: bool = file.ends_with(".blood")
         // A file that loads no plugin has nothing to pin, and is not held to being a program either.
-        if !source.contains("thermite.plugin") { continue }
+        if !is_blood && !source.contains("thermite.plugin") { continue }
         let name: str = thermite.strip_prefix(file, root) ?? file.clone()
-        let found = thermite.prepare(source, name, thermite.FileKind.Entry)
+        let found = if is_blood { thermite.prepare_blood(source, name) } else { thermite.prepare(source, name, thermite.FileKind.Entry) }
         for d in found.diagnostics {
             if d.code == "E_SYNTAX" || d.code == "E_PLUGIN_SOURCE" { fail d.clone() }
         }

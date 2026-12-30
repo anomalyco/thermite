@@ -1,0 +1,654 @@
+namespace thermite;
+
+// Staging and compilation of Thermite v4 `thermite.blood` stack programs and Blood Wasm plugin
+// drivers, strictly outside the user's repository ($XDG_CACHE_HOME/thermite/{stage,wasm},
+// defaulting to ~/.cache/thermite/{stage,wasm}).
+
+/// One `// plugin <alias> "<source>"` directive parsed from a `thermite.blood` file.
+struct thermite.BloodPluginDirective {
+    alias: str
+    source: str
+    line: u64
+}
+
+priv fn ws_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ws_is_ident_part(b: u8) -> bool {
+    ws_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ws_is_valid_ident(s: str) -> bool {
+    if s.len == 0 || !ws_is_ident_start(s.byte(0)) { return false }
+    for i in 1..s.len {
+        if !ws_is_ident_part(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Parse `// plugin <alias> "<source>"` comment directives from the header of a `thermite.blood` file.
+fn thermite.parse_blood_plugin_directives(source: str, file: str) -> Result<Vec<thermite.BloodPluginDirective>, thermite.Diag> {
+    let out: Vec<thermite.BloodPluginDirective> = []
+    let lines = source.split("\n")
+    for i in 0..lines.len() {
+        let line_no: u64 = i + 1
+        let t = lines[i].trim()
+        if t.len == 0 { continue }
+        if t.starts_with("///") { continue }
+        if t.starts_with("namespace ") { continue }
+        if !t.starts_with("//") { break }
+        let body = t[2..t.len].trim()
+        if !body.starts_with("plugin ") && !body.starts_with("plugin\t") && body != "plugin" {
+            continue
+        }
+        let rest = body[6..body.len].trim()
+        let sp: u64 = 0
+        while sp < rest.len && rest.byte(sp) != ' ' && rest.byte(sp) != '\t' { sp += 1 }
+        let alias = rest[0..sp].trim().clone()
+        let quoted = rest[sp..rest.len].trim()
+        if !ws_is_valid_ident(alias) || quoted.len < 3 || !quoted.starts_with("\"") || !quoted.ends_with("\"") {
+            return .Err(thermite.Diag.at(
+                thermite.diag(
+                    "E_PLUGIN_SOURCE",
+                    "invalid plugin directive: expected // plugin <alias> \"<source>\"",
+                    "write // plugin random \"thermite:random\" with an identifier alias and a quoted source",
+                ),
+                "$file:$line_no",
+            ))
+        }
+        let src = quoted[1..(quoted.len - 1)].clone()
+        if src.len == 0 || src.contains("\"") {
+            return .Err(thermite.Diag.at(
+                thermite.diag(
+                    "E_PLUGIN_SOURCE",
+                    "invalid plugin source in directive: expected a single quoted string",
+                    "write // plugin <alias> \"<source>\"",
+                ),
+                "$file:$line_no",
+            ))
+        }
+        out.push(thermite.BloodPluginDirective { alias, source: src, line: line_no })
+    }
+    .Ok(move out)
+}
+
+/// Prepare a `.blood` program file for `thermite lock` and `ctx_source_digest`.
+fn thermite.prepare_blood(source: str, file: str) -> thermite.Prepared {
+    let sources: Vec<str> = []
+    let diags: Vec<thermite.Diag> = []
+    match thermite.parse_blood_plugin_directives(source, file) {
+        .Ok(ds) => {
+            for d in ds {
+                if !thermite.has_str(sources, d.source) {
+                    sources.push(d.source.clone())
+                }
+            }
+        },
+        .Err(d) => diags.push(d),
+    }
+    thermite.Prepared {
+        code: source.clone(),
+        entry_outputs: "",
+        plugin_sources: sources,
+        output_paths: [],
+        imports: [],
+        exports: [],
+        diagnostics: diags,
+    }
+}
+
+priv fn ws_collect_blood_dir(base: str, rel_prefix: str, mut out: Vec<thermite.EmbeddedFile>) needs { std.sys.Fs } {
+    let dir = if rel_prefix.len == 0 { base.clone() } else { thermite.join(base, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        if name.starts_with(".") || name == "target" || name == "node_modules" { continue }
+        let rel = if rel_prefix.len == 0 { name.clone() } else { "$rel_prefix/$name" }
+        let full = thermite.join(base, rel)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { _ => .None }
+        let .Some(st) = st_opt else { continue }
+        if st.kind is std.sys.FileKind.Dir {
+            // Do not descend into nested plugin folders or nested stacks.
+            let has_manifest = std.sys.Fs.exists(thermite.join(full, "manifest.json")) ?? false
+            let has_lock = std.sys.Fs.exists(thermite.join(full, thermite.LOCK_FILE)) ?? false
+            if has_manifest || has_lock { continue }
+            ws_collect_blood_dir(base, rel, mut out)
+        } else if st.kind is std.sys.FileKind.File && name.ends_with(".blood") && !name.ends_with("_tests.blood") {
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
+            if text_opt is .Some(text) {
+                out.push(thermite.EmbeddedFile { path: rel, content: text })
+            }
+        }
+    }
+}
+
+fn thermite.v4_sdk_files() -> Vec<thermite.EmbeddedFile> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("THERMITE_V4_DIR") is .Some(v4dir) {
+        let out: Vec<thermite.EmbeddedFile> = []
+        ws_collect_blood_dir(thermite.join(v4dir, "sdk"), "", mut out)
+        if out.len() > 0 { return out }
+    }
+    thermite.embedded_v4_sdk()
+}
+
+fn thermite.v4_sdk_wasm_files() -> Vec<thermite.EmbeddedFile> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("THERMITE_V4_DIR") is .Some(v4dir) {
+        let out: Vec<thermite.EmbeddedFile> = []
+        ws_collect_blood_dir(thermite.join(v4dir, "sdk-wasm"), "", mut out)
+        if out.len() > 0 { return out }
+    }
+    thermite.embedded_v4_sdk_wasm()
+}
+
+fn thermite.v4_builtin_plugin_files(name: str) -> Option<Vec<thermite.EmbeddedFile>> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("THERMITE_V4_DIR") is .Some(v4dir) {
+        let dir = thermite.join(thermite.join(v4dir, "plugins"), name)
+        if std.sys.Fs.exists(thermite.join(dir, "plugin.blood")) ?? false {
+            let out: Vec<thermite.EmbeddedFile> = []
+            ws_collect_blood_dir(dir, "", mut out)
+            if out.len() > 0 { return .Some(out) }
+        }
+    }
+    for p in thermite.embedded_v4_plugins() {
+        if p.name == name { return .Some(p.files.clone()) }
+    }
+    .None
+}
+
+fn thermite.is_v4_builtin_name(name: str) -> bool {
+    name == "random" || name == "file" || name == "http" || name == "command" || name == "build"
+}
+
+priv fn ws_push_files(mut dst: Vec<tm.host.SourceFile>, prefix: str, files: [thermite.EmbeddedFile]) {
+    for i in 0..files.len() {
+        let rel = if prefix.len == 0 { files[i].path.clone() } else { "$prefix/${files[i].path}" }
+        dst.push(tm.host.SourceFile { rel_path: rel, content: std.bytes.of_str(files[i].content) })
+    }
+}
+
+priv fn ws_push_text(mut dst: Vec<tm.host.SourceFile>, rel: str, content: str) {
+    dst.push(tm.host.SourceFile { rel_path: rel.clone(), content: std.bytes.of_str(content) })
+}
+
+priv fn ws_read_pkg_name(pkg_text: str) -> Option<str> {
+    for line in pkg_text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("name:") {
+            let rest = t[5..t.len].trim()
+            if rest.starts_with("\"") {
+                let end = std.text.find_byte_in(rest, 1, rest.len, '"')
+                if end > 1 && end < rest.len {
+                    return .Some(rest[1..end].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ws_read_namespace(text: str) -> Option<str> {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("namespace ") {
+            let rest = t[10..t.len].trim()
+            let end: u64 = 0
+            while end < rest.len {
+                let b = rest.byte(end)
+                if ws_is_ident_part(b) || b == '.' { end += 1 } else { break }
+            }
+            if end > 0 { return .Some(rest[0..end].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn ws_has_raw_export(files: [thermite.EmbeddedFile]) -> bool {
+    for i in 0..files.len() {
+        if files[i].path == "package.blood" || files[i].path == "workspace.blood" { continue }
+        if files[i].content.contains("@export(\"tm_abi_version\")") { return true }
+    }
+    false
+}
+
+/// Find the header of `pub fn <name>(` up to its opening body `{` (skipping `needs { ... }` and `fails { ... }`).
+priv fn ws_find_fn_header(files: [thermite.EmbeddedFile], fn_name: str) -> Option<str> {
+    let needle = "pub fn $fn_name("
+    for i in 0..files.len() {
+        if files[i].path == "package.blood" || files[i].path == "workspace.blood" { continue }
+        let lines = files[i].content.split("\n")
+        let in_fn: bool = false
+        let buf: str = ""
+        for li in 0..lines.len() {
+            let t = lines[li].trim()
+            if !in_fn {
+                if t.starts_with(needle) {
+                    in_fn = true
+                    buf = t.clone()
+                }
+            } else {
+                buf.push(" ")
+                buf.push(t)
+            }
+            if in_fn {
+                // Check if there is an opening `{` after `)` that is NOT part of `needs { ... }` or `fails { ... }`.
+                let close_p = std.text.find_byte_in(buf, 0, buf.len, ')')
+                if close_p < buf.len {
+                    let tail = buf[(close_p + 1)..buf.len]
+                    let k: u64 = 0
+                    let found_body: bool = false
+                    while k < tail.len {
+                        let b = tail.byte(k)
+                        if b == '{' {
+                            // Look back for `needs` or `fails`.
+                            let before = tail[0..k].trim()
+                            if before.ends_with("needs") || before.ends_with("fails") {
+                                let cb = std.text.find_byte_in(tail, k + 1, tail.len, '}')
+                                if cb >= tail.len { break }
+                                k = cb + 1
+                                continue
+                            }
+                            found_body = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if found_body {
+                        return .Some(buf[0..(close_p + 1 + k)].clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ws_extract_fails(hdr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(at) = thermite.find_from(hdr, "fails", 0) else { return out }
+    let ob = std.text.find_byte_in(hdr, at + 5, hdr.len, '{')
+    if ob >= hdr.len { return out }
+    let cb = std.text.find_byte_in(hdr, ob + 1, hdr.len, '}')
+    if cb >= hdr.len { return out }
+    let inner = hdr[(ob + 1)..cb].clone()
+    for part in inner.split(",") {
+        let t = part.trim()
+        if t.len > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn ws_build_catch_arms(hdr: str, label: str) -> str {
+    let arms: str = ""
+    let has_other: bool = false
+    for err in ws_extract_fails(hdr) {
+        if err == "tm.Cut" || err == "Cut" {
+            arms.push("            tm.Cut { id, why } => tm.wasm.write_cut(tm.Cut { id, why }),\n")
+        } else if err == "tm.Wait" || err == "Wait" {
+            arms.push("            tm.Wait { id } => tm.wasm.write_wait(tm.Wait { id }),\n")
+        } else if err == "tm.PlanError" || err == "PlanError" {
+            arms.push("            tm.PlanError { code, message, fix } => tm.wasm.write_plan_error(tm.PlanError { code, message, fix }),\n")
+        } else if err == "tm.DriverError" || err == "DriverError" {
+            arms.push("            tm.DriverError { code, tag, message, fix, transient } => tm.wasm.write_driver_error(tm.DriverError { code, tag, message, fix, transient }),\n")
+        } else if err == "tm.JsonError" || err == "JsonError" {
+            arms.push("            tm.JsonError { message } => tm.wasm.write_error(\"json_error\", message, .None),\n")
+        } else {
+            has_other = true
+        }
+    }
+    if has_other {
+        arms.push("            _ => tm.wasm.write_error(\"guest_error\", \"$label failed\", .None),\n")
+    }
+    arms
+}
+
+priv fn ws_entry_shim(kind: str, pkg_name: str, files: [thermite.EmbeddedFile]) -> Result<Option<(str, str)>, str> {
+    if ws_has_raw_export(files) { return .Ok(.None) }
+    let ns_opt: Option<str> = .None
+    for cand in ["thermite.blood", "driver.blood", "plugin.blood", "main.blood"] {
+        if ns_opt.is_some() { break }
+        for i in 0..files.len() {
+            if files[i].path == cand {
+                ns_opt = ws_read_namespace(files[i].content)
+                break
+            }
+        }
+    }
+    if ns_opt.is_none() {
+        for i in 0..files.len() {
+            if files[i].path == "package.blood" || files[i].path == "workspace.blood" { continue }
+            ns_opt = ws_read_namespace(files[i].content)
+            if ns_opt.is_some() { break }
+        }
+    }
+    let .Some(ns) = ns_opt else {
+        return .Err("could not find a namespace declaration in $pkg_name")
+    }
+
+    let entry_fn: str = ""
+    let entry_hdr: str = ""
+    let live_layer: str = ""
+    if kind == "program" {
+        if ws_find_fn_header(files, "plan") is .Some(h) {
+            entry_fn = "plan"
+            entry_hdr = h
+        } else if ws_find_fn_header(files, "run") is .Some(h) {
+            entry_fn = "run"
+            entry_hdr = h
+        } else {
+            return .Err("program $ns must define pub fn plan (or pub fn run)")
+        }
+        live_layer = "tm.wasm.PlanLive"
+    } else {
+        if ws_find_fn_header(files, "handle") is .Some(h) {
+            entry_fn = "handle"
+            entry_hdr = h
+        } else if ws_find_fn_header(files, "run") is .Some(h) {
+            entry_fn = "run"
+            entry_hdr = h
+        } else {
+            return .Err("driver $ns must define pub fn handle (or pub fn run)")
+        }
+        live_layer = "tm.wasm.DriverLive"
+    }
+
+    let open_p = std.text.find_byte_in(entry_hdr, 0, entry_hdr.len, '(')
+    let close_p = std.text.find_byte_in(entry_hdr, open_p + 1, entry_hdr.len, ')')
+    let takes_input: bool = close_p < entry_hdr.len && entry_hdr[(open_p + 1)..close_p].trim().len > 0
+    let after_p = if close_p < entry_hdr.len { entry_hdr[(close_p + 1)..entry_hdr.len].trim() } else { "" }
+    let returns_value: bool = after_p.starts_with("->") && after_p[2..after_p.len].trim().starts_with("std.json.Value")
+    let catch_arms = ws_build_catch_arms(entry_hdr, "$ns.$entry_fn")
+
+    let read_input = if takes_input {
+        "    let input = match tm.wasm.read_input(input_len) {\n        .Ok(v) => v,\n        .Err(e) => return tm.wasm.write_plan_error(e),\n    }"
+    } else {
+        "    let _ = input_len"
+    }
+    let call_args = if takes_input { "input" } else { "" }
+    let call_body = if catch_arms.len > 0 {
+        if returns_value {
+            "        try {\n            let out = $ns.$entry_fn($call_args)?\n            tm.wasm.write_ok(out)\n        } catch {\n$catch_arms        }"
+        } else {
+            "        try {\n            $ns.$entry_fn($call_args)?\n            tm.wasm.write_ok(tm.json_obj([]))\n        } catch {\n$catch_arms        }"
+        }
+    } else {
+        if returns_value {
+            "        let out = $ns.$entry_fn($call_args)\n        tm.wasm.write_ok(out)"
+        } else {
+            "        $ns.$entry_fn($call_args)\n        tm.wasm.write_ok(tm.json_obj([]))"
+        }
+    }
+
+    let entry_pkg = "Package {\n    name: \"tm-wasm-entry\"\n    caps: []\n    deps: [\n        Dep { name: \"tm\" }\n        Dep { name: \"tm.wasm\", allow_ffi: true }\n        Dep { name: \"$pkg_name\" }\n    ]\n    ffi: .Some { value: Ffi {\n        symbols: [\"tm_*\"]\n        common: Link {\n            ld_flags: [\"--allow-undefined\", \"--export-memory\"]\n        }\n    } }\n}\n"
+    let entry_src = "/// Generated Thermite ABI v1 WebAssembly entry shim for `$ns.$entry_fn` ($kind).\nnamespace tm_wasm_entry\n\n@export(\"tm_abi_version\")\npub fn tm_abi_version() -> u32 {\n    tm.ABI_VERSION\n}\n\n@export(\"tm_run\")\npub fn tm_run(input_len: u32) -> u32 needs { tm.wasm.HostAbi } {\n$read_input\n    provide { $live_layer } {\n$call_body\n    }\n}\n"
+    .Ok(.Some((entry_pkg, entry_src)))
+}
+
+priv fn ws_format_compile_error(e: tm.host.CompileError) -> str {
+    match e {
+        .InvalidSpec(m) => m.clone(),
+        .Io { path, message } => "$path: $message",
+        .BuildFailed { code, stdout, stderr } => {
+            let detail = if stderr.trim().len > 0 { stderr.trim().clone() } else { stdout.trim().clone() }
+            if detail.len > 0 { "blood build exited with $code:\n$detail" } else { "blood build exited with $code" }
+        },
+    }
+}
+
+priv fn ws_render_workspace(members: [str]) -> str {
+    let quoted: Vec<str> = []
+    for i in 0..members.len() { quoted.push("\"${members[i]}\"") }
+    "Workspace {\n    members: [${std.text.join(quoted, ", ")}]\n}\n"
+}
+
+priv fn ws_used_services(all_services: [str], stack_files: [thermite.EmbeddedFile], alias: str, plugin_name: str) -> Vec<str> {
+    let has_named: bool = false
+    for i in 0..all_services.len() {
+        if all_services[i].len > 0 { has_named = true }
+    }
+    if !has_named { return [] }
+    let used: Vec<str> = []
+    for i in 0..all_services.len() {
+        let svc = all_services[i]
+        if svc.len == 0 {
+            used.push("")
+            continue
+        }
+        let pat1 = "$alias.$svc."
+        let pat2 = "$plugin_name.$svc."
+        let hit: bool = false
+        for fi in 0..stack_files.len() {
+            if stack_files[fi].content.contains(pat1) || stack_files[fi].content.contains(pat2) {
+                hit = true
+                break
+            }
+        }
+        if hit { used.push(svc.clone()) }
+    }
+    used
+}
+
+/// Collect all `.blood` source files of a stack directory (excluding `*_tests.blood`).
+fn thermite.collect_stack_blood_files(stack_dir: str) -> Vec<thermite.EmbeddedFile> needs { std.sys.Fs } {
+    let out: Vec<thermite.EmbeddedFile> = []
+    ws_collect_blood_dir(stack_dir, "", mut out)
+    out
+}
+
+/// Stage and compile a `thermite.blood` stack program to `.wasm` via `CliWasmCompiler`.
+fn thermite.compile_wasm_program(
+    ctx: thermite.EvalCtx,
+    stack_files: [thermite.EmbeddedFile],
+    directives: [thermite.BloodPluginDirective],
+) -> Result<Vec<u8>, thermite.Diag> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ws_files: Vec<tm.host.SourceFile> = []
+    ws_push_files(mut ws_files, "sdk", thermite.v4_sdk_files())
+    ws_push_files(mut ws_files, "sdk-wasm", thermite.v4_sdk_wasm_files())
+
+    let members: Vec<str> = ["sdk", "sdk-wasm", "guest"]
+    let dep_names: Vec<str> = []
+    let seen_plugins: Vec<str> = []
+
+    // Resolve each declared plugin directive (or, if none, every pinned plugin in ctx).
+    let targets: Vec<(str, str, thermite.Plugin)> = []
+    if directives.len() > 0 {
+        for i in 0..directives.len() {
+            let d = directives[i]
+            let key = thermite.ctx_source_key(ctx, "thermite.blood", d.source)
+            let .Some(pi) = thermite.ctx_plugin_by_source(ctx, key) else {
+                return .Err(thermite.Diag.at(
+                    thermite.diag("E_PROVIDER_UNLOCKED", "the plugin source ${d.source} has no pin in thermite.lock", "run thermite lock"),
+                    "thermite.blood:${d.line}",
+                ))
+            }
+            let p = thermite.ctx_plugin(ctx, pi)
+            targets.push((d.alias.clone(), key, p))
+        }
+    } else {
+        for lp in ctx.plugins {
+            if lp.source is .Some(src) {
+                if src.len > 0 {
+                    targets.push((lp.plugin.name.clone(), src.clone(), lp.plugin.clone()))
+                }
+            }
+        }
+    }
+
+    let dep_idx: u64 = 0
+    for ti in 0..targets.len() {
+        let alias = targets[ti].0
+        let source_key = targets[ti].1
+        let plugin = targets[ti].2
+        if thermite.has_str(seen_plugins, plugin.name) { continue }
+        seen_plugins.push(plugin.name.clone())
+
+        let slot = "dep$dep_idx"
+        dep_idx += 1
+
+        let is_builtin_src = source_key == "thermite:${plugin.name}" && thermite.is_v4_builtin_name(plugin.name)
+        if is_builtin_src {
+            if thermite.v4_builtin_plugin_files(plugin.name) is .Some(bfiles) {
+                ws_push_files(mut ws_files, slot, bfiles)
+                let pkg_n = plugin.name.clone()
+                for bf in bfiles {
+                    if bf.path == "package.blood" {
+                        if ws_read_pkg_name(bf.content) is .Some(n) { pkg_n = n }
+                    }
+                }
+                dep_names.push(pkg_n)
+                members.push(slot)
+                continue
+            }
+        }
+
+        // Schema-based plugin: generate typed Blood bindings via `blood/codegen`.
+        let manifest_path = thermite.join(plugin.folder, "manifest.json")
+        let types_path = thermite.join(plugin.folder, "types.json")
+        let has_types = std.sys.Fs.exists(types_path) ?? false
+        if has_types {
+            let manifest_bytes: Vec<u8> = try { std.sys.Fs.read(manifest_path)? } catch {
+                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "cannot read $manifest_path: ${thermite.io_text(e)}", "run thermite lock")),
+            }
+            let types_bytes: Vec<u8> = try { std.sys.Fs.read(types_path)? } catch {
+                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "cannot read $types_path: ${thermite.io_text(e)}", "run thermite lock")),
+            }
+            let all_svcs: Vec<str> = try { codegen.list_services(types_bytes)? } catch {
+                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed to list services for ${plugin.name}: ${e.message}", "check types.json")),
+            }
+            let services = ws_used_services(all_svcs, stack_files, alias, plugin.name)
+            let gen: codegen.Output = try {
+                codegen.generate(manifest_bytes, types_bytes, codegen.Options { services, emit_client: true })?
+            } catch {
+                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed for ${plugin.name}: ${e.message}", "check manifest.json and types.json")),
+            }
+            let strip_pre = "${plugin.name}/"
+            let has_dep_pkg: bool = false
+            for gf in gen.files {
+                let rel = if gf.path.starts_with(strip_pre) { gf.path[strip_pre.len..gf.path.len].clone() } else { gf.path.clone() }
+                if rel == "package.blood" { has_dep_pkg = true }
+                ws_push_text(mut ws_files, "$slot/$rel", gf.content)
+            }
+            if !has_dep_pkg {
+                ws_push_text(mut ws_files, "$slot/package.blood", "Package {\n    name: \"${plugin.name}\"\n    caps: []\n    deps: [\n        Dep { name: \"tm\" }\n    ]\n}\n")
+            }
+            dep_names.push(plugin.name.clone())
+            members.push(slot)
+        }
+    }
+
+    let pkg_name: str = "guest_stack"
+    let has_guest_pkg: bool = false
+    for i in 0..stack_files.len() {
+        if stack_files[i].path == "package.blood" {
+            has_guest_pkg = true
+            if ws_read_pkg_name(stack_files[i].content) is .Some(n) { pkg_name = n }
+        }
+        if stack_files[i].path == "workspace.blood" { continue }
+        ws_push_text(mut ws_files, "guest/${stack_files[i].path}", stack_files[i].content)
+    }
+    if !has_guest_pkg {
+        let gpkg: str = "Package {\n    name: \"$pkg_name\"\n    caps: []\n    deps: [\n        Dep { name: \"tm\" }\n"
+        for dn in dep_names {
+            gpkg.push("        Dep { name: \"$dn\" }\n")
+        }
+        gpkg.push("    ]\n}\n")
+        ws_push_text(mut ws_files, "guest/package.blood", gpkg)
+    }
+
+    let target_pkg: str = pkg_name.clone()
+    match ws_entry_shim("program", pkg_name, stack_files) {
+        .Ok(.Some((epkg, esrc))) => {
+            ws_push_text(mut ws_files, "entry/package.blood", epkg)
+            ws_push_text(mut ws_files, "entry/entry.blood", esrc)
+            members.push("entry")
+            target_pkg = "tm-wasm-entry"
+        },
+        .Ok(.None) => {},
+        .Err(msg) => return .Err(thermite.Diag.at(thermite.diag("E_PROGRAM", msg, "define pub fn plan() in thermite.blood"), "thermite.blood")),
+    }
+    ws_push_text(mut ws_files, "workspace.blood", ws_render_workspace(members))
+
+    let spec = tm.host.CompileSpec {
+        name: pkg_name,
+        files: [],
+        workspace_files: move ws_files,
+        target_pkg: target_pkg,
+        release: true,
+    }
+    let compiled = provide { tm.host.CliWasmCompiler } {
+        tm.host.WasmCompiler.compile_program(spec)
+    }
+    match compiled {
+        .Ok(c) => .Ok(c.wasm),
+        .Err(e) => .Err(thermite.Diag.at(
+            thermite.diag("E_PROGRAM", "failed to compile thermite.blood to Wasm: ${ws_format_compile_error(e)}", "fix the Blood compile error in thermite.blood (and ensure blood and wasm-ld are on PATH)"),
+            "thermite.blood",
+        )),
+    }
+}
+
+/// Stage and compile a Blood plugin driver (`plugin.blood` in `plugin.folder`, or an embedded v4
+/// built-in plugin) to `.wasm` via `CliWasmCompiler`.
+fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let guest_files: Vec<thermite.EmbeddedFile> = []
+    let folder_has_blood: bool = plugin.folder.len > 0 && (std.sys.Fs.exists(thermite.join(plugin.folder, "plugin.blood")) ?? false)
+    if folder_has_blood {
+        ws_collect_blood_dir(plugin.folder, "", mut guest_files)
+    } else if thermite.v4_builtin_plugin_files(plugin.name) is .Some(bfiles) {
+        guest_files = bfiles
+    } else {
+        return .Err("plugin ${plugin.name} has no plugin.blood")
+    }
+    if guest_files.len() == 0 {
+        return .Err("plugin ${plugin.name} has no .blood source files")
+    }
+
+    let ws_files: Vec<tm.host.SourceFile> = []
+    ws_push_files(mut ws_files, "sdk", thermite.v4_sdk_files())
+    ws_push_files(mut ws_files, "sdk-wasm", thermite.v4_sdk_wasm_files())
+
+    let pkg_name: str = plugin.name.clone()
+    let has_guest_pkg: bool = false
+    for i in 0..guest_files.len() {
+        if guest_files[i].path == "package.blood" {
+            has_guest_pkg = true
+            if ws_read_pkg_name(guest_files[i].content) is .Some(n) { pkg_name = n }
+        }
+        if guest_files[i].path == "workspace.blood" { continue }
+        ws_push_text(mut ws_files, "guest/${guest_files[i].path}", guest_files[i].content)
+    }
+    if !has_guest_pkg {
+        ws_push_text(mut ws_files, "guest/package.blood", "Package {\n    name: \"$pkg_name\"\n    caps: []\n    deps: [\n        Dep { name: \"tm\" }\n    ]\n}\n")
+    }
+
+    let members: Vec<str> = ["sdk", "sdk-wasm", "guest"]
+    let target_pkg: str = pkg_name.clone()
+    match ws_entry_shim("driver", pkg_name, guest_files) {
+        .Ok(.Some((epkg, esrc))) => {
+            ws_push_text(mut ws_files, "entry/package.blood", epkg)
+            ws_push_text(mut ws_files, "entry/entry.blood", esrc)
+            members.push("entry")
+            target_pkg = "tm-wasm-entry"
+        },
+        .Ok(.None) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    ws_push_text(mut ws_files, "workspace.blood", ws_render_workspace(members))
+
+    let spec = tm.host.CompileSpec {
+        name: pkg_name,
+        files: [],
+        workspace_files: move ws_files,
+        target_pkg: target_pkg,
+        release: true,
+    }
+    let compiled = provide { tm.host.CliWasmCompiler } {
+        tm.host.WasmCompiler.compile_plugin(spec)
+    }
+    match compiled {
+        .Ok(c) => .Ok(c.wasm),
+        .Err(e) => .Err("failed to compile Blood driver ${plugin.name} to Wasm: ${ws_format_compile_error(e)}"),
+    }
+}

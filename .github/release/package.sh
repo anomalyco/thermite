@@ -26,7 +26,7 @@ mkdir -p target
 work=$(mktemp -d "$PWD/target/release-build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{blood,docs,smoke,package}
-cp -R blood/{pkg,runtime,thermite,tmcli,embedding,workspace.blood,release} "$work/blood/"
+cp -R blood/{pkg,runtime,wasmhost,codegen,codegen_cli,thermite,tmcli,embedding,workspace.blood,release} "$work/blood/"
 cp docs/reference.md "$work/docs/"
 sed "s/^const thermite.VERSION: str = .*\$/const thermite.VERSION: str = \"$VERSION\"/; s/^const thermite.BUILD_CHANNEL: str = .*\$/const thermite.BUILD_CHANNEL: str = \"$CHANNEL\"/" \
   "$work/blood/thermite/version.blood" > "$work/blood/thermite/version.blood.tmp"

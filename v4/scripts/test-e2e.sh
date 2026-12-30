@@ -50,9 +50,9 @@ if [ "$BAD_RC" -eq 0 ]; then
 fi
 echo "OK: bad-secret rejected (exit $BAD_RC)"
 
-echo "==> 3. v4/codegen tests + build codegen_cli + generate cloudflare & aws bindings"
-(cd "$V4_ROOT/codegen" && blood --db "$TMPDIR/db-codegen" test)
-(cd "$V4_ROOT/codegen" && blood --db "$TMPDIR/db-codegen" build codegen_cli -o "$BIN_DIR/codegen_cli" --dev)
+echo "==> 3. blood/codegen tests + build codegen_cli + generate cloudflare & aws bindings"
+(cd "$REPO_ROOT/blood" && blood --db "$TMPDIR/db-blood" test codegen)
+(cd "$REPO_ROOT/blood" && blood --db "$TMPDIR/db-blood" build codegen_cli -o "$BIN_DIR/codegen_cli" --dev)
 rm -rf "$GEN_DIR/cloudflare" "$GEN_DIR/aws"
 "$BIN_DIR/codegen_cli" --plugin-dir "$REPO_ROOT/plugins/cloudflare" --out "$GEN_DIR" --services workers,zones,r2,dns
 "$BIN_DIR/codegen_cli" --plugin-dir "$REPO_ROOT/plugins/aws" --out "$GEN_DIR" --services s3,secretsmanager,acm
@@ -82,8 +82,7 @@ for f in \
   printf "  %-22s %10d bytes\n" "$f" "$(wc -c < "$WASM_DIR/$f")"
 done
 
-echo "==> 8. v4/host (wasmhost) unit + bwasm E2E tests"
-# Scope to tm.host so bwasm's own --release-only threaded-dispatch tests are not run in --dev mode.
-(cd "$V4_ROOT/host" && TM_E2E_WASM_DIR="$WASM_DIR" blood --db "$TMPDIR/db-host" test tm.host)
+echo "==> 8. blood/wasmhost unit + bwasm E2E tests"
+(cd "$REPO_ROOT/blood" && TM_E2E_WASM_DIR="$WASM_DIR" blood --db "$TMPDIR/db-blood" test tm.host)
 
 echo "ALL V4 E2E CHECKS PASSED"
