@@ -1,0 +1,294 @@
+/// `cloudflare.dns.Record` and `cloudflare.dns.findRecords` (port of `plugins/cloudflare/lib/dns.js`).
+namespace cloudflare
+
+priv fn dns_codes() -> Vec<(str, str)> {
+    [
+        ("81053", "cloudflare.dns.RecordExists"),
+        ("81054", "cloudflare.dns.RecordExists"),
+        ("81057", "cloudflare.dns.RecordExists"),
+        ("81058", "cloudflare.dns.RecordExists"),
+        ("9300", "cloudflare.dns.TagsOverQuota"),
+    ]
+}
+
+priv fn dns_cleared(prop: str) -> Option<std.json.Value> {
+    if prop == "ttl" { return .Some(tm.json_u64(1u64)) }
+    if prop == "proxied" { return .Some(tm.json_bool(false)) }
+    if prop == "comment" { return .Some(std.json.Value.Null) }
+    if prop == "tags" { return .Some(empty_list()) }
+    if prop == "settings" { return .Some(empty_obj()) }
+    .None
+}
+
+/// A record's name as the API keeps it: complete, lowercase, without a trailing dot. `"@"` is the zone itself.
+priv fn dns_fqdn(name: str, zone_name: str) -> str {
+    let lower = strip_trailing_dot(ascii_lower_str(name))
+    if lower == "@" || lower.is_empty() || lower == zone_name {
+        return zone_name.clone()
+    }
+    let suffix = ".$zone_name"
+    if lower.ends_with(suffix) { lower } else { "$lower.$zone_name" }
+}
+
+priv fn dns_tidy_content(rt: str, text: str) -> str {
+    let trimmed = text.trim()
+    if rt == "TXT" {
+        if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+            let inner = str_slice(trimmed, 1u64, trimmed.len() - 1u64)
+            return str_replace_all(inner, "\" \"", "")
+        }
+        return trimmed
+    }
+    strip_trailing_dot(ascii_lower_str(trimmed))
+}
+
+priv fn dns_same_content(rt: str, declared: std.json.Value, live: std.json.Value) -> bool {
+    dns_tidy_content(rt, json_as_text(declared)) == dns_tidy_content(rt, json_as_text(live))
+}
+
+priv fn dns_body(props: std.json.Value, prior: Option<std.json.Value>) -> std.json.Value {
+    let wire = spec_fields("cloudflare.dns.Record")
+    let prior_inputs: Option<std.json.Value> = match prior {
+        .Some(pr) => obj_get_nonnull(pr, "inputs"),
+        .None => .None,
+    }
+    let o = std.json.object()
+    for pair in wire.props {
+        let prop = pair.0
+        let w = pair.1
+        if obj_get(props, prop) is .Some(v) {
+            let val = if prop == "data" || prop == "settings" { rekey_snake(v) } else { v }
+            o.push(w.clone(), val)
+        } else if prior_inputs is .Some(pi) {
+            if obj_has(pi, prop) {
+                if dns_cleared(prop) is .Some(def_val) {
+                    o.push(w.clone(), def_val)
+                }
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn dns_outputs(rec: std.json.Value) -> std.json.Value {
+    map_outputs(rec, spec_fields("cloudflare.dns.Record").outputs)
+}
+
+priv fn dns_same_record(rec: std.json.Value, props: std.json.Value) -> bool {
+    let rt = obj_get_str(props, "type") ?? ""
+    if spec_record_kind(rt) is .Some(kind) {
+        if kind.has_data {
+            let declared = rekey_snake(obj_get_nonnull(props, "data") ?? empty_obj())
+            let live_data = obj_get_nonnull(rec, "data") ?? empty_obj()
+            return json_eq(shape_like(declared, live_data), declared)
+        }
+    }
+    dns_same_content(rt, obj_get_or_null(props, "content"), obj_get_or_null(rec, "content"))
+}
+
+priv fn dns_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let prior = input_prior(input)
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+
+    let z = zone_of(api, obj_get_or_null(props, "zoneId"))?
+    let zid = obj_get_str(z, "id") ?? ""
+    let zname = obj_get_str(z, "name") ?? ""
+    let rt = obj_get_str(props, "type") ?? ""
+    let name = dns_fqdn(json_as_text(obj_get_or_null(props, "name")), zname)
+
+    if op == "update" {
+        let (zone_id, id) = zone_parts(physical, "a DNS record")?
+        let path = "/zones/$zone_id/dns_records/$id"
+        if api_request(api, "GET", path, ReqOpts { missing: true })?.is_null() {
+            fail coded_err("E_RESOURCE_GONE", "the $rt record $name that this update expects no longer exists", .None)
+        }
+        let rec = api_request(api, "PATCH", path, ReqOpts {
+            json: .Some(dns_body(props, prior)),
+            codes: dns_codes(),
+        })?
+        return apply_result(physical, dns_outputs(rec))
+    }
+
+    let path = "/zones/$zid/dns_records"
+    let q: Vec<(str, str)> = [("name.exact", name.clone()), ("type", rt.clone())]
+    let list = api_list(api, path, q, ReqOpts {})?
+    let there: Option<std.json.Value> = .None
+    for candidate in list {
+        if dns_same_record(candidate, props) {
+            there = .Some(candidate.clone())
+            break
+        }
+    }
+    if there is .Some(existing_r) {
+        if !recovering {
+            let eid = obj_get_str(existing_r, "id") ?? ""
+            fail coded_err(
+                "E_OWNED",
+                "the zone $zname already has this $rt record for $name, and this stack didn't make it",
+                .Some("adopt it with the option adopt: \"${in_zone(zid, eid)}\", or declare a record that says something else"),
+            )
+        }
+    }
+    let rec = match there {
+        .None => api_request(api, "POST", path, ReqOpts {
+            json: .Some(dns_body(props, .None)),
+            codes: dns_codes(),
+        })?,
+        .Some(existing_r) => {
+            let eid = obj_get_str(existing_r, "id") ?? ""
+            api_request(api, "PATCH", "$path/$eid", ReqOpts {
+                json: .Some(dns_body(props, .None)),
+                codes: dns_codes(),
+            })?
+        }
+    }
+    let rid = obj_get_str(rec, "id") ?? ""
+    apply_result(in_zone(zid, rid), dns_outputs(rec))
+}
+
+priv fn dns_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (zone_id, id) = zone_parts(physical, "a DNS record")?
+    let .Some(z) = zone_if_there(api, zone_id)? else { return std.json.Value.Null }
+    let zname = obj_get_str(z, "name") ?? ""
+    let rec = api_request(api, "GET", "/zones/$zone_id/dns_records/$id", ReqOpts { missing: true })?
+    if rec.is_null() { return std.json.Value.Null }
+    let declared = declared_by(input)
+    let rt = obj_get_str(rec, "type") ?? ""
+    let rname = obj_get_str(rec, "name") ?? ""
+    let kind_opt = spec_record_kind(rt)
+    let out_name = match obj_get(declared, "name") {
+        .Some(dn) => if dns_fqdn(json_as_text(dn), zname) == rname { dn } else { tm.json_str(rname) },
+        .None => tm.json_str(rname),
+    }
+    let o = std.json.object()
+    o.push("zoneId", tm.json_str(zone_id))
+    o.push("type", tm.json_str(rt))
+    o.push("name", out_name)
+    o.push("ttl", obj_get_or_null(rec, "ttl"))
+    o.push("proxied", tm.json_bool(obj_get_bool(rec, "proxied") == .Some(true)))
+    o.push("comment", obj_get_or_null(rec, "comment"))
+    o.push("tags", obj_get_nonnull(rec, "tags") ?? empty_list())
+    let has_data = match kind_opt { .Some(k) => k.has_data, .None => false }
+    let has_prio = match kind_opt { .Some(k) => k.priority, .None => false }
+    if has_data {
+        let data = rekey_camel(obj_get_nonnull(rec, "data") ?? empty_obj())
+        let out_data = match obj_get(declared, "data") {
+            .Some(dd) => shape_like(dd, data),
+            .None => data,
+        }
+        o.push("data", out_data)
+    } else {
+        let live_c = obj_get_or_null(rec, "content")
+        let out_c = match obj_get(declared, "content") {
+            .Some(dc) => if dns_same_content(rt, dc, live_c) { dc } else { live_c },
+            .None => live_c,
+        }
+        o.push("content", out_c)
+    }
+    if has_prio {
+        if obj_get(rec, "priority") is .Some(p) {
+            o.push("priority", p)
+        }
+    }
+    let settings = rekey_camel(obj_get_nonnull(rec, "settings") ?? empty_obj())
+    let out_settings = match obj_get(declared, "settings") {
+        .Some(ds) => shape_like(ds, settings),
+        .None => settings,
+    }
+    o.push("settings", out_settings)
+    read_result(physical, o.finish(), dns_outputs(rec))
+}
+
+priv fn dns_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (zone_id, id) = zone_parts(physical, "a DNS record")?
+    if zone_if_there(api, zone_id)? is .None { return std.json.Value.Null }
+    let res: Result<std.json.Value, tm.DriverError> = try {
+        api_request(api, "DELETE", "/zones/$zone_id/dns_records/$id", ReqOpts { missing: true })?
+    }
+    if res is .Err(err) {
+        if err.tag == "cloudflare.NotFound" { return std.json.Value.Null }
+        if err.tag == "cloudflare.Unauthorized" && zone_if_there(api, zone_id)? is .None {
+            return std.json.Value.Null
+        }
+        fail err
+    }
+    std.json.Value.Null
+}
+
+priv fn dns_declares(zid: str, rec: std.json.Value) -> std.json.Value {
+    let rt = obj_get_str(rec, "type") ?? ""
+    let kind_opt = spec_record_kind(rt)
+    let has_data = match kind_opt { .Some(k) => k.has_data, .None => false }
+    let has_prio = match kind_opt { .Some(k) => k.priority, .None => false }
+    let o = std.json.object()
+    o.push("zoneId", tm.json_str(zid))
+    o.push("name", obj_get_or_null(rec, "name"))
+    o.push("type", tm.json_str(rt))
+    if has_data {
+        o.push("data", rekey_camel(obj_get_nonnull(rec, "data") ?? empty_obj()))
+    } else if obj_get(rec, "content") is .Some(c) {
+        o.push("content", c)
+    }
+    if has_prio {
+        if obj_get(rec, "priority") is .Some(p) {
+            o.push("priority", p)
+        }
+    }
+    if obj_get_bool(rec, "proxied") == .Some(true) {
+        o.push("proxied", tm.json_bool(true))
+    } else {
+        o.push("ttl", obj_get_or_null(rec, "ttl"))
+    }
+    if obj_get_str(rec, "comment") is .Some(comment) {
+        if !comment.is_empty() { o.push("comment", tm.json_str(comment)) }
+    }
+    if obj_get(rec, "tags") is .Some(tags) {
+        if tags.is_array() && tags.len() > 0u64 { o.push("tags", tags) }
+    }
+    if obj_get(rec, "settings") is .Some(settings) {
+        if is_plain(settings) && obj_len(settings) > 0u64 {
+            o.push("settings", rekey_camel(settings))
+        }
+    }
+    o.finish()
+}
+
+/// `cloudflare.dns.findRecords`.
+priv fn dns_find_records(api: Api, args: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let z = zone_of(api, obj_get_or_null(args, "zoneId"))?
+    let zid = obj_get_str(z, "id") ?? ""
+    let zname = obj_get_str(z, "name") ?? ""
+    let q: Vec<(str, str)> = []
+    if obj_get_nonnull(args, "type") is .Some(tv) {
+        q.push(("type", json_as_text(tv)))
+    }
+    if obj_get(args, "name") is .Some(nv) {
+        q.push(("name.exact", dns_fqdn(json_as_text(nv), zname)))
+    }
+    let found = api_list(api, "/zones/$zid/dns_records", q, ReqOpts {})?
+    let out: Vec<std.json.Value> = []
+    for rec in found {
+        let props = dns_declares(zid, rec)
+        let rid = obj_get_str(rec, "id") ?? ""
+        out.push(tm.json_obj([
+            ("id", obj_get_or_null(rec, "id")),
+            ("name", obj_get_or_null(rec, "name")),
+            ("type", obj_get_or_null(rec, "type")),
+            ("content", obj_get_or_null(rec, "content")),
+            ("data", obj_get_or_null(props, "data")),
+            ("priority", obj_get_or_null(rec, "priority")),
+            ("ttl", obj_get_or_null(rec, "ttl")),
+            ("proxied", tm.json_bool(obj_get_bool(rec, "proxied") == .Some(true))),
+            ("comment", obj_get_or_null(rec, "comment")),
+            ("tags", obj_get_nonnull(rec, "tags") ?? empty_list()),
+            ("adopt", tm.json_str(in_zone(zid, rid))),
+            ("props", props),
+        ]))
+    }
+    tm.json_list(out)
+}

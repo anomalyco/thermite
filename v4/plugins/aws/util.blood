@@ -1,0 +1,1004 @@
+/// Pure string, byte, JSON, wire-marker, URL, and UTC date/time helpers for the `aws` plugin.
+namespace aws
+
+// ---------------------------------------------------------------------------
+// JSON & wire-marker helpers
+// ---------------------------------------------------------------------------
+
+fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+fn empty_list() -> std.json.Value {
+    tm.json_list([])
+}
+
+fn j_str(s: str) -> std.json.Value {
+    tm.json_str(s)
+}
+
+fn j_bool(b: bool) -> std.json.Value {
+    tm.json_bool(b)
+}
+
+fn j_null() -> std.json.Value {
+    tm.json_null()
+}
+
+fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    tm.json_get_opt(v, key)
+}
+
+fn j_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+fn j_str_field(v: std.json.Value, key: str) -> Option<str> {
+    tm.json_get_str(v, key)
+}
+
+fn j_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    tm.json_get_bool(v, key)
+}
+
+fn j_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    tm.json_get_u64(v, key)
+}
+
+fn j_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    tm.json_get_i64(v, key)
+}
+
+fn j_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(found) => found.as_f64(),
+        .None => .None,
+    }
+}
+
+fn j_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            out.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+        }
+    }
+    out
+}
+
+fn j_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            out.push(std.buf.get(keys, i).clone())
+        }
+    }
+    out
+}
+
+fn j_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0u64..n {
+            out.push(std.buf.get(items, i).clone())
+        }
+    }
+    out
+}
+
+fn j_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0u64..n {
+            if std.buf.get(items, i).as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+fn j_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k == key {
+                o.push(k, val.clone())
+                replaced = true
+            } else {
+                o.push(k, std.buf.get(values, i).clone())
+            }
+        }
+    }
+    if !replaced {
+        o.push(key, val.clone())
+    }
+    o.finish()
+}
+
+fn j_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let o = std.json.object()
+    if obj is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k != key {
+                o.push(k, std.buf.get(values, i).clone())
+            }
+        }
+    }
+    o.finish()
+}
+
+fn j_merge(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let cur = base.clone()
+    for pair in j_entries(extra) {
+        cur = j_set(cur, pair.0, pair.1)
+    }
+    cur
+}
+
+fn j_is_number(v: std.json.Value) -> bool {
+    v is .Number { .. }
+}
+
+/// JavaScript-like `String(value)` for scalar JSON values.
+fn j_to_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => v.encode(),
+    }
+}
+
+/// Whether `v` is a JSON object with any key starting with `$` (pending ref, secret, join, json, bytes, asset).
+fn is_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether `v` is `{"$secret": <u64>}` or `{"$join": [...]}` or `{"$json": ...}` or `{"$bytes": ...}`.
+fn secret_id_of(v: std.json.Value) -> Option<u64> {
+    if v is .Object { keys, values } {
+        if std.buf.len(keys) == 1u64 && std.buf.get(keys, 0u64) == r#"$secret"# {
+            return std.buf.get(values, 0u64).as_u64()
+        }
+    }
+    .None
+}
+
+fn bytes_b64_of(v: std.json.Value) -> Option<str> {
+    if v is .Object { keys, values } {
+        if std.buf.len(keys) == 1u64 && std.buf.get(keys, 0u64) == r#"$bytes"# {
+            return std.buf.get(values, 0u64).as_str()
+        }
+    }
+    .None
+}
+
+fn make_bytes_wire(b64: str) -> std.json.Value {
+    tm.json_obj([(r#"$bytes"#, j_str(b64))])
+}
+
+fn make_join_wire(parts: Vec<std.json.Value>) -> std.json.Value {
+    tm.json_obj([(r#"$join"#, tm.json_list(parts))])
+}
+
+fn make_json_wire(v: std.json.Value) -> std.json.Value {
+    tm.json_obj([(r#"$json"#, v.clone())])
+}
+
+/// Whether `v` is a non-empty secret wire value (either `{"$secret": id}`, `{"$join": ...}`, or a non-empty string).
+fn is_present_secret(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    is_marker(v)
+}
+
+/// Whether `v` contains any `$`-prefixed marker object anywhere inside it.
+fn contains_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+                if contains_marker(std.buf.get(values, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if contains_marker(std.buf.get(items, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Encode a JSON value as a wire body: plain JSON string when no secret markers are present,
+/// or `{"$json": value}` so the host renders and escapes secrets identically for `sha256_value`
+/// and `HTTP_FETCH`.
+fn encode_json_body(value: std.json.Value) -> std.json.Value {
+    if contains_marker(value) {
+        make_json_wire(value)
+    } else {
+        j_str(value.encode())
+    }
+}
+
+/// Whether a wire body represents the empty byte sequence.
+fn is_empty_wire_body(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    if v.as_str() is .Some(s) { return s.is_empty() }
+    false
+}
+
+/// Accumulator that produces a plain `Str` when no secret/marker parts are appended,
+/// or `{"$join": [...]}` (coalescing adjacent literal strings) when any marker is present.
+struct WireBuf {
+    parts: Vec<std.json.Value>
+    lit: str
+    has_marker: bool
+}
+
+fn WireBuf.new() -> WireBuf {
+    WireBuf { parts: [], lit: "", has_marker: false }
+}
+
+fn WireBuf.push_str(mut b: WireBuf, s: str) {
+    if !s.is_empty() {
+        b.lit.push(s)
+    }
+}
+
+fn WireBuf.push_wire(mut b: WireBuf, v: std.json.Value) {
+    if v.as_str() is .Some(s) {
+        b.push_str(s)
+        return
+    }
+    if v.is_null() { return }
+    if !is_marker(v) {
+        b.push_str(j_to_string(v))
+        return
+    }
+    if !b.lit.is_empty() {
+        b.parts.push(j_str(b.lit))
+        b.lit = ""
+    }
+    b.parts.push(v.clone())
+    b.has_marker = true
+}
+
+fn WireBuf.finish(move b: WireBuf) -> std.json.Value {
+    if !b.has_marker {
+        return j_str(b.lit)
+    }
+    let parts = b.parts
+    if !b.lit.is_empty() {
+        parts.push(j_str(b.lit))
+    }
+    make_join_wire(parts)
+}
+
+/// Encode `[(name, value)]` as `application/x-www-form-urlencoded`, keeping secret markers
+/// inside a `{"$join": [...]}` wire value so raw secret bytes never enter Wasm.
+fn encode_form_wire(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let wb = WireBuf.new()
+    let first = true
+    for pair in pairs {
+        if !first {
+            wb.push_str("&")
+        }
+        first = false
+        wb.push_str(uri_encode(pair.0, false))
+        wb.push_str("=")
+        if is_marker(pair.1) {
+            wb.push_wire(pair.1)
+        } else {
+            wb.push_str(uri_encode(j_to_string(pair.1), false))
+        }
+    }
+    wb.finish()
+}
+
+// ---------------------------------------------------------------------------
+// String & byte helpers
+// ---------------------------------------------------------------------------
+
+fn str_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else if end < a { a } else { end }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+fn str_find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn str_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let n = s.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+fn str_find(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 {
+        return if from <= hn { .Some(from) } else { .None }
+    }
+    if from + nn > hn { return .None }
+    let first = needle.byte(0u64)
+    let limit = hn - nn
+    let i = from
+    while i <= limit {
+        if hay.byte(i) == first {
+            let ok = true
+            let j = 1u64
+            while j < nn {
+                if hay.byte(i + j) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn str_starts_at(hay: str, needle: str, at: u64) -> bool {
+    let nn = needle.len()
+    if at + nn > hay.len() { return false }
+    for i in 0u64..nn {
+        if hay.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+fn str_replace_first(s: str, from: str, to: str) -> str {
+    match str_find(s, from, 0u64) {
+        .Some(pos) => {
+            let out = str_slice(s, 0u64, pos)
+            out.push(to)
+            out.push(str_slice(s, pos + from.len(), s.len()))
+            out
+        }
+        .None => s.clone(),
+    }
+}
+
+fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn capitalize_str(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_byte(ascii_upper_byte(s.byte(0u64)))
+    for i in 1u64..s.len() {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn lower_first_str(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_byte(std.text.ascii_lower(s.byte(0u64)))
+    for i in 1u64..s.len() {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    str_slice(s, 0u64, end)
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn is_uint_or_decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    let seen_dot = false
+    let digits_before = 0u64
+    let digits_after = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if seen_dot { return false }
+            seen_dot = true
+        } else if is_ascii_digit(b) {
+            if seen_dot { digits_after += 1u64 } else { digits_before += 1u64 }
+        } else {
+            return false
+        }
+    }
+    if digits_before == 0u64 { return false }
+    if seen_dot && digits_after == 0u64 { return false }
+    true
+}
+
+/// Collapse runs of ASCII whitespace to a single space after trimming (SigV4 canonical header value).
+fn collapse_ws(s: str) -> str {
+    let trimmed = s.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let in_ws = false
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if is_ascii_ws(b) {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    out.to_str() ?? trimmed
+}
+
+fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        s.clone()
+    } else {
+        let end = s.floor_char_boundary(max_bytes)
+        str_slice(s, 0u64, end)
+    }
+}
+
+fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
+    ascii_lower_str(hay).contains(ascii_lower_str(needle))
+}
+
+fn str_cmp(a: str, b: str) -> i32 {
+    let an = a.len()
+    let bn = b.len()
+    let m = if an < bn { an } else { bn }
+    for i in 0u64..m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return -1i32 }
+        if ab > bb { return 1i32 }
+    }
+    if an < bn { -1i32 } else if an > bn { 1i32 } else { 0i32 }
+}
+
+fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_cmp(xs[j - 1u64], key) > 0i32 {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+fn sort_str_pairs(mut xs: Vec<(str, str)>) {
+    let n = xs.len()
+    if n <= 1u64 { return }
+    let i = 1u64
+    while i < n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = xs[j - 1u64].clone()
+            let c0 = str_cmp(prev.0, key.0)
+            let c = if c0 != 0i32 { c0 } else { str_cmp(prev.1, key.1) }
+            if c > 0i32 {
+                xs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn hex_upper_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+fn hex_decode(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2u64)
+    let i = 0u64
+    while i < s.len() {
+        let .Some(hi) = hex_val(s.byte(i)) else { return .None }
+        let .Some(lo) = hex_val(s.byte(i + 1u64)) else { return .None }
+        out.push((hi << 4) | lo)
+        i += 2u64
+    }
+    .Some(move out)
+}
+
+fn hex_to_base64(hex_str: str) -> Option<str> {
+    let .Some(bs) = hex_decode(hex_str) else { return .None }
+    .Some(std.enc.base64_str(bs, .Standard))
+}
+
+/// Encode a Unicode scalar value (0..=0x10FFFF, excluding surrogates) as UTF-8 bytes.
+fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+        false
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+/// RFC 3986 percent-encoding: leaves `[A-Za-z0-9\-._~]` (and `/` when `keep_slash` is true) intact.
+fn uri_encode(text: str, keep_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let safe = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || (keep_slash && b == 47u8)
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper_digit((b >> 4) & 0x0fu8))
+            out.push_byte(hex_upper_digit(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Percent-decode UTF-8 text; returns `text` unchanged on malformed escapes.
+fn uri_decode_safe(text: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n { return text.clone() }
+            let .Some(hi) = hex_val(text.byte(i + 1u64)) else { return text.clone() }
+            let .Some(lo) = hex_val(text.byte(i + 2u64)) else { return text.clone() }
+            out.push_byte((hi << 4) | lo)
+            i += 3u64
+        } else if plus_as_space && b == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Parse a numeric string into a `std.json.Value.Number` (preserving integer vs float).
+fn parse_json_number(s: str) -> Option<std.json.Value> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if try_parse_i64(t) is .Some(v) {
+        return .Some(tm.json_i64(v))
+    }
+    if try_parse_u64(t) is .Some(v) {
+        return .Some(tm.json_u64(v))
+    }
+    // Validate via JSON parser so NaN/Infinity are rejected.
+    try {
+        let parsed = std.json.Value.parse(t)?
+        if parsed is .Number { .. } { .Some(parsed) } else { .None }
+    } catch {
+        _ => .None,
+    }
+}
+
+fn try_parse_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+fn try_parse_i64(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
+
+fn try_parse_f64(s: str) -> Option<f64> {
+    let .Some(v) = parse_json_number(s) else { return .None }
+    v.as_f64()
+}
+
+/// Case-insensitive header lookup on a response header list.
+fn resp_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Extract response body as UTF-8 text (handles both JSON string and pre-parsed JSON values).
+fn resp_body_text(resp: tm.HttpResponse) -> str {
+    match resp.body.as_str() {
+        .Some(s) => s,
+        .None => if resp.body.is_null() { "" } else { resp.body.encode() },
+    }
+}
+
+/// Extract the 12-digit AWS account ID from an IAM ARN (`arn:aws[a-z-]*:iam::(\d{12}):...`).
+fn extract_arn_account(arn: str) -> Option<str> {
+    if !arn.starts_with("arn:aws") { return .None }
+    let .Some(c2) = str_find_byte(arn, 58u8, 4u64) else { return .None }
+    for i in 7u64..c2 {
+        let b = arn.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || b == 45u8) { return .None }
+    }
+    if !str_starts_at(arn, ":iam::", c2) { return .None }
+    let start = c2 + 6u64
+    if start + 13u64 > arn.len() { return .None }
+    if arn.byte(start + 12u64) != 58u8 { return .None }
+    let acct = str_slice(arn, start, start + 12u64)
+    if !is_all_digits(acct) { return .None }
+    .Some(acct)
+}
+
+/// Validate a Smithy `hostLabel`: `^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`.
+fn is_valid_host_label(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    if !is_ascii_alnum(s.byte(0u64)) || !is_ascii_alnum(s.byte(n - 1u64)) { return false }
+    for i in 1u64..n {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Minimal URL parser (matching `new URL(url)` fields used by SigV4)
+// ---------------------------------------------------------------------------
+
+struct ParsedUrl {
+    host: str
+    pathname: str
+    query: Vec<(str, str)>
+}
+
+fn parse_url(url: str) -> ParsedUrl {
+    let after_scheme = match str_find(url, "://", 0u64) {
+        .Some(pos) => pos + 3u64,
+        .None => 0u64,
+    }
+    let scheme = if after_scheme >= 3u64 { ascii_lower_str(str_slice(url, 0u64, after_scheme - 3u64)) } else { "" }
+    let end_no_frag = match str_find_byte(url, 35u8, after_scheme) {
+        .Some(p) => p,
+        .None => url.len(),
+    }
+    let q_pos = str_find_byte(url, 63u8, after_scheme)
+    let end_path = match q_pos {
+        .Some(p) if p < end_no_frag => p,
+        _ => end_no_frag,
+    }
+    let slash_pos = str_find_byte(url, 47u8, after_scheme)
+    let (raw_host, pathname) = match slash_pos {
+        .Some(p) if p < end_path => (str_slice(url, after_scheme, p), str_slice(url, p, end_path)),
+        _ => (str_slice(url, after_scheme, end_path), "/"),
+    }
+    // Strip default ports like WHATWG `URL.host`.
+    let host = if scheme == "https" && raw_host.ends_with(":443") {
+        str_slice(raw_host, 0u64, raw_host.len() - 4u64)
+    } else if scheme == "http" && raw_host.ends_with(":80") {
+        str_slice(raw_host, 0u64, raw_host.len() - 3u64)
+    } else {
+        raw_host
+    }
+    let query: Vec<(str, str)> = []
+    if end_path < end_no_frag {
+        let qs = str_slice(url, end_path + 1u64, end_no_frag)
+        for part in qs.split("&") {
+            if part.is_empty() { continue }
+            match str_find_byte(part, 61u8, 0u64) {
+                .Some(eq) => {
+                    let k = uri_decode_safe(str_slice(part, 0u64, eq), true)
+                    let v = uri_decode_safe(str_slice(part, eq + 1u64, part.len()), true)
+                    query.push((k, v))
+                }
+                .None => {
+                    query.push((uri_decode_safe(part, true), ""))
+                }
+            }
+        }
+    }
+    ParsedUrl { host, pathname, query }
+}
+
+// ---------------------------------------------------------------------------
+// Pure UTC date/time (Howard Hinnant civil-from-days / days-from-civil)
+// ---------------------------------------------------------------------------
+
+struct UtcDateTime {
+    year: i64
+    month: u64
+    day: u64
+    hour: u64
+    minute: u64
+    second: u64
+    millis: u64
+    weekday: u64 // 0 = Sun .. 6 = Sat
+}
+
+fn days_from_civil(y_in: i64, m: u64, d: u64) -> i64 {
+    let y = if m <= 2u64 { y_in - 1i64 } else { y_in }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = (y - era * 400i64).to_u64()
+    let mp = if m > 2u64 { m - 3u64 } else { m + 9u64 }
+    let doy = (153u64 * mp + 2u64) / 5u64 + d - 1u64
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    era * 146097i64 + doe.to_i64() - 719468i64
+}
+
+fn utc_from_ms(ms: i64) -> UtcDateTime {
+    let day_ms = 86_400_000i64
+    let days = if ms >= 0i64 { ms / day_ms } else { (ms - day_ms + 1i64) / day_ms }
+    let rem = (ms - days * day_ms).to_u64()
+    let millis = rem % 1000u64
+    let secs_of_day = rem / 1000u64
+    let second = secs_of_day % 60u64
+    let minute = (secs_of_day / 60u64) % 60u64
+    let hour = secs_of_day / 3600u64
+
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if month <= 2u64 { y + 1i64 } else { y }
+    let wd_raw = (days + 4i64) % 7i64
+    let weekday = (if wd_raw < 0i64 { wd_raw + 7i64 } else { wd_raw }).to_u64()
+    UtcDateTime { year, month, day, hour, minute, second, millis, weekday }
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+fn pad3(n: u64) -> str {
+    if n < 10u64 { "00$n" } else if n < 100u64 { "0$n" } else { "$n" }
+}
+
+fn pad4(n: i64) -> str {
+    let u = if n < 0i64 { (-n).to_u64() } else { n.to_u64() }
+    let prefix = if n < 0i64 { "-" } else { "" }
+    if u < 10u64 { "${prefix}000$u" }
+    else if u < 100u64 { "${prefix}00$u" }
+    else if u < 1000u64 { "${prefix}0$u" }
+    else { "$prefix$u" }
+}
+
+/// Format epoch ms as `YYYY-MM-DDTHH:MM:SS.mmmZ` (or without `.000` when `strip_zero_ms` is true).
+fn format_iso_ms(ms: i64, strip_zero_ms: bool) -> str {
+    let dt = utc_from_ms(ms)
+    let base = "${pad4(dt.year)}-${pad2(dt.month)}-${pad2(dt.day)}T${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}"
+    if strip_zero_ms && dt.millis == 0u64 {
+        "${base}Z"
+    } else {
+        "${base}.${pad3(dt.millis)}Z"
+    }
+}
+
+/// Format epoch ms as SigV4 `(amzDate, date)` = `("20261211T033821Z", "20261211")`.
+fn format_amz_stamp(ms: u64) -> (str, str) {
+    let dt = utc_from_ms(ms.to_i64())
+    let date = "${pad4(dt.year)}${pad2(dt.month)}${pad2(dt.day)}"
+    let amz = "${date}T${pad2(dt.hour)}${pad2(dt.minute)}${pad2(dt.second)}Z"
+    (amz, date)
+}
+
+/// Format epoch ms as RFC 7231 HTTP-date (`Date.prototype.toUTCString`).
+fn format_http_date_ms(ms: i64) -> str {
+    let dt = utc_from_ms(ms)
+    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let wd = days[dt.weekday]
+    let mo = months[dt.month - 1u64]
+    "$wd, ${pad2(dt.day)} $mo ${pad4(dt.year)} ${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)} GMT"
+}
+
+fn month_from_abbr(s: str) -> Option<u64> {
+    if s == "Jan" { .Some(1u64) }
+    else if s == "Feb" { .Some(2u64) }
+    else if s == "Mar" { .Some(3u64) }
+    else if s == "Apr" { .Some(4u64) }
+    else if s == "May" { .Some(5u64) }
+    else if s == "Jun" { .Some(6u64) }
+    else if s == "Jul" { .Some(7u64) }
+    else if s == "Aug" { .Some(8u64) }
+    else if s == "Sep" { .Some(9u64) }
+    else if s == "Oct" { .Some(10u64) }
+    else if s == "Nov" { .Some(11u64) }
+    else if s == "Dec" { .Some(12u64) }
+    else { .None }
+}
+
+/// Parse ISO 8601 (`YYYY-MM-DD[T| ]HH:MM:SS[.frac][Z|±HH:MM|±HHMM|UTC]`) or RFC 7231 HTTP-date
+/// (`Wed, 21 Oct 2015 07:28:00 GMT`) into epoch milliseconds.
+fn parse_date_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() >= 10u64 && is_ascii_digit(s.byte(0u64)) && s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8 {
+        let .Some(year) = try_parse_i64(str_slice(s, 0u64, 4u64)) else { return .None }
+        let .Some(month) = try_parse_u64(str_slice(s, 5u64, 7u64)) else { return .None }
+        let .Some(day) = try_parse_u64(str_slice(s, 8u64, 10u64)) else { return .None }
+        if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 { return .None }
+        if s.len() == 10u64 {
+            return .Some(days_from_civil(year, month, day) * 86_400_000i64)
+        }
+        let sep = s.byte(10u64)
+        if (sep != 84u8 && sep != 116u8 && sep != 32u8) || s.len() < 19u64 { return .None }
+        if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 { return .None }
+        let .Some(hour) = try_parse_u64(str_slice(s, 11u64, 13u64)) else { return .None }
+        let .Some(minute) = try_parse_u64(str_slice(s, 14u64, 16u64)) else { return .None }
+        let .Some(second) = try_parse_u64(str_slice(s, 17u64, 19u64)) else { return .None }
+        let pos = 19u64
+        let millis = 0u64
+        if pos < s.len() && s.byte(pos) == 46u8 {
+            pos += 1u64
+            let start = pos
+            while pos < s.len() && is_ascii_digit(s.byte(pos)) {
+                pos += 1u64
+            }
+            let frac = str_slice(s, start, pos)
+            if frac.len() >= 3u64 {
+                millis = try_parse_u64(str_slice(frac, 0u64, 3u64)) ?? 0u64
+            } else if frac.len() == 2u64 {
+                millis = (try_parse_u64(frac) ?? 0u64) * 10u64
+            } else if frac.len() == 1u64 {
+                millis = (try_parse_u64(frac) ?? 0u64) * 100u64
+            }
+        }
+        let tz = str_slice(s, pos, s.len()).trim()
+        let offset_ms = 0i64
+        if tz.is_empty() || tz == "Z" || tz == "z" || tz == "UTC" || tz == "GMT" {
+            offset_ms = 0i64
+        } else if (tz.byte(0u64) == 43u8 || tz.byte(0u64) == 45u8) && (tz.len() == 6u64 || tz.len() == 5u64) {
+            let sign = if tz.byte(0u64) == 43u8 { 1i64 } else { -1i64 }
+            let .Some(oh) = try_parse_u64(str_slice(tz, 1u64, 3u64)) else { return .None }
+            let om_str = if tz.len() == 6u64 { str_slice(tz, 4u64, 6u64) } else { str_slice(tz, 3u64, 5u64) }
+            let .Some(om) = try_parse_u64(om_str) else { return .None }
+            offset_ms = sign * ((oh * 60u64 + om) * 60_000u64).to_i64()
+        } else {
+            return .None
+        }
+        let base = days_from_civil(year, month, day) * 86_400_000i64
+            + ((hour * 3600u64 + minute * 60u64 + second) * 1000u64 + millis).to_i64()
+        return .Some(base - offset_ms)
+    }
+    // RFC 7231: "Wed, 21 Oct 2015 07:28:00 GMT"
+    if s.len() >= 25u64 && s.byte(3u64) == 44u8 && s.byte(4u64) == 32u8 {
+        let .Some(day) = try_parse_u64(str_slice(s, 5u64, 7u64).trim()) else { return .None }
+        let .Some(month) = month_from_abbr(str_slice(s, 8u64, 11u64)) else { return .None }
+        let .Some(year) = try_parse_i64(str_slice(s, 12u64, 16u64)) else { return .None }
+        let .Some(hour) = try_parse_u64(str_slice(s, 17u64, 19u64)) else { return .None }
+        let .Some(minute) = try_parse_u64(str_slice(s, 20u64, 22u64)) else { return .None }
+        let .Some(second) = try_parse_u64(str_slice(s, 23u64, 25u64)) else { return .None }
+        let base = days_from_civil(year, month, day) * 86_400_000i64
+            + ((hour * 3600u64 + minute * 60u64 + second) * 1000u64).to_i64()
+        return .Some(base)
+    }
+    .None
+}
+
+/// Convert a JSON number representing epoch seconds (int or float) to epoch milliseconds.
+fn epoch_secs_to_ms(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(i) {
+        return .Some(i * 1000i64)
+    }
+    if v.as_f64() is .Some(f) {
+        return .Some((f * 1000.0).to_i64())
+    }
+    .None
+}

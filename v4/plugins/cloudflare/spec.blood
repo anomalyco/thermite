@@ -1,0 +1,205 @@
+/// Generated from plugins/cloudflare/lib/spec.js (github.com/cloudflare/api-schemas @ 4f22ea7c0d279a3b0e4903c04b851d383fc10771).
+/// Exact wire-name mappings for hand-written Cloudflare resources, DNS record kinds, and Worker bindings.
+namespace cloudflare
+
+pub const SPEC: str = "4f22ea7c0d279a3b0e4903c04b851d383fc10771"
+
+priv struct FieldSpec {
+    props: Vec<(str, str)>
+    outputs: Vec<(str, str)>
+}
+
+priv struct RecordKind {
+    content: bool
+    has_data: bool
+    data_keys: Vec<str>
+    priority: bool
+}
+
+/// Wire name of every prop and output that is a field of the API, by resource type.
+priv fn spec_fields(type_name: str) -> FieldSpec {
+    if type_name == "cloudflare.dns.Record" {
+        return FieldSpec {
+            props: [("name", "name"), ("type", "type"), ("content", "content"), ("data", "data"), ("ttl", "ttl"), ("proxied", "proxied"), ("priority", "priority"), ("comment", "comment"), ("tags", "tags"), ("settings", "settings")],
+            outputs: [("id", "id"), ("fqdn", "name"), ("proxiable", "proxiable"), ("createdOn", "created_on")],
+        }
+    }
+    if type_name == "cloudflare.r2.Bucket" {
+        return FieldSpec {
+            props: [("name", "name"), ("location", "locationHint"), ("storageClass", "storageClass")],
+            outputs: [("name", "name"), ("location", "location"), ("jurisdiction", "jurisdiction"), ("creationDate", "creation_date")],
+        }
+    }
+    if type_name == "cloudflare.kv.Namespace" {
+        return FieldSpec {
+            props: [("title", "title")],
+            outputs: [("id", "id"), ("title", "title"), ("supportsUrlEncoding", "supports_url_encoding")],
+        }
+    }
+    if type_name == "cloudflare.d1.Database" {
+        return FieldSpec {
+            props: [("name", "name"), ("primaryLocationHint", "primary_location_hint"), ("jurisdiction", "jurisdiction"), ("readReplication", "read_replication")],
+            outputs: [("id", "uuid"), ("name", "name"), ("createdAt", "created_at"), ("version", "version")],
+        }
+    }
+    if type_name == "cloudflare.workers.Script" {
+        return FieldSpec {
+            props: [("main", "main_module"), ("compatibilityDate", "compatibility_date"), ("compatibilityFlags", "compatibility_flags"), ("bindings", "bindings"), ("logpush", "logpush"), ("observability", "observability"), ("placement", "placement"), ("limits", "limits"), ("tags", "tags")],
+            outputs: [("name", "id"), ("etag", "etag")],
+        }
+    }
+    if type_name == "cloudflare.workers.Subdomain" {
+        return FieldSpec {
+            props: [("enabled", "enabled"), ("previewsEnabled", "previews_enabled")],
+            outputs: [],
+        }
+    }
+    if type_name == "cloudflare.workers.Route" {
+        return FieldSpec {
+            props: [("pattern", "pattern"), ("script", "script")],
+            outputs: [("id", "id")],
+        }
+    }
+    if type_name == "cloudflare.workers.Domain" {
+        return FieldSpec {
+            props: [("hostname", "hostname"), ("script", "service"), ("zoneId", "zone_id")],
+            outputs: [("id", "id"), ("zoneName", "zone_name")],
+        }
+    }
+    if type_name == "cloudflare.zones.Zone" {
+        return FieldSpec {
+            props: [("name", "name"), ("type", "type")],
+            outputs: [("id", "id"), ("nameServers", "name_servers"), ("createdOn", "created_on")],
+        }
+    }
+    if type_name == "cloudflare.zones.Setting" {
+        return FieldSpec {
+            props: [],
+            outputs: [],
+        }
+    }
+    if type_name == "cloudflare.tunnels.Tunnel" {
+        return FieldSpec {
+            props: [("name", "name"), ("configSrc", "config_src"), ("tunnelSecret", "tunnel_secret")],
+            outputs: [("id", "id"), ("name", "name"), ("createdAt", "created_at")],
+        }
+    }
+    if type_name == "cloudflare.tunnels.Config" {
+        return FieldSpec {
+            props: [("ingress", "ingress"), ("originRequest", "originRequest")],
+            outputs: [],
+        }
+    }
+    if type_name == "cloudflare.rulesets.Ruleset" {
+        return FieldSpec {
+            props: [("name", "name"), ("description", "description")],
+            outputs: [("id", "id")],
+        }
+    }
+    FieldSpec { props: [], outputs: [] }
+}
+
+/// What a DNS record of each type takes: content or structured data, and whether it has a top-level priority.
+priv fn spec_record_kind(record_type: str) -> Option<RecordKind> {
+    if record_type == "A" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "AAAA" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "CNAME" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "MX" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: true })
+    }
+    if record_type == "NS" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "OPENPGPKEY" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "PTR" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "TXT" {
+        return .Some(RecordKind { content: true, has_data: false, data_keys: [], priority: false })
+    }
+    if record_type == "CAA" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["flags", "tag", "value"], priority: false })
+    }
+    if record_type == "CERT" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["algorithm", "certificate", "keyTag", "type"], priority: false })
+    }
+    if record_type == "DNSKEY" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["algorithm", "flags", "protocol", "publicKey"], priority: false })
+    }
+    if record_type == "DS" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["algorithm", "digest", "digestType", "keyTag"], priority: false })
+    }
+    if record_type == "HTTPS" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["priority", "target", "value"], priority: false })
+    }
+    if record_type == "LOC" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["altitude", "latDegrees", "latDirection", "latMinutes", "latSeconds", "longDegrees", "longDirection", "longMinutes", "longSeconds", "precisionHorz", "precisionVert", "size"], priority: false })
+    }
+    if record_type == "NAPTR" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["flags", "order", "preference", "regex", "replacement", "service"], priority: false })
+    }
+    if record_type == "SMIMEA" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["certificate", "matchingType", "selector", "usage"], priority: false })
+    }
+    if record_type == "SRV" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["port", "priority", "target", "weight"], priority: false })
+    }
+    if record_type == "SSHFP" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["algorithm", "fingerprint", "type"], priority: false })
+    }
+    if record_type == "SVCB" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["priority", "target", "value"], priority: false })
+    }
+    if record_type == "TLSA" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["certificate", "matchingType", "selector", "usage"], priority: false })
+    }
+    if record_type == "URI" {
+        return .Some(RecordKind { content: false, has_data: true, data_keys: ["target", "weight"], priority: true })
+    }
+    .None
+}
+
+/// Wire-name mapping `(prop_field, wire_field)` for a Worker binding type.
+priv fn spec_binding_fields(binding_type: str) -> Vec<(str, str)> {
+    if binding_type == "ai_search" { return [("instanceName", "instance_name"), ("namespace", "namespace")] }
+    if binding_type == "ai_search_namespace" { return [("namespace", "namespace")] }
+    if binding_type == "messaging" { return [("namespace", "namespace")] }
+    if binding_type == "analytics_engine" { return [("dataset", "dataset")] }
+    if binding_type == "artifacts" { return [("namespace", "namespace")] }
+    if binding_type == "d1" { return [("databaseId", "database_id"), ("id", "id")] }
+    if binding_type == "data_blob" { return [("part", "part")] }
+    if binding_type == "dispatch_namespace" { return [("namespace", "namespace"), ("outbound", "outbound")] }
+    if binding_type == "durable_object_namespace" { return [("className", "class_name"), ("dispatchNamespace", "dispatch_namespace"), ("environment", "environment"), ("namespaceId", "namespace_id"), ("scriptName", "script_name")] }
+    if binding_type == "hyperdrive" { return [("id", "id")] }
+    if binding_type == "inherit" { return [("oldName", "old_name"), ("versionId", "version_id")] }
+    if binding_type == "json" { return [("json", "json")] }
+    if binding_type == "kv_namespace" { return [("namespaceId", "namespace_id")] }
+    if binding_type == "mtls_certificate" { return [("certificateId", "certificate_id")] }
+    if binding_type == "plain_text" { return [("text", "text")] }
+    if binding_type == "pipelines" { return [("pipeline", "pipeline")] }
+    if binding_type == "k2" { return [("stream", "stream")] }
+    if binding_type == "queue" { return [("queueName", "queue_name")] }
+    if binding_type == "ratelimit" { return [("namespaceId", "namespace_id"), ("simple", "simple")] }
+    if binding_type == "r2_bucket" { return [("bucketName", "bucket_name"), ("jurisdiction", "jurisdiction")] }
+    if binding_type == "secret_text" { return [("text", "text")] }
+    if binding_type == "send_email" { return [("allowedDestinationAddresses", "allowed_destination_addresses"), ("allowedSenderAddresses", "allowed_sender_addresses"), ("destinationAddress", "destination_address")] }
+    if binding_type == "service" { return [("entrypoint", "entrypoint"), ("environment", "environment"), ("service", "service")] }
+    if binding_type == "text_blob" { return [("part", "part")] }
+    if binding_type == "vectorize" { return [("indexName", "index_name")] }
+    if binding_type == "secrets_store_secret" { return [("secretName", "secret_name"), ("storeId", "store_id")] }
+    if binding_type == "flagship" { return [("appId", "app_id")] }
+    if binding_type == "secret_key" { return [("algorithm", "algorithm"), ("format", "format"), ("keyBase64", "key_base64"), ("keyJwk", "key_jwk"), ("usages", "usages")] }
+    if binding_type == "workflow" { return [("className", "class_name"), ("scriptName", "script_name"), ("workflowName", "workflow_name")] }
+    if binding_type == "wasm_module" { return [("part", "part")] }
+    if binding_type == "vpc_service" { return [("serviceId", "service_id")] }
+    if binding_type == "vpc_network" { return [("identity", "identity"), ("networkId", "network_id"), ("tunnelId", "tunnel_id")] }
+    []
+}

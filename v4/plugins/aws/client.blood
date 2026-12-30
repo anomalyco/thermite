@@ -1,0 +1,438 @@
+/// AWS HTTP client: endpoint resolution, SigV4 signing, retries/backoff, and error classification
+/// (port of `plugins/aws/lib/client.js`).
+namespace aws
+
+priv const MAX_ATTEMPTS: u64 = 6u64
+priv const BACKOFF_MS: u64 = 300u64
+priv const MAX_WAIT_MS: u64 = 20_000u64
+priv const THROTTLED_FOR_MS: u64 = 300_000u64
+priv const THROTTLED_BACKOFF_MS: u64 = 1_000u64
+priv const THROTTLED_MAX_WAIT_MS: u64 = 30_000u64
+
+struct TagInfo {
+    tag: str
+    transient: bool
+    retryable: bool
+}
+
+struct Endpoint {
+    base: str
+    custom: bool
+}
+
+struct Api {
+    aws_region: str
+    account: Option<str>
+    via: str
+    credentials: Credentials
+}
+
+struct RawRequest {
+    method: str
+    path: str
+    query: Vec<(str, str)>
+    headers: Vec<(str, std.json.Value)>
+    body: std.json.Value
+}
+
+struct SendOptions {
+    idempotent: bool = true
+    raw: bool = false
+    bucket: Option<str> = .None
+    seal: Vec<str> = []
+    unsigned_payload: bool = false
+    host_prefix: Option<str> = .None
+    strict_page: bool = false
+}
+
+struct SendReply {
+    response: tm.HttpResponse
+    text: str
+}
+
+/// Construct a typed AWS `DriverError`. Internally `code` preserves the raw AWS error code
+/// (e.g. `ResourceNotFoundException`) so `generic` and `reads` can match `missing` / `retry` /
+/// `confirmMissing` / waiter `errorType`; `plugin.blood` normalizes `code = tag` on egress.
+fn typed_err(tag: str, message: str, transient: bool, aws_code: str) -> tm.DriverError {
+    tm.DriverError {
+        code: if aws_code.is_empty() { tag.clone() } else { aws_code.clone() },
+        tag: tag.clone(),
+        message: message.clone(),
+        fix: .None,
+        transient,
+    }
+}
+
+fn aws_code_of(e: tm.DriverError) -> str {
+    e.code.clone()
+}
+
+fn normalize_public_err(e: tm.DriverError) -> tm.DriverError {
+    if !e.tag.is_empty() && !e.code.starts_with("E_") {
+        tm.DriverError {
+            code: e.tag.clone(),
+            tag: e.tag.clone(),
+            message: e.message.clone(),
+            fix: e.fix.clone(),
+            transient: e.transient,
+        }
+    } else {
+        e.clone()
+    }
+}
+
+priv fn in_list(code: str, list: [str]) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == code { return true }
+    }
+    false
+}
+
+priv fn is_not_found_shape(code: str) -> bool {
+    code.starts_with("NoSuch")
+        || code.ends_with("NotFound")
+        || code.ends_with("NotFoundException")
+        || code.ends_with("NotFoundFault")
+        || code.contains(".NotFound")
+}
+
+priv fn tag_of_rest(code: str, status: u64) -> TagInfo {
+    let denied = [
+        "AccessDenied", "AccessDeniedException", "UnauthorizedOperation",
+        "AuthorizationError", "AuthorizationErrorException", "UnrecognizedClientException",
+        "InvalidClientTokenId", "SignatureDoesNotMatch", "ExpiredToken",
+        "ExpiredTokenException", "InvalidAccessKeyId", "MissingAuthenticationToken",
+        "IncompleteSignature", "InvalidSignatureException",
+    ]
+    if in_list(code, denied) {
+        return TagInfo { tag: "aws.AccessDenied", transient: false, retryable: false }
+    }
+    let missing = [
+        "NoSuchEntity", "NoSuchEntityException", "ResourceNotFoundException",
+        "NotFoundException", "NoSuchBucket", "NoSuchKey", "NotFound",
+        "NoSuchHostedZone", "AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist",
+        "ParameterNotFound", "RepositoryNotFoundException", "NoSuchBucketPolicy",
+        "NoSuchPublicAccessBlockConfiguration", "NoSuchTagSet",
+        "ServerSideEncryptionConfigurationNotFoundError", "NoSuchLifecycleConfiguration",
+        "NoSuchCORSConfiguration", "NoSuchWebsiteConfiguration",
+        "OwnershipControlsNotFoundError", "ClusterNotFoundException",
+        "SecretNotFound", "TopicNotFound",
+    ]
+    if in_list(code, missing) || is_not_found_shape(code) || status == 404u64 {
+        return TagInfo { tag: "aws.NotFound", transient: false, retryable: false }
+    }
+    let exists = [
+        "EntityAlreadyExists", "EntityAlreadyExistsException", "ResourceAlreadyExistsException",
+        "AlreadyExistsException", "BucketAlreadyExists", "BucketAlreadyOwnedByYou",
+        "ResourceInUseException", "ParameterAlreadyExists", "RepositoryAlreadyExistsException",
+        "QueueAlreadyExists", "QueueNameExists", "HostedZoneAlreadyExists",
+    ]
+    if in_list(code, exists) {
+        return TagInfo { tag: "aws.AlreadyExists", transient: false, retryable: false }
+    }
+    let conflict = [
+        "ConflictException", "ResourceConflictException", "OperationAbortedException",
+        "ConcurrentModificationException", "DeleteConflict", "DependencyViolation",
+        "BucketNotEmpty", "InvalidChangeBatch", "ResourceConflict",
+    ]
+    if in_list(code, conflict) || status == 409u64 {
+        return TagInfo { tag: "aws.Conflict", transient: false, retryable: false }
+    }
+    let limits = [
+        "LimitExceeded", "LimitExceededException", "ServiceQuotaExceededException",
+        "TooManyBuckets", "ServiceLimitExceeded", "QuotaExceededException",
+    ]
+    if in_list(code, limits) {
+        return TagInfo { tag: "aws.LimitExceeded", transient: false, retryable: false }
+    }
+    let unavailable = [
+        "InternalFailure", "InternalError", "ServiceUnavailable",
+        "ServiceUnavailableException", "InternalServerError", "InternalServiceError",
+        "InternalServiceErrorException", "InternalServerException",
+        "ServiceFailure", "ServiceFailureException",
+    ]
+    if in_list(code, unavailable) || status >= 500u64 {
+        return TagInfo { tag: "aws.Unavailable", transient: true, retryable: false }
+    }
+    if status == 403u64 {
+        return TagInfo { tag: "aws.AccessDenied", transient: false, retryable: false }
+    }
+    TagInfo { tag: "aws.InvalidRequest", transient: false, retryable: false }
+}
+
+/// Classify an AWS error code and HTTP status into a Thermite `aws.*` tag.
+fn tag_of(code: str, status: u64, service: std.json.Value) -> TagInfo {
+    let throttled = [
+        "Throttling", "ThrottlingException", "ThrottledException",
+        "TooManyRequestsException", "RequestLimitExceeded",
+        "ProvisionedThroughputExceededException", "SlowDown", "RequestThrottled",
+        "RequestThrottledException", "PriorRequestNotComplete", "EC2ThrottledException",
+        "BandwidthLimitExceeded",
+    ]
+    let svc_th = match j_get(service, "th") {
+        .Some(v) => j_str_list(v).contains(code),
+        .None => false,
+    }
+    if in_list(code, throttled) || status == 429u64 || svc_th {
+        return TagInfo { tag: "aws.Throttled", transient: true, retryable: false }
+    }
+    let found = tag_of_rest(code, status)
+    let svc_rt = match j_get(service, "rt") {
+        .Some(v) => j_str_list(v).contains(code),
+        .None => false,
+    }
+    if svc_rt {
+        TagInfo { tag: found.tag, transient: true, retryable: true }
+    } else {
+        found
+    }
+}
+
+priv fn pause_backoff(attempt: u64, throttled: bool) needs { tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let bs = tm.Crypto.random_bytes(4u64)?
+    let r: u64 = if bs.len() >= 4u64 {
+        (bs[0u64].to_u64() << 24) | (bs[1u64].to_u64() << 16) | (bs[2u64].to_u64() << 8) | bs[3u64].to_u64()
+    } else {
+        0u64
+    }
+    let (base, most) = if throttled { (THROTTLED_BACKOFF_MS, THROTTLED_MAX_WAIT_MS) } else { (BACKOFF_MS, MAX_WAIT_MS) }
+    let shift = if attempt <= 1u64 { 0u64 } else if attempt - 1u64 > 16u64 { 16u64 } else { attempt - 1u64 }
+    let scaled = base * (1u64 << shift)
+    let capped = if scaled > most { most } else { scaled }
+    // capped * (0.5 + r / 2^32)
+    let ms = capped / 2u64 + (capped * r) / 4_294_967_296u64
+    tm.Clock.sleep_ms(ms)?
+}
+
+/// Resolve a service's endpoint URL for `region`.
+fn endpoint_of(service: std.json.Value, aws_region: str) -> Endpoint needs { tm.Env } fails { tm.DriverError } {
+    let id = j_str_field(service, "id") ?? ""
+    let by_id: Option<str> = if !id.is_empty() { tm.Env.get("AWS_ENDPOINT_URL_$id")? } else { .None }
+    let own: Option<str> = match by_id {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => match tm.Env.get("AWS_ENDPOINT_URL")? {
+            .Some(v) if !v.is_empty() => .Some(v),
+            _ => .None,
+        },
+    }
+    if own is .Some(u) {
+        return Endpoint { base: strip_trailing_slashes(u), custom: true }
+    }
+    if j_str_field(service, "gl") is .Some(gl) {
+        return Endpoint { base: gl, custom: false }
+    }
+    let prefix = j_str_field(service, "e") ?? ""
+    Endpoint { base: "https://$prefix.$aws_region.amazonaws.com", custom: false }
+}
+
+/// Extract `(code, message)` from a failed AWS HTTP response across JSON and XML protocols.
+fn error_of(resp: tm.HttpResponse, text: str) -> (str, str) {
+    let code_opt: Option<str> = match resp_header(resp.headers, "x-amzn-errortype") {
+        .Some(h) => match str_find_byte(h, 58u8, 0u64) {
+            .Some(p) => .Some(str_slice(h, 0u64, p)),
+            .None => .Some(h),
+        },
+        .None => .None,
+    }
+    let msg_opt: Option<str> = .None
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        if try { std.json.Value.parse(trimmed)? } is .Ok(body) {
+            let err = match j_get(body, "Error") {
+                .Some(e) => e,
+                .None => match j_get(body, "error") {
+                    .Some(e) => e,
+                    .None => body.clone(),
+                },
+            }
+            if j_str_field(err, "Code") is .Some(c) { code_opt = .Some(c) }
+            else if j_str_field(err, "code") is .Some(c) { code_opt = .Some(c) }
+            else if j_str_field(err, "__type") is .Some(c) { code_opt = .Some(c) }
+            else if j_str_field(body, "__type") is .Some(c) { code_opt = .Some(c) }
+
+            if j_str_field(err, "Message") is .Some(m) { msg_opt = .Some(m) }
+            else if j_str_field(err, "message") is .Some(m) { msg_opt = .Some(m) }
+            else if j_str_field(body, "Message") is .Some(m) { msg_opt = .Some(m) }
+            else if j_str_field(body, "message") is .Some(m) { msg_opt = .Some(m) }
+        }
+    } else if trimmed.starts_with("<") {
+        if try { parse_xml(trimmed)? } is .Ok(root_opt) {
+            if root_opt is .Some(root) {
+                let flat = xml_plain_of(root)
+                let err = match j_get(flat, "Error") {
+                    .Some(e) => e,
+                    .None => match j_get(flat, "Errors") {
+                        .Some(es) => j_get(es, "Error") ?? flat.clone(),
+                        .None => flat.clone(),
+                    },
+                }
+                let first = if err.is_array() {
+                    match err.at_view(0u64) { .Some(x) => x.to_owned(), .None => empty_obj() }
+                } else {
+                    err
+                }
+                if j_str_field(first, "Code") is .Some(c) { code_opt = .Some(c) }
+                if j_str_field(first, "Message") is .Some(m) { msg_opt = .Some(m) }
+            }
+        }
+    }
+    let code = match code_opt {
+        .Some(c) => match str_find_byte(c, 35u8, 0u64) {
+            .Some(p) => str_slice(c, p + 1u64, c.len()),
+            .None => c,
+        },
+        .None => "HTTP${resp.status.to_u64()}",
+    }
+    let message = msg_opt ?? truncate_utf8(trimmed, 300u64)
+    (code, message)
+}
+
+priv fn is_unanswered_error(e: tm.DriverError) -> bool {
+    e.code == "timed_out"
+        || e.code == "ETIMEDOUT"
+        || e.code == "unreachable"
+        || e.code == "ECONNREFUSED"
+        || e.code == "ECONNRESET"
+        || e.code == "E_HTTP"
+        || e.code == "network_error"
+}
+
+fn resolve_credentials(config: std.json.Value) -> (Credentials, str) needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock } fails { tm.DriverError } {
+    let sel = select_identity(config)?
+    let .Some(creds) = sel.credentials else {
+        let acct = j_str_field(config, "account") ?? ""
+        fail coded_err(
+            "E_WRONG_ACCOUNT",
+            "no credentials reached AWS account $acct",
+            .Some("choose an AWS profile or role for the target account"),
+        )
+    }
+    (creds, sel.via)
+}
+
+/// Connect an `Api` handle for one plugin instance config.
+fn connect(config: std.json.Value) -> Api needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock } fails { tm.DriverError } {
+    let aws_region = j_str_field(config, "region") ?? ""
+    if aws_region.is_empty() {
+        fail coded_err(
+            "E_CONFIG",
+            "the aws plugin needs a region",
+            .Some("give the plugin { region: \"us-east-1\" }"),
+        )
+    }
+    let (credentials, via) = resolve_credentials(config)?
+    let account: Option<str> = match j_str_field(config, "account") {
+        .Some(a) if !a.is_empty() => .Some(a),
+        _ => .None,
+    }
+    Api { aws_region, account, via, credentials }
+}
+
+/// Sign and send one AWS request, retrying throttled, model-retryable, and idempotent unavailable errors.
+fn api_send(
+    api: Api,
+    service: std.json.Value,
+    op_name: str,
+    request: RawRequest,
+    opts: SendOptions,
+) -> SendReply needs { tm.Env, tm.Http, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let ep = endpoint_of(service, api.aws_region)?
+    let svc_k = j_str_field(service, "k") ?? ""
+    let svc_g = j_str_field(service, "g") ?? svc_k.clone()
+    let base_with_prefix = match opts.host_prefix {
+        .Some(hp) if !ep.custom => str_replace_first(ep.base, "://", "://$hp"),
+        _ => ep.base.clone(),
+    }
+    let url = "$base_with_prefix${request.path}"
+    if svc_k == "s3" && !ep.custom {
+        if opts.bucket is .Some(bucket) {
+            let enc_bucket = uri_encode(bucket, false)
+            let prefix = "/$enc_bucket"
+            if request.path.starts_with(prefix) {
+                let rest = str_slice(request.path, prefix.len(), request.path.len())
+                let tail = if rest.is_empty() { "/" } else { rest }
+                url = "https://$bucket.s3.${api.aws_region}.amazonaws.com$tail"
+            }
+        }
+    }
+    if !request.query.is_empty() {
+        let qparts: Vec<str> = Vec.with_capacity<str>(request.query.len())
+        for pair in request.query {
+            let ek = uri_encode(pair.0, false)
+            if pair.1.is_empty() {
+                qparts.push(ek)
+            } else {
+                qparts.push("$ek=${uri_encode(pair.1, false)}")
+            }
+        }
+        let sep = if url.contains("?") { "&" } else { "?" }
+        url = "$url$sep${std.text.join(qparts, "&")}"
+    }
+    let signing_region = j_str_field(service, "gr") ?? api.aws_region.clone()
+    let started = tm.Clock.now_ms()?
+    let attempt = 1u64
+    loop {
+        let headers = sign_request(
+            SignRequest {
+                method: request.method.clone(),
+                url: url.clone(),
+                headers: request.headers.clone(),
+                body: request.body.clone(),
+            },
+            api.credentials,
+            SignOptions {
+                aws_region: signing_region.clone(),
+                service: svc_g.clone(),
+                unsigned_payload: opts.unsigned_payload,
+            },
+        )?
+        let body_opt: Option<std.json.Value> = if is_empty_wire_body(request.body) {
+            .None
+        } else {
+            .Some(request.body.clone())
+        }
+        let fetch_res = try {
+            tm.Http.fetch(tm.HttpRequest {
+                method: request.method.clone(),
+                url: j_str(url),
+                headers,
+                body: body_opt,
+                seal: opts.seal.clone(),
+            })?
+        }
+        let resp = match fetch_res {
+            .Ok(r) => r,
+            .Err(e) => {
+                if !is_unanswered_error(e) {
+                    fail e
+                }
+                if attempt < MAX_ATTEMPTS && opts.idempotent {
+                    pause_backoff(attempt, false)?
+                    attempt += 1u64
+                    continue
+                }
+                fail typed_err("aws.Unavailable", "$svc_k $op_name got no answer: ${e.message}", true, "")
+            }
+        }
+        let status = resp.status.to_u64()
+        let ok = status >= 200u64 && status <= 299u64
+        let text = if opts.raw && ok { "" } else { resp_body_text(resp) }
+        if !ok {
+            let (code, message) = error_of(resp, text)
+            let info = tag_of(code, status, service)
+            let now = tm.Clock.now_ms()?
+            if info.tag == "aws.Throttled" && now >= started && now - started < THROTTLED_FOR_MS {
+                pause_backoff(attempt, true)?
+                attempt += 1u64
+                continue
+            }
+            if (info.retryable || (info.tag == "aws.Unavailable" && opts.idempotent)) && attempt < MAX_ATTEMPTS {
+                pause_backoff(attempt, false)?
+                attempt += 1u64
+                continue
+            }
+            fail typed_err(info.tag, "AWS $svc_k answered $op_name with $code: $message", info.transient, code)
+        }
+        return SendReply { response: resp, text }
+    }
+}

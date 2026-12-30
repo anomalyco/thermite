@@ -1,0 +1,189 @@
+/// STS `GetCallerIdentity` credential selection (port of `plugins/aws/lib/identity.js`).
+namespace aws
+
+priv struct WhoIsOk {
+    account: str
+    arn: str
+    user_id: str
+}
+
+priv struct WhoIsErr {
+    code: str
+    message: str
+    tag: str
+}
+
+struct SelectedIdentity {
+    identity: std.json.Value
+    credentials: Option<Credentials>
+    via: str
+}
+
+priv fn who_is(aws_region: str, creds: Credentials) -> Result<WhoIsOk, WhoIsErr> needs { tm.Env, tm.Http, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let sts_svc = tm.json_obj([
+        ("k", j_str("sts")),
+        ("e", j_str("sts")),
+        ("id", j_str("STS")),
+    ])
+    let ep = endpoint_of(sts_svc, aws_region)?
+    let url = "${ep.base}/"
+    let body = j_str("Action=GetCallerIdentity&Version=2011-06-15")
+    let headers = sign_request(
+        SignRequest {
+            method: "POST",
+            url: url.clone(),
+            headers: [
+                ("content-type", j_str("application/x-www-form-urlencoded; charset=utf-8")),
+                ("accept", j_str("application/json")),
+            ],
+            body: body.clone(),
+        },
+        creds,
+        SignOptions { aws_region: aws_region.clone(), service: "sts" },
+    )?
+    let resp = tm.Http.fetch(tm.HttpRequest {
+        method: "POST",
+        url: j_str(url),
+        headers,
+        body: .Some(body),
+    })?
+    let text = resp_body_text(resp)
+    let status = resp.status.to_u64()
+    if status < 200u64 || status > 299u64 {
+        let code = "HTTP$status"
+        let message = truncate_utf8(text, 200u64)
+        if try { std.json.Value.parse(text)? } is .Ok(parsed) {
+            if j_get(parsed, "Error") is .Some(err) {
+                if j_str_field(err, "Code") is .Some(c) { code = c }
+                if j_str_field(err, "Message") is .Some(m) { message = m }
+            }
+        }
+        let info = tag_of(code, status, empty_obj())
+        return .Err(WhoIsErr { code, message, tag: info.tag })
+    }
+    let parsed = try { std.json.Value.parse(text)? } catch {
+        _ => fail tm.DriverError.msg("STS GetCallerIdentity returned invalid JSON"),
+    }
+    let result = match j_get(parsed, "GetCallerIdentityResponse") {
+        .Some(r) => j_get(r, "GetCallerIdentityResult") ?? empty_obj(),
+        .None => empty_obj(),
+    }
+    .Ok(WhoIsOk {
+        account: j_str_field(result, "Account") ?? "",
+        arn: j_str_field(result, "Arn") ?? "",
+        user_id: j_str_field(result, "UserId") ?? "",
+    })
+}
+
+priv fn tried_entry(step: str, outcome: str, detail: str) -> std.json.Value {
+    tm.json_obj([
+        ("step", j_str(step)),
+        ("outcome", j_str(outcome)),
+        ("detail", j_str(detail)),
+    ])
+}
+
+/// Walk the credential chain and return the first candidate matching `config.account` (or the first that works).
+fn select_identity(config: std.json.Value) -> SelectedIdentity needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock } fails { tm.DriverError } {
+    let aws_region = match j_str_field(config, "region") {
+        .Some(r) if !r.is_empty() => r,
+        _ => "us-east-1",
+    }
+    let wanted: Option<str> = match j_str_field(config, "account") {
+        .Some(a) if !a.is_empty() => .Some(a),
+        _ => .None,
+    }
+    let role_opt: Option<str> = match j_str_field(config, "role") {
+        .Some(r) if !r.is_empty() => .Some(r),
+        _ => .None,
+    }
+    let has_role = match j_get(config, "role") { .Some(r) => !r.is_null(), .None => false }
+    let external_id = j_str_field(config, "externalId")
+
+    let (cands, all) = credential_candidates(config)?
+    let tried: Vec<std.json.Value> = []
+    let tried_summary: Vec<str> = []
+    let landed: Option<(str, str, str)> = .None // (account, principal, via)
+
+    for cand in cands {
+        if wanted is .Some(w) && !has_role {
+            if cand.account is .Some(ca) {
+                if ca != w {
+                    tried.push(tried_entry(cand.via, "elsewhere", "account $ca"))
+                    tried_summary.push("${cand.via} (elsewhere)")
+                    continue
+                }
+            }
+        }
+        let creds_opt = resolve_candidate(cand, aws_region, all)?
+        let .Some(creds_init) = creds_opt else { continue }
+        let creds = creds_init
+        let via = cand.via.clone()
+        if role_opt is .Some(role_arn) {
+            creds = assume_role(aws_region, creds, role_arn, external_id, .Some("thermite"))?
+            via = "$via assuming $role_arn"
+        }
+        match who_is(aws_region, creds)? {
+            .Err(err) => {
+                if err.tag == "aws.AccessDenied" {
+                    fail coded_err(
+                        "E_CREDENTIALS_REJECTED",
+                        "AWS refused the credentials of $via: ${err.code} ${err.message}",
+                        .Some("renew them where they come from: aws sso login for a profile that uses IAM Identity Center, new keys for static ones"),
+                    )
+                }
+                fail typed_err(
+                    "aws.Unavailable",
+                    "STS answered GetCallerIdentity with ${err.code}: ${err.message}",
+                    true,
+                    err.code,
+                )
+            }
+            .Ok(who) => {
+                if wanted is .Some(w) {
+                    if who.account != w {
+                        tried.push(tried_entry(via, "elsewhere", "account ${who.account} as ${who.arn}"))
+                        tried_summary.push("$via (elsewhere)")
+                        if landed is .None {
+                            landed = .Some((who.account, who.arn, via))
+                        }
+                        continue
+                    }
+                }
+                tried.push(tried_entry(via, "reaches", "account ${who.account} as ${who.arn}"))
+                let id_obj = tm.json_obj([
+                    ("account", j_str(who.account)),
+                    ("principal", j_str(who.arn)),
+                    ("via", j_str(via)),
+                    ("tried", tm.json_list(tried)),
+                ])
+                return SelectedIdentity { identity: id_obj, credentials: .Some(creds), via }
+            }
+        }
+    }
+
+    if landed is .Some(l) {
+        let id_obj = tm.json_obj([
+            ("account", j_str(l.0)),
+            ("principal", j_str(l.1)),
+            ("via", j_str(l.2)),
+            ("tried", tm.json_list(tried)),
+        ])
+        return SelectedIdentity { identity: id_obj, credentials: .None, via: l.2 }
+    }
+
+    let acct_part = match wanted {
+        .Some(w) => " that reach account $w",
+        .None => "",
+    }
+    let tried_part = if !tried_summary.is_empty() {
+        ": tried ${std.text.join(tried_summary, ", ")}"
+    } else {
+        ": no environment variables, no profile"
+    }
+    fail coded_err(
+        "E_NO_CREDENTIALS",
+        "there are no AWS credentials on this machine$acct_part$tried_part",
+        .Some("set AWS_PROFILE to a profile of ~/.aws/config that reaches the account, and log in with aws sso login when it uses IAM Identity Center"),
+    )
+}

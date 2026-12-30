@@ -1,0 +1,174 @@
+/// Thermite v4 `latitude` plugin driver (pure Blood, zero FFI, `wasm32-unknown-unknown`).
+///
+/// Ports `plugins/latitude/` (`manifest.json`, `driver.js`, `lib/{api,generic,reads,shape}.js`).
+/// Raw secret bytes never enter Wasm: API tokens travel as `{"$secret": id}` / `{"$join": [...]}`,
+/// secret-bearing JSON bodies wrap in `{"$json": ...}`, and `codec: "base64"` secret values are
+/// encoded on the host via `tm.Secrets.join` + `tm.Secrets.transform(..., "base64")`.
+namespace latitude
+
+pub const SOURCE: str = "builtin:latitude"
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "latitude",
+  "contract": 1,
+  "config": {
+    "team": {
+      "type": "string",
+      "class": "target",
+      "verify": "team"
+    },
+    "apiToken": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    }
+  },
+  "ctx": "latitude:{team}",
+  "caps": ["http", "crypto", "env", "clock"],
+  "auth": {
+    "whoami": "callerIdentity"
+  }
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Http, .Crypto, .Env, .Clock]
+}
+
+priv fn is_generic(input: std.json.Value) -> bool {
+    match obj_get(input, "def") {
+        .Some(def) => match obj_get(def, "driver") {
+            .Some(drv) => obj_get_bool(drv, "generic") == .Some(true),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn require_generic_type(input: std.json.Value) fails { tm.DriverError } {
+    if !is_generic(input) {
+        let ty = obj_get_str(input, "type") ?? "undefined"
+        fail tm.DriverError.msg("the latitude plugin's driver has no type $ty")
+    }
+}
+
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    require_generic_type(input)?
+    let config = obj_get(input, "config") ?? empty_obj()
+    let api = connect(config)?
+    generic_apply(api, input)?
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    require_generic_type(input)?
+    let config = obj_get(input, "config") ?? empty_obj()
+    let api = connect(config)?
+    generic_read(api, input)?
+}
+
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    require_generic_type(input)?
+    let config = obj_get(input, "config") ?? empty_obj()
+    let api = connect(config)?
+    generic_destroy(api, input)?
+}
+
+pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let read_name = obj_get_str(input, "read") ?? "undefined"
+    if !is_generic(input) {
+        fail tm.DriverError.msg("the latitude plugin's driver has no read $read_name")
+    }
+    let config = obj_get(input, "config") ?? empty_obj()
+    let api = connect(config)?
+    generated_query(api, input, read_name)?
+}
+
+/// Who the credential in use is, and which team (by slug) it lands in.
+pub fn caller_identity(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let config = obj_get(input, "config") ?? empty_obj()
+    let api = connect(config)?
+    let team_res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        .Ok(api_one(api, "GET", "/team", ReqOpts {})?)
+    } catch {
+        e => .Err(e)
+    }
+    let team_opt = match team_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e.tag != "latitude.Unauthorized" && e.tag != "latitude.Forbidden" {
+                fail e
+            }
+            fail coded_err(
+                "E_CREDENTIALS_REJECTED",
+                "Latitude.sh refused the API key from ${api.via}: ${e.message}",
+                .Some("make an API key in the dashboard, under Settings & Billing, API Keys, and put it where ${api.via} takes it from"),
+            )
+        }
+    }
+    let .Some(team) = team_opt else {
+        fail coded_err(
+            "E_CREDENTIALS_REJECTED",
+            "the API key from ${api.via} belongs to no team",
+            .Some("use an API key of the team this stack deploys to"),
+        )
+    }
+    let .Some(slug) = obj_get_str(team, "slug") else {
+        fail coded_err(
+            "E_CREDENTIALS_REJECTED",
+            "the API key from ${api.via} belongs to no team",
+            .Some("use an API key of the team this stack deploys to"),
+        )
+    }
+    let principal = "an API key"
+    let user_res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        .Ok(api_one(api, "GET", "/user/profile", ReqOpts {})?)
+    } catch {
+        e => .Err(e)
+    }
+    if user_res is .Ok(uopt) {
+        if uopt is .Some(u) {
+            if obj_get_str(u, "email") is .Some(email) {
+                principal = email
+            }
+        }
+    }
+    let reaches = match obj_get(config, "team") {
+        .None => true,
+        .Some(tv) => tv.as_str() == .Some(slug.clone()),
+    }
+    let display_name = obj_get_str(team, "name") ?? slug.clone()
+    let tried = tm.json_list([
+        tm.json_obj([
+            ("step", tm.json_str(api.via)),
+            ("outcome", tm.json_str(if reaches { "reaches" } else { "elsewhere" })),
+            ("detail", tm.json_str("team $display_name ($slug)")),
+        ]),
+    ])
+    tm.json_obj([
+        ("team", tm.json_str(slug)),
+        ("principal", tm.json_str(principal)),
+        ("via", tm.json_str(api.via)),
+        ("tried", tried),
+    ])
+}
+
+/// Wasm driver entry dispatcher (`{"fn": ..., "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    if fn_name == "query" { return query(input)? }
+    if fn_name == "identity" || fn_name == "callerIdentity" { return caller_identity(input)? }
+    if fn_name.starts_with("latitude.") && is_generic(input) {
+        let config = obj_get(input, "config") ?? empty_obj()
+        let api = connect(config)?
+        return generated_query(api, input, fn_name)?
+    }
+    fail tm.DriverError.new("unknown_fn", "latitude driver has no function '$fn_name'")
+}

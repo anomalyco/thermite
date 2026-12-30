@@ -1,0 +1,1032 @@
+/// Smithy protocol serializer and deserializer for AWS's six protocols:
+/// `awsJson1_0`, `awsJson1_1`, `restJson1`, `restXml`, `awsQuery`, and `ec2Query`
+/// (port of `plugins/aws/lib/smithy.js`).
+namespace aws
+
+priv fn is_scalar_code(code: str) -> bool {
+    code == "S" || code == "N" || code == "B" || code == "T" || code == "L" || code == "D"
+}
+
+enum ShapeRef {
+    None
+    Scalar(str)
+    Complex(std.json.Value)
+}
+
+priv fn shape_of(shapes: std.json.Value, ref_opt: Option<str>) -> ShapeRef {
+    let .Some(r) = ref_opt else { return .None }
+    if r.is_empty() { return .None }
+    if is_scalar_code(r) { return .Scalar(r.clone()) }
+    match j_get(shapes, r) {
+        .Some(s) if s.is_object() => .Complex(s),
+        _ => .None,
+    }
+}
+
+priv fn to_epoch_value(v: std.json.Value) -> std.json.Value {
+    if j_is_number(v) { return v.clone() }
+    if v.as_str() is .Some(s) {
+        if parse_date_ms(s) is .Some(ms) {
+            if ms % 1000i64 == 0i64 {
+                return tm.json_i64(ms / 1000i64)
+            }
+            return tm.json_f64(ms.to_f64() / 1000.0)
+        }
+    }
+    v.clone()
+}
+
+priv fn to_iso_value(v: std.json.Value) -> std.json.Value {
+    if v.as_str() is .Some(_) { return v.clone() }
+    if epoch_secs_to_ms(v) is .Some(ms) {
+        return j_str(format_iso_ms(ms, true))
+    }
+    v.clone()
+}
+
+priv fn to_http_date_value(v: std.json.Value) -> std.json.Value {
+    if epoch_secs_to_ms(v) is .Some(ms) {
+        return j_str(format_http_date_ms(ms))
+    }
+    if v.as_str() is .Some(s) {
+        if parse_date_ms(s) is .Some(ms) {
+            return j_str(format_http_date_ms(ms))
+        }
+    }
+    v.clone()
+}
+
+priv fn read_time_value(v: std.json.Value) -> std.json.Value {
+    if epoch_secs_to_ms(v) is .Some(ms) {
+        return j_str(format_iso_ms(ms, false))
+    }
+    if v.as_str() is .Some(s) {
+        if is_uint_or_decimal(s) {
+            if try_parse_f64(s) is .Some(f) {
+                return j_str(format_iso_ms((f * 1000.0).to_i64(), false))
+            }
+        }
+        if parse_date_ms(s) is .Some(ms) {
+            return j_str(format_iso_ms(ms, false))
+        }
+    }
+    v.clone()
+}
+
+/// Encode a blob (`"L"`) as base64 for JSON/XML/query fields.
+/// `{"$bytes": b64}` unwraps to `b64`; `{"$secret": id}` transforms via `tm.Secrets.transform(id, "base64")`.
+priv fn blob_to_base64_wire(v: std.json.Value) -> std.json.Value needs { tm.Secrets } {
+    if v.as_str() is .Some(_) { return v.clone() }
+    if bytes_b64_of(v) is .Some(b64) { return j_str(b64) }
+    if secret_id_of(v) is .Some(id) {
+        return tm.Secret.from_id(tm.Secrets.transform(id, "base64")).to_wire()
+    }
+    v.clone()
+}
+
+fn scalar_in(code: str, value: std.json.Value, format: Option<str>, where_: str) -> std.json.Value needs { tm.Secrets } {
+    if value.is_null() { return value.clone() }
+    if code == "L" {
+        return blob_to_base64_wire(value)
+    }
+    if is_marker(value) {
+        return value.clone()
+    }
+    if code == "T" {
+        match format {
+            .Some(f) if f == "epoch-seconds" => return to_epoch_value(value),
+            .Some(f) if f == "http-date" => return to_http_date_value(value),
+            .None if where_ == "json" => return to_epoch_value(value),
+            _ => return to_iso_value(value),
+        }
+    }
+    if where_ != "json" {
+        if value.as_bool() is .Some(b) {
+            return j_str(if b { "true" } else { "false" })
+        }
+    }
+    value.clone()
+}
+
+fn scalar_out(code: str, value: std.json.Value) -> std.json.Value {
+    if value.is_null() || is_marker(value) { return value.clone() }
+    if code == "T" { return read_time_value(value) }
+    if code == "N" {
+        if value.as_str() is .Some(s) {
+            if parse_json_number(s) is .Some(n) { return n }
+        }
+    }
+    if code == "B" {
+        if value.as_str() is .Some(s) {
+            return j_bool(s == "true")
+        }
+    }
+    value.clone()
+}
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+fn smithy_to_json(shapes: std.json.Value, ref_opt: Option<str>, value: std.json.Value) -> std.json.Value needs { tm.Secrets } {
+    if value.is_null() || ref_opt is .None { return value.clone() }
+    match shape_of(shapes, ref_opt) {
+        .None => scalar_in("", value, .None, "json"),
+        .Scalar(code) => scalar_in(code, value, .None, "json"),
+        .Complex(shape) => {
+            if is_marker(value) { return value.clone() }
+            let t = j_str_field(shape, "t") ?? ""
+            if t == "l" {
+                if !value.is_array() { return value.clone() }
+                let item_ref = j_str_field(shape, "i")
+                let out: Vec<std.json.Value> = []
+                for item in j_items(value) {
+                    out.push(smithy_to_json(shapes, item_ref, item))
+                }
+                return tm.json_list(out)
+            }
+            if t == "m" {
+                let val_ref = j_str_field(shape, "v")
+                let o = std.json.object()
+                for pair in j_entries(value) {
+                    o.push(pair.0, smithy_to_json(shapes, val_ref, pair.1))
+                }
+                return o.finish()
+            }
+            let members = j_get(shape, "m") ?? empty_obj()
+            let o = std.json.object()
+            for pair in j_entries(members) {
+                let name = pair.0
+                let member = pair.1
+                if j_has(member, "l") { continue }
+                let .Some(mv) = j_get(value, name) else { continue }
+                let wire_name = j_str_field(member, "j") ?? name.clone()
+                let ms = j_str_field(member, "s")
+                let encoded = match ms {
+                    .Some(sc) if sc == "T" => scalar_in("T", mv, j_str_field(member, "tf"), "json"),
+                    _ => smithy_to_json(shapes, ms, mv),
+                }
+                o.push(wire_name, encoded)
+            }
+            o.finish()
+        }
+    }
+}
+
+fn smithy_from_json(shapes: std.json.Value, ref_opt: Option<str>, value: std.json.Value, flat: bool = false) -> std.json.Value {
+    if value.is_null() { return value.clone() }
+    if ref_opt is .None { return empty_obj() }
+    match shape_of(shapes, ref_opt) {
+        .None => scalar_out("", value),
+        .Scalar(code) => scalar_out(code, value),
+        .Complex(shape) => {
+            if is_marker(value) { return value.clone() }
+            let t = j_str_field(shape, "t") ?? ""
+            if t == "l" {
+                let item_ref = j_str_field(shape, "i")
+                if value.is_array() {
+                    let out: Vec<std.json.Value> = []
+                    for item in j_items(value) {
+                        out.push(smithy_from_json(shapes, item_ref, item, false))
+                    }
+                    return tm.json_list(out)
+                }
+                let shape_flat = (j_u64_field(shape, "f") ?? 0u64) == 1u64
+                if (flat || shape_flat) && (value.is_object() || value.as_str() is .Some(_)) {
+                    return tm.json_list([smithy_from_json(shapes, item_ref, value, false)])
+                }
+                if value.as_str() is .Some(s) {
+                    if s.is_empty() { return empty_list() }
+                }
+                if value.is_object() {
+                    let entries = j_entries(value)
+                    let want = j_str_field(shape, "x") ?? "member"
+                    if entries.len() == 1u64 && entries[0u64].0 == want {
+                        let inner = entries[0u64].1
+                        let list: Vec<std.json.Value> = if inner.is_array() { j_items(inner) } else { [inner.clone()] }
+                        let out: Vec<std.json.Value> = []
+                        for item in list {
+                            out.push(smithy_from_json(shapes, item_ref, item, false))
+                        }
+                        return tm.json_list(out)
+                    }
+                }
+                return value.clone()
+            }
+            if t == "m" {
+                let val_ref = j_str_field(shape, "v")
+                let o = std.json.object()
+                let entry_list: Option<Vec<std.json.Value>> = if value.is_array() {
+                    .Some(j_items(value))
+                } else {
+                    match j_get(value, "entry") {
+                        .Some(ev) if ev.is_array() => .Some(j_items(ev)),
+                        _ => .None,
+                    }
+                }
+                match entry_list {
+                    .Some(entries) => {
+                        for entry in entries {
+                            let k = j_str_field(entry, "key") ?? (j_str_field(entry, "Key") ?? "")
+                            let raw_v = match j_get(entry, "value") {
+                                .Some(x) => x,
+                                .None => j_get(entry, "Value") ?? j_null(),
+                            }
+                            o.push(k, smithy_from_json(shapes, val_ref, raw_v, false))
+                        }
+                    }
+                    .None => {
+                        for pair in j_entries(value) {
+                            o.push(pair.0, smithy_from_json(shapes, val_ref, pair.1, false))
+                        }
+                    }
+                }
+                return o.finish()
+            }
+            if value.as_str() is .Some(s) {
+                if s.is_empty() { return empty_obj() }
+            }
+            if !value.is_object() { return value.clone() }
+            let members = j_get(shape, "m") ?? empty_obj()
+            let o = std.json.object()
+            for pair in j_entries(members) {
+                let name = pair.0
+                let member = pair.1
+                let jname = j_str_field(member, "j") ?? name.clone()
+                let found: Option<std.json.Value> = match j_get(value, jname) {
+                    .Some(v) if !v.is_null() => .Some(v),
+                    _ => match j_get(value, name) {
+                        .Some(v) if !v.is_null() => .Some(v),
+                        _ => match j_str_field(member, "x") {
+                            .Some(xn) => j_get(value, xn),
+                            .None => .None,
+                        },
+                    },
+                }
+                if found is .Some(fv) {
+                    let mf = (j_u64_field(member, "f") ?? 0u64) == 1u64
+                    o.push(name, smithy_from_json(shapes, j_str_field(member, "s"), fv, mf))
+                }
+            }
+            o.finish()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML (secret-safe via `WireBuf` + `tm.Secrets.transform(id, "xml_escape")`)
+// ---------------------------------------------------------------------------
+
+priv fn push_open_tag(mut wb: WireBuf, tag: str, ns: Option<str>) {
+    wb.push_str("<")
+    wb.push_str(tag)
+    if ns is .Some(uri) {
+        wb.push_str(" xmlns=\"")
+        wb.push_str(uri)
+        wb.push_str("\"")
+    }
+    wb.push_str(">")
+}
+
+fn xml_of_into(
+    mut wb: WireBuf,
+    shapes: std.json.Value,
+    ref_opt: Option<str>,
+    value: std.json.Value,
+    name: str,
+    ns: Option<str>,
+) needs { tm.Secrets } {
+    if value.is_null() { return }
+    match shape_of(shapes, ref_opt) {
+        .None => {
+            push_open_tag(mut wb, name, ns)
+            push_xml_escaped_wire(mut wb, scalar_in("", value, .None, "xml"))
+            wb.push_str("</$name>")
+        }
+        .Scalar(code) => {
+            push_open_tag(mut wb, name, ns)
+            push_xml_escaped_wire(mut wb, scalar_in(code, value, .None, "xml"))
+            wb.push_str("</$name>")
+        }
+        .Complex(shape) => {
+            let t = j_str_field(shape, "t") ?? ""
+            if t == "l" {
+                let item_ref = j_str_field(shape, "i")
+                let item_name = j_str_field(shape, "x") ?? "member"
+                let list: Vec<std.json.Value> = if value.is_array() { j_items(value) } else { [value.clone()] }
+                push_open_tag(mut wb, name, ns)
+                for item in list {
+                    xml_of_into(mut wb, shapes, item_ref, item, item_name, .None)
+                }
+                wb.push_str("</$name>")
+                return
+            }
+            if t == "m" {
+                let kx = j_str_field(shape, "kx") ?? "key"
+                let vx = j_str_field(shape, "vx") ?? "value"
+                let val_ref = j_str_field(shape, "v")
+                push_open_tag(mut wb, name, ns)
+                for pair in j_entries(value) {
+                    wb.push_str("<entry>")
+                    xml_of_into(mut wb, shapes, .Some("S"), j_str(pair.0), kx, .None)
+                    xml_of_into(mut wb, shapes, val_ref, pair.1, vx, .None)
+                    wb.push_str("</entry>")
+                }
+                wb.push_str("</$name>")
+                return
+            }
+            let members = j_get(shape, "m") ?? empty_obj()
+            push_open_tag(mut wb, name, ns)
+            for pair in j_entries(members) {
+                let mname = pair.0
+                let info = pair.1
+                if j_str_field(info, "l") is .Some(loc) {
+                    if loc != "payload" { continue }
+                }
+                let .Some(mv) = j_get(value, mname) else { continue }
+                let element = j_str_field(info, "x") ?? mname.clone()
+                let ms = j_str_field(info, "s")
+                let mf = (j_u64_field(info, "f") ?? 0u64) == 1u64
+                if mf {
+                    if shape_of(shapes, ms) is .Complex(target) {
+                        if (j_str_field(target, "t") ?? "") == "l" {
+                            let item_ref = j_str_field(target, "i")
+                            for item in j_items(mv) {
+                                xml_of_into(mut wb, shapes, item_ref, item, element, .None)
+                            }
+                            continue
+                        }
+                    }
+                }
+                if ms is .Some(sc) {
+                    if sc == "T" {
+                        let tv = scalar_in("T", mv, j_str_field(info, "tf"), "xml")
+                        wb.push_str("<$element>")
+                        push_xml_escaped_wire(mut wb, tv)
+                        wb.push_str("</$element>")
+                        continue
+                    }
+                }
+                xml_of_into(mut wb, shapes, ms, mv, element, .None)
+            }
+            wb.push_str("</$name>")
+        }
+    }
+}
+
+fn smithy_xml_of(shapes: std.json.Value, ref_opt: Option<str>, value: std.json.Value, name: str, ns: Option<str>) -> std.json.Value needs { tm.Secrets } {
+    let wb = WireBuf.new()
+    xml_of_into(mut wb, shapes, ref_opt, value, name, ns)
+    wb.finish()
+}
+
+fn smithy_from_xml(
+    shapes: std.json.Value,
+    ref_opt: Option<str>,
+    node_opt: Option<XmlNode>,
+    flattened: Option<Vec<XmlNode>>,
+) -> Option<std.json.Value> {
+    if ref_opt is .None { return .Some(empty_obj()) }
+    if node_opt is .None && flattened is .None { return .None }
+    match shape_of(shapes, ref_opt) {
+        .None => match node_opt {
+            .Some(n) => .Some(scalar_out("", j_str(n.text))),
+            .None => .None,
+        },
+        .Scalar(code) => match node_opt {
+            .Some(n) => .Some(scalar_out(code, j_str(n.text))),
+            .None => .None,
+        },
+        .Complex(shape) => {
+            let t = j_str_field(shape, "t") ?? ""
+            if t == "l" {
+                let item_ref = j_str_field(shape, "i")
+                let item_name = j_str_field(shape, "x") ?? "member"
+                let nodes = match flattened {
+                    .Some(fs) => fs,
+                    .None => match node_opt {
+                        .Some(n) => xml_children(n, item_name),
+                        .None => [],
+                    },
+                }
+                let out: Vec<std.json.Value> = []
+                for item in nodes {
+                    if smithy_from_xml(shapes, item_ref, .Some(item.clone()), .None) is .Some(v) {
+                        out.push(v)
+                    }
+                }
+                return .Some(tm.json_list(out))
+            }
+            if t == "m" {
+                let kx = j_str_field(shape, "kx") ?? "key"
+                let vx = j_str_field(shape, "vx") ?? "value"
+                let val_ref = j_str_field(shape, "v")
+                let nodes = match flattened {
+                    .Some(fs) => fs,
+                    .None => match node_opt {
+                        .Some(n) => xml_children(n, "entry"),
+                        .None => [],
+                    },
+                }
+                let o = std.json.object()
+                for entry in nodes {
+                    let k = xml_text_of(entry, kx) ?? ""
+                    let vnode = xml_child(entry, vx)
+                    let v = smithy_from_xml(shapes, val_ref, vnode, .None) ?? j_null()
+                    o.push(k, v)
+                }
+                return .Some(o.finish())
+            }
+            let .Some(node) = node_opt else { return .Some(empty_obj()) }
+            let members = j_get(shape, "m") ?? empty_obj()
+            let o = std.json.object()
+            for pair in j_entries(members) {
+                let mname = pair.0
+                let info = pair.1
+                if j_str_field(info, "l") is .Some(loc) {
+                    if loc != "payload" { continue }
+                }
+                let element = j_str_field(info, "x") ?? mname.clone()
+                let ms = j_str_field(info, "s")
+                let mf = (j_u64_field(info, "f") ?? 0u64) == 1u64
+                if mf {
+                    if shape_of(shapes, ms) is .Complex(target) {
+                        let tt = j_str_field(target, "t") ?? ""
+                        if tt == "l" || tt == "m" {
+                            let items = xml_children(node, element)
+                            if !items.is_empty() {
+                                if smithy_from_xml(shapes, ms, .None, .Some(items)) is .Some(v) {
+                                    o.push(mname, v)
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+                let found: Option<XmlNode> = match xml_child(node, element) {
+                    .Some(c) => .Some(c),
+                    .None => xml_child(node, lower_first_str(element)),
+                }
+                if found is .Some(fn_) {
+                    if smithy_from_xml(shapes, ms, .Some(fn_), .None) is .Some(v) {
+                        o.push(mname, v)
+                    }
+                }
+            }
+            .Some(o.finish())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query forms (`awsQuery` and `ec2Query`)
+// ---------------------------------------------------------------------------
+
+fn form_of(
+    shapes: std.json.Value,
+    ref_opt: Option<str>,
+    value: std.json.Value,
+    prefix: str,
+    ec2: bool,
+    mut out: Vec<(str, std.json.Value)>,
+) needs { tm.Secrets } {
+    if value.is_null() { return }
+    match shape_of(shapes, ref_opt) {
+        .None => out.push((prefix.clone(), scalar_in("", value, .None, "query"))),
+        .Scalar(code) => out.push((prefix.clone(), scalar_in(code, value, .None, "query"))),
+        .Complex(shape) => {
+            let t = j_str_field(shape, "t") ?? ""
+            if t == "l" {
+                let items: Vec<std.json.Value> = if value.is_array() { j_items(value) } else { [value.clone()] }
+                if items.is_empty() && !ec2 {
+                    out.push((prefix.clone(), j_str("")))
+                }
+                let item_ref = j_str_field(shape, "i")
+                let shape_flat = (j_u64_field(shape, "f") ?? 0u64) == 1u64
+                let item_x = j_str_field(shape, "x") ?? "member"
+                for i in 0u64..items.len() {
+                    let idx = i + 1u64
+                    let sub = if ec2 || shape_flat { "$prefix.$idx" } else { "$prefix.$item_x.$idx" }
+                    form_of(shapes, item_ref, items[i], sub, ec2, mut out)
+                }
+                return
+            }
+            if t == "m" {
+                let shape_flat = (j_u64_field(shape, "f") ?? 0u64) == 1u64
+                let kx = j_str_field(shape, "kx") ?? "key"
+                let vx = j_str_field(shape, "vx") ?? "value"
+                let val_ref = j_str_field(shape, "v")
+                let entries = j_entries(value)
+                for i in 0u64..entries.len() {
+                    let idx = i + 1u64
+                    let entry = if shape_flat { "$prefix.$idx" } else { "$prefix.entry.$idx" }
+                    out.push(("$entry.$kx", j_str(entries[i].0)))
+                    form_of(shapes, val_ref, entries[i].1, "$entry.$vx", ec2, mut out)
+                }
+                return
+            }
+            let members = j_get(shape, "m") ?? empty_obj()
+            for pair in j_entries(members) {
+                let mname = pair.0
+                let info = pair.1
+                let .Some(mv) = j_get(value, mname) else { continue }
+                let name = if ec2 {
+                    match j_str_field(info, "q") {
+                        .Some(q) => q,
+                        .None => match j_str_field(info, "x") {
+                            .Some(x) => capitalize_str(x),
+                            .None => mname.clone(),
+                        },
+                    }
+                } else {
+                    j_str_field(info, "x") ?? mname.clone()
+                }
+                let key = if prefix.is_empty() { name } else { "$prefix.$name" }
+                let ms = j_str_field(info, "s")
+                let mf = (j_u64_field(info, "f") ?? 0u64) == 1u64
+                if !ec2 && mf {
+                    if shape_of(shapes, ms) is .Complex(target) {
+                        if (j_str_field(target, "t") ?? "") == "l" {
+                            let item_ref = j_str_field(target, "i")
+                            let items = j_items(mv)
+                            for i in 0u64..items.len() {
+                                let idx = i + 1u64
+                                form_of(shapes, item_ref, items[i], "$key.$idx", ec2, mut out)
+                            }
+                            continue
+                        }
+                    }
+                }
+                form_of(shapes, ms, mv, key, ec2, mut out)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP bindings (`restJson1` and `restXml`)
+// ---------------------------------------------------------------------------
+
+priv fn labelled_uri(uri: str, input_shape: Option<std.json.Value>, input: std.json.Value) -> (str, Vec<(str, str)>) fails { tm.DriverError } {
+    let (path_tpl, query_tpl) = match str_find_byte(uri, 63u8, 0u64) {
+        .Some(q) => (str_slice(uri, 0u64, q), str_slice(uri, q + 1u64, uri.len())),
+        .None => (uri.clone(), ""),
+    }
+    let members = match input_shape {
+        .Some(s) => j_get(s, "m") ?? empty_obj(),
+        .None => empty_obj(),
+    }
+    let filled = ""
+    let n = path_tpl.len()
+    let i = 0u64
+    while i < n {
+        let open_opt = str_find_byte(path_tpl, 123u8, i)
+        let .Some(open) = open_opt else {
+            filled.push(str_slice(path_tpl, i, n))
+            break
+        }
+        filled.push(str_slice(path_tpl, i, open))
+        let .Some(close) = str_find_byte(path_tpl, 125u8, open + 1u64) else {
+            filled.push(str_slice(path_tpl, open, n))
+            break
+        }
+        let raw_label = str_slice(path_tpl, open + 1u64, close)
+        let greedy = raw_label.ends_with("+")
+        let label = if greedy { str_slice(raw_label, 0u64, raw_label.len() - 1u64) } else { raw_label }
+        let found_val: Option<std.json.Value> = .None
+        for pair in j_entries(members) {
+            let loc = j_str_field(pair.1, "l") ?? ""
+            let lname = j_str_field(pair.1, "n") ?? pair.0.clone()
+            if loc == "label" && lname == label {
+                found_val = j_get(input, pair.0)
+                break
+            }
+        }
+        let .Some(val) = found_val else {
+            fail tm.DriverError.msg("the label $label of $uri has no value")
+        }
+        if val.is_null() {
+            fail tm.DriverError.msg("the label $label of $uri has no value")
+        }
+        let text = j_to_string(val)
+        if greedy {
+            let segs: Vec<str> = []
+            for seg in text.split("/") {
+                segs.push(uri_encode(seg, false))
+            }
+            filled.push(std.text.join(segs, "/"))
+        } else {
+            filled.push(uri_encode(text, false))
+        }
+        i = close + 1u64
+    }
+    let literal: Vec<(str, str)> = []
+    for part in query_tpl.split("&") {
+        if part.is_empty() { continue }
+        match str_find_byte(part, 61u8, 0u64) {
+            .Some(eq) => literal.push((str_slice(part, 0u64, eq), str_slice(part, eq + 1u64, part.len()))),
+            .None => literal.push((part.clone(), "")),
+        }
+    }
+    (filled, literal)
+}
+
+priv fn has_hdr(headers: Vec<(str, std.json.Value)>, lower: str) -> bool {
+    for h in headers {
+        if h.0 == lower { return true }
+    }
+    false
+}
+
+priv fn put_hdr(mut headers: Vec<(str, std.json.Value)>, lower: str, val: std.json.Value) {
+    for i in 0u64..headers.len() {
+        if headers[i].0 == lower {
+            headers[i] = (lower.clone(), val.clone())
+            return
+        }
+    }
+    headers.push((lower.clone(), val.clone()))
+}
+
+fn rest_request(
+    service: std.json.Value,
+    op: std.json.Value,
+    shapes: std.json.Value,
+    input: std.json.Value,
+) -> RawRequest needs { tm.Secrets } fails { tm.DriverError } {
+    let proto = j_str_field(service, "p") ?? ""
+    let op_n = j_str_field(op, "n") ?? ""
+    let op_i = j_str_field(op, "i")
+    let h = j_get(op, "h") ?? empty_obj()
+    let method = j_str_field(h, "m") ?? "GET"
+    let uri = j_str_field(h, "u") ?? "/"
+
+    let input_shape_opt: Option<std.json.Value> = match shape_of(shapes, op_i) {
+        .Complex(s) => .Some(s),
+        _ => .None,
+    }
+    let (path, literal) = labelled_uri(uri, input_shape_opt, input)?
+    let query = literal
+    let headers: Vec<(str, std.json.Value)> = []
+    let payload: Option<(str, std.json.Value, std.json.Value)> = .None
+    let body_obj = std.json.object()
+    let has_body = false
+
+    let members = match input_shape_opt {
+        .Some(s) => j_get(s, "m") ?? empty_obj(),
+        .None => empty_obj(),
+    }
+    for pair in j_entries(members) {
+        let mname = pair.0
+        let info = pair.1
+        let .Some(value) = j_get(input, mname) else { continue }
+        if value.is_null() { continue }
+        let loc = j_str_field(info, "l") ?? ""
+        let ln = j_str_field(info, "n") ?? ""
+        let ms = j_str_field(info, "s")
+        let tf = j_str_field(info, "tf")
+        if loc == "query" {
+            let is_list = match shape_of(shapes, ms) {
+                .Complex(t) => (j_str_field(t, "t") ?? "") == "l",
+                _ => false,
+            }
+            if is_list {
+                let item_code = match shape_of(shapes, ms) {
+                    .Complex(t) => j_str_field(t, "i") ?? "S",
+                    _ => "S",
+                }
+                for item in j_items(value) {
+                    query.push((ln.clone(), j_to_string(scalar_in(item_code, item, tf, "query"))))
+                }
+            } else {
+                query.push((ln, j_to_string(scalar_in(ms ?? "S", value, tf, "query"))))
+            }
+        } else if loc == "qmap" {
+            for qp in j_entries(value) {
+                query.push((qp.0.clone(), j_to_string(qp.1)))
+            }
+        } else if loc == "header" {
+            let is_list = match shape_of(shapes, ms) {
+                .Complex(t) => (j_str_field(t, "t") ?? "") == "l",
+                _ => false,
+            }
+            let hv: std.json.Value = if is_list {
+                let parts: Vec<str> = []
+                for item in j_items(value) { parts.push(j_to_string(item)) }
+                j_str(std.text.join(parts, ","))
+            } else if is_marker(value) {
+                value.clone()
+            } else if (ms ?? "") == "T" {
+                let fmt: Option<str> = match tf { .Some(f) => .Some(f), .None => .Some("http-date") }
+                j_str(j_to_string(scalar_in("T", value, fmt, "header")))
+            } else {
+                j_str(j_to_string(value))
+            }
+            put_hdr(mut headers, ascii_lower_str(ln), hv)
+        } else if loc == "prefix" {
+            for hp in j_entries(value) {
+                let hv = if is_marker(hp.1) { hp.1.clone() } else { j_str(j_to_string(hp.1)) }
+                put_hdr(mut headers, ascii_lower_str("$ln${hp.0}"), hv)
+            }
+        } else if loc == "payload" {
+            payload = .Some((mname.clone(), info.clone(), value))
+        } else if loc != "label" {
+            body_obj.push(mname, value)
+            has_body = true
+        }
+    }
+
+    let body_wire = j_str("")
+    let content_type: Option<str> = .None
+    if payload is .Some(pl) {
+        let pmember = pl.0
+        let pinfo = pl.1
+        let pval = pl.2
+        let ps = j_str_field(pinfo, "s")
+        let target_struct: Option<std.json.Value> = match shape_of(shapes, ps) {
+            .Complex(t) if (j_str_field(t, "t") ?? "") == "s" => .Some(t),
+            _ => .None,
+        }
+        match target_struct {
+            .Some(target) => {
+                if proto == "restXml" {
+                    let root_name = j_str_field(pinfo, "x") ?? (j_str_field(target, "x") ?? pmember)
+                    let ns: Option<str> = match j_str_field(target, "ns") { .Some(n) => .Some(n), .None => j_str_field(service, "ns") }
+                    body_wire = smithy_xml_of(shapes, ps, pval, root_name, ns)
+                    content_type = .Some("application/xml")
+                } else {
+                    body_wire = encode_json_body(smithy_to_json(shapes, ps, pval))
+                    content_type = .Some("application/json")
+                }
+            }
+            .None => {
+                let pcode = ps ?? ""
+                if is_marker(pval) {
+                    body_wire = pval.clone()
+                } else {
+                    body_wire = j_str(j_to_string(pval))
+                }
+                content_type = .Some(if pcode == "S" { "text/plain" } else { "application/octet-stream" })
+            }
+        }
+    } else if has_body {
+        let built = body_obj.finish()
+        if proto == "restXml" {
+            let root_name = match input_shape_opt {
+                .Some(s) => j_str_field(s, "x") ?? "${op_n}Request",
+                .None => "${op_n}Request",
+            }
+            let ns: Option<str> = match input_shape_opt {
+                .Some(s) => match j_str_field(s, "ns") { .Some(n) => .Some(n), .None => j_str_field(service, "ns") },
+                .None => j_str_field(service, "ns"),
+            }
+            body_wire = smithy_xml_of(shapes, op_i, built, root_name, ns)
+            content_type = .Some("application/xml")
+        } else {
+            body_wire = encode_json_body(smithy_to_json(shapes, op_i, built))
+            content_type = .Some("application/json")
+        }
+    } else if proto == "restJson1" && (method == "POST" || method == "PUT" || method == "PATCH") {
+        body_wire = j_str("{}")
+        content_type = .Some("application/json")
+    }
+
+    if content_type is .Some(ct) {
+        if !has_hdr(headers, "content-type") {
+            put_hdr(mut headers, "content-type", j_str(ct))
+        }
+    }
+    if proto == "restJson1" && (j_str_field(service, "e") ?? "") == "apigateway" && !has_hdr(headers, "accept") {
+        put_hdr(mut headers, "accept", j_str("application/json"))
+    }
+    RawRequest { method, path, query, headers, body: body_wire }
+}
+
+priv fn parse_json_or_fail(text: str, what: str) -> std.json.Value fails { tm.DriverError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail tm.DriverError.msg("invalid JSON in $what: ${e.format()}"),
+    }
+}
+
+fn rest_output(
+    service: std.json.Value,
+    op: std.json.Value,
+    shapes: std.json.Value,
+    resp: tm.HttpResponse,
+    text: str,
+) -> std.json.Value fails { tm.DriverError } {
+    let proto = j_str_field(service, "p") ?? ""
+    let op_o = j_str_field(op, "o")
+    let .Complex(shape) = shape_of(shapes, op_o) else { return empty_obj() }
+    let members = j_get(shape, "m") ?? empty_obj()
+    let out = empty_obj()
+    let body_members = false
+    let trimmed = text.trim()
+
+    for pair in j_entries(members) {
+        let mname = pair.0
+        let info = pair.1
+        let loc = j_str_field(info, "l") ?? ""
+        let ln = j_str_field(info, "n") ?? ""
+        let ms = j_str_field(info, "s")
+        if loc == "header" {
+            if resp_header(resp.headers, ln) is .Some(hv) {
+                out = j_set(out, mname, scalar_out(ms ?? "S", j_str(hv)))
+            }
+        } else if loc == "prefix" {
+            let p_lower = ascii_lower_str(ln)
+            let found = std.json.object()
+            for rh in resp.headers {
+                if ascii_lower_str(rh.0).starts_with(p_lower) {
+                    found.push(str_slice(rh.0, ln.len(), rh.0.len()), j_str(rh.1))
+                }
+            }
+            out = j_set(out, mname, found.finish())
+        } else if loc == "status" {
+            out = j_set(out, mname, tm.json_u64(resp.status.to_u64()))
+        } else if loc == "payload" {
+            let is_struct = match shape_of(shapes, ms) {
+                .Complex(t) => (j_str_field(t, "t") ?? "") == "s",
+                _ => false,
+            }
+            if is_struct {
+                if !trimmed.is_empty() {
+                    let val = if proto == "restXml" && !trimmed.starts_with("{") {
+                        smithy_from_xml(shapes, ms, parse_xml(text)?, .None) ?? empty_obj()
+                    } else {
+                        smithy_from_json(shapes, ms, parse_json_or_fail(text, "response payload")?, false)
+                    }
+                    out = j_set(out, mname, val)
+                }
+            } else {
+                out = j_set(out, mname, j_str(text))
+            }
+        } else {
+            body_members = true
+        }
+    }
+
+    if body_members && !trimmed.is_empty() {
+        let parsed = if proto == "restXml" && !trimmed.starts_with("{") {
+            smithy_from_xml(shapes, op_o, parse_xml(text)?, .None) ?? empty_obj()
+        } else {
+            smithy_from_json(shapes, op_o, parse_json_or_fail(text, "response body")?, false)
+        }
+        for pair in j_entries(parsed) {
+            if !j_has(out, pair.0) {
+                if j_get(members, pair.0) is .Some(minfo) {
+                    if !j_has(minfo, "l") {
+                        out = j_set(out, pair.0, pair.1)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Calling an operation
+// ---------------------------------------------------------------------------
+
+priv fn host_prefix_of(op: std.json.Value, input: std.json.Value) -> Option<str> fails { tm.DriverError } {
+    let .Some(hp) = j_str_field(op, "hp") else { return .None }
+    let op_n = j_str_field(op, "n") ?? ""
+    let out = ""
+    let n = hp.len()
+    let i = 0u64
+    while i < n {
+        let .Some(open) = str_find_byte(hp, 123u8, i) else {
+            out.push(str_slice(hp, i, n))
+            break
+        }
+        out.push(str_slice(hp, i, open))
+        let .Some(close) = str_find_byte(hp, 125u8, open + 1u64) else {
+            out.push(str_slice(hp, open, n))
+            break
+        }
+        let member = str_slice(hp, open + 1u64, close)
+        let val_opt = j_get(input, member)
+        let val_str = match val_opt {
+            .Some(v) if !v.is_null() => j_to_string(v),
+            _ => "",
+        }
+        if !is_valid_host_label(val_str) {
+            let shown = match val_opt { .Some(v) => v.encode(), .None => "null" }
+            fail tm.DriverError.msg("the host label $member of $op_n is $shown, which isn't a label of a host")
+        }
+        out.push(val_str)
+        i = close + 1u64
+    }
+    .Some(out)
+}
+
+/// Invoke one compiled Smithy operation.
+fn invoke(
+    api: Api,
+    service: std.json.Value,
+    op: std.json.Value,
+    shapes: std.json.Value,
+    input: std.json.Value,
+    given: SendOptions,
+) -> std.json.Value needs { tm.Env, tm.Http, tm.Crypto, tm.Clock, tm.Secrets } fails { tm.DriverError } {
+    let proto = j_str_field(service, "p") ?? ""
+    let svc_k = j_str_field(service, "k") ?? ""
+    let op_n = j_str_field(op, "n") ?? ""
+    let op_i = j_str_field(op, "i")
+    let op_o = j_str_field(op, "o")
+    let opts = given.clone()
+    if host_prefix_of(op, input)? is .Some(hp) {
+        opts.host_prefix = .Some(hp)
+    }
+
+    if proto == "awsJson1_0" || proto == "awsJson1_1" {
+        let ver = if proto == "awsJson1_0" { "1.0" } else { "1.1" }
+        let target = j_str_field(service, "t") ?? ""
+        let payload_val = smithy_to_json(shapes, op_i, input)
+        let payload = if payload_val.is_null() { empty_obj() } else { payload_val }
+        let req = RawRequest {
+            method: "POST",
+            path: "/",
+            query: [],
+            headers: [
+                ("content-type", j_str("application/x-amz-json-$ver")),
+                ("x-amz-target", j_str("$target.$op_n")),
+            ],
+            body: encode_json_body(payload),
+        }
+        let reply = api_send(api, service, op_n, req, opts)?
+        if reply.text.trim().is_empty() {
+            return empty_obj()
+        }
+        let parsed = parse_json_or_fail(reply.text, "$svc_k.$op_n")?
+        return smithy_from_json(shapes, op_o, parsed, false)
+    }
+
+    if proto == "awsQuery" || proto == "ec2Query" {
+        let ec2 = proto == "ec2Query"
+        let ver = j_str_field(service, "v") ?? ""
+        let pairs: Vec<(str, std.json.Value)> = [
+            ("Action", j_str(op_n)),
+            ("Version", j_str(ver)),
+        ]
+        form_of(shapes, op_i, input, "", ec2, mut pairs)
+        let headers: Vec<(str, std.json.Value)> = [
+            ("content-type", j_str("application/x-www-form-urlencoded; charset=utf-8")),
+        ]
+        if !ec2 {
+            headers.push(("accept", j_str("application/json")))
+        }
+        let req = RawRequest {
+            method: "POST",
+            path: "/",
+            query: [],
+            headers,
+            body: encode_form_wire(pairs),
+        }
+        let reply = api_send(api, service, op_n, req, opts)?
+        let trimmed = reply.text.trim()
+        if trimmed.is_empty() { return empty_obj() }
+        if ec2 {
+            if trimmed.starts_with("{") {
+                return smithy_from_json(shapes, op_o, parse_json_or_fail(reply.text, "$svc_k.$op_n")?, false)
+            }
+            return smithy_from_xml(shapes, op_o, parse_xml(reply.text)?, .None) ?? empty_obj()
+        }
+        let parsed = parse_json_or_fail(reply.text, "$svc_k.$op_n")?
+        let answer = j_get(parsed, "${op_n}Response") ?? parsed
+        let result = j_get(answer, "${op_n}Result") ?? empty_obj()
+        return smithy_from_json(shapes, op_o, result, false)
+    }
+
+    if proto == "restJson1" || proto == "restXml" {
+        let req = rest_request(service, op, shapes, input)?
+        if (j_u64_field(op, "ck") ?? 0u64) == 1u64 {
+            let digest_hex = if is_empty_wire_body(req.body) {
+                EMPTY_SHA256
+            } else {
+                tm.Crypto.sha256_value(req.body)?
+            }
+            let .Some(digest_b64) = hex_to_base64(digest_hex) else {
+                fail tm.DriverError.msg("invalid hex digest from sha256_value for $op_n")
+            }
+            put_hdr(mut req.headers, "x-amz-sdk-checksum-algorithm", j_str("SHA256"))
+            put_hdr(mut req.headers, "x-amz-checksum-sha256", j_str(digest_b64))
+        }
+        if svc_k == "s3" {
+            opts.bucket = j_str_field(input, "Bucket")
+        }
+        let reply = api_send(api, service, op_n, req, opts)?
+        if opts.strict_page {
+            if proto != "restJson1" || reply.response.status != 200u16 {
+                fail tm.DriverError.msg("expected a complete JSON page")
+            }
+            return parse_json_or_fail(reply.text, "$svc_k.$op_n")?
+        }
+        return rest_output(service, op, shapes, reply.response, reply.text)?
+    }
+
+    fail tm.DriverError.msg("the aws plugin can't speak the protocol $proto of $svc_k")
+}

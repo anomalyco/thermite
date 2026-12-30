@@ -1,0 +1,594 @@
+/// In-memory unit tests for the `github` plugin against fake `tm.*` layers.
+namespace github
+
+priv enum QueuedHttp {
+    Resp { status: u64, headers: Vec<(str, str)>, body: str }
+    Err { code: str, message: str }
+}
+
+priv struct FakeState {
+    next_secret: u64
+    now_ms: u64
+    sleeps: Vec<u64>
+    env: Map<str, str>
+    env_secrets: Map<str, u64>
+    queue: Vec<QueuedHttp>
+    q_idx: u64
+    requests: Vec<tm.HttpRequest>
+    secret_ops: Vec<str>
+    sealed_calls: Vec<std.json.Value>
+}
+
+priv service FakeCtl {
+    fn set_env(name: str, val: str)
+    fn set_env_secret(name: str, id: u64)
+    fn push_resp(status: u64, headers: Vec<(str, str)>, body: str)
+    fn push_err(code: str, message: str)
+    fn requests() -> Vec<tm.HttpRequest>
+    fn sleeps() -> Vec<u64>
+    fn secret_ops() -> Vec<str>
+    fn sealed_calls() -> Vec<std.json.Value>
+    fn reset_http()
+}
+
+priv layer FakeHost: tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets, FakeCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> =
+        std.sync.Shared.new_mutex(FakeState {
+            next_secret: 700u64,
+            now_ms: 1_700_000_000_000u64,
+            sleeps: [],
+            env: Map.new<str, str>(),
+            env_secrets: Map.new<str, u64>(),
+            queue: [],
+            q_idx: 0u64,
+            requests: [],
+            secret_ops: [],
+            sealed_calls: [],
+        })
+
+    fn set_env(name: str, val: str) {
+        state.with_mutex { mut st => st.env.insert(name.clone(), val.clone()) }
+    }
+
+    fn set_env_secret(name: str, id: u64) {
+        state.with_mutex { mut st => st.env_secrets.insert(name.clone(), id) }
+    }
+
+    fn push_resp(status: u64, headers: Vec<(str, str)>, body: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Resp { status, headers: headers.clone(), body: body.clone() })
+        }
+    }
+
+    fn push_err(code: str, message: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Err { code: code.clone(), message: message.clone() })
+        }
+    }
+
+    fn requests() -> Vec<tm.HttpRequest> {
+        state.with_mutex { mut st => st.requests.clone() }
+    }
+
+    fn sleeps() -> Vec<u64> {
+        state.with_mutex { mut st => st.sleeps.clone() }
+    }
+
+    fn secret_ops() -> Vec<str> {
+        state.with_mutex { mut st => st.secret_ops.clone() }
+    }
+
+    fn sealed_calls() -> Vec<std.json.Value> {
+        state.with_mutex { mut st => st.sealed_calls.clone() }
+    }
+
+    fn reset_http() {
+        state.with_mutex { mut st =>
+            st.queue = []
+            st.q_idx = 0u64
+            st.requests = []
+            st.sleeps = []
+            st.secret_ops = []
+            st.sealed_calls = []
+        }
+    }
+
+    fn fetch(req: tm.HttpRequest) -> tm.HttpResponse fails { tm.DriverError } {
+        let item: Option<QueuedHttp> = state.with_mutex { mut st =>
+            st.requests.push(req.clone())
+            if st.q_idx < st.queue.len() {
+                let q = st.queue[st.q_idx].clone()
+                st.q_idx += 1u64
+                .Some(q)
+            } else {
+                .None
+            }
+        }
+        match item {
+            .Some(.Resp { status, headers, body }) => tm.HttpResponse {
+                status: status.to_u16(),
+                headers,
+                body: tm.json_str(body),
+            },
+            .Some(.Err { code, message }) => fail tm.DriverError.new(code, message),
+            .None => tm.HttpResponse { status: 200u16, headers: [], body: tm.json_str("{}") },
+        }
+    }
+
+    fn get(name: str) -> Option<str> fails { tm.DriverError } {
+        state.with_mutex { mut st => st.env.lookup_str(name) }
+    }
+
+    fn get_secret(name: str) -> Option<tm.Secret> fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            match st.env_secrets.lookup_str(name) {
+                .Some(id) => .Some(tm.Secret.from_id(id)),
+                .None => .None,
+            }
+        }
+    }
+
+    fn now_ms() -> u64 fails { tm.DriverError } {
+        state.with_mutex { mut st => st.now_ms }
+    }
+
+    fn sleep_ms(ms: u64) fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.sleeps.push(ms)
+            st.now_ms += ms
+        }
+    }
+
+    fn call(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        let op = tm.json_get_str(req, "op") ?? ""
+        if op == "random_bytes" {
+            let n = tm.json_get_u64(req, "len") ?? 4u64
+            let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+            for _ in 0u64..n { bs.push(0u8) }
+            return tm.json_str(std.enc.base64_str(bs, .Standard))
+        }
+        if op == "sealed_box" {
+            state.with_mutex { mut st => st.sealed_calls.push(req.clone()) }
+            return tm.json_str("c2VhbGVkLWNpcGhlcnRleHQ=")
+        }
+        fail tm.DriverError.new("unsupported_crypto_op", "unknown op: $op")
+    }
+
+    fn join(_parts: Vec<tm.SecretPart>) -> u64 {
+        state.with_mutex { mut st =>
+            let id = st.next_secret
+            st.next_secret += 1u64
+            st.secret_ops.push("join->$id")
+            id
+        }
+    }
+
+    fn transform(id: u64, op: str) -> u64 {
+        state.with_mutex { mut st =>
+            let out = st.next_secret
+            st.next_secret += 1u64
+            st.secret_ops.push("$op($id)->$out")
+            out
+        }
+    }
+}
+
+priv fn j(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn hdr(req: tm.HttpRequest, name: str) -> std.json.Value {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return h.1.clone()
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn body_val(req: tm.HttpRequest) -> std.json.Value {
+    req.body.clone() ?? std.json.Value.Null
+}
+
+priv fn body_json(req: tm.HttpRequest) -> std.json.Value fails { std.json.Bad } {
+    let s = body_val(req).as_str() ?? "null"
+    std.json.Value.parse(s)?
+}
+
+test "github pure plan validates repo, label, file, and variable (no services needed)" {
+    // Repository: valid + known outputs preserved when name unchanged; cleared on rename.
+    let kept = plan(j(r#"{
+      "type":"github.Repository",
+      "prior":{"inputs":{"name":"app","autoInit":true},"outputs":{"name":"app","fullName":"acme/app","htmlUrl":"https://github.com/acme/app","id":1}},
+      "props":{"name":"app","autoInit":true,"topics":["rust","web-2"]}
+    }"#)?)
+    assert kept.get("outputs")?.get("fullName")?.as_str() == .Some("acme/app")
+    assert kept.get("outputs")?.get_view("id") is .None
+
+    let renamed = plan(j(r#"{
+      "type":"github.Repository",
+      "prior":{"inputs":{"name":"app"},"outputs":{"name":"app","fullName":"acme/app"}},
+      "props":{"name":"app2"}
+    }"#)?)
+    assert renamed.get("outputs")?.get_view("name") is .None
+
+    // Bad repo name, bad topic, changed autoInit, pending autoInit allowed.
+    assert plan(j(r#"{"type":"github.Repository","prior":null,"props":{"name":"bad name"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.Repository","prior":null,"props":{"name":"ok","topics":["-bad"]}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.Repository","prior":{"inputs":{"autoInit":false}},"props":{"autoInit":true}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.Repository","prior":{"inputs":{"autoInit":false}},"props":{"autoInit":{"$pending":true}}}"#)?).get_view("refuse") is .None
+    // Prior without inputs (unfinished create intent) is ignored.
+    assert plan(j(r#"{"type":"github.Repository","prior":{"pending":true},"props":{"autoInit":true}}"#)?).get_view("refuse") is .None
+
+    // Label color and empty name.
+    let bad_col = plan(j(r##"{"type":"github.Label","prior":null,"props":{"name":"bug","color":"#FF00AA"}}"##)?)
+    assert bad_col.get("refuse")?.get("fix")?.as_str() == .Some("write it as \"ff00aa\"")
+    assert plan(j(r#"{"type":"github.Label","prior":null,"props":{"name":"   ","color":"ff00aa"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.Label","prior":null,"props":{"name":"bug","color":"ff00aa"}}"#)?).get_view("refuse") is .None
+
+    // File path traversal and >1MB content.
+    assert plan(j(r#"{"type":"github.File","prior":null,"props":{"path":"/a.txt"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.File","prior":null,"props":{"path":"a/.."}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.File","prior":null,"props":{"path":"dir/"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.File","prior":null,"props":{"path":"docs/a.md","content":"hi"}}"#)?).get_view("refuse") is .None
+
+    // Variable naming and GITHUB_ prefix.
+    let bad_var = plan(j(r#"{"type":"github.ActionsVariable","prior":null,"props":{"name":"my-var"}}"#)?)
+    assert bad_var.get("refuse")?.get("fix")?.as_str() == .Some("write it as \"MY_VAR\"")
+    assert plan(j(r#"{"type":"github.ActionsVariable","prior":null,"props":{"name":"GITHUB_FOO"}}"#)?).get_view("refuse") is .Some(_)
+    assert plan(j(r#"{"type":"github.ActionsVariable","prior":null,"props":{"name":"APP_ENV"}}"#)?).get_view("refuse") is .None
+}
+
+test "github manifest, auth chain, callerIdentity, redirects, retries, and error tags" {
+    provide { FakeHost } {
+        let m = handle(j(r#"{"fn":"manifest"}"#)?)?
+        assert tm.json_get_str(m, "name") == .Some("github")
+        assert caps() == [.Http, .Crypto, .Env, .Clock]
+
+        // Missing credentials -> E_NO_CREDENTIALS.
+        let nc = try caller_identity(j(r#"{"config":{}}"#)?)
+        if nc is .Err(e) { assert e.code == "E_NO_CREDENTIALS" } else { assert false }
+
+        // GH_TOKEN fallback, then GITHUB_TOKEN wins.
+        FakeCtl.set_env_secret("GH_TOKEN", 11u64)
+        FakeCtl.set_env("GITHUB_API_URL", "https://gh.test/")
+        FakeCtl.push_resp(200, [], r#"{"login":"octocat","id":1}"#)
+        FakeCtl.push_resp(200, [], r#"{"state":"active"}"#)
+        let id = handle(j(r#"{"fn":"identity","input":{"config":{"owner":"acme"}}}"#)?)?
+        assert tm.json_get_str(id, "login") == .Some("acme")
+        assert tm.json_get_str(id, "principal") == .Some("octocat")
+        assert tm.json_get_str(id, "via") == .Some("env GH_TOKEN")
+        let r0 = FakeCtl.requests()[0u64].clone()
+        assert hdr(r0, "authorization").encode() == r#"{"$join":["Bearer ",{"$secret":11}]}"#
+        assert hdr(r0, "x-github-api-version").as_str() == .Some("2022-11-28")
+        assert r0.redirect == .Some("manual")
+
+        // 401 -> E_CREDENTIALS_REJECTED.
+        FakeCtl.reset_http()
+        FakeCtl.set_env_secret("GITHUB_TOKEN", 12u64)
+        FakeCtl.push_resp(401, [], r#"{"message":"Bad credentials"}"#)
+        let rej = try caller_identity(j(r#"{"config":{}}"#)?)
+        if rej is .Err(e) {
+            assert e.code == "E_CREDENTIALS_REJECTED"
+            assert e.message.contains("env GITHUB_TOKEN")
+        } else {
+            assert false
+        }
+
+        // Same-origin 301 redirect followed; cross-origin 301 NOT followed.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(301, [("location", "/repositories/99")], "")
+        FakeCtl.push_resp(200, [], r#"{"id":99,"name":"new","full_name":"acme/new","html_url":"https://gh.test/acme/new"}"#)
+        let got = handle(j(r#"{"fn":"github.getRepository","input":{"config":{"owner":"acme"},"args":{"name":"old"}}}"#)?)?
+        assert got.get("name")?.as_str() == .Some("new")
+        assert FakeCtl.requests()[1u64].url.as_str() == .Some("https://gh.test/repositories/99")
+
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(301, [("location", "https://evil.test/steal")], "")
+        let cross = try handle(j(r#"{"fn":"github.getUser","input":{"config":{}}}"#)?)
+        if cross is .Err(e) { assert e.tag == "github.Invalid" } else { assert false }
+        assert FakeCtl.requests().len() == 1u64
+
+        // Rate-limit (403 x-ratelimit-remaining: 0 + x-ratelimit-reset) and busy (409) retries.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(403, [("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1700000003")], r#"{"message":"rate limit"}"#)
+        FakeCtl.push_resp(409, [], r#"{"message":"A conflicting repository operation is still in progress"}"#)
+        FakeCtl.push_resp(200, [], r#"{"login":"octocat","id":1}"#)
+        let u = query(j(r#"{"read":"github.getUser","config":{}}"#)?)?
+        assert u.get("login")?.as_str() == .Some("octocat")
+        assert FakeCtl.sleeps() == [3000u64, 500u64]
+    }
+}
+
+test "github.Repository create (org, update-only, topics, archive), unsupported drop, read flap, destroy guard, and apply retry" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("GITHUB_TOKEN", 1u64)
+
+        // Create under org with topics, update-only allowUpdateBranch, and archived: true.
+        FakeCtl.push_resp(404, [], r#"{}"#) // GET /repos/acme/site
+        FakeCtl.push_resp(200, [], r#"{"type":"Organization"}"#) // GET /users/acme
+        FakeCtl.push_resp(201, [], r#"{"id":10,"name":"site","full_name":"acme/site","html_url":"https://github.com/acme/site","private":true,"allow_update_branch":false}"#) // POST /orgs/acme/repos
+        FakeCtl.push_resp(200, [], r#"{"names":["web"]}"#) // PUT /topics
+        FakeCtl.push_resp(200, [], r#"{"id":10,"name":"site","full_name":"acme/site","html_url":"https://github.com/acme/site","allow_update_branch":true}"#) // PATCH allow_update_branch
+        FakeCtl.push_resp(200, [], r#"{"id":10,"name":"site","full_name":"acme/site","html_url":"https://github.com/acme/site","archived":true}"#) // PATCH archived
+        let res = apply(j(r#"{
+          "type":"github.Repository","op":"create","config":{"owner":"acme"},
+          "props":{"name":"site","private":true,"autoInit":true,"allowUpdateBranch":true,"topics":["web"],"archived":true}
+        }"#)?)?
+        assert res.get("physical")?.as_str() == .Some("site")
+        let reqs = FakeCtl.requests()
+        assert reqs[2u64].url.as_str() == .Some("https://api.github.com/orgs/acme/repos")
+        assert reqs[3u64].method == "PUT"
+        assert reqs[4u64].method == "PATCH"
+        assert reqs[5u64].method == "PATCH"
+
+        // Dropped boolean setting (has_wiki: true -> false) -> github.Unsupported.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(200, [], r#"{"type":"User"}"#)
+        FakeCtl.push_resp(201, [], r#"{"id":11,"name":"priv","has_wiki":false}"#)
+        let drop = try apply(j(r#"{
+          "type":"github.Repository","op":"create","config":{"owner":"me"},
+          "props":{"name":"priv","hasWiki":true}
+        }"#)?)
+        if drop is .Err(e) { assert e.tag == "github.Unsupported" } else { assert false }
+
+        // Read retries flapping hasProjects and keeps declared topic order.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":10,"name":"site","has_projects":true,"topics":["a","b"]}"#)
+        FakeCtl.push_resp(200, [], r#"{"id":10,"name":"site","has_projects":false,"topics":["a","b"]}"#)
+        let rd = read(j(r#"{
+          "type":"github.Repository","physical":"site","config":{"owner":"acme"},
+          "row":{"inputs":{"hasProjects":false,"topics":["b","a"],"description":"","autoInit":true},"outputs":{"id":10}}
+        }"#)?)?
+        assert rd.get("props")?.get("hasProjects")?.as_bool() == .Some(false)
+        assert rd.get("props")?.get("topics")?.encode() == r#"["b","a"]"#
+        assert rd.get("props")?.get("description")?.as_str() == .Some("")
+        assert rd.get("props")?.get("autoInit")?.as_bool() == .Some(true)
+        assert FakeCtl.sleeps() == [1000u64]
+
+        // Destroy refuses to delete a different repo with the same name (ID mismatch).
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":999,"name":"site"}"#)
+        let _ = destroy(j(r#"{
+          "type":"github.Repository","physical":"site","config":{"owner":"acme"},
+          "row":{"outputs":{"id":10}}
+        }"#)?)?
+        assert FakeCtl.requests().len() == 1u64
+
+        // Top-level apply retries on github.Unavailable (POST 502) with recovering: true.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(200, [], r#"{"type":"User"}"#)
+        FakeCtl.push_resp(502, [], r#"{}"#) // POST fails once -> github.Unavailable
+        FakeCtl.push_resp(200, [], r#"{"id":12,"name":"rec","full_name":"me/rec","html_url":"https://github.com/me/rec"}"#) // 2nd try finds it!
+        let rec = apply(j(r#"{
+          "type":"github.Repository","op":"create","config":{"owner":"me"},
+          "props":{"name":"rec"}
+        }"#)?)?
+        assert rec.get("outputs")?.get("id")?.as_u64() == .Some(12u64)
+        assert FakeCtl.sleeps() == [500u64]
+    }
+}
+
+test "github.Label, github.File (plain + secret base64), github.ActionsVariable, and held OtherRepository" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("GITHUB_TOKEN", 1u64)
+
+        // Label create + E_OWNED + OtherRepository on update.
+        FakeCtl.push_resp(200, [], r#"{"id":100,"name":"site","full_name":"acme/site"}"#)
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(201, [], r#"{"id":5,"name":"bug","color":"ff0000","description":""}"#)
+        let lbl = apply(j(r#"{
+          "type":"github.Label","op":"create","config":{"owner":"acme"},
+          "props":{"repository":"site","name":"bug","color":"ff0000"}
+        }"#)?)?
+        assert lbl.get("physical")?.as_str() == .Some("site/bug")
+        assert lbl.get("outputs")?.get("repositoryId")?.as_u64() == .Some(100u64)
+        assert FakeCtl.requests()[2u64].url.as_str() == .Some("https://api.github.com/repositories/100/labels")
+
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":200,"name":"other","full_name":"acme/other"}"#)
+        let other = try apply(j(r#"{
+          "type":"github.Label","op":"update","physical":"site/bug","config":{"owner":"acme"},
+          "prior":{"outputs":{"repositoryId":100}},
+          "props":{"repository":"other","name":"bug","color":"ff0000"}
+        }"#)?)
+        if other is .Err(e) { assert e.tag == "github.OtherRepository" } else { assert false }
+
+        // File create with plain content, no-op update when unchanged, and secret $join content.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":100,"name":"site"}"#)
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(201, [], r#"{"content":{"sha":"abc123"}}"#)
+        let f1 = apply(j(r#"{
+          "type":"github.File","op":"create","config":{"owner":"acme"},
+          "props":{"repository":"site","path":"docs/hi.txt","content":"hello"}
+        }"#)?)?
+        assert f1.get("physical")?.as_str() == .Some("site/docs/hi.txt")
+        assert f1.get("outputs")?.get("sha")?.as_str() == .Some("abc123")
+        let fb1 = body_json(FakeCtl.requests()[2u64])?
+        assert fb1.get("content")?.as_str() == .Some("aGVsbG8=")
+
+        // Unchanged update skips PUT.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":100,"name":"site"}"#)
+        FakeCtl.push_resp(200, [], r#"{"type":"file","sha":"abc123","content":"aGVs\nbG8=\n"}"#)
+        let f2 = apply(j(r#"{
+          "type":"github.File","op":"update","physical":"site/docs/hi.txt","config":{"owner":"acme"},
+          "prior":{"outputs":{"repositoryId":100}},
+          "props":{"repository":"site","path":"docs/hi.txt","content":"hello"}
+        }"#)?)?
+        assert f2.get("outputs")?.get("sha")?.as_str() == .Some("abc123")
+        assert FakeCtl.requests().len() == 2u64
+
+        // Secret $join file content -> host join + base64 transform + $json body.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":100,"name":"site"}"#)
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(201, [], r#"{"content":{"sha":"secsha"}}"#)
+        let f3 = apply(j(r#"{
+          "type":"github.File","op":"create","config":{"owner":"acme"},
+          "props":{"repository":"site","path":".env","content":{"$join":["TOK=",{"$secret":33}]}}
+        }"#)?)?
+        assert f3.get("outputs")?.get("sha")?.as_str() == .Some("secsha")
+        assert FakeCtl.secret_ops() == ["join->700", "base64(700)->701"]
+        let fb3 = body_val(FakeCtl.requests()[2u64])
+        assert fb3.get(r#"$json"#)?.get("content")?.get(r#"$secret"#)?.as_u64() == .Some(701u64)
+
+        // ActionsVariable create (POST returns 201 empty, then GET reads created_at).
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"id":100,"name":"site"}"#)
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(201, [], "")
+        FakeCtl.push_resp(200, [], r#"{"name":"APP_ENV","value":"prod","created_at":"2026-01-01T00:00:00Z"}"#)
+        let v = apply(j(r#"{
+          "type":"github.ActionsVariable","op":"create","config":{"owner":"acme"},
+          "props":{"repository":"site","name":"APP_ENV","value":"prod"}
+        }"#)?)?
+        assert v.get("physical")?.as_str() == .Some("site/APP_ENV")
+        assert v.get("outputs")?.get("createdAt")?.as_str() == .Some("2026-01-01T00:00:00Z")
+    }
+}
+
+test "github generic driver: sealed_box (Actions secret), setting restore, normalize enabled, and generated reads" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("GITHUB_TOKEN", 1u64)
+
+        // Actions secret via driver.sealed -> GET public-key -> tm.Crypto.sealed_box -> PUT encrypted_value + key_id.
+        let sec_def = j(r#"{
+          "outputs": { "createdAt": { "type": "string" } },
+          "driver": {
+            "generic": true,
+            "resource": "github.actions.Secret",
+            "kind": "upsert",
+            "ops": {
+              "create": "PUT /repos/{owner}/{repo}/actions/secrets/{secret_name}",
+              "read": "GET /repos/{owner}/{repo}/actions/secrets/{secret_name}",
+              "delete": "DELETE /repos/{owner}/{repo}/actions/secrets/{secret_name}"
+            },
+            "props": {
+              "repo": { "param": "repo" },
+              "secretName": { "param": "secret_name" },
+              "value": { "writeOnly": true }
+            },
+            "sealed": {
+              "prop": "value",
+              "field": "encrypted_value",
+              "key": "GET /repos/{owner}/{repo}/actions/secrets/public-key"
+            },
+            "outputs": { "createdAt": "created_at" }
+          }
+        }"#)?
+        FakeCtl.push_resp(404, [], r#"{}"#) // existing read
+        FakeCtl.push_resp(200, [], r#"{"key_id":"kid_42","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#) // public key
+        FakeCtl.push_resp(201, [], "") // PUT secret
+        FakeCtl.push_resp(200, [], r#"{"name":"API_KEY","created_at":"2026-02-02T00:00:00Z"}"#) // readAfter
+        let s = apply(tm.json_obj([
+            ("type", tm.json_str("github.actions.Secret")),
+            ("op", tm.json_str("create")),
+            ("config", j(r#"{"owner":"acme"}"#)?),
+            ("props", j(r#"{"repo":"site","secretName":"API_KEY","value":{"$secret":77}}"#)?),
+            ("def", sec_def),
+        ]))?
+        assert s.get("physical")?.as_str() == .Some("site/API_KEY")
+        assert s.get("outputs")?.get("createdAt")?.as_str() == .Some("2026-02-02T00:00:00Z")
+        let calls = FakeCtl.sealed_calls()
+        assert calls.len() == 1u64
+        assert calls[0u64].get("publicKey")?.as_str() == .Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        assert calls[0u64].get("message")?.get(r#"$secret"#)?.as_u64() == .Some(77u64)
+        let put_body = body_json(FakeCtl.requests()[2u64])?
+        assert put_body.get("encrypted_value")?.as_str() == .Some("c2VhbGVkLWNpcGhlcnRleHQ=")
+        assert put_body.get("key_id")?.as_str() == .Some("kid_42")
+
+        // Setting create captures initialValue (physical = "owner") and destroy restores it.
+        let set_def = j(r#"{
+          "outputs": { "initialValue": { "type": "any" } },
+          "driver": {
+            "generic": true,
+            "resource": "github.actions.OrganizationPermissions",
+            "kind": "setting",
+            "ops": {
+              "create": "PUT /orgs/{org}/actions/permissions",
+              "read": "GET /orgs/{org}/actions/permissions"
+            },
+            "props": { "enabledRepositories": { "field": "enabled_repositories" } },
+            "outputs": { "initialValue": "$initial" }
+          }
+        }"#)?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"enabled_repositories":"all"}"#)
+        FakeCtl.push_resp(204, [], "")
+        FakeCtl.push_resp(200, [], r#"{"enabled_repositories":"selected"}"#)
+        let sc = apply(tm.json_obj([
+            ("type", tm.json_str("github.actions.OrganizationPermissions")),
+            ("op", tm.json_str("create")),
+            ("config", j(r#"{"owner":"acme"}"#)?),
+            ("props", j(r#"{"enabledRepositories":"selected"}"#)?),
+            ("def", set_def.clone()),
+        ]))?
+        assert sc.get("physical")?.as_str() == .Some("owner")
+        assert sc.get("outputs")?.get("initialValue")?.get("enabled_repositories")?.as_str() == .Some("all")
+
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(204, [], "")
+        let _ = destroy(tm.json_obj([
+            ("type", tm.json_str("github.actions.OrganizationPermissions")),
+            ("physical", tm.json_str("owner")),
+            ("config", j(r#"{"owner":"acme"}"#)?),
+            ("row", j(r#"{"outputs":{"initialValue":{"enabled_repositories":"all"}}}"#)?),
+            ("def", set_def),
+        ]))?
+        let restore_body = body_json(FakeCtl.requests()[0u64])?
+        assert restore_body.get("enabled_repositories")?.as_str() == .Some("all")
+
+        // Normalize "enabled" + generated read (many) unwrapping single-list object response.
+        let bp_def = j(r#"{
+          "outputs": {},
+          "driver": {
+            "generic": true,
+            "resource": "github.repos.BranchProtection",
+            "kind": "upsert",
+            "ops": { "read": "GET /repos/{owner}/{repo}/branches/{branch}/protection" },
+            "props": {
+              "repo": { "param": "repo" },
+              "branch": { "param": "branch" },
+              "enforceAdmins": { "field": "enforce_admins" }
+            },
+            "normalize": { "enforceAdmins": "enabled" },
+            "outputs": {}
+          }
+        }"#)?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"enforce_admins":{"enabled":true,"url":"..."}}"#)
+        let bpr = read(tm.json_obj([
+            ("type", tm.json_str("github.repos.BranchProtection")),
+            ("physical", tm.json_str("site/release/1.0")),
+            ("config", j(r#"{"owner":"acme"}"#)?),
+            ("def", bp_def),
+        ]))?
+        assert bpr.get("props")?.get("branch")?.as_str() == .Some("release/1.0")
+        assert bpr.get("props")?.get("enforceAdmins")?.as_bool() == .Some(true)
+
+        let list_read_def = j(r#"{
+          "driver": {
+            "generic": true,
+            "many": true,
+            "idField": "name",
+            "ops": { "list": "GET /repos/{owner}/{repo}/actions/variables" },
+            "args": { "repo": { "param": "repo" } },
+            "fields": { "name": { "own": true }, "value": { "field": "value" } }
+          }
+        }"#)?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"total_count":1,"variables":[{"name":"A","value":"1"}]}"#)
+        let vars = query(tm.json_obj([
+            ("read", tm.json_str("github.actions.findVariables")),
+            ("config", j(r#"{"owner":"acme"}"#)?),
+            ("args", j(r#"{"repo":"site"}"#)?),
+            ("def", list_read_def),
+        ]))?
+        assert vars.len() == 1u64
+        assert vars.at(0u64)?.get("name")?.as_str() == .Some("A")
+    }
+}

@@ -1,0 +1,122 @@
+/// `cloudflare.d1.Database` (port of `plugins/cloudflare/lib/d1.js`).
+namespace cloudflare
+
+priv fn d1_path(api: Api, id: Option<str>) -> str {
+    match id {
+        .Some(s) => api_in_account(api, "/d1/database/$s"),
+        .None => api_in_account(api, "/d1/database"),
+    }
+}
+
+priv fn d1_outputs(db: std.json.Value) -> std.json.Value {
+    map_outputs(db, spec_fields("cloudflare.d1.Database").outputs)
+}
+
+priv fn d1_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let prior = input_prior(input)
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+
+    if op == "update" {
+        let live = api_request(api, "GET", d1_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
+        if live.is_null() {
+            fail coded_err("E_RESOURCE_GONE", "the D1 database $physical that this update expects no longer exists", .None)
+        }
+        let wanted: Option<std.json.Value> = match obj_get_nonnull(props, "readReplication") {
+            .Some(rr) => .Some(rr),
+            .None => match prior {
+                .Some(pr) => {
+                    let inp = obj_get_nonnull(pr, "inputs") ?? empty_obj()
+                    if obj_has(inp, "readReplication") {
+                        .Some(tm.json_obj([("mode", tm.json_str("disabled"))]))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            },
+        }
+        if wanted is .Some(w) {
+            let _ = api_request(api, "PATCH", d1_path(api, .Some(physical.clone())), ReqOpts {
+                json: .Some(tm.json_obj([("read_replication", rekey_snake(w))])),
+            })?
+        }
+        return apply_result(physical, d1_outputs(live))
+    }
+
+    let name = obj_get_str(props, "name") ?? physical.clone()
+    let list = api_list(api, d1_path(api, .None), [("name", name.clone())], ReqOpts {})?
+    let there: Option<std.json.Value> = .None
+    for db in list {
+        if obj_get_str(db, "name") == .Some(name.clone()) {
+            there = .Some(db.clone())
+            break
+        }
+    }
+    if there is .Some(existing_db) {
+        if !recovering {
+            let uuid = obj_get_str(existing_db, "uuid") ?? ""
+            fail coded_err(
+                "E_OWNED",
+                "the account already has a D1 database named $name, and this stack didn't make it",
+                .Some("adopt it with the option adopt: \"$uuid\", or give this database another name"),
+            )
+        }
+    }
+    let db = match there {
+        .Some(existing_db) => existing_db,
+        .None => {
+            let b = std.json.object()
+            b.push("name", tm.json_str(name))
+            for pair in spec_fields("cloudflare.d1.Database").props {
+                if pair.0 != "name" {
+                    if obj_get(props, pair.0) is .Some(v) {
+                        b.push(pair.1.clone(), rekey_snake(v))
+                    }
+                }
+            }
+            api_request(api, "POST", d1_path(api, .None), ReqOpts { json: .Some(b.finish()) })?
+        }
+    }
+    let uuid = obj_get_str(db, "uuid") ?? ""
+    apply_result(uuid, d1_outputs(db))
+}
+
+priv fn d1_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let db = api_request(api, "GET", d1_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
+    if db.is_null() { return std.json.Value.Null }
+    let declared = declared_by(input)
+    let rep_raw = obj_get_nonnull(db, "read_replication") ?? tm.json_obj([("mode", tm.json_str("disabled"))])
+    let replication = rekey_camel(rep_raw)
+    let out_rep = match obj_get(declared, "readReplication") {
+        .Some(dr) => shape_like(dr, replication),
+        .None => replication,
+    }
+    let o = std.json.object()
+    o.push("name", obj_get_or_null(db, "name"))
+    o.push("jurisdiction", obj_get_or_null(db, "jurisdiction"))
+    o.push("readReplication", out_rep)
+    match input_row(input) {
+        .Some(row) => {
+            let inp = obj_get_nonnull(row, "inputs") ?? empty_obj()
+            if obj_get(inp, "primaryLocationHint") is .Some(hint) {
+                o.push("primaryLocationHint", hint)
+            }
+        }
+        .None => {
+            if obj_get_str(db, "running_in_region") is .Some(reg) {
+                o.push("primaryLocationHint", tm.json_str(ascii_lower_str(reg)))
+            }
+        }
+    }
+    read_result(physical, o.finish(), d1_outputs(db))
+}
+
+priv fn d1_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let _ = api_request(api, "DELETE", d1_path(api, .Some(physical)), ReqOpts { missing: true })?
+    std.json.Value.Null
+}

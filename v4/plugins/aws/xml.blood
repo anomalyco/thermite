@@ -1,0 +1,365 @@
+/// Minimal XML parser and encoder for AWS XML protocols (port of `plugins/aws/lib/xml.js`).
+///
+/// Supports elements, text, entities (`lt`, `gt`, `amp`, `quot`, `apos`, `&#...;`, `&#x...;`),
+/// CDATA, comments, processing instructions, and secret-safe XML encoding via `tm.Secrets`.
+namespace aws
+
+struct XmlNode {
+    name: str
+    attributes: Vec<(str, str)>
+    children: Vec<XmlNode>
+    text: str
+}
+
+fn unescape_xml(text: str) -> str {
+    if str_find_byte(text, 38u8, 0u64) is .None {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b != 38u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let semi = str_find_byte(text, 59u8, i + 1u64)
+        let .Some(end) = semi else {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if end == i + 1u64 || end - i > 12u64 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let name = str_slice(text, i + 1u64, end)
+        let handled = false
+        if name == "lt" {
+            out.push_byte(60u8); handled = true
+        } else if name == "gt" {
+            out.push_byte(62u8); handled = true
+        } else if name == "amp" {
+            out.push_byte(38u8); handled = true
+        } else if name == "quot" {
+            out.push_byte(34u8); handled = true
+        } else if name == "apos" {
+            out.push_byte(39u8); handled = true
+        } else if name.starts_with("#x") && name.len() > 2u64 {
+            let acc = 0u32
+            let ok = true
+            for k in 2u64..name.len() {
+                match hex_val(name.byte(k)) {
+                    .Some(d) => {
+                        acc = (acc << 4) | d.to_u32()
+                        if acc > 0x10ffffu32 { ok = false; break }
+                    }
+                    .None => { ok = false; break }
+                }
+            }
+            if ok && push_utf8_codepoint(mut out, acc) {
+                handled = true
+            }
+        } else if name.starts_with("#") && name.len() > 1u64 {
+            let digits = str_slice(name, 1u64, name.len())
+            if is_all_digits(digits) {
+                if try_parse_u64(digits) is .Some(cp) {
+                    if cp <= 0x10ffffu64 && push_utf8_codepoint(mut out, cp.to_u32()) {
+                        handled = true
+                    }
+                }
+            }
+        }
+        if handled {
+            i = end + 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+fn escape_xml(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 38u8 { out.push_str("&amp;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Append an XML-escaped wire value to `wb`. Secret handles are escaped on the host
+/// via `tm.Secrets.transform(id, "xml_escape")` so raw secret bytes never enter Wasm.
+fn push_xml_escaped_wire(mut wb: WireBuf, v: std.json.Value) needs { tm.Secrets } {
+    if secret_id_of(v) is .Some(id) {
+        let escaped = tm.Secret.from_id(tm.Secrets.transform(id, "xml_escape"))
+        wb.push_wire(escaped.to_wire())
+        return
+    }
+    if v is .Object { keys, values } {
+        if std.buf.len(keys) == 1u64 && std.buf.get(keys, 0u64) == r#"$join"# {
+            let inner = std.buf.get(values, 0u64)
+            for item in j_items(inner) {
+                if item.as_str() is .Some(s) {
+                    wb.push_str(escape_xml(s))
+                } else if j_str_field(item, "lit") is .Some(s) {
+                    wb.push_str(escape_xml(s))
+                } else if j_u64_field(item, "secret") is .Some(id) {
+                    let escaped = tm.Secret.from_id(tm.Secrets.transform(id, "xml_escape"))
+                    wb.push_wire(escaped.to_wire())
+                } else {
+                    push_xml_escaped_wire(mut wb, item)
+                }
+            }
+            return
+        }
+    }
+    wb.push_str(escape_xml(j_to_string(v)))
+}
+
+priv fn is_attr_name_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8 || b == 58u8 || b == 46u8 || b == 45u8
+}
+
+priv fn parse_xml_attrs(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        while i < n && !is_attr_name_byte(s.byte(i)) { i += 1u64 }
+        let k_start = i
+        while i < n && is_attr_name_byte(s.byte(i)) { i += 1u64 }
+        if i == k_start { break }
+        let key = str_slice(s, k_start, i)
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i >= n || s.byte(i) != 61u8 { continue }
+        i += 1u64
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let quote = s.byte(i)
+        if quote != 34u8 && quote != 39u8 { continue }
+        i += 1u64
+        let v_start = i
+        while i < n && s.byte(i) != quote { i += 1u64 }
+        if i >= n { break }
+        let val = unescape_xml(str_slice(s, v_start, i))
+        out.push((key, val))
+        i += 1u64
+    }
+    out
+}
+
+/// Parse an XML document into its root `XmlNode`, or `.None` if empty.
+fn parse_xml(text: str) -> Option<XmlNode> fails { tm.DriverError } {
+    let stack: Vec<XmlNode> = [XmlNode { name: "#document", attributes: [], children: [], text: "" }]
+    let n = text.len()
+    let at = 0u64
+    while at < n {
+        let open_opt = str_find_byte(text, 60u8, at)
+        let chunk = match open_opt {
+            .Some(pos) => str_slice(text, at, pos),
+            .None => str_slice(text, at, n),
+        }
+        if !chunk.trim().is_empty() {
+            let top = stack.len() - 1u64
+            let cur = stack[top].text.clone()
+            cur.push(unescape_xml(chunk))
+            stack[top].text = cur
+        }
+        let .Some(open) = open_opt else { break }
+        if str_starts_at(text, "<?", open) {
+            let .Some(end) = str_find(text, "?>", open + 2u64) else {
+                fail tm.DriverError.msg("the XML ends inside a processing instruction")
+            }
+            at = end + 2u64
+            continue
+        }
+        if str_starts_at(text, "<!--", open) {
+            let .Some(end) = str_find(text, "-->", open + 4u64) else {
+                fail tm.DriverError.msg("the XML ends inside a comment")
+            }
+            at = end + 3u64
+            continue
+        }
+        if str_starts_at(text, "<![CDATA[", open) {
+            let .Some(end) = str_find(text, "]]>", open + 9u64) else {
+                fail tm.DriverError.msg("the XML ends inside a CDATA section")
+            }
+            let top = stack.len() - 1u64
+            let cur = stack[top].text.clone()
+            cur.push(str_slice(text, open + 9u64, end))
+            stack[top].text = cur
+            at = end + 3u64
+            continue
+        }
+        if str_starts_at(text, "<!", open) {
+            let .Some(end) = str_find_byte(text, 62u8, open + 2u64) else {
+                fail tm.DriverError.msg("the XML ends inside a declaration")
+            }
+            at = end + 1u64
+            continue
+        }
+        let .Some(close) = str_find_byte(text, 62u8, open) else {
+            fail tm.DriverError.msg("the XML ends inside a tag")
+        }
+        let inner = str_slice(text, open + 1u64, close)
+        at = close + 1u64
+        if inner.starts_with("/") {
+            if stack.len() > 1u64 {
+                let finished = stack[stack.len() - 1u64].clone()
+                stack.truncate(stack.len() - 1u64)
+                let parent = stack.len() - 1u64
+                stack[parent].children.push(finished)
+            }
+            continue
+        }
+        let self_closing = inner.ends_with("/")
+        let body = if self_closing { str_slice(inner, 0u64, inner.len() - 1u64) } else { inner }
+        let space: Option<u64> = .None
+        for k in 0u64..body.len() {
+            if is_ascii_ws(body.byte(k)) {
+                space = .Some(k)
+                break
+            }
+        }
+        let qualified = match space {
+            .Some(sp) => str_slice(body, 0u64, sp),
+            .None => body.clone(),
+        }
+        let name = match str_find_byte(qualified, 58u8, 0u64) {
+            .Some(colon) => str_slice(qualified, colon + 1u64, qualified.len()),
+            .None => qualified,
+        }
+        let attributes = match space {
+            .Some(sp) => parse_xml_attrs(str_slice(body, sp, body.len())),
+            .None => [],
+        }
+        let node = XmlNode { name, attributes, children: [], text: "" }
+        if self_closing {
+            let parent = stack.len() - 1u64
+            stack[parent].children.push(node)
+        } else {
+            stack.push(node)
+        }
+    }
+    // Fold any unclosed elements back onto their parent (matching JS reference behavior).
+    while stack.len() > 1u64 {
+        let finished = stack[stack.len() - 1u64].clone()
+        stack.truncate(stack.len() - 1u64)
+        let parent = stack.len() - 1u64
+        stack[parent].children.push(finished)
+    }
+    if stack[0u64].children.is_empty() {
+        .None
+    } else {
+        .Some(stack[0u64].children[0u64].clone())
+    }
+}
+
+/// Convert an `XmlNode` into a plain `std.json.Value` (text for leaf, object for element with children).
+fn xml_plain_of(node: XmlNode) -> std.json.Value {
+    if node.children.is_empty() {
+        return j_str(node.text)
+    }
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    let many: Vec<bool> = []
+    for ch in node.children {
+        let v = xml_plain_of(ch)
+        let is_list_name = ch.name == "member" || ch.name == "item"
+        let found: Option<u64> = .None
+        for i in 0u64..keys.len() {
+            if keys[i] == ch.name {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .None => {
+                keys.push(ch.name.clone())
+                if is_list_name {
+                    vals.push(tm.json_list([v]))
+                    many.push(true)
+                } else {
+                    vals.push(v)
+                    many.push(false)
+                }
+            }
+            .Some(idx) => {
+                if many[idx] {
+                    let cur = j_items(vals[idx])
+                    cur.push(v)
+                    vals[idx] = tm.json_list(cur)
+                } else {
+                    let prev = vals[idx].clone()
+                    vals[idx] = tm.json_list([prev, v])
+                    many[idx] = true
+                }
+            }
+        }
+    }
+    let o = std.json.object()
+    for i in 0u64..keys.len() {
+        o.push(keys[i], vals[i])
+    }
+    o.finish()
+}
+
+fn xml_children(node: XmlNode, name: str) -> Vec<XmlNode> {
+    let out: Vec<XmlNode> = []
+    for ch in node.children {
+        if ch.name == name {
+            out.push(ch.clone())
+        }
+    }
+    out
+}
+
+fn xml_child(node: XmlNode, name: str) -> Option<XmlNode> {
+    for ch in node.children {
+        if ch.name == name {
+            return .Some(ch.clone())
+        }
+    }
+    .None
+}
+
+fn xml_text_of(node: XmlNode, name: str) -> Option<str> {
+    match xml_child(node, name) {
+        .Some(ch) => .Some(ch.text),
+        .None => .None,
+    }
+}
+
+/// Build an XML element from a plain JSON value (used for simple documents).
+fn build_xml(name: str, value: std.json.Value, xmlns: Option<str>) -> str {
+    if value.is_null() { return "" }
+    let attrs = match xmlns {
+        .Some(ns) => " xmlns=\"$ns\"",
+        .None => "",
+    }
+    if value.is_array() {
+        let out = ""
+        for item in j_items(value) {
+            out.push(build_xml(name, item, .None))
+        }
+        return out
+    }
+    if !value.is_object() {
+        return "<$name$attrs>${escape_xml(j_to_string(value))}</$name>"
+    }
+    let inner = ""
+    for pair in j_entries(value) {
+        inner.push(build_xml(pair.0, pair.1, .None))
+    }
+    "<$name$attrs>$inner</$name>"
+}

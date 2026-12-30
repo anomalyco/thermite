@@ -1,0 +1,97 @@
+/// `github.ActionsVariable` resource (mirrors `plugins/github/lib/variable.js`).
+namespace github
+
+priv fn var_path(repo: RepoHome, name: Option<str>) -> str {
+    match name {
+        .Some(n) => repo_at(repo, "/actions/variables/${encode_uri_component(n)}"),
+        .None => repo_at(repo, "/actions/variables"),
+    }
+}
+
+priv fn var_outputs(repo: RepoHome, v: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("createdAt", obj_get_non_null(v, "created_at") ?? std.json.Value.Null),
+        ("repositoryId", repo.id.clone()),
+    ])
+}
+
+priv fn var_apply(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get(input, "props") ?? empty_obj()
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    let name = if op == "update" { held_split(physical).1 } else { obj_get_str(props, "name") ?? "" }
+    let repo = home(api, input, "the variable $name")?
+    let live_opt = api_request(api, "GET", var_path(repo, .Some(name.clone())), ReqOpts { missing: true })?
+    if op == "update" && live_opt is .None {
+        fail coded_err("E_RESOURCE_GONE", "the variable $name of ${repo.name} that this update expects no longer exists", .None)
+    }
+    if op == "create" && live_opt is .Some(_) && !recovering {
+        fail coded_err(
+            "E_OWNED",
+            "the repository ${repo.name} already has a variable named $name, and this stack didn't make it",
+            .Some("adopt it with the option adopt: \"${repo.name}/$name\", or give this variable another name"),
+        )
+    }
+    let want_val = obj_get(props, "value") ?? std.json.Value.Null
+    if live_opt is .Some(live) {
+        if opt_json_eq(obj_get(live, "value"), .Some(want_val.clone())) {
+            return tm.json_obj([
+                ("physical", tm.json_str("${repo.name}/$name")),
+                ("outputs", var_outputs(repo, live)),
+            ])
+        }
+    }
+    let payload = tm.json_obj([("name", tm.json_str(name)), ("value", want_val)])
+    if live_opt is .None {
+        let _ = api_request(api, "POST", var_path(repo, .None), ReqOpts { json: .Some(payload) })?
+    } else {
+        let _ = api_request(api, "PATCH", var_path(repo, .Some(name.clone())), ReqOpts { json: .Some(payload) })?
+    }
+    let got = api_request(api, "GET", var_path(repo, .Some(name.clone())), ReqOpts {})? ?? empty_obj()
+    tm.json_obj([
+        ("physical", tm.json_str("${repo.name}/$name")),
+        ("outputs", var_outputs(repo, got)),
+    ])
+}
+
+priv fn var_read(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (named, name) = held_split(physical)
+    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
+        return std.json.Value.Null
+    }
+    let .Some(v) = api_request(api, "GET", var_path(repo, .Some(name.clone())), ReqOpts { missing: true })? else {
+        return std.json.Value.Null
+    }
+    let declared = declared_by(input)
+    let props = tm.json_obj([
+        ("repository", obj_get_non_null(declared, "repository") ?? tm.json_str(named)),
+        ("name", tm.json_str(name)),
+        ("value", obj_get(v, "value") ?? std.json.Value.Null),
+    ])
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("props", props),
+        ("outputs", var_outputs(repo, v)),
+    ])
+}
+
+priv fn var_destroy(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
+        return std.json.Value.Null
+    }
+    let (_, name) = held_split(physical)
+    let _ = api_request(api, "DELETE", var_path(repo, .Some(name)), ReqOpts { missing: true })?
+    std.json.Value.Null
+}

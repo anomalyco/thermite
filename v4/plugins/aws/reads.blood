@@ -1,0 +1,112 @@
+/// Generated AWS data reads (port of `plugins/aws/lib/reads.js`).
+///
+/// Includes secret-store reads such as `aws.secretsmanager.getSecretVersion` and
+/// `aws.ssm.getParameter`, whose `call.seal` JSONPaths are passed to `tm.Http.fetch`
+/// so the host seals secret fields into `{"$secret": id}` handles before returning to Wasm.
+namespace aws
+
+fn has_read(input: std.json.Value) -> bool {
+    match j_get(input, "def") {
+        .Some(def) => match j_get(def, "driver") {
+            .Some(drv) => j_has(drv, "call"),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn sort_by_field(mut items: Vec<std.json.Value>, field: str, desc: bool) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let i = 1u64
+    while i < n {
+        let key = items[i].clone()
+        let ks = match j_get(key, field) { .Some(v) if !v.is_null() => j_to_string(v), _ => "" }
+        let j = i
+        while j > 0u64 {
+            let prev = items[j - 1u64].clone()
+            let ps = match j_get(prev, field) { .Some(v) if !v.is_null() => j_to_string(v), _ => "" }
+            let c = str_cmp(ps, ks)
+            let swap = if desc { c < 0i32 } else { c > 0i32 }
+            if swap {
+                items[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+fn run_read(api: Api, args: std.json.Value, input: std.json.Value) -> std.json.Value needs { tm.Env, tm.Http, tm.Crypto, tm.Clock, tm.Secrets } fails { tm.DriverError } {
+    let def = j_get(input, "def") ?? empty_obj()
+    let driver = j_get(def, "driver") ?? empty_obj()
+    let call = j_get(driver, "call") ?? empty_obj()
+    let ctx = EvalCtx.empty(tm.Clock.now_ms()?)
+    ctx.props = args.clone()
+    ctx.aws_region = .Some(api.aws_region.clone())
+    ctx.account = api.account.clone()
+
+    let answer = empty_obj()
+    if j_str_field(call, "op") is .Some(op_name) {
+        let service = j_get(driver, "service") ?? empty_obj()
+        let ops = j_get(driver, "ops") ?? empty_obj()
+        let .Some(op) = j_get(ops, op_name) else {
+            fail tm.DriverError.msg("the aws read is missing operation $op_name")
+        }
+        let shapes = j_get(driver, "shapes") ?? empty_obj()
+        let req_in = input_of(call, ctx, driver)?
+        let seal = match j_get(call, "seal") { .Some(s) => j_str_list(s), .None => [] }
+        match try { invoke(api, service, op, shapes, req_in, SendOptions { seal })? } {
+            .Ok(a) => answer = a,
+            .Err(e) => {
+                if is_missing_err(driver, e, []) {
+                    return j_null()
+                }
+                fail e
+            }
+        }
+    }
+
+    let at_opt: Option<std.json.Value> = match j_str_field(call, "at") {
+        .Some(at_spec) => walk_path(answer, at_spec, ctx)?,
+        .None => .Some(answer),
+    }
+    let .Some(at_init) = at_opt else { return j_null() }
+    let at = at_init
+
+    if at.is_array() {
+        if j_str_field(call, "sort") is .Some(sf) {
+            let items = j_items(at)
+            sort_by_field(mut items, sf, false)
+            at = tm.json_list(items)
+        }
+    }
+    if at.is_array() {
+        if j_str_field(call, "newest") is .Some(nf) {
+            let items = j_items(at)
+            sort_by_field(mut items, nf, true)
+            at = if items.is_empty() { j_null() } else { items[0u64].clone() }
+        }
+    }
+    if at.is_array() && (j_bool_field(call, "one") ?? false) {
+        let items = j_items(at)
+        if items.len() > 1u64 {
+            let rname = j_str_field(input, "read") ?? "read"
+            fail typed_err("aws.InvalidRequest", "$rname found ${items.len()}: narrow it with an id or filters", false, "")
+        }
+        at = if items.is_empty() { j_null() } else { items[0u64].clone() }
+    }
+    if at.is_null() { return j_null() }
+
+    let out = std.json.object()
+    let res_spec = j_get(call, "result") ?? empty_obj()
+    for pair in j_entries(res_spec) {
+        let path = pair.1.as_str() ?? ""
+        let val = walk_path(at, path, ctx)? ?? j_null()
+        out.push(pair.0, val)
+    }
+    out.finish()
+}

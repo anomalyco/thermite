@@ -1,0 +1,158 @@
+/// Thermite v4 pure-Blood `aws` plugin driver (port of `plugins/aws/driver.js` + `manifest.json`).
+///
+/// Zero FFI and zero `std.sys.*`. All AWS calls are signed with SigV4 using host-sealed
+/// HMAC keys and `tm.Crypto.sha256_value`, so raw secret bytes and derived signing keys
+/// never enter Wasm linear memory.
+///
+/// `types.json` remains an external lazy schema catalog loaded by the host; each driver
+/// invocation receives its resource or read definition in `input.def`.
+namespace aws
+
+pub const SOURCE: str = "builtin:aws"
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "aws",
+  "contract": 1,
+  "config": {
+    "account": {
+      "type": "string",
+      "class": "target",
+      "verify": "account"
+    },
+    "region": {
+      "type": "string",
+      "class": "target",
+      "default": "us-east-1"
+    },
+    "role": {
+      "type": "string",
+      "class": "access"
+    },
+    "externalId": {
+      "type": "string",
+      "class": "access"
+    },
+    "accessKeyId": {
+      "type": "string",
+      "class": "access"
+    },
+    "secretAccessKey": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    },
+    "sessionToken": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    },
+    "profile": {
+      "type": "string",
+      "class": "machine",
+      "env": "AWS_PROFILE"
+    }
+  },
+  "ctx": "aws:{account}/{region}",
+  "caps": ["http", "fs", "crypto", "process", "env", "clock", "zip"],
+  "auth": {
+    "whoami": "callerIdentity"
+  }
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Http, .Fs, .Crypto, .Process, .Env, .Clock, .Zip]
+}
+
+priv fn ensure_generic(input: std.json.Value) fails { tm.DriverError } {
+    let ok = match j_get(input, "def") {
+        .Some(def) => match j_get(def, "driver") {
+            .Some(drv) => j_bool_field(drv, "generic") ?? false,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !ok {
+        let t = j_str_field(input, "type") ?? ""
+        fail tm.DriverError.msg("the aws plugin's driver has no type $t")
+    }
+}
+
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock, tm.Zip, tm.Secrets } fails { tm.DriverError } {
+    try {
+        ensure_generic(input)?
+        let config = j_get(input, "config") ?? empty_obj()
+        let api = connect(config)?
+        generic_apply(api, input)?
+    } catch {
+        e => fail normalize_public_err(e),
+    }
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock, tm.Secrets } fails { tm.DriverError } {
+    try {
+        ensure_generic(input)?
+        let config = j_get(input, "config") ?? empty_obj()
+        let api = connect(config)?
+        generic_read(api, input)?
+    } catch {
+        e => fail normalize_public_err(e),
+    }
+}
+
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock, tm.Secrets } fails { tm.DriverError } {
+    try {
+        ensure_generic(input)?
+        let config = j_get(input, "config") ?? empty_obj()
+        let api = connect(config)?
+        generic_destroy(api, input)?
+    } catch {
+        e => fail normalize_public_err(e),
+    }
+}
+
+pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock, tm.Secrets } fails { tm.DriverError } {
+    try {
+        if !has_read(input) {
+            let r = j_str_field(input, "read") ?? ""
+            fail tm.DriverError.msg("the aws plugin's driver has no read $r")
+        }
+        let config = j_get(input, "config") ?? empty_obj()
+        let args = j_get(input, "args") ?? empty_obj()
+        let api = connect(config)?
+        run_read(api, args, input)?
+    } catch {
+        e => fail normalize_public_err(e),
+    }
+}
+
+pub fn caller_identity(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock } fails { tm.DriverError } {
+    try {
+        let config = j_get(input, "config") ?? empty_obj()
+        let sel = select_identity(config)?
+        sel.identity
+    } catch {
+        e => fail normalize_public_err(e),
+    }
+}
+
+/// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy"|"query"|"identity"|"callerIdentity"|"aws.*", "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock, tm.Zip, tm.Secrets } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    if fn_name == "query" { return query(input)? }
+    if fn_name == "identity" || fn_name == "callerIdentity" { return caller_identity(input)? }
+    if fn_name.starts_with("aws.") {
+        let q_input = if j_has(input, "read") { input } else { j_set(input, "read", j_str(fn_name)) }
+        return query(q_input)?
+    }
+    fail tm.DriverError.new("unknown_fn", "aws driver has no function '$fn_name'")
+}

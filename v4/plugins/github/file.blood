@@ -1,0 +1,152 @@
+/// `github.File` resource (mirrors `plugins/github/lib/file.js`), with host-side base64
+/// transforms when `props.content` is a `{"$secret": id}` or `{"$join": [...]}` marker.
+namespace github
+
+priv fn file_path(repo: RepoHome, path: str, branch: Option<str>) -> str {
+    let segs: Vec<str> = []
+    for part in path.split("/") {
+        segs.push(encode_uri_component(part))
+    }
+    let suffix = match branch {
+        .Some(b) => "?ref=${encode_uri_component(b)}",
+        .None => "",
+    }
+    repo_at(repo, "/contents/${std.text.join(segs, "/")}$suffix")
+}
+
+priv fn file_live(
+    api: Api,
+    repo: RepoHome,
+    path: str,
+    branch: Option<str>,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let .Some(found) = api_request(api, "GET", file_path(repo, path, branch), ReqOpts { missing: true })? else {
+        return .None
+    }
+    if found.is_array() || obj_get_str(found, "type") != .Some("file") {
+        return .None
+    }
+    .Some(found)
+}
+
+priv fn file_outputs(repo: RepoHome, f: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("sha", obj_get(f, "sha") ?? std.json.Value.Null),
+        ("repositoryId", repo.id.clone()),
+    ])
+}
+
+priv fn file_apply(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get(input, "props") ?? empty_obj()
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    let path = obj_get_str(props, "path") ?? ""
+    let branch = obj_get_str(props, "branch")
+    let repo = home(api, input, "the file $path")?
+    let there = file_live(api, repo, path, branch.clone())?
+    if op == "update" && there is .None {
+        fail coded_err("E_RESOURCE_GONE", "the file $path of ${repo.name} that this update expects no longer exists", .None)
+    }
+    if op == "create" && there is .Some(_) && !recovering {
+        fail coded_err(
+            "E_OWNED",
+            "the repository ${repo.name} already has a file $path, and this stack didn't write it",
+            .Some("adopt it with the option adopt: \"${repo.name}/$path\", or write to another path"),
+        )
+    }
+    let content_val = obj_get(props, "content") ?? tm.json_str("")
+    if there is .Some(existing_file) {
+        if content_val.as_str() is .Some(want_text) {
+            let live_b64 = obj_get_str(existing_file, "content") ?? ""
+            if decode_base64_utf8(live_b64)? == want_text {
+                return tm.json_obj([
+                    ("physical", tm.json_str("${repo.name}/$path")),
+                    ("outputs", file_outputs(repo, existing_file)),
+                ])
+            }
+        }
+    }
+    let .Some(encoded_content) = encode_base64_value(content_val) else {
+        fail tm.DriverError.msg("github.File content must be a string or secret handle")
+    }
+    let payload = std.json.object()
+    payload.push("message", tm.json_str(obj_get_str(props, "message") ?? "thermite: write $path"))
+    payload.push("content", encoded_content)
+    if branch is .Some(b) {
+        payload.push("branch", tm.json_str(b))
+    }
+    if there is .Some(existing_file) {
+        payload.push("sha", obj_get(existing_file, "sha") ?? std.json.Value.Null)
+    }
+    let written = api_request(api, "PUT", file_path(repo, path, .None), ReqOpts { json: .Some(payload.finish()) })? ?? empty_obj()
+    let written_content = obj_get(written, "content") ?? empty_obj()
+    tm.json_obj([
+        ("physical", tm.json_str("${repo.name}/$path")),
+        ("outputs", file_outputs(repo, written_content)),
+    ])
+}
+
+priv fn file_read(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (named, path) = held_split(physical)
+    let declared = declared_by(input)
+    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
+        return std.json.Value.Null
+    }
+    let .Some(f) = file_live(api, repo, path, obj_get_str(declared, "branch"))? else {
+        return std.json.Value.Null
+    }
+    let decoded = decode_base64_utf8(obj_get_str(f, "content") ?? "")?
+    let props = std.json.object()
+    props.push("repository", obj_get_non_null(declared, "repository") ?? tm.json_str(named))
+    props.push("path", tm.json_str(path))
+    props.push("content", tm.json_str(decoded))
+    for prop in ["branch", "message"] {
+        if obj_get(declared, prop) is .Some(v) {
+            props.push(prop, v)
+        }
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("props", props.finish()),
+        ("outputs", file_outputs(repo, f)),
+    ])
+}
+
+priv fn file_destroy(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (_, path) = held_split(physical)
+    let row = obj_get(input, "row")
+    let branch: Option<str> = match row {
+        .Some(r) => if is_plain(r) {
+            match obj_get(r, "inputs") {
+                .Some(ins) => if is_plain(ins) { obj_get_str(ins, "branch") } else { .None },
+                .None => .None,
+            }
+        } else { .None },
+        .None => .None,
+    }
+    let .Some(repo) = home_of_row(api, row, physical)? else {
+        return std.json.Value.Null
+    }
+    let .Some(there) = file_live(api, repo, path, branch.clone())? else {
+        return std.json.Value.Null
+    }
+    let payload = std.json.object()
+    payload.push("message", tm.json_str("thermite: remove $path"))
+    payload.push("sha", obj_get(there, "sha") ?? std.json.Value.Null)
+    if branch is .Some(b) {
+        payload.push("branch", tm.json_str(b))
+    }
+    let _ = api_request(api, "DELETE", file_path(repo, path, .None), ReqOpts { json: .Some(payload.finish()), missing: true })?
+    std.json.Value.Null
+}

@@ -1,0 +1,378 @@
+/// `github.Repository` resource and `github.getRepository` / `github.findRepository` reads
+/// (mirrors `plugins/github/lib/repository.js`).
+namespace github
+
+priv const FLAP_MS: u64 = 20_000u64
+priv const FLAP_PAUSE_MS: u64 = 1_000u64
+
+priv fn repo_wire_map() -> Vec<(str, str)> {
+    [
+        ("description", "description"),
+        ("homepage", "homepage"),
+        ("private", "private"),
+        ("hasIssues", "has_issues"),
+        ("hasWiki", "has_wiki"),
+        ("hasProjects", "has_projects"),
+        ("deleteBranchOnMerge", "delete_branch_on_merge"),
+        ("isTemplate", "is_template"),
+        ("defaultBranch", "default_branch"),
+        ("allowSquashMerge", "allow_squash_merge"),
+        ("allowMergeCommit", "allow_merge_commit"),
+        ("allowRebaseMerge", "allow_rebase_merge"),
+        ("allowAutoMerge", "allow_auto_merge"),
+        ("allowUpdateBranch", "allow_update_branch"),
+        ("squashMergeCommitTitle", "squash_merge_commit_title"),
+        ("squashMergeCommitMessage", "squash_merge_commit_message"),
+        ("mergeCommitTitle", "merge_commit_title"),
+        ("mergeCommitMessage", "merge_commit_message"),
+        ("allowForking", "allow_forking"),
+        ("webCommitSignoffRequired", "web_commit_signoff_required"),
+        ("archived", "archived"),
+    ]
+}
+
+priv fn is_update_only(wire: str) -> bool {
+    wire == "default_branch"
+        || wire == "allow_update_branch"
+        || wire == "allow_forking"
+        || wire == "web_commit_signoff_required"
+}
+
+priv fn repo_codes() -> std.json.Value {
+    tm.json_obj([("name already exists", tm.json_str("github.repos.NameTaken"))])
+}
+
+priv fn repo_outputs(repo: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("id", obj_get(repo, "id") ?? std.json.Value.Null),
+        ("nodeId", obj_get_non_null(repo, "node_id") ?? std.json.Value.Null),
+        ("name", obj_get(repo, "name") ?? std.json.Value.Null),
+        ("fullName", obj_get(repo, "full_name") ?? std.json.Value.Null),
+        ("htmlUrl", obj_get(repo, "html_url") ?? std.json.Value.Null),
+        ("cloneUrl", obj_get_non_null(repo, "clone_url") ?? std.json.Value.Null),
+        ("sshUrl", obj_get_non_null(repo, "ssh_url") ?? std.json.Value.Null),
+        ("defaultBranch", obj_get_non_null(repo, "default_branch") ?? std.json.Value.Null),
+    ])
+}
+
+priv fn same_repo(row_opt: Option<std.json.Value>, repo: std.json.Value) -> bool {
+    let .Some(row) = row_opt else { return true }
+    if row.is_null() || !is_plain(row) { return true }
+    let .Some(outs) = obj_get(row, "outputs") else { return true }
+    if !is_plain(outs) { return true }
+    let .Some(row_id) = obj_get(outs, "id") else { return true }
+    let repo_id = obj_get(repo, "id") ?? std.json.Value.Null
+    json_eq(row_id, repo_id)
+}
+
+priv fn repo_changed(props: std.json.Value, live_opt: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for pair in repo_wire_map() {
+        let prop = pair.0
+        let wire = pair.1
+        if obj_get(props, prop) is .Some(pv) {
+            let lv: Option<std.json.Value> = match live_opt {
+                .Some(live) => obj_get(live, wire),
+                .None => .None,
+            }
+            if !opt_equal_nullish(.Some(pv.clone()), lv) {
+                o.push(wire, pv)
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn repo_taken(api: Api, repo: std.json.Value, sent: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+    let dropped: Vec<str> = []
+    for pair in obj_entries(sent) {
+        if pair.1.as_bool() is .Some(want) {
+            if obj_get_bool(repo, pair.0) is .Some(got) {
+                if got != want {
+                    let ws = if want { "true" } else { "false" }
+                    dropped.push("${pair.0}: $ws")
+                }
+            }
+        }
+    }
+    if dropped.is_empty() {
+        return repo.clone()
+    }
+    let name = obj_get_str(repo, "name") ?? ""
+    fail typed_err(
+        "github.Unsupported",
+        "GitHub answered the change of ${api.owner}/$name without taking ${std.text.join(dropped, ", ")}, and said nothing of it. GitHub drops what the repository's plan doesn't have: a private repository of an account on GitHub Free has no wiki, for one. Declare what GitHub keeps, or make the repository public",
+    )
+}
+
+priv fn ensure_topics(
+    api: Api,
+    name: str,
+    wanted_opt: Option<std.json.Value>,
+    live_opt: Option<std.json.Value>,
+) needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let .Some(wanted) = wanted_opt else { return }
+    if !wanted.is_array() { return }
+    let live_list = match live_opt {
+        .Some(lv) => if lv.is_array() { list_items(lv) } else { [] },
+        .None => [],
+    }
+    let sw = tm.json_list(sort_json_values(list_items(wanted)))
+    let sl = tm.json_list(sort_json_values(live_list))
+    if json_eq(sw, sl) {
+        return
+    }
+    let _ = api_request(
+        api,
+        "PUT",
+        api_repo(api, name, "/topics"),
+        ReqOpts { json: .Some(tm.json_obj([("names", wanted.clone())])) },
+    )?
+}
+
+priv fn repo_ensure(
+    api: Api,
+    live: std.json.Value,
+    props: std.json.Value,
+    name: str,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let repo = live.clone()
+    let wanted = repo_changed(props, .Some(live.clone()))
+    let live_name = obj_get_str(live, "name") ?? ""
+    if name != live_name {
+        wanted = obj_set(wanted, "name", tm.json_str(name))
+    }
+    if obj_get_bool(live, "archived") == .Some(true) && obj_get_bool(wanted, "archived") == .Some(false) {
+        let cur_name = obj_get_str(repo, "name") ?? ""
+        repo = api_request(
+            api,
+            "PATCH",
+            api_repo(api, cur_name, ""),
+            ReqOpts { json: .Some(tm.json_obj([("archived", tm.json_bool(false))])) },
+        )? ?? empty_obj()
+        wanted = obj_without(wanted, "archived")
+    }
+    let archived = obj_get_bool(wanted, "archived")
+    let settings = obj_without(wanted, "archived")
+    if obj_len(settings) > 0u64 {
+        let cur_name = obj_get_str(repo, "name") ?? ""
+        let patched = api_request(
+            api,
+            "PATCH",
+            api_repo(api, cur_name, ""),
+            ReqOpts { json: .Some(settings.clone()), codes: repo_codes() },
+        )? ?? empty_obj()
+        repo = repo_taken(api, patched, settings)?
+    }
+    let cur_name = obj_get_str(repo, "name") ?? ""
+    ensure_topics(api, cur_name, obj_get(props, "topics"), obj_get(live, "topics"))?
+    if archived == .Some(true) {
+        repo = api_request(
+            api,
+            "PATCH",
+            api_repo(api, cur_name, ""),
+            ReqOpts { json: .Some(tm.json_obj([("archived", tm.json_bool(true))])) },
+        )? ?? empty_obj()
+    }
+    repo
+}
+
+priv fn repo_apply(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get(input, "props") ?? empty_obj()
+    let prior = obj_get(input, "prior")
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    if op == "update" {
+        let live_opt = api_request(api, "GET", api_repo(api, physical, ""), ReqOpts { missing: true })?
+        let .Some(live) = live_opt else {
+            fail coded_err("E_RESOURCE_GONE", "the repository ${api.owner}/$physical that this update expects no longer exists", .None)
+        }
+        if !same_repo(prior, live) {
+            fail coded_err("E_RESOURCE_GONE", "the repository ${api.owner}/$physical that this update expects no longer exists", .None)
+        }
+        let target_name = obj_get_str(props, "name") ?? physical.clone()
+        let repo = repo_ensure(api, live, props, target_name)?
+        return tm.json_obj([
+            ("physical", tm.json_str(obj_get_str(repo, "name") ?? target_name)),
+            ("outputs", repo_outputs(repo)),
+        ])
+    }
+    let name = obj_get_str(props, "name") ?? physical.clone()
+    if api_request(api, "GET", api_repo(api, name, ""), ReqOpts { missing: true })? is .Some(live) {
+        if !recovering {
+            let live_name = obj_get_str(live, "name") ?? name
+            fail coded_err(
+                "E_OWNED",
+                "${api.owner} already has a repository named $live_name, and this stack didn't make it",
+                .Some("adopt it with the option adopt: \"$live_name\", or give this repository another name"),
+            )
+        }
+        let repo = repo_ensure(api, live, props, name)?
+        return tm.json_obj([
+            ("physical", tm.json_str(obj_get_str(repo, "name") ?? name)),
+            ("outputs", repo_outputs(repo)),
+        ])
+    }
+    let owner_info = api_request(api, "GET", "/users/${encode_uri_component(api.owner)}", ReqOpts {})? ?? empty_obj()
+    let all_changed = repo_changed(props, .None)
+    let archived = obj_get_bool(all_changed, "archived")
+    let settings = obj_without(all_changed, "archived")
+    let first_b = std.json.object()
+    let later_b = std.json.object()
+    for pair in obj_entries(settings) {
+        if is_update_only(pair.0) {
+            later_b.push(pair.0, pair.1)
+        } else {
+            first_b.push(pair.0, pair.1)
+        }
+    }
+    let first = first_b.finish()
+    let later = later_b.finish()
+    let create_body = obj_set(obj_set(first.clone(), "name", tm.json_str(name)), "auto_init", tm.json_bool(obj_get_bool(props, "autoInit") == .Some(true)))
+    let create_path = if obj_get_str(owner_info, "type") == .Some("Organization") {
+        "/orgs/${encode_uri_component(api.owner)}/repos"
+    } else {
+        "/user/repos"
+    }
+    let made = api_request(api, "POST", create_path, ReqOpts { json: .Some(create_body), codes: repo_codes() })? ?? empty_obj()
+    let _ = repo_taken(api, made, first)?
+    let made_name = obj_get_str(made, "name") ?? name
+    ensure_topics(api, made_name, obj_get(props, "topics"), .Some(tm.json_list([])))?
+    let unchanged_b = std.json.object()
+    let unchanged_count = 0u64
+    for pair in obj_entries(later) {
+        if !opt_equal_nullish(obj_get(made, pair.0), .Some(pair.1.clone())) {
+            unchanged_b.push(pair.0, pair.1)
+            unchanged_count += 1u64
+        }
+    }
+    let repo = if unchanged_count == 0u64 {
+        made
+    } else {
+        let unchanged = unchanged_b.finish()
+        let patched = api_request(
+            api,
+            "PATCH",
+            api_repo(api, made_name, ""),
+            ReqOpts { json: .Some(unchanged.clone()), codes: repo_codes() },
+        )? ?? empty_obj()
+        repo_taken(api, patched, unchanged)?
+    }
+    if archived == .Some(true) {
+        let cur_name = obj_get_str(repo, "name") ?? made_name
+        repo = api_request(
+            api,
+            "PATCH",
+            api_repo(api, cur_name, ""),
+            ReqOpts { json: .Some(tm.json_obj([("archived", tm.json_bool(true))])) },
+        )? ?? empty_obj()
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(obj_get_str(repo, "name") ?? made_name)),
+        ("outputs", repo_outputs(repo)),
+    ])
+}
+
+priv fn is_flapping(declared: std.json.Value, live: std.json.Value) -> bool {
+    if obj_get(declared, "hasProjects") is .Some(dv) {
+        if !opt_equal_nullish(.Some(dv), obj_get(live, "has_projects")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn repo_read(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let row = obj_get(input, "row")
+    let .Some(initial) = api_request(api, "GET", api_repo(api, physical, ""), ReqOpts { missing: true })? else {
+        return std.json.Value.Null
+    }
+    if !same_repo(row, initial) {
+        return std.json.Value.Null
+    }
+    let repo = initial
+    let declared = declared_by(input)
+    if is_flapping(declared, repo) {
+        let until = tm.Clock.now_ms()? + FLAP_MS
+        while is_flapping(declared, repo) && tm.Clock.now_ms()? + FLAP_PAUSE_MS <= until {
+            tm.Clock.sleep_ms(FLAP_PAUSE_MS)?
+            let .Some(again) = api_request(api, "GET", api_repo(api, physical, ""), ReqOpts { missing: true })? else {
+                return std.json.Value.Null
+            }
+            if !same_repo(row, again) {
+                return std.json.Value.Null
+            }
+            repo = again
+        }
+    }
+    let live_topics = match obj_get_non_null(repo, "topics") {
+        .Some(t) => t,
+        .None => tm.json_list([]),
+    }
+    let props = std.json.object()
+    props.push("name", obj_get(repo, "name") ?? std.json.Value.Null)
+    props.push("topics", same_items(obj_get(declared, "topics"), live_topics))
+    for pair in repo_wire_map() {
+        let prop = pair.0
+        let wire = pair.1
+        let val = match obj_get_non_null(repo, wire) {
+            .Some(v) => v,
+            .None => if obj_get_str(declared, prop) == .Some("") { tm.json_str("") } else { std.json.Value.Null },
+        }
+        props.push(prop, val)
+    }
+    if obj_get(declared, "autoInit") is .Some(ai) {
+        props.push("autoInit", ai)
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(obj_get_str(repo, "name") ?? physical)),
+        ("props", props.finish()),
+        ("outputs", repo_outputs(repo)),
+    ])
+}
+
+priv fn repo_destroy(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let row = obj_get(input, "row")
+    let .Some(live) = api_request(api, "GET", api_repo(api, physical, ""), ReqOpts { missing: true })? else {
+        return std.json.Value.Null
+    }
+    if !same_repo(row, live) {
+        return std.json.Value.Null
+    }
+    let live_name = obj_get_str(live, "name") ?? physical
+    let _ = api_request(api, "DELETE", api_repo(api, live_name, ""), ReqOpts { missing: true })?
+    std.json.Value.Null
+}
+
+priv fn repository_by_name(
+    api: Api,
+    args: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let name = obj_get_str(args, "name") ?? ""
+    let .Some(repo) = api_request(api, "GET", api_repo(api, name, ""), ReqOpts { missing: true })? else {
+        return std.json.Value.Null
+    }
+    tm.json_obj([
+        ("id", obj_get(repo, "id") ?? std.json.Value.Null),
+        ("name", obj_get(repo, "name") ?? std.json.Value.Null),
+        ("fullName", obj_get(repo, "full_name") ?? std.json.Value.Null),
+        ("private", tm.json_bool(obj_get_bool(repo, "private") == .Some(true))),
+        ("archived", tm.json_bool(obj_get_bool(repo, "archived") == .Some(true))),
+        ("defaultBranch", obj_get_non_null(repo, "default_branch") ?? std.json.Value.Null),
+        ("description", obj_get_non_null(repo, "description") ?? std.json.Value.Null),
+        ("htmlUrl", obj_get(repo, "html_url") ?? std.json.Value.Null),
+        ("topics", obj_get_non_null(repo, "topics") ?? tm.json_list([])),
+    ])
+}

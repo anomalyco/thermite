@@ -1,0 +1,558 @@
+/// Pure JSON, text, encoding, and secret-marker helpers for the `latitude` plugin.
+namespace latitude
+
+priv const SECRET_KEY: str = "$$secret"
+priv const JOIN_KEY: str = "$$join"
+priv const JSON_KEY: str = "$$json"
+priv const REF_KEY: str = "$$ref"
+
+priv fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn is_plain(v: std.json.Value) -> bool {
+    v.is_object()
+}
+
+/// Whether `v` is an object carrying a `$`-prefixed marker key (`$secret`, `$join`, `$pending`, ...).
+priv fn is_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether `v` or any nested value contains a `$`-prefixed marker key.
+priv fn contains_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+                if contains_marker(std.buf.get(values, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if contains_marker(std.buf.get(items, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn obj_get_non_null(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => if found.is_null() { .None } else { .Some(found.to_owned()) },
+        .None => .None,
+    }
+}
+
+priv fn obj_get_str(v: std.json.Value, key: str) -> Option<str> {
+    tm.json_get_str(v, key)
+}
+
+priv fn obj_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    tm.json_get_bool(v, key)
+}
+
+priv fn obj_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    tm.json_get_u64(v, key)
+}
+
+priv fn obj_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            out.push(std.buf.get(keys, i).clone())
+        }
+    }
+    out
+}
+
+priv fn obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            out.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+        }
+    }
+    out
+}
+
+priv fn obj_len(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, .. } => std.buf.len(keys),
+        _ => 0u64,
+    }
+}
+
+priv fn obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k == key {
+                o.push(k, val.clone())
+                replaced = true
+            } else {
+                o.push(k, std.buf.get(values, i).clone())
+            }
+        }
+    }
+    if !replaced {
+        o.push(key, val.clone())
+    }
+    o.finish()
+}
+
+priv fn obj_without(v: std.json.Value, drop_key: str) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k != drop_key {
+                o.push(k, std.buf.get(values, i).clone())
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn obj_merge(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let cur = if is_plain(base) { base.clone() } else { empty_obj() }
+    if extra is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            cur = obj_set(cur, std.buf.get(keys, i), std.buf.get(values, i))
+        }
+    }
+    cur
+}
+
+priv fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0u64..n {
+            out.push(std.buf.get(items, i).clone())
+        }
+    }
+    out
+}
+
+priv fn list_contains_str(v: std.json.Value, needle: str) -> bool {
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0u64..n {
+            if std.buf.get(items, i).as_str() is .Some(s) {
+                if s == needle {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn list_contains_val(v: std.json.Value, needle: std.json.Value) -> bool {
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0u64..n {
+            if json_eq(std.buf.get(items, i), needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// JavaScript `String(v)` approximation for JSON values.
+priv fn json_to_str(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => v.encode(),
+    }
+}
+
+/// Structural JSON equality (order-independent on object keys, exact on numbers/types).
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => av == bv,
+            _ => false,
+        },
+        .Str { value: av } => match b {
+            .Str { value: bv } => av == bv,
+            _ => false,
+        },
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                if av.text == bv.text {
+                    true
+                } else {
+                    match (a.as_f64(), b.as_f64()) {
+                        (.Some(af), .Some(bf)) => af == bf,
+                        _ => false,
+                    }
+                }
+            }
+            _ => false,
+        },
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                let n = std.buf.len(ai)
+                if n != std.buf.len(bi) { return false }
+                for i in 0u64..n {
+                    if !json_eq(std.buf.get(ai, i), std.buf.get(bi, i)) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b {
+            .Object { keys: bk, .. } => {
+                let n = std.buf.len(ak)
+                if n != std.buf.len(bk) { return false }
+                for i in 0u64..n {
+                    let k = std.buf.get(ak, i)
+                    match b.get_view(k) {
+                        .Some(bv) => {
+                            if !json_eq(std.buf.get(av, i), bv) {
+                                return false
+                            }
+                        }
+                        .None => return false,
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Compare two optional JSON values where `.None` is JS `undefined` (distinct from `null`).
+priv fn opt_json_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(av), .Some(bv)) => json_eq(av, bv),
+        _ => false,
+    }
+}
+
+/// `JSON.stringify(a ?? null) === JSON.stringify(b ?? null)` (treats `undefined` and `null` alike).
+priv fn opt_equal_nullish(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    let av = match a { .Some(x) => x, .None => std.json.Value.Null }
+    let bv = match b { .Some(x) => x, .None => std.json.Value.Null }
+    json_eq(av, bv)
+}
+
+/// What is live, cut down to what a declaration names (at any depth).
+priv fn like(declared: std.json.Value, live: std.json.Value) -> std.json.Value {
+    if declared.is_array() && live.is_array() {
+        let d_items = list_items(declared)
+        let l_items = list_items(live)
+        let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(l_items.len())
+        for i in 0u64..l_items.len() {
+            if i < d_items.len() {
+                out.push(like(d_items[i], l_items[i]))
+            } else {
+                out.push(l_items[i].clone())
+            }
+        }
+        return tm.json_list(out)
+    }
+    if !is_plain(declared) || is_marker(declared) || !is_plain(live) {
+        return live.clone()
+    }
+    let o = std.json.object()
+    for k in obj_keys(declared) {
+        let dv = obj_get(declared, k) ?? std.json.Value.Null
+        match obj_get(live, k) {
+            .Some(lv) => o.push(k, like(dv, lv)),
+            .None => o.push(k, std.json.Value.Null),
+        }
+    }
+    o.finish()
+}
+
+/// What a read compares live state against: `input.row.inputs` on refresh, `input.props` on adopt, else `{}`.
+priv fn declared_by(input: std.json.Value) -> std.json.Value {
+    if obj_get(input, "row") is .Some(row) {
+        if is_plain(row) {
+            return obj_get(row, "inputs") ?? empty_obj()
+        }
+    }
+    match obj_get(input, "props") {
+        .Some(p) => if is_plain(p) { p } else { empty_obj() },
+        .None => empty_obj(),
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let head: view str = s[0u64..end]
+    head.to_owned()
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == '.' {
+        let head: view str = s[0u64..(s.len() - 1u64)]
+        head.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn same_text(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a.as_str(), b.as_str()) {
+        (.Some(sa), .Some(sb)) => strip_trailing_dot(ascii_lower_str(sa)) == strip_trailing_dot(ascii_lower_str(sb)),
+        _ => false,
+    }
+}
+
+priv fn index_of_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '!'
+        || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+}
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'A' + (nibble - 10u8) }
+}
+
+/// Exact match for JS `encodeURIComponent` over UTF-8 bytes.
+priv fn encode_uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((b >> 4u8) & 0x0fu8))
+            out.push_byte(hex_upper(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Compare two strings lexicographically by UTF-8 byte order.
+priv fn str_lt(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+/// Sort a list of JSON values by their `String(v)` representation (matching JS `Array.prototype.sort()`).
+priv fn sort_json_values(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out = items.clone()
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && str_lt(json_to_str(out[j]), json_to_str(out[j - 1u64])) {
+            let tmp = out[j - 1u64].clone()
+            out[j - 1u64] = out[j].clone()
+            out[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parse a non-negative seconds value (JSON number string) into milliseconds.
+priv fn parse_seconds_ms(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { _ => .None }
+    let .Some(v) = parsed else { return .None }
+    let .Some(secs) = v.as_f64() else { return .None }
+    if secs < 0.0 || secs != secs {
+        return .None
+    }
+    let ms = secs * 1000.0
+    if ms >= 1_000_000_000.0 {
+        return .Some(1_000_000_000u64)
+    }
+    .Some(ms.to_u64())
+}
+
+/// Build `"Bearer " + token`, preserving secret-handle markers via `{"$join": ["Bearer ", token]}`.
+priv fn bearer_value(token: std.json.Value) -> std.json.Value {
+    match token.as_str() {
+        .Some(s) => tm.json_str("Bearer $s"),
+        .None => tm.json_obj([(JOIN_KEY, tm.json_list([tm.json_str("Bearer "), token.clone()]))]),
+    }
+}
+
+/// Encode a JSON request body: wrap in `{"$json": value}` if it holds any `$`-marker so
+/// the host splices secrets on egress without exposing raw bytes to Wasm.
+priv fn encode_json_body(value: std.json.Value) -> std.json.Value {
+    if contains_marker(value) {
+        tm.json_obj([(JSON_KEY, value.clone())])
+    } else {
+        tm.json_str(value.encode())
+    }
+}
+
+priv fn collect_secret_parts(v: std.json.Value, mut out: Vec<tm.SecretPart>) -> bool {
+    if v.as_str() is .Some(s) {
+        if !s.is_empty() {
+            out.push(.Lit { text: s })
+        }
+        return true
+    }
+    if !is_plain(v) {
+        return false
+    }
+    if obj_get_u64(v, SECRET_KEY) is .Some(id) {
+        out.push(.Secret { id })
+        return true
+    }
+    if obj_get_u64(v, "secret") is .Some(id) {
+        out.push(.Secret { id })
+        return true
+    }
+    if obj_get_str(v, "lit") is .Some(s) {
+        if !s.is_empty() {
+            out.push(.Lit { text: s })
+        }
+        return true
+    }
+    if obj_get_u64(v, REF_KEY) is .Some(id) {
+        out.push(.Ref { id })
+        return true
+    }
+    if obj_get_u64(v, "ref") is .Some(id) {
+        out.push(.Ref { id })
+        return true
+    }
+    if obj_get(v, JOIN_KEY) is .Some(arr) {
+        if arr is .List { items } {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if !collect_secret_parts(std.buf.get(items, i), mut out) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Base64-encode a plain string in Wasm or a `{"$secret": id}` / `{"$join": [...]}` value on
+/// the host via `tm.Secrets.join` + `tm.Secrets.transform(..., "base64")`.
+priv fn encode_base64_value(v: std.json.Value) -> Option<std.json.Value> needs { tm.Secrets } {
+    if v.as_str() is .Some(s) {
+        return .Some(tm.json_str(std.enc.base64_str(std.bytes.of_str(s), .Standard)))
+    }
+    if is_plain(v) {
+        if obj_get_u64(v, SECRET_KEY) is .Some(id) {
+            let b64_id = tm.Secrets.transform(id, "base64")
+            return .Some(tm.Secret.from_id(b64_id).to_wire())
+        }
+        if obj_get(v, JOIN_KEY) is .Some(arr) {
+            if arr.is_array() {
+                let parts: Vec<tm.SecretPart> = []
+                if collect_secret_parts(v, mut parts) {
+                    let joined = tm.Secrets.join(parts)
+                    let b64_id = tm.Secrets.transform(joined, "base64")
+                    return .Some(tm.Secret.from_id(b64_id).to_wire())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Decode standard base64 (ignoring ASCII whitespace) to UTF-8, returning `text` unchanged on error.
+priv fn decode_base64_str(text: str) -> str {
+    let cleaned = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != 0x0bu8 && b != 0x0cu8 {
+            cleaned.push_byte(b)
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move cleaned)
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(raw, .Standard)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(bytes) = decoded else { return text.clone() }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        _ => text.clone()
+    }
+}

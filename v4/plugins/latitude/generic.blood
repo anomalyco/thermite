@@ -1,0 +1,1517 @@
+/// Generic factory-driven CRUD driver for Latitude.sh JSON:API resources.
+/// Mirrors `plugins/latitude/lib/generic.js` verbatim, with host-side base64
+/// transforms for secret-bearing `codec: "base64"` fields.
+namespace latitude
+
+priv struct Op {
+    method: str
+    path: str
+}
+
+/// Distinguishes JS `sendBody(driver, body, own)` for `undefined` vs `null` vs string ID.
+priv enum OwnArg {
+    Create
+    UpdateNoId
+    UpdateId { id: str }
+}
+
+priv struct Resemble {
+    same: bool
+    told: bool
+    missing: bool
+}
+
+priv struct FoundItem {
+    item: std.json.Value
+    own: Option<std.json.Value>
+}
+
+priv fn parse_op(text: str) -> Op {
+    match index_of_byte(text, ' ') {
+        .Some(at) => {
+            let m: view str = text[0u64..at]
+            let p: view str = text[(at + 1u64)..text.len()]
+            Op { method: m.to_owned(), path: p.to_owned() }
+        }
+        .None => Op { method: "GET", path: text.clone() },
+    }
+}
+
+priv fn op_of(driver: std.json.Value, name: str) -> Option<Op> {
+    let ops = obj_get(driver, "ops")?
+    let text = obj_get_str(ops, name)?
+    .Some(parse_op(text))
+}
+
+priv fn path_params(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let n = path.len()
+    while i < n {
+        if path.byte(i) == '{' {
+            let j = i + 1u64
+            while j < n && path.byte(j) != '}' {
+                j += 1u64
+            }
+            if j < n && j > i + 1u64 {
+                let name: view str = path[(i + 1u64)..j]
+                out.push(name.to_owned())
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_empty_tree(tree: Option<std.json.Value>) -> bool {
+    match tree {
+        .None => true,
+        .Some(t) => {
+            if t.is_null() { return true }
+            if t.as_u64() is .Some(n) { return n == 0u64 }
+            !is_plain(t)
+        }
+    }
+}
+
+/// Respell a program value for the wire according to its `tree`.
+priv fn to_wire(value: std.json.Value, tree_opt: Option<std.json.Value>) -> std.json.Value {
+    if value.is_null() || is_empty_tree(tree_opt) {
+        return value.clone()
+    }
+    let .Some(tree) = tree_opt else { return value.clone() }
+    if value.is_array() {
+        let .Some(lt) = obj_get(tree, "l") else { return value.clone() }
+        let out: Vec<std.json.Value> = []
+        for item in list_items(value) {
+            out.push(to_wire(item, .Some(lt.clone())))
+        }
+        return tm.json_list(out)
+    }
+    if !is_plain(value) || is_marker(value) {
+        return value.clone()
+    }
+    let m_tree = obj_get(tree, "m")
+    let o_tree = obj_get(tree, "o")
+    let out = std.json.object()
+    for pair in obj_entries(value) {
+        let k = pair.0
+        let v = pair.1
+        if m_tree is .Some(mt) {
+            out.push(k, to_wire(v, .Some(mt.clone())))
+        } else if o_tree is .Some(ot) {
+            if obj_get(ot, k) is .Some(spec) {
+                if spec.is_array() && spec.len() >= 2u64 {
+                    let wire_name = match spec.at_view(0u64) { .Some(x) => x.as_str() ?? k.clone(), .None => k.clone() }
+                    let inner: Option<std.json.Value> = match spec.at_view(1u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+                    out.push(wire_name, to_wire(v, inner))
+                } else {
+                    out.push(k, v)
+                }
+            } else {
+                out.push(k, v)
+            }
+        } else {
+            out.push(k, v)
+        }
+    }
+    out.finish()
+}
+
+/// Respell a wire value into the program's spelling according to its `tree`.
+priv fn from_wire(value: std.json.Value, tree_opt: Option<std.json.Value>) -> std.json.Value {
+    if value.is_null() || is_empty_tree(tree_opt) {
+        return value.clone()
+    }
+    let .Some(tree) = tree_opt else { return value.clone() }
+    if value.is_array() {
+        let .Some(lt) = obj_get(tree, "l") else { return value.clone() }
+        let out: Vec<std.json.Value> = []
+        for item in list_items(value) {
+            out.push(from_wire(item, .Some(lt.clone())))
+        }
+        return tm.json_list(out)
+    }
+    if !is_plain(value) {
+        return value.clone()
+    }
+    let m_tree = obj_get(tree, "m")
+    let back = Map.new<str, (str, Option<std.json.Value>)>()
+    if obj_get(tree, "o") is .Some(ot) {
+        for pair in obj_entries(ot) {
+            let spec = pair.1
+            if spec.is_array() && spec.len() >= 2u64 {
+                if spec.at_view(0u64) is .Some(wn_v) {
+                    if wn_v.as_str() is .Some(wn) {
+                        let inner: Option<std.json.Value> = match spec.at_view(1u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+                        back.insert(wn, (pair.0.clone(), inner))
+                    }
+                }
+            }
+        }
+    }
+    let out = std.json.object()
+    for pair in obj_entries(value) {
+        let k = pair.0
+        let v = pair.1
+        if m_tree is .Some(mt) {
+            out.push(k, from_wire(v, .Some(mt.clone())))
+        } else if back.lookup_str(k) is .Some(entry) {
+            out.push(entry.0, from_wire(v, entry.1))
+        } else {
+            out.push(k, v)
+        }
+    }
+    out.finish()
+}
+
+priv fn places_of(driver: std.json.Value) -> Vec<str> {
+    match op_of(driver, "read") {
+        .Some(op) => path_params(op.path),
+        .None => [],
+    }
+}
+
+priv fn from_physical(driver: std.json.Value, physical: str) -> std.json.Value {
+    let places = places_of(driver)
+    let parts = physical.split("/")
+    let o = std.json.object()
+    for at in 0u64..places.len() {
+        let param = places[at]
+        if at == places.len() - 1u64 {
+            let rest: Vec<str> = []
+            let i = at
+            while i < parts.len() {
+                rest.push(parts[i].clone())
+                i += 1u64
+            }
+            o.push(param, tm.json_str(std.text.join(rest, "/")))
+        } else if at < parts.len() {
+            o.push(param, tm.json_str(parts[at]))
+        }
+    }
+    o.finish()
+}
+
+priv fn physical_of(driver: std.json.Value, values: std.json.Value) -> str {
+    let places = places_of(driver)
+    if places.is_empty() {
+        return "team"
+    }
+    let parts: Vec<str> = []
+    for param in places {
+        let v = match obj_get(values, param) {
+            .Some(x) => json_to_str(x),
+            .None => "",
+        }
+        parts.push(v)
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn fill(path: str, values: std.json.Value) -> str fails { tm.DriverError } {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i = 0u64
+    let n = path.len()
+    while i < n {
+        if path.byte(i) == '{' {
+            let j = i + 1u64
+            while j < n && path.byte(j) != '}' {
+                j += 1u64
+            }
+            if j < n && j > i + 1u64 {
+                let param_v: view str = path[(i + 1u64)..j]
+                let param = param_v.to_owned()
+                let .Some(val) = obj_get_non_null(values, param) else {
+                    fail tm.DriverError.msg("the latitude plugin can't fill $param of $path: a patch of the generated layer is missing")
+                }
+                out.push_str(encode_uri_component(json_to_str(val)))
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(path.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn replace_template(template: str, values: std.json.Value, dotted: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(template.len())
+    let i = 0u64
+    let n = template.len()
+    while i < n {
+        if template.byte(i) == '{' {
+            let j = i + 1u64
+            while j < n && template.byte(j) != '}' {
+                j += 1u64
+            }
+            if j < n && j > i + 1u64 {
+                let key_v: view str = template[(i + 1u64)..j]
+                let key = key_v.to_owned()
+                let found = if dotted { field_at(values, key) } else { obj_get(values, key) }
+                let rep = match found {
+                    .Some(v) => json_to_str(v),
+                    .None => "undefined",
+                }
+                out.push_str(rep)
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(template.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? template.clone()
+}
+
+priv fn filled_in(value: std.json.Value, values: std.json.Value) -> std.json.Value {
+    if value.is_array() {
+        let out: Vec<std.json.Value> = []
+        for item in list_items(value) {
+            out.push(filled_in(item, values))
+        }
+        return tm.json_list(out)
+    }
+    if is_plain(value) {
+        let o = std.json.object()
+        for pair in obj_entries(value) {
+            o.push(pair.0, filled_in(pair.1, values))
+        }
+        return o.finish()
+    }
+    if value.as_str() is .Some(s) {
+        if s.len() >= 3u64 && s.byte(0u64) == '{' && s.byte(s.len() - 1u64) == '}' {
+            let inner_v: view str = s[1u64..(s.len() - 1u64)]
+            let inner = inner_v.to_owned()
+            if index_of_byte(inner, '}') is .None {
+                return obj_get(values, inner) ?? std.json.Value.Null
+            }
+        }
+        return tm.json_str(replace_template(s, values, false))
+    }
+    value.clone()
+}
+
+priv fn placed(driver: std.json.Value, props: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let dprops = obj_get(driver, "props") ?? empty_obj()
+    for pair in obj_entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        if obj_get_str(wire, "param") is .Some(param) {
+            if obj_get(props, prop) is .Some(val) {
+                o.push(param, val)
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn body_of(
+    driver: std.json.Value,
+    props: std.json.Value,
+    chosen: Option<std.json.Value>,
+    before: std.json.Value,
+) -> std.json.Value needs { tm.Secrets } {
+    let o = std.json.object()
+    let dprops = obj_get(driver, "props") ?? empty_obj()
+    let name_prop = obj_get_str(driver, "name")
+    for pair in obj_entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        let .Some(field) = obj_get_str(wire, "field") else { continue }
+        let val = obj_get(props, prop)
+        if val is .None {
+            if name_prop is .Some(np) {
+                if prop == np {
+                    if chosen is .Some(c) {
+                        val = .Some(c.clone())
+                    }
+                }
+            }
+        }
+        if val is .None {
+            if obj_get(before, prop) is .Some(_) {
+                if obj_get(wire, "default") is .Some(def_val) {
+                    val = .Some(def_val)
+                }
+            }
+        }
+        if val is .Some(v) {
+            let is_b64 = (obj_get_str(wire, "codec") ?? "") == "base64"
+            let encoded = if is_b64 {
+                match encode_base64_value(v) {
+                    .Some(b) => b,
+                    .None => to_wire(v, obj_get(wire, "tree")),
+                }
+            } else {
+                to_wire(v, obj_get(wire, "tree"))
+            }
+            o.push(field, encoded)
+        }
+    }
+    o.finish()
+}
+
+priv fn sealed_paths(def: std.json.Value) -> Vec<str> {
+    let paths: Vec<str> = []
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let d_outs = obj_get(driver, "outputs") ?? empty_obj()
+    let outs = obj_get(def, "outputs") ?? empty_obj()
+    for pair in obj_entries(d_outs) {
+        let output = pair.0
+        let .Some(field) = pair.1.as_str() else { continue }
+        if field.starts_with(r#"$"#) { continue }
+        if obj_get(outs, output) is .Some(spec) {
+            if obj_get_bool(spec, "secret") == .Some(true) {
+                paths.push("$$.data.attributes.$field")
+            }
+        }
+    }
+    paths
+}
+
+priv fn req_options(def: std.json.Value, missing: bool, json_body: Option<std.json.Value>) -> ReqOpts {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let codes = obj_get(driver, "errors") ?? empty_obj()
+    ReqOpts {
+        json: json_body.clone(),
+        query: [],
+        codes,
+        seal: sealed_paths(def),
+        missing,
+    }
+}
+
+priv fn send_body(driver: std.json.Value, body: std.json.Value, own: OwnArg) -> std.json.Value {
+    let rtype: Option<str> = match own {
+        .Create => obj_get_str(driver, "resourceType"),
+        _ => match obj_get_str(driver, "updateType") {
+            .Some(ut) => .Some(ut),
+            .None => obj_get_str(driver, "resourceType"),
+        },
+    }
+    let data = std.json.object()
+    if rtype is .Some(t) {
+        data.push("type", tm.json_str(t))
+    }
+    if own is .UpdateId { id } {
+        data.push("id", tm.json_str(id))
+    }
+    data.push("attributes", body.clone())
+    tm.json_obj([("data", data.finish())])
+}
+
+priv fn outputs_of(
+    def: std.json.Value,
+    item: Option<std.json.Value>,
+    own: Option<std.json.Value>,
+    initial: Option<std.json.Value>,
+    prior: Option<std.json.Value>,
+) -> std.json.Value {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let d_outs = obj_get(driver, "outputs") ?? empty_obj()
+    let outs = obj_get(def, "outputs") ?? empty_obj()
+    let o = std.json.object()
+    for pair in obj_entries(d_outs) {
+        let output = pair.0
+        let field = pair.1.as_str() ?? ""
+        let val: Option<std.json.Value> = if field == "$$own" {
+            own.clone()
+        } else if field == "$$initial" {
+            initial.clone()
+        } else {
+            match item {
+                .Some(it) => obj_get(it, field),
+                .None => .None,
+            }
+        }
+        let is_missing = match val {
+            .None => true,
+            .Some(v) => v.is_null(),
+        }
+        if is_missing {
+            let is_secret = match obj_get(outs, output) {
+                .Some(spec) => obj_get_bool(spec, "secret") == .Some(true),
+                .None => false,
+            }
+            if is_secret {
+                if prior is .Some(pr) {
+                    if obj_get(pr, "outputs") is .Some(po) {
+                        if obj_get(po, output) is .Some(prev) {
+                            val = .Some(prev)
+                        }
+                    }
+                }
+            }
+        }
+        o.push(output, val ?? std.json.Value.Null)
+    }
+    o.finish()
+}
+
+priv fn item_of(answer: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(ans) = answer else { return .None }
+    if ans.is_null() { return .None }
+    if !is_plain(ans) { return .Some(ans.clone()) }
+    let .Some(data) = obj_get(ans, "data") else { return .None }
+    if data.is_array() {
+        return match data.at_view(0u64) {
+            .Some(first) => .Some(flat(first.to_owned())),
+            .None => .None,
+        }
+    }
+    if is_plain(data) {
+        return .Some(flat(data))
+    }
+    .None
+}
+
+priv fn absent(driver: std.json.Value, answer: std.json.Value) -> bool {
+    let .Some(ans_cfg) = obj_get(driver, "answer") else { return false }
+    if obj_get(ans_cfg, "missing") is .Some(miss) {
+        if list_contains_val(miss, answer) {
+            return true
+        }
+    }
+    if obj_get(ans_cfg, "missingWhen") is .Some(mw) {
+        if is_plain(answer) {
+            if obj_get_str(mw, "field") is .Some(field) {
+                if obj_get(mw, "values") is .Some(vals) {
+                    if obj_get(answer, field) is .Some(actual) {
+                        if list_contains_val(vals, actual) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fields_read(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+    item: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let .Some(reads) = obj_get(driver, "fieldReads") else { return item.clone() }
+    if !is_plain(reads) { return item.clone() }
+    let out = item.clone()
+    for pair in obj_entries(reads) {
+        let .Some(text) = pair.1.as_str() else { continue }
+        let p = fill(parse_op(text).path, values)?
+        let got = api_request(api, "GET", p, req_options(def, true, .None))?
+        out = obj_set(out, pair.0, got ?? std.json.Value.Null)
+    }
+    out
+}
+
+priv fn read_item(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let from_list = match obj_get(driver, "answer") {
+        .Some(a) => obj_get_bool(a, "fromList") == .Some(true),
+        .None => false,
+    }
+    if from_list {
+        let .Some(list_op) = op_of(driver, "list") else { return .None }
+        let own_param = obj_get_str(driver, "own") ?? ""
+        let id_field = obj_get_str(driver, "idField") ?? "id"
+        let own_str = match obj_get(values, own_param) {
+            .Some(v) => json_to_str(v),
+            .None => "undefined",
+        }
+        let rest = obj_without(values, own_param)
+        let list_path = fill(list_op.path, rest)?
+        let items_res: Result<Vec<std.json.Value>, tm.DriverError> = try {
+            .Ok(api_list(api, list_path, [], req_options(def, false, .None))?)
+        } catch {
+            e => .Err(e)
+        }
+        let items = match items_res {
+            .Ok(xs) => xs,
+            .Err(e) => {
+                if e.tag == "latitude.NotFound" { return .None }
+                fail e
+            }
+        }
+        for item in items {
+            let item_id = match obj_get(item, id_field) {
+                .Some(v) => json_to_str(v),
+                .None => "undefined",
+            }
+            if item_id == own_str {
+                if absent(driver, item) { return .None }
+                return .Some(item.clone())
+            }
+        }
+        return .None
+    }
+    let .Some(read_op) = op_of(driver, "read") else { return .None }
+    let path = fill(read_op.path, values)?
+    let ans_res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        .Ok(api_request(api, "GET", path, req_options(def, true, .None))?)
+    } catch {
+        e => .Err(e)
+    }
+    let answer = match ans_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            if e.tag == "latitude.NotFound" { return .None }
+            fail e
+        }
+    }
+    if answer is .None { return .None }
+    let .Some(item) = item_of(answer) else { return .None }
+    if absent(driver, item) { return .None }
+    .Some(fields_read(api, def, values, item)?)
+}
+
+priv fn read_after(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let consistency = obj_get_u64(driver, "consistency") ?? 0u64
+    let until = tm.Clock.now_ms()? + consistency
+    let pause = 250u64
+    while true {
+        let item = read_item(api, def, values)?
+        if item is .Some(_) {
+            return item
+        }
+        if tm.Clock.now_ms()? + pause > until {
+            return .None
+        }
+        tm.Clock.sleep_ms(pause)?
+        pause = std.num.min(pause * 2u64, 2_000u64)
+    }
+    .None
+}
+
+priv fn live_field(
+    driver: std.json.Value,
+    wire: std.json.Value,
+    item: std.json.Value,
+    declared: Option<std.json.Value>,
+) -> Option<std.json.Value> {
+    let field = obj_get_str(wire, "field") ?? ""
+    let .Some(raw) = obj_get(item, field) else { return .None }
+    let is_b64 = (obj_get_str(wire, "codec") ?? "") == "base64"
+    let value = if is_b64 {
+        match raw.as_str() {
+            .Some(s) => tm.json_str(decode_base64_str(s)),
+            .None => from_wire(raw, obj_get(wire, "tree")),
+        }
+    } else {
+        from_wire(raw, obj_get(wire, "tree"))
+    }
+    let is_ref = match obj_get(driver, "references") {
+        .Some(refs) => list_contains_str(refs, field),
+        .None => false,
+    }
+    if is_ref && is_plain(value) {
+        let names: Vec<str> = []
+        if obj_get_non_null(value, "id") is .Some(idv) { names.push(json_to_str(idv)) }
+        if obj_get_non_null(value, "slug") is .Some(sv) { names.push(json_to_str(sv)) }
+        if declared is .Some(dv) {
+            if dv.as_str() is .Some(ds) {
+                let ds_low = ascii_lower_str(ds)
+                for nm in names {
+                    if nm == ds || ascii_lower_str(nm) == ds_low {
+                        return .Some(tm.json_str(ds))
+                    }
+                }
+            }
+        }
+        if obj_get_non_null(value, "id") is .Some(idv) { return .Some(idv) }
+        if obj_get_non_null(value, "slug") is .Some(sv) { return .Some(sv) }
+        return .Some(std.json.Value.Null)
+    }
+    .Some(value)
+}
+
+priv fn set_nested(into: std.json.Value, steps: Vec<str>, depth: u64, val: std.json.Value) -> std.json.Value {
+    let base = if is_plain(into) { into.clone() } else { empty_obj() }
+    let step = steps[depth]
+    if depth + 1u64 >= steps.len() {
+        return obj_set(base, step, val)
+    }
+    let child = obj_get(base, step) ?? empty_obj()
+    obj_set(base, step, set_nested(child, steps, depth + 1u64, val))
+}
+
+priv fn field_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    let steps = path.split(".")
+    let cur = value.clone()
+    for step in steps {
+        if !is_plain(cur) { return .None }
+        let .Some(next) = obj_get(cur, step) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+priv fn seen(wire: std.json.Value, declared: std.json.Value, live: std.json.Value) -> std.json.Value {
+    let .Some(wof) = obj_get(wire, "writeOnlyFields") else { return live.clone() }
+    if !wof.is_array() || !is_plain(declared) || !is_plain(live) {
+        return live.clone()
+    }
+    let out = live.clone()
+    for pv in list_items(wof) {
+        let .Some(path) = pv.as_str() else { continue }
+        let steps = path.split(".")
+        if steps.is_empty() { continue }
+        if field_at(declared, path) is .Some(dv) {
+            out = set_nested(out, steps, 0u64, dv)
+        }
+    }
+    out
+}
+
+priv fn shows(driver: std.json.Value, item: std.json.Value, props: std.json.Value) -> bool {
+    let dprops = obj_get(driver, "props") ?? empty_obj()
+    for pair in obj_entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        if obj_get_str(wire, "field") is .None { continue }
+        if obj_get_bool(wire, "writeOnly") == .Some(true) { continue }
+        let .Some(decl) = obj_get(props, prop) else { continue }
+        let .Some(lf) = live_field(driver, wire, item, .Some(decl.clone())) else { return false }
+        let live = seen(wire, decl, lf)
+        if !json_eq(like(decl, live), decl) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn caught_up(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+    item_opt: Option<std.json.Value>,
+    props: std.json.Value,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let .Some(consistency) = obj_get_u64(driver, "consistency") else { return item_opt.clone() }
+    let .Some(initial_item) = item_opt else { return .None }
+    if shows(driver, initial_item, props) {
+        return .Some(initial_item.clone())
+    }
+    let until = tm.Clock.now_ms()? + consistency
+    let current = initial_item.clone()
+    let pause = 500u64
+    while tm.Clock.now_ms()? + pause <= until {
+        tm.Clock.sleep_ms(pause)?
+        if read_item(api, def, values)? is .Some(fresh) {
+            current = fresh
+        }
+        if shows(driver, current, props) {
+            return .Some(current)
+        }
+        pause = std.num.min(pause * 2u64, 4_000u64)
+    }
+    .Some(current)
+}
+
+priv fn settled(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+    item_opt: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let .Some(waiter) = obj_get_non_null(driver, "waiter") else { return item_opt.clone() }
+    let timeout_opt = obj_get_u64(waiter, "timeoutMs")
+    let timeout_ms = timeout_opt ?? 600_000u64
+    let timeout_label = match timeout_opt { .Some(n) => "$n", .None => "undefined" }
+    let field = obj_get_str(waiter, "field") ?? ""
+    let ready = obj_get(waiter, "ready") ?? tm.json_list([])
+    let failed = obj_get(waiter, "failed") ?? tm.json_list([])
+    let resource = obj_get_str(driver, "resource") ?? ""
+    let until = tm.Clock.now_ms()? + timeout_ms
+    let current = item_opt.clone()
+    let pause = 500u64
+    while true {
+        let state_opt: Option<std.json.Value> = match current {
+            .Some(c) => obj_get(c, field),
+            .None => .None,
+        }
+        if state_opt is .Some(st) {
+            if list_contains_val(ready, st) {
+                return current
+            }
+            if list_contains_val(failed, st) {
+                fail typed_err("latitude.Failed", "$resource ended as ${json_to_str(st)}")
+            }
+        }
+        if tm.Clock.now_ms()? > until {
+            let st_str = match state_opt { .Some(s) => json_to_str(s), .None => "undefined" }
+            fail typed_transient(
+                "latitude.Timeout",
+                "$resource is still $st_str after $timeout_label ms. Run the command again: it finds what it started and goes on waiting",
+            )
+        }
+        tm.Clock.sleep_ms(pause)?
+        if read_item(api, def, values)? is .Some(fresh) {
+            current = .Some(fresh)
+        }
+        pause = std.num.min(pause * 2u64, 10_000u64)
+    }
+    current
+}
+
+priv fn transient_tags(def: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj_get(def, "errors") is .Some(errs) {
+        if errs.is_array() {
+            for e in list_items(errs) {
+                if is_plain(e) && obj_get_bool(e, "transient") == .Some(true) {
+                    if obj_get_str(e, "tag") is .Some(tag) {
+                        out.push(tag)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn retried_write(
+    api: Api,
+    def: std.json.Value,
+    method: str,
+    path: str,
+    payload: std.json.Value,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let tags = transient_tags(def)
+    if tags.is_empty() {
+        return api_request(api, method, path, req_options(def, false, .Some(payload.clone())))?
+    }
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let until = tm.Clock.now_ms()? + (obj_get_u64(driver, "consistency") ?? 10_000u64)
+    let pause = 500u64
+    while true {
+        let res: Result<Option<std.json.Value>, tm.DriverError> = try {
+            .Ok(api_request(api, method, path, req_options(def, false, .Some(payload.clone())))?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !tags.contains(e.tag) || tm.Clock.now_ms()? + pause > until {
+                    fail e
+                }
+                tm.Clock.sleep_ms(pause)?
+                pause = std.num.min(pause * 2u64, 4_000u64)
+            }
+        }
+    }
+    .None
+}
+
+priv fn owned_err(what: str, physical: str) -> tm.DriverError {
+    coded_err(
+        "E_OWNED",
+        "$what already exists, and this stack didn't make it",
+        .Some("adopt it with the option adopt: \"$physical\", or give it another name"),
+    )
+}
+
+priv fn telling(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => !value.is_empty(),
+        .List { items } => std.buf.len(items) > 0u64,
+        .Object { keys, .. } => std.buf.len(keys) > 0u64,
+        _ => false,
+    }
+}
+
+priv fn resembles(driver: std.json.Value, item: std.json.Value, props: std.json.Value) -> Resemble {
+    let told = false
+    let missing = false
+    let dprops = obj_get(driver, "props") ?? empty_obj()
+    for pair in obj_entries(dprops) {
+        let prop = pair.0
+        let wire = pair.1
+        let .Some(field) = obj_get_str(wire, "field") else { continue }
+        if obj_get_bool(wire, "writeOnly") == .Some(true) { continue }
+        let .Some(decl) = obj_get(props, prop) else { continue }
+        if is_marker(decl) { continue }
+        if obj_get(item, field) is .None {
+            missing = true
+            continue
+        }
+        let .Some(lf) = live_field(driver, wire, item, .Some(decl.clone())) else {
+            return Resemble { same: false, told: false, missing: false }
+        }
+        let live = seen(wire, decl, lf)
+        if !json_eq(like(decl, live), decl) {
+            return Resemble { same: false, told: false, missing: false }
+        }
+        if telling(decl) {
+            told = true
+        }
+    }
+    Resemble { same: true, told, missing }
+}
+
+priv fn name_field_of(driver: std.json.Value) -> Option<str> {
+    let np = obj_get_str(driver, "name")?
+    let dprops = obj_get(driver, "props")?
+    let wire = obj_get(dprops, np)?
+    obj_get_str(wire, "field")
+}
+
+priv fn existing(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+    body: std.json.Value,
+    props: std.json.Value,
+    recovering: bool,
+    old_opt: Option<str>,
+) -> Option<FoundItem> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let kind = obj_get_str(driver, "kind") ?? ""
+    let named = obj_get_bool(driver, "named") == .Some(true)
+    let own_param = obj_get_str(driver, "own") ?? ""
+    let id_field = obj_get_str(driver, "idField") ?? "id"
+    if kind == "collection" && named {
+        let own: Option<std.json.Value> = match obj_get_non_null(body, id_field) {
+            .Some(v) => .Some(v),
+            .None => match name_field_of(driver) {
+                .Some(nf) => obj_get_non_null(body, nf),
+                .None => .None,
+            },
+        }
+        let next_vals = match own {
+            .Some(ov) => obj_set(values, own_param, ov),
+            .None => values.clone(),
+        }
+        let .Some(item) = read_item(api, def, next_vals)? else { return .None }
+        return .Some(FoundItem { item, own })
+    }
+    if kind != "collection" {
+        let .Some(item) = read_item(api, def, values)? else { return .None }
+        return .Some(FoundItem { item, own: .None })
+    }
+    let .Some(list_op) = op_of(driver, "list") else { return .None }
+    let identity = obj_get_non_null(driver, "identity")
+    let has_unrecoverable = obj_get(driver, "unrecoverable") is .Some(_)
+    if identity is .None && (!recovering || has_unrecoverable) {
+        return .None
+    }
+    let query: Vec<(str, str)> = []
+    if identity is .Some(ident) {
+        if obj_get(ident, "query") is .Some(iq) {
+            for pair in obj_entries(iq) {
+                if pair.1.as_str() is .Some(tmpl) {
+                    query.push((pair.0.clone(), replace_template(tmpl, body, true)))
+                }
+            }
+        }
+    }
+    let raw_items = api_list(api, fill(list_op.path, values)?, query, req_options(def, false, .None))?
+    let items: Vec<std.json.Value> = []
+    for it in raw_items {
+        let keep = match old_opt {
+            .None => true,
+            .Some(old_id) => {
+                let cur_id = match obj_get(it, id_field) { .Some(v) => json_to_str(v), .None => "undefined" }
+                cur_id != old_id
+            }
+        }
+        if keep {
+            items.push(it.clone())
+        }
+    }
+    if identity is .Some(ident) {
+        let fields = match obj_get(ident, "fields") {
+            .Some(fv) => list_items(fv),
+            .None => [],
+        }
+        for it in items {
+            let all_same = true
+            for f in fields {
+                let matches = if f.as_str() is .Some(fs) {
+                    opt_json_eq(field_at(it, fs), field_at(body, fs))
+                } else {
+                    let ip = obj_get_str(f, "item") ?? ""
+                    let bp = obj_get_str(f, "body") ?? ""
+                    opt_json_eq(field_at(it, ip), field_at(body, bp))
+                }
+                if !matches {
+                    all_same = false
+                    break
+                }
+            }
+            if all_same {
+                let own_val = obj_get(it, id_field)
+                let next_vals = match own_val {
+                    .Some(ov) => obj_set(values, own_param, ov),
+                    .None => values.clone(),
+                }
+                let .Some(item) = read_after(api, def, next_vals)? else { return .None }
+                return .Some(FoundItem { item, own: own_val })
+            }
+        }
+        return .None
+    }
+    let found: Vec<std.json.Value> = []
+    for it in items {
+        let verdict = resembles(driver, it, props)
+        if !verdict.same { continue }
+        let own_val = obj_get(it, id_field)
+        let next_vals = match own_val {
+            .Some(ov) => obj_set(values, own_param, ov),
+            .None => values.clone(),
+        }
+        let .Some(whole) = read_after(api, def, next_vals)? else { continue }
+        if verdict.missing {
+            verdict = resembles(driver, whole, props)
+        }
+        if verdict.same && verdict.told {
+            found.push(whole)
+        }
+    }
+    if found.len() > 1u64 {
+        let ids: Vec<str> = []
+        for it in found {
+            ids.push(match obj_get(it, id_field) { .Some(v) => json_to_str(v), .None => "undefined" })
+        }
+        let resource = obj_get_str(driver, "resource") ?? ""
+        fail typed_err(
+            "latitude.Conflict",
+            "$resource: a run before this one was interrupted creating it, and ${found.len()} items are what it would have made (${std.text.join(ids, ", ")}), so which one it made can't be told. Adopt the one this stack made with the option adopt, or delete the others, and run again",
+        )
+    }
+    if found.is_empty() {
+        return .None
+    }
+    let first = found[0u64].clone()
+    let own_val = obj_get(first, id_field)
+    .Some(FoundItem { item: first, own: own_val })
+}
+
+priv fn listed_id(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+    body: std.json.Value,
+    props: std.json.Value,
+) -> Option<std.json.Value> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let until = tm.Clock.now_ms()? + (obj_get_u64(driver, "consistency") ?? 10_000u64)
+    let pause = 250u64
+    while true {
+        let found = existing(api, def, values, body, props, true, .None)?
+        if found is .Some(fi) {
+            return fi.own
+        }
+        if tm.Clock.now_ms()? + pause > until {
+            return .None
+        }
+        tm.Clock.sleep_ms(pause)?
+        pause = std.num.min(pause * 2u64, 2_000u64)
+    }
+    .None
+}
+
+priv fn recovered(
+    api: Api,
+    def: std.json.Value,
+    values: std.json.Value,
+    body: std.json.Value,
+    props: std.json.Value,
+    recovering: bool,
+    old_opt: Option<str>,
+) -> Option<FoundItem> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let there = existing(api, def, values, body, props, recovering, old_opt)?
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let kind = obj_get_str(driver, "kind") ?? ""
+    let named = obj_get_bool(driver, "named") == .Some(true)
+    let has_identity = obj_get_non_null(driver, "identity") is .Some(_)
+    let has_unrecoverable = obj_get(driver, "unrecoverable") is .Some(_)
+    let findable = kind == "collection" && !named && op_of(driver, "list") is .Some(_) && (has_identity || !has_unrecoverable)
+    if !findable || !recovering {
+        return there
+    }
+    let lag = obj_get_u64(driver, "consistency") ?? 5_000u64
+    let until = tm.Clock.now_ms()? + lag
+    let pause = 500u64
+    while there is .None && tm.Clock.now_ms()? + pause <= until {
+        tm.Clock.sleep_ms(pause)?
+        there = existing(api, def, values, body, props, recovering, old_opt)?
+        pause = std.num.min(pause * 2u64, 4_000u64)
+    }
+    there
+}
+
+priv fn generic_update(
+    api: Api,
+    def: std.json.Value,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let props = obj_get(input, "props") ?? empty_obj()
+    let prior = obj_get_non_null(input, "prior")
+    let physical = obj_get_str(input, "physical") ?? ""
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let kind = obj_get_str(driver, "kind") ?? ""
+    let resource = obj_get_str(driver, "resource") ?? ""
+    let own_param = obj_get_str(driver, "own") ?? ""
+    let values = obj_merge(from_physical(driver, physical), placed(driver, props))
+    let .Some(live) = read_after(api, def, values)? else {
+        fail coded_err("E_RESOURCE_GONE", "the $resource $physical that this update expects no longer exists", .None)
+    }
+    let update_op = op_of(driver, "update")
+    let has_update_op = update_op is .Some(_)
+    let op_opt: Option<Op> = match update_op {
+        .Some(u) => .Some(u),
+        .None => if kind == "collection" { .None } else { op_of(driver, "create") },
+    }
+    let item: Option<std.json.Value> = .Some(live.clone())
+    if op_opt is .Some(op) {
+        let chosen: Option<std.json.Value> = match name_field_of(driver) {
+            .Some(nf) => obj_get(live, nf),
+            .None => .None,
+        }
+        let before = match prior {
+            .Some(pr) => obj_get(pr, "inputs") ?? empty_obj(),
+            .None => empty_obj(),
+        }
+        let body = body_of(driver, props, chosen, before)
+        if has_update_op {
+            if obj_get(driver, "updateFields") is .Some(uf) {
+                if uf.is_array() {
+                    let filtered = std.json.object()
+                    for pair in obj_entries(body) {
+                        if list_contains_str(uf, pair.0) {
+                            filtered.push(pair.0, pair.1)
+                        }
+                    }
+                    body = filtered.finish()
+                }
+            }
+            if obj_get_bool(driver, "updateChanged") == .Some(true) {
+                let moved: Vec<str> = []
+                let dprops = obj_get(driver, "props") ?? empty_obj()
+                for pair in obj_entries(dprops) {
+                    if obj_get_str(pair.1, "field") is .Some(field) {
+                        if !opt_equal_nullish(obj_get(props, pair.0), obj_get(before, pair.0)) {
+                            moved.push(field)
+                        }
+                    }
+                }
+                let filtered = std.json.object()
+                for pair in obj_entries(body) {
+                    if moved.contains(pair.0) {
+                        filtered.push(pair.0, pair.1)
+                    }
+                }
+                body = filtered.finish()
+            }
+        }
+        let own_arg: OwnArg = if has_update_op && kind == "collection" {
+            match obj_get_non_null(values, own_param) {
+                .Some(ov) => .UpdateId { id: json_to_str(ov) },
+                .None => .Create,
+            }
+        } else {
+            .Create
+        }
+        let payload = send_body(driver, body, own_arg)
+        let raw = retried_write(api, def, op.method, fill(op.path, values)?, payload)?
+        let changed = item_of(raw)
+        let after: Option<std.json.Value> = match read_after(api, def, values)? {
+            .Some(r) => .Some(r),
+            .None => changed,
+        }
+        item = caught_up(api, def, values, settled(api, def, values, after)?, props)?
+    }
+    let own: Option<std.json.Value> = if kind == "collection" { obj_get(values, own_param) } else { .None }
+    let initial: Option<std.json.Value> = if kind == "setting" {
+        match prior {
+            .Some(pr) => match obj_get(pr, "outputs") {
+                .Some(po) => obj_get(po, "initialValue"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("outputs", outputs_of(def, item, own, initial, prior)),
+    ])
+}
+
+priv fn generic_create(
+    api: Api,
+    def: std.json.Value,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let props = obj_get(input, "props") ?? empty_obj()
+    let chosen = obj_get(input, "physical")
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let kind = obj_get_str(driver, "kind") ?? ""
+    let named = obj_get_bool(driver, "named") == .Some(true)
+    let resource = obj_get_str(driver, "resource") ?? ""
+    let own_param = obj_get_str(driver, "own") ?? ""
+    let id_field = obj_get_str(driver, "idField") ?? "id"
+    let values = placed(driver, props)
+    let body = body_of(driver, props, chosen, empty_obj())
+    if kind == "collection" && named {
+        if obj_get_non_null(body, id_field) is .None {
+            if name_field_of(driver) is .Some(nf) {
+                if obj_get(body, nf) is .Some(nv) {
+                    body = obj_set(body, id_field, nv)
+                }
+            }
+        }
+    }
+    let declared = match obj_get_str(driver, "name") {
+        .Some(np) => {
+            if obj_get(props, np) is .None {
+                match chosen {
+                    .Some(c) => obj_set(props, np, c),
+                    .None => props.clone(),
+                }
+            } else {
+                props.clone()
+            }
+        }
+        .None => props.clone(),
+    }
+    let old_opt: Option<str> = match obj_get_non_null(input, "prior") {
+        .Some(pr) => match obj_get(pr, "outputs") {
+            .Some(po) => match obj_get_non_null(po, "id") {
+                .Some(idv) => .Some(json_to_str(idv)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let there = recovered(api, def, values, body, declared, recovering, old_opt)?
+    if kind == "setting" {
+        let before = match there {
+            .Some(t) => t.item.clone(),
+            .None => empty_obj(),
+        }
+        let init_obj = std.json.object()
+        for field in obj_keys(body) {
+            init_obj.push(field, obj_get(before, field) ?? std.json.Value.Null)
+        }
+        let initial: Option<std.json.Value> = .Some(init_obj.finish())
+        if recovering {
+            if there is .Some(t) {
+                if shows(driver, t.item, props) {
+                    initial = .None
+                }
+            }
+        }
+        let .Some(op) = op_of(driver, "create") else {
+            fail tm.DriverError.msg("the latitude plugin has no create op for $resource")
+        }
+        let _ = retried_write(api, def, op.method, fill(op.path, values)?, send_body(driver, body, .Create))?
+        let after = read_after(api, def, values)?
+        let item = caught_up(api, def, values, settled(api, def, values, after)?, props)?
+        return tm.json_obj([
+            ("physical", tm.json_str(physical_of(driver, values))),
+            ("outputs", outputs_of(def, item, .None, initial, .None)),
+        ])
+    }
+    if there is .Some(t) {
+        let own_values = if kind == "collection" {
+            match t.own {
+                .Some(ov) => obj_set(values, own_param, ov),
+                .None => values.clone(),
+            }
+        } else {
+            values.clone()
+        }
+        let phys = physical_of(driver, own_values)
+        if !recovering {
+            fail owned_err("$resource $phys", phys)
+        }
+        if shows(driver, t.item, declared) {
+            let item = match read_item(api, def, own_values)? {
+                .Some(r) => r,
+                .None => t.item,
+            }
+            let own_out: Option<std.json.Value> = if kind == "collection" {
+                match t.own {
+                    .Some(ov) => .Some(tm.json_str(json_to_str(ov))),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            return tm.json_obj([
+                ("physical", tm.json_str(phys)),
+                ("outputs", outputs_of(def, .Some(item), own_out, .None, .None)),
+            ])
+        }
+        let upd_input = obj_set(obj_set(input, "physical", tm.json_str(phys)), "prior", std.json.Value.Null)
+        return generic_update(api, def, upd_input)?
+    }
+    let .Some(op) = op_of(driver, "create") else {
+        fail tm.DriverError.msg("the latitude plugin has no create op for $resource")
+    }
+    let raw = retried_write(api, def, op.method, fill(op.path, values)?, send_body(driver, body, .Create))?
+    let made = item_of(raw)
+    if kind != "collection" {
+        let after: Option<std.json.Value> = match read_after(api, def, values)? {
+            .Some(r) => .Some(r),
+            .None => made.clone(),
+        }
+        let item = caught_up(api, def, values, settled(api, def, values, after)?, props)?
+        let made_prior = tm.json_obj([("outputs", outputs_of(def, made, .None, .None, .None))])
+        return tm.json_obj([
+            ("physical", tm.json_str(physical_of(driver, values))),
+            ("outputs", outputs_of(def, item, .None, .None, .Some(made_prior))),
+        ])
+    }
+    let own: Option<std.json.Value> = if named {
+        obj_get_non_null(body, id_field)
+    } else {
+        match made {
+            .Some(m) => obj_get_non_null(m, id_field),
+            .None => .None,
+        }
+    }
+    if own is .None && (obj_get_str(driver, "idFrom") ?? "") == "list" {
+        own = listed_id(api, def, values, body, props)?
+    }
+    let .Some(own_val) = own else {
+        fail tm.DriverError.msg("Latitude.sh answered the create of $resource without $id_field: the factory's id patch for it is missing")
+    }
+    let own_values = obj_set(values, own_param, own_val.clone())
+    let after: Option<std.json.Value> = match read_after(api, def, own_values)? {
+        .Some(r) => .Some(r),
+        .None => made.clone(),
+    }
+    let item = caught_up(api, def, own_values, settled(api, def, own_values, after)?, props)?
+    let merged = obj_merge(made.clone() ?? empty_obj(), item ?? empty_obj())
+    let own_str_val = tm.json_str(json_to_str(own_val))
+    let made_prior = tm.json_obj([("outputs", outputs_of(def, made, .Some(own_str_val.clone()), .None, .None))])
+    tm.json_obj([
+        ("physical", tm.json_str(physical_of(driver, own_values))),
+        ("outputs", outputs_of(def, .Some(merged), .Some(own_str_val), .None, .Some(made_prior))),
+    ])
+}
+
+priv fn generic_apply(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let def = obj_get(input, "def") ?? empty_obj()
+    if (obj_get_str(input, "op") ?? "") == "update" {
+        return generic_update(api, def, input)?
+    }
+    generic_create(api, def, input)?
+}
+
+priv fn generic_read(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let def = obj_get(input, "def") ?? empty_obj()
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let kind = obj_get_str(driver, "kind") ?? ""
+    let physical = obj_get_str(input, "physical") ?? ""
+    let values = from_physical(driver, physical)
+    let declared = declared_by(input)
+    let dprops = obj_get(driver, "props") ?? empty_obj()
+    if kind != "collection" {
+        for pair in obj_entries(dprops) {
+            if obj_get_str(pair.1, "param") is .Some(param) {
+                if obj_get_str(declared, pair.0) is .Some(ds) {
+                    if obj_get(values, param) is .Some(vv) {
+                        if ds != json_to_str(vv) {
+                            return std.json.Value.Null
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(item) = read_after(api, def, values)? else {
+        return std.json.Value.Null
+    }
+    let decl_keys = obj_keys(declared)
+    let names = if !decl_keys.is_empty() { decl_keys } else { obj_keys(dprops) }
+    let normalize = obj_get(driver, "normalize") ?? empty_obj()
+    let props = std.json.object()
+    for prop in names {
+        let .Some(wire) = obj_get(dprops, prop) else { continue }
+        let decl_opt = obj_get(declared, prop)
+        if obj_get_str(wire, "param") is .Some(param) {
+            let v = match obj_get_non_null(values, param) {
+                .Some(vv) => vv,
+                .None => decl_opt ?? std.json.Value.Null,
+            }
+            props.push(prop, v)
+            continue
+        }
+        if obj_get_bool(wire, "writeOnly") == .Some(true) {
+            if decl_opt is .Some(dv) {
+                props.push(prop, dv)
+            }
+            continue
+        }
+        let live_opt = live_field(driver, wire, item, decl_opt.clone())
+        if live_opt is .None && decl_opt is .None {
+            continue
+        }
+        let value_opt: Option<std.json.Value> = match decl_opt {
+            .None => live_opt,
+            .Some(dv) => match live_opt {
+                .Some(lv) => .Some(like(dv, seen(wire, dv, lv))),
+                .None => .None,
+            },
+        }
+        if obj_get_str(normalize, prop) is .Some(respelled) {
+            if respelled == "as-declared" {
+                if decl_opt is .Some(dv) {
+                    value_opt = .Some(dv)
+                }
+            } else if respelled == "lowercase" || respelled == "no-trailing-dot" {
+                if decl_opt is .Some(dv) {
+                    if value_opt is .Some(vv) {
+                        if same_text(dv, vv) {
+                            value_opt = .Some(dv)
+                        }
+                    }
+                }
+            } else if respelled == "sorted" {
+                if decl_opt is .Some(dv) {
+                    if value_opt is .Some(vv) {
+                        if dv.is_array() && vv.is_array() {
+                            let sv = tm.json_list(sort_json_values(list_items(vv)))
+                            let sd = tm.json_list(sort_json_values(list_items(dv)))
+                            if json_eq(sv, sd) {
+                                value_opt = .Some(dv)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        props.push(prop, value_opt ?? std.json.Value.Null)
+    }
+    let own_param = obj_get_str(driver, "own") ?? ""
+    let own: Option<std.json.Value> = if kind == "collection" { obj_get(values, own_param) } else { .None }
+    let row = obj_get_non_null(input, "row")
+    let initial: Option<std.json.Value> = if kind == "setting" {
+        match row {
+            .Some(r) => match obj_get(r, "outputs") {
+                .Some(ro) => obj_get(ro, "initialValue"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("props", props.finish()),
+        ("outputs", outputs_of(def, .Some(item), own, initial, row)),
+    ])
+}
+
+priv fn generic_destroy(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let def = obj_get(input, "def") ?? empty_obj()
+    let driver = obj_get(def, "driver") ?? empty_obj()
+    let kind = obj_get_str(driver, "kind") ?? ""
+    let physical = obj_get_str(input, "physical") ?? ""
+    let values = from_physical(driver, physical)
+    for param in places_of(driver) {
+        match obj_get(values, param) {
+            .None => return std.json.Value.Null,
+            .Some(v) => {
+                if v.as_str() is .Some(s) {
+                    if s.is_empty() { return std.json.Value.Null }
+                }
+            }
+        }
+    }
+    if kind == "setting" {
+        let initial: Option<std.json.Value> = match obj_get_non_null(input, "row") {
+            .Some(r) => match obj_get(r, "outputs") {
+                .Some(ro) => obj_get(ro, "initialValue"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let .Some(init_val) = initial else { return std.json.Value.Null }
+        if !is_plain(init_val) { return std.json.Value.Null }
+        let op_opt: Option<Op> = match op_of(driver, "update") {
+            .Some(u) => .Some(u),
+            .None => op_of(driver, "create"),
+        }
+        let .Some(op) = op_opt else { return std.json.Value.Null }
+        let body_b = std.json.object()
+        let count = 0u64
+        for pair in obj_entries(init_val) {
+            if !pair.1.is_null() {
+                body_b.push(pair.0, pair.1)
+                count += 1u64
+            }
+        }
+        if count > 0u64 {
+            let payload = send_body(driver, body_b.finish(), .UpdateNoId)
+            let _ = api_request(api, op.method, fill(op.path, values)?, req_options(def, false, .Some(payload)))?
+        }
+        return std.json.Value.Null
+    }
+    let .Some(op) = op_of(driver, "delete") else { return std.json.Value.Null }
+    let carried: Option<std.json.Value> = match obj_get(driver, "bodies") {
+        .Some(bodies) => match obj_get(bodies, "delete") {
+            .Some(tmpl) => .Some(filled_in(tmpl, values)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let del_res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        .Ok(api_request(api, op.method, fill(op.path, values)?, req_options(def, true, carried))?)
+    } catch {
+        e => .Err(e)
+    }
+    if del_res is .Err(e) {
+        if e.tag == "latitude.NotFound" {
+            return std.json.Value.Null
+        }
+        let check: Result<Option<std.json.Value>, tm.DriverError> = try {
+            .Ok(read_item(api, def, values)?)
+        } catch {
+            re => .Err(re)
+        }
+        if check is .Ok(found) {
+            if found is .None {
+                return std.json.Value.Null
+            }
+        }
+        fail e
+    }
+    std.json.Value.Null
+}

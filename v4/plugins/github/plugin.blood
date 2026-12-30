@@ -1,0 +1,268 @@
+/// Thermite v4 `github` plugin driver (pure Blood, zero FFI, `wasm32-unknown-unknown`).
+///
+/// Ports `plugins/github/` (`manifest.json`, `driver.js`, `plan.js`,
+/// `lib/{api,file,generic,held,label,reads,repository,shape,variable}.js`).
+/// Raw secret bytes never enter Wasm: tokens travel as `{"$secret": id}` / `{"$join": [...]}`,
+/// secret-bearing JSON bodies wrap in `{"$json": ...}`, `driver.sealed` uses
+/// `tm.Crypto.sealed_box`, and secret-bearing `github.File` contents are base64-encoded on the
+/// host via `tm.Secrets.join` + `tm.Secrets.transform(..., "base64")`.
+namespace github
+
+pub const SOURCE: str = "builtin:github"
+
+priv const MAX_TRIES: u64 = 3u64
+priv const TRY_AGAIN_MS: u64 = 500u64
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "github",
+  "contract": 1,
+  "config": {
+    "owner": {
+      "type": "string",
+      "class": "target",
+      "verify": "login"
+    },
+    "token": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    }
+  },
+  "ctx": "github:{owner}",
+  "caps": ["http", "crypto", "env", "clock"],
+  "auth": {
+    "whoami": "callerIdentity"
+  }
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Http, .Crypto, .Env, .Clock]
+}
+
+priv fn is_generic(input: std.json.Value) -> bool {
+    match obj_get(input, "def") {
+        .Some(def) => match obj_get(def, "driver") {
+            .Some(drv) => obj_get_bool(drv, "generic") == .Some(true),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn is_known_type(input: std.json.Value) -> bool {
+    let ty = obj_get_str(input, "type") ?? ""
+    ty == "github.Repository"
+        || ty == "github.Label"
+        || ty == "github.File"
+        || ty == "github.ActionsVariable"
+        || is_generic(input)
+}
+
+priv fn dispatch_apply(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let ty = obj_get_str(input, "type") ?? ""
+    if ty == "github.Repository" { return repo_apply(api, input)? }
+    if ty == "github.Label" { return label_apply(api, input)? }
+    if ty == "github.File" { return file_apply(api, input)? }
+    if ty == "github.ActionsVariable" { return var_apply(api, input)? }
+    if is_generic(input) { return generic_apply(api, input)? }
+    fail tm.DriverError.msg("the github plugin's driver has no type $ty")
+}
+
+/// Apply a create or update, retrying from the initial observe step with `recovering: true`
+/// when GitHub returns `github.Unavailable` (up to `MAX_TRIES = 3`, D23).
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    if !is_known_type(input) {
+        let ty = obj_get_str(input, "type") ?? "undefined"
+        fail tm.DriverError.msg("the github plugin's driver has no type $ty")
+    }
+    let config = obj_get(input, "config") ?? empty_obj()
+    let attempt = 1u64
+    while true {
+        let cur_input = if attempt == 1u64 {
+            input.clone()
+        } else {
+            obj_set(input, "recovering", tm.json_bool(true))
+        }
+        let res: Result<std.json.Value, tm.DriverError> = try {
+            let api = connect(config)?
+            .Ok(dispatch_apply(api, cur_input)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if e.tag != "github.Unavailable" || attempt == MAX_TRIES {
+                    fail e
+                }
+                tm.Clock.sleep_ms(TRY_AGAIN_MS * attempt)?
+                attempt += 1u64
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let ty = obj_get_str(input, "type") ?? "undefined"
+    if !is_known_type(input) {
+        fail tm.DriverError.msg("the github plugin's driver has no type $ty")
+    }
+    let api = connect(obj_get(input, "config") ?? empty_obj())?
+    if ty == "github.Repository" { return repo_read(api, input)? }
+    if ty == "github.Label" { return label_read(api, input)? }
+    if ty == "github.File" { return file_read(api, input)? }
+    if ty == "github.ActionsVariable" { return var_read(api, input)? }
+    generic_read(api, input)?
+}
+
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let ty = obj_get_str(input, "type") ?? "undefined"
+    if !is_known_type(input) {
+        fail tm.DriverError.msg("the github plugin's driver has no type $ty")
+    }
+    let api = connect(obj_get(input, "config") ?? empty_obj())?
+    if ty == "github.Repository" { return repo_destroy(api, input)? }
+    if ty == "github.Label" { return label_destroy(api, input)? }
+    if ty == "github.File" { return file_destroy(api, input)? }
+    if ty == "github.ActionsVariable" { return var_destroy(api, input)? }
+    generic_destroy(api, input)?
+}
+
+priv fn user_shape(found: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("login", obj_get(found, "login") ?? std.json.Value.Null),
+        ("id", obj_get(found, "id") ?? std.json.Value.Null),
+        ("name", obj_get_non_null(found, "name") ?? std.json.Value.Null),
+        ("type", tm.json_str(obj_get_str(found, "type") ?? "User")),
+        ("htmlUrl", obj_get_non_null(found, "html_url") ?? std.json.Value.Null),
+    ])
+}
+
+priv fn dispatch_query(
+    read_name: str,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let config = obj_get(input, "config") ?? empty_obj()
+    let args = obj_get(input, "args") ?? empty_obj()
+    if read_name == "github.getUser" {
+        let api = connect(config)?
+        let found = api_request(api, "GET", "/user", ReqOpts {})? ?? empty_obj()
+        return user_shape(found)
+    }
+    if read_name == "github.getRepository" || read_name == "github.findRepository" {
+        let api = connect(config)?
+        return repository_by_name(api, args)?
+    }
+    if is_generic(input) {
+        let api = connect(config)?
+        return generated_query(api, input, read_name)?
+    }
+    fail tm.DriverError.msg("the github plugin's driver has no read $read_name")
+}
+
+pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let read_name = obj_get_str(input, "read") ?? "undefined"
+    dispatch_query(read_name, input)?
+}
+
+/// Who the credential in use is, and which owner (user or active org membership) it lands in.
+pub fn caller_identity(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let config = obj_get(input, "config") ?? empty_obj()
+    let api = connect(config)?
+    let user_res: Result<Option<std.json.Value>, tm.DriverError> = try {
+        .Ok(api_request(api, "GET", "/user", ReqOpts {})?)
+    } catch {
+        e => .Err(e)
+    }
+    let found = match user_res {
+        .Ok(u) => u ?? empty_obj(),
+        .Err(e) => {
+            if e.tag != "github.Unauthorized" && e.tag != "github.Forbidden" {
+                fail e
+            }
+            fail coded_err(
+                "E_CREDENTIALS_REJECTED",
+                "GitHub refused the token from ${api.via}: ${e.message}",
+                .Some("use a token that is valid, as with GITHUB_TOKEN=$$(gh auth token), and put it where ${api.via} takes it from"),
+            )
+        }
+    }
+    let found_login = obj_get_str(found, "login") ?? ""
+    let cfg_owner = obj_get_str(config, "owner")
+    let same_user = match cfg_owner {
+        .None => true,
+        .Some(ow) => ascii_lower_str(ow) == ascii_lower_str(found_login),
+    }
+    let tried: Vec<std.json.Value> = [
+        tm.json_obj([
+            ("step", tm.json_str(api.via)),
+            ("outcome", tm.json_str(if same_user { "reaches" } else { "elsewhere" })),
+            ("detail", tm.json_str("user $found_login")),
+        ]),
+    ]
+    let login = found_login.clone()
+    if cfg_owner is .Some(ow) {
+        if ascii_lower_str(ow) == ascii_lower_str(found_login) {
+            login = ow
+        } else {
+            let mem_res: Result<Option<std.json.Value>, tm.DriverError> = try {
+                .Ok(api_request(api, "GET", "/user/memberships/orgs/${encode_uri_component(ow)}", ReqOpts { missing: true })?)
+            } catch {
+                e => .Err(e)
+            }
+            let membership: Option<std.json.Value> = match mem_res {
+                .Ok(m) => m,
+                .Err(e) => {
+                    if e.tag != "github.Forbidden" { fail e }
+                    .None
+                }
+            }
+            let member = match membership {
+                .Some(m) => obj_get_str(m, "state") == .Some("active"),
+                .None => false,
+            }
+            tried.push(tm.json_obj([
+                ("step", tm.json_str(api.via)),
+                ("outcome", tm.json_str(if member { "reaches" } else { "elsewhere" })),
+                ("detail", tm.json_str("organization $ow")),
+            ]))
+            if member {
+                login = ow
+            }
+        }
+    }
+    tm.json_obj([
+        ("login", tm.json_str(login)),
+        ("principal", tm.json_str(found_login)),
+        ("via", tm.json_str(api.via)),
+        ("tried", tm.json_list(tried)),
+    ])
+}
+
+/// Wasm driver entry dispatcher (`{"fn": ..., "input": ...}`).
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    if fn_name == "query" { return query(input)? }
+    if fn_name == "identity" || fn_name == "callerIdentity" { return caller_identity(input)? }
+    if fn_name == "github.getUser" || fn_name == "github.getRepository" || fn_name == "github.findRepository" {
+        return dispatch_query(fn_name, input)?
+    }
+    if fn_name.starts_with("github.") && is_generic(input) {
+        return dispatch_query(fn_name, input)?
+    }
+    fail tm.DriverError.new("unknown_fn", "github driver has no function '$fn_name'")
+}

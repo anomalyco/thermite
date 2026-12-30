@@ -1,0 +1,1099 @@
+/// Codecs, shape respelling (`to_wire` / `from_wire`), path walking, and expression evaluation
+/// (port of the first half of `plugins/aws/lib/generic.js` and `toWire`/`fromWire` from `shape.js`).
+namespace aws
+
+const ID_SEPARATOR: str = "|"
+
+struct EvalCtx {
+    props: std.json.Value
+    id: Vec<str>
+    name: Option<str>
+    physical: Option<str>
+    nonce: Option<str>
+    out: std.json.Value
+    aws_region: Option<str>
+    account: Option<str>
+    files: std.json.Value
+    item: Option<std.json.Value>
+    key: Option<str>
+    value: Option<std.json.Value>
+    untag: Option<std.json.Value>
+    tags: Option<std.json.Value>
+    now_ms: u64
+}
+
+fn EvalCtx.empty(now_ms: u64) -> EvalCtx {
+    EvalCtx {
+        props: empty_obj(),
+        id: [],
+        name: .None,
+        physical: .None,
+        nonce: .None,
+        out: empty_obj(),
+        aws_region: .None,
+        account: .None,
+        files: empty_obj(),
+        item: .None,
+        key: .None,
+        value: .None,
+        untag: .None,
+        tags: .None,
+        now_ms,
+    }
+}
+
+priv fn from_base64_utf8(text: str) -> str {
+    if text.len() % 4u64 != 0u64 { return text.clone() }
+    let pad = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 61u8 {
+            pad += 1u64
+            if pad > 2u64 || i + 2u64 < text.len() { return text.clone() }
+        } else if pad > 0u64 {
+            return text.clone()
+        } else if !(is_ascii_alnum(b) || b == 43u8 || b == 47u8) {
+            return text.clone()
+        }
+    }
+    try {
+        let bs = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?
+        std.text.from_utf8(bs)?
+    } catch {
+        _ => text.clone(),
+    }
+}
+
+priv fn val_or_str(v: std.json.Value) -> std.json.Value {
+    if is_marker(v) { v.clone() } else { j_str(j_to_string(v)) }
+}
+
+fn encode_codec(value: std.json.Value, codec_opt: Option<str>) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    let .Some(codec) = codec_opt else { return .Some(value.clone()) }
+    if value.is_null() { return .Some(value.clone()) }
+
+    if codec.starts_with("keyed-") {
+        let field = str_slice(codec, 6u64, codec.len())
+        if !value.is_array() { return .Some(value.clone()) }
+        let o = std.json.object()
+        for item in j_items(value) {
+            let k = match j_get(item, field) { .Some(kv) => j_to_string(kv), .None => "" }
+            o.push(k, j_remove(item, field))
+        }
+        return .Some(o.finish())
+    }
+    if codec.starts_with("wrap-") {
+        let k = str_slice(codec, 5u64, codec.len())
+        return .Some(tm.json_obj([(k, value.clone())]))
+    }
+    if codec.starts_with("unwrap-") {
+        let k = str_slice(codec, 7u64, codec.len())
+        if is_plain(value) && !is_marker(value) {
+            return j_get(value, k)
+        }
+        return .Some(value.clone())
+    }
+    if codec.starts_with("pairs-") {
+        let parts = codec.split("-")
+        if parts.len() < 3u64 || !is_plain(value) || is_marker(value) {
+            return .Some(value.clone())
+        }
+        let kf = parts[1u64]
+        let vf = parts[2u64]
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            out.push(tm.json_obj([(kf.clone(), j_str(pair.0)), (vf.clone(), val_or_str(pair.1))]))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec.starts_with("enum-") {
+        if is_marker(value) { return .Some(value.clone()) }
+        let vs = j_to_string(value)
+        let spec = str_slice(codec, 5u64, codec.len())
+        for pair in spec.split(",") {
+            if str_find_byte(pair, 61u8, 0u64) is .Some(eq) {
+                let ours = str_slice(pair, 0u64, eq)
+                let theirs = str_slice(pair, eq + 1u64, pair.len())
+                if ours == vs { return .Some(j_str(theirs)) }
+            }
+        }
+        return .Some(value.clone())
+    }
+    if codec.starts_with("items-") {
+        let field = str_slice(codec, 6u64, codec.len())
+        if !value.is_array() { return .Some(value.clone()) }
+        let out: Vec<std.json.Value> = []
+        for item in j_items(value) {
+            if is_plain(item) && !is_marker(item) {
+                out.push(item.clone())
+            } else {
+                out.push(tm.json_obj([(field.clone(), item.clone())]))
+            }
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec.starts_with("kind-") {
+        let rest = str_slice(codec, 5u64, codec.len())
+        let .Some(dash) = str_find_byte(rest, 45u8, 0u64) else { return .Some(value.clone()) }
+        let member = str_slice(rest, 0u64, dash)
+        if !is_plain(value) || is_marker(value) || j_has(value, member) {
+            return .Some(value.clone())
+        }
+        let pairs_str = str_slice(rest, dash + 1u64, rest.len())
+        for pair in pairs_str.split(",") {
+            if str_find_byte(pair, 61u8, 0u64) is .Some(eq) {
+                let k = str_slice(pair, 0u64, eq)
+                let kind = str_slice(pair, eq + 1u64, pair.len())
+                if j_has(value, k) {
+                    return .Some(j_set(value, member, j_str(kind)))
+                }
+            }
+        }
+        return .Some(value.clone())
+    }
+    if codec.starts_with("nest-") {
+        let parts = codec.split("-")
+        if parts.len() < 3u64 || !is_plain(value) || is_marker(value) {
+            return .Some(value.clone())
+        }
+        let member = parts[1u64]
+        let fields = parts[2u64].split(",")
+        let out = empty_obj()
+        let inner = empty_obj()
+        let has_inner = false
+        for pair in j_entries(value) {
+            if fields.contains(pair.0) {
+                inner = j_set(inner, pair.0, pair.1)
+                has_inner = true
+            } else {
+                out = j_set(out, pair.0, pair.1)
+            }
+        }
+        if has_inner {
+            let existing = match j_get(value, member) {
+                .Some(ev) if is_plain(ev) => ev,
+                _ => empty_obj(),
+            }
+            out = j_set(out, member, j_merge(existing, inner))
+        }
+        return .Some(out)
+    }
+
+    if codec == "inlist" || codec == "list" {
+        return .Some(if value.is_array() { value.clone() } else { tm.json_list([value.clone()]) })
+    }
+    if codec == "numtext" {
+        if value.as_str() is .Some(s) {
+            if parse_json_number(s) is .Some(n) { return .Some(n) }
+        }
+        return .Some(value.clone())
+    }
+    if codec == "one" {
+        if value.is_array() {
+            return match value.at_view(0u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+        }
+        return .Some(value.clone())
+    }
+    if codec == "utf8b64" {
+        if value.as_str() is .Some(s) {
+            return .Some(j_str(std.enc.base64_str(std.bytes.of_str(s), .Standard)))
+        }
+        if secret_id_of(value) is .Some(id) {
+            return .Some(tm.Secret.from_id(tm.Secrets.transform(id, "base64")).to_wire())
+        }
+        return .Some(value.clone())
+    }
+    if codec == "jsontext" {
+        if value.as_str() is .Some(s) {
+            return .Some(try { std.json.Value.parse(s)? } catch { _ => value.clone() })
+        }
+        return .Some(value.clone())
+    }
+    if codec == "tags" {
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            out.push(tm.json_obj([("Key", j_str(pair.0)), ("Value", pair.1.clone())]))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "tagsLower" {
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            out.push(tm.json_obj([("key", j_str(pair.0)), ("value", pair.1.clone())]))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "commas" {
+        if !value.is_array() { return .Some(value.clone()) }
+        let parts: Vec<str> = []
+        for item in j_items(value) { parts.push(j_to_string(item)) }
+        return .Some(j_str(std.text.join(parts, ",")))
+    }
+    if codec == "itemTags" {
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            out.push(tm.json_obj([("Key", j_str(pair.0)), ("Value", pair.1.clone())]))
+        }
+        return .Some(tm.json_obj([("Items", tm.json_list(out))]))
+    }
+    if codec == "kmsTags" {
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            out.push(tm.json_obj([("TagKey", j_str(pair.0)), ("TagValue", pair.1.clone())]))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "json" {
+        if value.as_str() is .Some(_) || is_marker(value) { return .Some(value.clone()) }
+        return .Some(encode_json_body(value))
+    }
+    if codec == "string" {
+        if value.as_str() is .Some(_) || is_marker(value) { return .Some(value.clone()) }
+        if value.is_object() || value.is_array() { return .Some(encode_json_body(value)) }
+        return .Some(j_str(j_to_string(value)))
+    }
+    if codec == "keys" {
+        let items: Vec<std.json.Value> = if value.is_array() { j_items(value) } else { [value.clone()] }
+        let out: Vec<std.json.Value> = []
+        for k in items { out.push(tm.json_obj([("Key", k.clone())])) }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "query" {
+        let parts: Vec<str> = []
+        for pair in j_entries(value) {
+            parts.push("${uri_encode(pair.0, false)}=${uri_encode(j_to_string(pair.1), false)}")
+        }
+        return .Some(j_str(std.text.join(parts, "&")))
+    }
+    if codec == "filters" {
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            let raw: Vec<std.json.Value> = if pair.1.is_array() { j_items(pair.1) } else { [pair.1.clone()] }
+            let vals: Vec<std.json.Value> = []
+            for x in raw { vals.push(val_or_str(x)) }
+            out.push(tm.json_obj([("Name", j_str(pair.0)), ("Values", tm.json_list(vals))]))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "bool" {
+        let b = match value.as_bool() {
+            .Some(x) => x,
+            .None => (value.as_str() ?? "") == "true",
+        }
+        return .Some(j_bool(b))
+    }
+    if codec == "number" {
+        if j_is_number(value) { return .Some(value.clone()) }
+        if value.as_str() is .Some(s) {
+            if parse_json_number(s) is .Some(n) { return .Some(n) }
+        }
+        if value.as_bool() is .Some(b) {
+            return .Some(tm.json_u64(if b { 1u64 } else { 0u64 }))
+        }
+        return .Some(value.clone())
+    }
+    if codec == "pairs" {
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            out.push(tm.json_obj([("Name", j_str(pair.0)), ("Value", val_or_str(pair.1))]))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "values" {
+        let items: Vec<std.json.Value> = if value.is_array() { j_items(value) } else { [value.clone()] }
+        let out: Vec<std.json.Value> = []
+        for x in items { out.push(tm.json_obj([("Value", val_or_str(x))])) }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "basename" {
+        let s = j_to_string(value)
+        return .Some(j_str(match str_rfind_byte(s, 47u8) {
+            .Some(p) => str_slice(s, p + 1u64, s.len()),
+            .None => s,
+        }))
+    }
+    if codec == "arnid" {
+        let s = j_to_string(value)
+        let i = s.len()
+        while i > 0u64 {
+            i -= 1u64
+            let b = s.byte(i)
+            if b == 58u8 || b == 47u8 {
+                return .Some(j_str(str_slice(s, i + 1u64, s.len())))
+            }
+        }
+        return .Some(j_str(s))
+    }
+    if codec == "fqdn" {
+        let s = ascii_lower_str(j_to_string(value))
+        return .Some(j_str(if s.ends_with(".") { s } else { "$s." }))
+    }
+    if codec == "host" {
+        let s = j_to_string(value)
+        if s.starts_with("https://") { s = str_slice(s, 8u64, s.len()) }
+        else if s.starts_with("http://") { s = str_slice(s, 7u64, s.len()) }
+        if s.ends_with("/") { s = str_slice(s, 0u64, s.len() - 1u64) }
+        return .Some(j_str(s))
+    }
+    fail tm.DriverError.msg("the aws plugin has no codec $codec")
+}
+
+fn encode_codec_opt(val: Option<std.json.Value>, codec: Option<str>) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    match val {
+        .Some(v) => encode_codec(v, codec)?,
+        .None => .None,
+    }
+}
+
+fn decode_codec(value: std.json.Value, codec_opt: Option<str>) -> Option<std.json.Value> fails { tm.DriverError } {
+    let .Some(codec) = codec_opt else { return .Some(value.clone()) }
+    if value.is_null() || is_marker(value) { return .Some(value.clone()) }
+
+    if codec.starts_with("keyed-") {
+        let field = str_slice(codec, 6u64, codec.len())
+        if !is_plain(value) { return .Some(value.clone()) }
+        let out: Vec<std.json.Value> = []
+        for pair in j_entries(value) {
+            let base = if is_plain(pair.1) { pair.1 } else { empty_obj() }
+            out.push(j_set(base, field, j_str(pair.0)))
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec.starts_with("wrap-") {
+        let k = str_slice(codec, 5u64, codec.len())
+        return j_get(value, k)
+    }
+    if codec.starts_with("unwrap-") {
+        let k = str_slice(codec, 7u64, codec.len())
+        return .Some(tm.json_obj([(k, value.clone())]))
+    }
+    if codec.starts_with("pairs-") {
+        let parts = codec.split("-")
+        if parts.len() < 3u64 || !value.is_array() { return .Some(value.clone()) }
+        let kf = parts[1u64]
+        let vf = parts[2u64]
+        let o = std.json.object()
+        for item in j_items(value) {
+            if j_get(item, kf) is .Some(kv) {
+                let vv = j_get(item, vf) ?? j_null()
+                o.push(j_to_string(kv), vv)
+            }
+        }
+        return .Some(o.finish())
+    }
+    if codec.starts_with("items-") {
+        let field = str_slice(codec, 6u64, codec.len())
+        if !value.is_array() { return .Some(value.clone()) }
+        let out: Vec<std.json.Value> = []
+        for item in j_items(value) {
+            if is_plain(item) {
+                match j_get(item, field) {
+                    .Some(fv) => out.push(fv),
+                    .None => out.push(item.clone()),
+                }
+            } else {
+                out.push(item.clone())
+            }
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec.starts_with("kind-") {
+        return .Some(value.clone())
+    }
+    if codec.starts_with("enum-") {
+        let vs = j_to_string(value)
+        let spec = str_slice(codec, 5u64, codec.len())
+        for pair in spec.split(",") {
+            if str_find_byte(pair, 61u8, 0u64) is .Some(eq) {
+                let ours = str_slice(pair, 0u64, eq)
+                let theirs = str_slice(pair, eq + 1u64, pair.len())
+                if theirs == vs {
+                    if ours == "true" { return .Some(j_bool(true)) }
+                    if ours == "false" { return .Some(j_bool(false)) }
+                    return .Some(j_str(ours))
+                }
+            }
+        }
+        return .Some(value.clone())
+    }
+    if codec.starts_with("nest-") {
+        let parts = codec.split("-")
+        if parts.len() < 3u64 || !is_plain(value) { return .Some(value.clone()) }
+        let member = parts[1u64]
+        let .Some(inner) = j_get(value, member) else { return .Some(value.clone()) }
+        if !is_plain(inner) { return .Some(value.clone()) }
+        let fields = parts[2u64].split(",")
+        let out = j_remove(value, member)
+        let rest = empty_obj()
+        let has_rest = false
+        for pair in j_entries(inner) {
+            if fields.contains(pair.0) {
+                out = j_set(out, pair.0, pair.1)
+            } else {
+                rest = j_set(rest, pair.0, pair.1)
+                has_rest = true
+            }
+        }
+        if has_rest {
+            out = j_set(out, member, rest)
+        }
+        return .Some(out)
+    }
+
+    if codec == "inlist" {
+        if value.is_array() {
+            return match value.at_view(0u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+        }
+        return .Some(value.clone())
+    }
+    if codec == "numtext" {
+        if j_is_number(value) { return .Some(j_str(j_to_string(value))) }
+        return .Some(value.clone())
+    }
+    if codec == "one" {
+        return .Some(if value.is_array() { value.clone() } else { tm.json_list([value.clone()]) })
+    }
+    if codec == "utf8b64" {
+        if value.as_str() is .Some(s) { return .Some(j_str(from_base64_utf8(s))) }
+        return .Some(value.clone())
+    }
+    if codec == "commas" {
+        if value.as_str() is .Some(s) {
+            let out: Vec<std.json.Value> = []
+            for item in s.split(",") {
+                if !item.is_empty() { out.push(j_str(item)) }
+            }
+            return .Some(tm.json_list(out))
+        }
+        return .Some(value.clone())
+    }
+    if codec == "jsontext" {
+        if value.as_str() is .Some(_) { return .Some(value.clone()) }
+        return .Some(j_str(value.encode()))
+    }
+    if codec == "itemTags" || codec == "tags" || codec == "tagsLower" || codec == "kmsTags" {
+        let src = if codec == "itemTags" && is_plain(value) {
+            j_get(value, "Items") ?? empty_list()
+        } else {
+            value.clone()
+        }
+        if !src.is_array() { return .Some(src) }
+        let o = std.json.object()
+        for tag in j_items(src) {
+            let k = j_str_field(tag, "Key") ?? (j_str_field(tag, "key") ?? (j_str_field(tag, "TagKey") ?? ""))
+            let v = match j_get(tag, "Value") {
+                .Some(x) => x,
+                .None => match j_get(tag, "value") {
+                    .Some(x) => x,
+                    .None => j_get(tag, "TagValue") ?? j_null(),
+                },
+            }
+            o.push(k, v)
+        }
+        return .Some(o.finish())
+    }
+    if codec == "json" {
+        return .Some(parsed_if_json(value))
+    }
+    if codec == "urljson" {
+        if value.as_str() is .Some(s) {
+            return .Some(parsed_if_json(j_str(uri_decode_safe(s, false))))
+        }
+        return .Some(parsed_if_json(value))
+    }
+    if codec == "number" {
+        if value.as_str() is .Some(s) {
+            if parse_json_number(s) is .Some(n) { return .Some(n) }
+        }
+        return .Some(value.clone())
+    }
+    if codec == "bool" {
+        if value.as_str() is .Some(s) { return .Some(j_bool(s == "true")) }
+        return .Some(value.clone())
+    }
+    if codec == "string" {
+        if value.as_str() is .Some(_) { return .Some(value.clone()) }
+        return .Some(j_str(j_to_string(value)))
+    }
+    if codec == "list" {
+        return .Some(value.clone())
+    }
+    if codec == "enabled" {
+        let s = value.as_str() ?? ""
+        return .Some(j_bool(s == "ENABLED" || s == "ENABLING" || s == "Enabled"))
+    }
+    if codec == "pairs" {
+        if !value.is_array() { return .Some(value.clone()) }
+        let o = std.json.object()
+        for pair in j_items(value) {
+            let k = j_str_field(pair, "Name") ?? (j_str_field(pair, "name") ?? "")
+            let v = match j_get(pair, "Value") {
+                .Some(x) => x,
+                .None => j_get(pair, "value") ?? j_null(),
+            }
+            o.push(k, v)
+        }
+        return .Some(o.finish())
+    }
+    if codec == "values" {
+        if !value.is_array() { return .Some(value.clone()) }
+        let out: Vec<std.json.Value> = []
+        for item in j_items(value) {
+            out.push(j_get(item, "Value") ?? item.clone())
+        }
+        return .Some(tm.json_list(out))
+    }
+    if codec == "basename" {
+        let s = j_to_string(value)
+        return .Some(j_str(match str_rfind_byte(s, 47u8) {
+            .Some(p) => str_slice(s, p + 1u64, s.len()),
+            .None => s,
+        }))
+    }
+    if codec == "trimdot" {
+        if value.as_str() is .Some(s) {
+            if s.ends_with(".") { return .Some(j_str(str_slice(s, 0u64, s.len() - 1u64))) }
+        }
+        return .Some(value.clone())
+    }
+    if codec == "https" {
+        if value.as_str() is .Some(s) {
+            if !s.starts_with("http://") && !s.starts_with("https://") {
+                return .Some(j_str("https://$s"))
+            }
+        }
+        return .Some(value.clone())
+    }
+    fail tm.DriverError.msg("the aws plugin has no codec $codec")
+}
+
+fn decode_codec_opt(val: Option<std.json.Value>, codec: Option<str>) -> Option<std.json.Value> fails { tm.DriverError } {
+    match val {
+        .Some(v) => decode_codec(v, codec)?,
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shape respelling (`toWire` / `fromWire` from `lib/shape.js`)
+// ---------------------------------------------------------------------------
+
+fn to_wire(value: std.json.Value, tree_opt: Option<std.json.Value>) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    let .Some(tree) = tree_opt else { return .Some(value.clone()) }
+    if !tree.is_object() || value.is_null() { return .Some(value.clone()) }
+    let out = respelled_to_wire(value, tree)?
+    let codec = j_str_field(tree, "c")
+    if codec is .None || is_marker(out) {
+        .Some(out)
+    } else {
+        encode_codec(out, codec)?
+    }
+}
+
+priv fn respelled_to_wire(value: std.json.Value, tree: std.json.Value) -> std.json.Value needs { tm.Secrets } fails { tm.DriverError } {
+    if value.is_array() {
+        let .Some(lt) = j_get(tree, "l") else { return value.clone() }
+        let out: Vec<std.json.Value> = []
+        for item in j_items(value) {
+            if to_wire(item, .Some(lt.clone()))? is .Some(w) {
+                out.push(w)
+            }
+        }
+        return tm.json_list(out)
+    }
+    if !is_plain(value) || is_marker(value) { return value.clone() }
+    let mt = j_get(tree, "m")
+    let ot = j_get(tree, "o")
+    let o = std.json.object()
+    for pair in j_entries(value) {
+        if mt is .Some(m_tree) {
+            if to_wire(pair.1, .Some(m_tree.clone()))? is .Some(w) {
+                o.push(pair.0, w)
+            }
+        } else if ot is .Some(o_tree) {
+            match j_get(o_tree, pair.0) {
+                .Some(spec) if spec.is_array() && spec.len() >= 2u64 => {
+                    let wire_name = match spec.at_view(0u64) { .Some(x) => x.as_str() ?? pair.0.clone(), .None => pair.0.clone() }
+                    let inner: Option<std.json.Value> = match spec.at_view(1u64) { .Some(x) => .Some(x.to_owned()), .None => .None }
+                    if to_wire(pair.1, inner)? is .Some(w) {
+                        o.push(wire_name, w)
+                    }
+                }
+                _ => o.push(pair.0, pair.1),
+            }
+        } else {
+            o.push(pair.0, pair.1)
+        }
+    }
+    o.finish()
+}
+
+fn from_wire(given: std.json.Value, tree_opt: Option<std.json.Value>) -> Option<std.json.Value> fails { tm.DriverError } {
+    let .Some(tree) = tree_opt else { return .Some(given.clone()) }
+    if !tree.is_object() || given.is_null() { return .Some(given.clone()) }
+    let val_opt: Option<std.json.Value> = match j_str_field(tree, "c") {
+        .Some(c) => decode_codec(given, .Some(c))?,
+        .None => .Some(given.clone()),
+    }
+    let .Some(value) = val_opt else { return .None }
+    if value.is_null() { return .Some(value) }
+    if value.is_array() {
+        let .Some(lt) = j_get(tree, "l") else { return .Some(value) }
+        let out: Vec<std.json.Value> = []
+        for item in j_items(value) {
+            if from_wire(item, .Some(lt.clone()))? is .Some(w) {
+                out.push(w)
+            }
+        }
+        return .Some(tm.json_list(out))
+    }
+    if !is_plain(value) || is_marker(value) { return .Some(value) }
+    let mt = j_get(tree, "m")
+    let back = Map.new<str, (str, std.json.Value)>()
+    if j_get(tree, "o") is .Some(o_tree) {
+        for pair in j_entries(o_tree) {
+            if pair.1.is_array() && pair.1.len() >= 2u64 {
+                let wire_name = match pair.1.at_view(0u64) { .Some(x) => x.as_str() ?? "", .None => "" }
+                let inner = match pair.1.at_view(1u64) { .Some(x) => x.to_owned(), .None => j_null() }
+                if !wire_name.is_empty() {
+                    back.insert(wire_name, (pair.0.clone(), inner))
+                }
+            }
+        }
+    }
+    let o = std.json.object()
+    for pair in j_entries(value) {
+        if mt is .Some(m_tree) {
+            if from_wire(pair.1, .Some(m_tree.clone()))? is .Some(w) {
+                o.push(pair.0, w)
+            }
+        } else if back.lookup_str(pair.0) is .Some(mapped) {
+            if from_wire(pair.1, .Some(mapped.1))? is .Some(w) {
+                o.push(mapped.0, w)
+            }
+        } else {
+            o.push(pair.0, pair.1)
+        }
+    }
+    .Some(o.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Path walking & expressions
+// ---------------------------------------------------------------------------
+
+fn split_codec(text: str) -> (str, Option<str>) {
+    match str_rfind_byte(text, 58u8) {
+        .Some(at) => {
+            let tail = str_slice(text, at + 1u64, text.len())
+            if tail.contains(".") {
+                (text.clone(), .None)
+            } else {
+                (str_slice(text, 0u64, at), .Some(tail))
+            }
+        }
+        .None => (text.clone(), .None),
+    }
+}
+
+/// Tokenize a path with `[^.[\]]+|\[[^\]]*\]`.
+fn tokenize_path(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if b == 46u8 || b == 93u8 {
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            match str_find_byte(path, 93u8, i + 1u64) {
+                .Some(close) => {
+                    out.push(str_slice(path, i, close + 1u64))
+                    i = close + 1u64
+                }
+                .None => {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        let start = i
+        while i < n {
+            let c = path.byte(i)
+            if c == 46u8 || c == 91u8 || c == 93u8 { break }
+            i += 1u64
+        }
+        if i > start {
+            out.push(str_slice(path, start, i))
+        }
+    }
+    out
+}
+
+priv fn join_rest_steps(steps: Vec<str>, from: u64) -> str {
+    let out = ""
+    for i in from..steps.len() {
+        let s = steps[i]
+        if i > from && !s.starts_with("[") {
+            out.push(".")
+        }
+        out.push(s)
+    }
+    out
+}
+
+fn walk_value(value: std.json.Value, path: str, ctx: EvalCtx) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    if path.is_empty() || path == "." { return .Some(value.clone()) }
+    let current = value.clone()
+    let steps = tokenize_path(path)
+    for idx in 0u64..steps.len() {
+        let step = steps[idx]
+        if current.is_null() { return .None }
+        if step == "[]" {
+            if !current.is_array() { return .None }
+            let rest = join_rest_steps(steps, idx + 1u64)
+            let out: Vec<std.json.Value> = []
+            for item in j_items(current) {
+                if walk_value(item, rest, ctx)? is .Some(v) {
+                    out.push(v)
+                }
+            }
+            return .Some(tm.json_list(out))
+        }
+        if step.starts_with("[") && step.len() >= 2u64 {
+            let inner = str_slice(step, 1u64, step.len() - 1u64)
+            if is_all_digits(inner) {
+                if !current.is_array() { return .None }
+                let .Some(n) = try_parse_u64(inner) else { return .None }
+                let .Some(elem) = current.at_view(n) else { return .None }
+                current = elem.to_owned()
+            } else if inner.starts_with(r#"$"#) && !inner.contains("=") {
+                if !is_plain(current) { return .None }
+                let .Some(kv) = resolve_text(inner, ctx)? else { return .None }
+                let .Some(found) = j_get(current, j_to_string(kv)) else { return .None }
+                current = found
+            } else {
+                if !current.is_array() { return .None }
+                let conds: Vec<(str, str, bool)> = []
+                for cond in inner.split("&") {
+                    let (raw_f, wanted_expr) = match str_find_byte(cond, 61u8, 0u64) {
+                        .Some(eq) => (str_slice(cond, 0u64, eq), str_slice(cond, eq + 1u64, cond.len())),
+                        .None => (cond.clone(), ""),
+                    }
+                    let is_prefix = raw_f.ends_with("^")
+                    let field = if is_prefix { str_slice(raw_f, 0u64, raw_f.len() - 1u64) } else { raw_f }
+                    let expected = match resolve_text(wanted_expr, ctx)? {
+                        .Some(v) => j_to_string(v),
+                        .None => "undefined",
+                    }
+                    conds.push((field, expected, is_prefix))
+                }
+                let matched: Option<std.json.Value> = .None
+                for item in j_items(current) {
+                    let ok = true
+                    for c in conds {
+                        let got_opt = if c.0.contains(".") {
+                            walk_value(item, c.0, ctx)?
+                        } else {
+                            j_get(item, c.0)
+                        }
+                        let got_s = match got_opt {
+                            .Some(v) => j_to_string(v),
+                            .None => "undefined",
+                        }
+                        let fits = if c.2 { got_s.starts_with("${c.1}-") } else { got_s == c.1 }
+                        if !fits { ok = false; break }
+                    }
+                    if ok {
+                        matched = .Some(item.clone())
+                        break
+                    }
+                }
+                let .Some(m) = matched else { return .None }
+                current = m
+            }
+        } else {
+            let .Some(next) = j_get(current, step) else { return .None }
+            current = next
+        }
+    }
+    .Some(current)
+}
+
+fn resolve_text(text: str, ctx: EvalCtx) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    if text.starts_with("~") {
+        let tpl = str_slice(text, 1u64, text.len())
+        let out = ""
+        let n = tpl.len()
+        let i = 0u64
+        while i < n {
+            let b = tpl.byte(i)
+            if b == 123u8 {
+                if i + 1u64 < n && tpl.byte(i + 1u64) == 123u8 {
+                    out.push("{")
+                    i += 2u64
+                    continue
+                }
+                if str_find_byte(tpl, 125u8, i + 1u64) is .Some(close) {
+                    let inner = str_slice(tpl, i + 1u64, close)
+                    let (p, codec): (str, Option<str>) = match str_find_byte(inner, 58u8, 0u64) {
+                        .Some(c) => (str_slice(inner, 0u64, c), .Some(str_slice(inner, c + 1u64, inner.len()))),
+                        .None => (inner, .None),
+                    }
+                    let dollar = r#"$"#
+                    let resolved = resolve_text("$dollar$p", ctx)?
+                    let encoded = encode_codec_opt(resolved, codec)?
+                    if encoded is .Some(ev) {
+                        if !ev.is_null() {
+                            out.push(j_to_string(ev))
+                        }
+                    }
+                    i = close + 1u64
+                    continue
+                }
+            } else if b == 125u8 && i + 1u64 < n && tpl.byte(i + 1u64) == 125u8 {
+                out.push("}")
+                i += 2u64
+                continue
+            }
+            std.text.push_byte(mut out, b)
+            i += 1u64
+        }
+        return .Some(j_str(out))
+    }
+    if text == r#"$region"# {
+        return match ctx.aws_region { .Some(r) => .Some(j_str(r)), .None => .None }
+    }
+    if text == r#"$account"# {
+        return match ctx.account { .Some(a) => .Some(j_str(a)), .None => .None }
+    }
+    if text.starts_with(r#"$id"#) {
+        let rest = str_slice(text, 3u64, text.len())
+        let part = if rest.starts_with(".") { str_slice(rest, 1u64, rest.len()) } else { rest }
+        if part.is_empty() {
+            return .Some(j_str(std.text.join(ctx.id, ID_SEPARATOR)))
+        }
+        let .Some(idx) = try_parse_u64(part) else { return .None }
+        if idx < ctx.id.len() {
+            return .Some(j_str(ctx.id[idx]))
+        }
+        return .None
+    }
+    if text == r#"$name"# {
+        return match ctx.name { .Some(n) => .Some(j_str(n)), .None => .None }
+    }
+    if text == r#"$physical"# {
+        return match ctx.physical { .Some(p) => .Some(j_str(p)), .None => .None }
+    }
+    if text == r#"$nonce"# {
+        return match ctx.nonce { .Some(n) => .Some(j_str(n)), .None => .None }
+    }
+    if text == r#"$now"# {
+        return .Some(j_str("${ctx.now_ms}"))
+    }
+    if text.starts_with(r#"$prop."#) {
+        return walk_value(ctx.props, str_slice(text, 6u64, text.len()), ctx)?
+    }
+    if text.starts_with("=") {
+        return .Some(j_str(str_slice(text, 1u64, text.len())))
+    }
+    .Some(j_str(text))
+}
+
+fn evaluate_expr(expr: std.json.Value, ctx: EvalCtx, driver: std.json.Value) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    if expr.is_null() { return .None }
+    if expr.is_object() {
+        if j_str_field(expr, "when") is .Some(w) {
+            if !j_has(ctx.props, w) { return .None }
+        }
+        if j_str_field(expr, "unlessRegion") is .Some(ur) {
+            if (ctx.aws_region ?? "") == ur { return .None }
+        }
+        if j_get(expr, "value") is .Some(v) {
+            return .Some(v)
+        }
+        if j_get(expr, "first") is .Some(fl) {
+            for inner in j_items(fl) {
+                if evaluate_expr(inner, ctx, driver)? is .Some(v) {
+                    return .Some(v)
+                }
+            }
+            return .None
+        }
+        if j_str_field(expr, "from") is .Some(from_prop) {
+            let .Some(list_val) = j_get(ctx.props, from_prop) else { return .None }
+            if j_str_field(expr, "codec") is .Some(c) {
+                return encode_codec(list_val, .Some(c))?
+            }
+            let items_spec = j_get(expr, "items") ?? empty_obj()
+            let src: Vec<std.json.Value> = if list_val.is_array() { j_items(list_val) } else { [list_val] }
+            let out: Vec<std.json.Value> = []
+            for item in src {
+                let o = std.json.object()
+                for pair in j_entries(items_spec) {
+                    let field = pair.1.as_str() ?? ""
+                    let (raw_val, codec): (Option<std.json.Value>, Option<str>) = if field.starts_with("=") {
+                        (.Some(j_str(str_slice(field, 1u64, field.len()))), .None)
+                    } else {
+                        match str_find_byte(field, 58u8, 0u64) {
+                            .Some(c) => (j_get(item, str_slice(field, 0u64, c)), .Some(str_slice(field, c + 1u64, field.len()))),
+                            .None => (j_get(item, field), .None),
+                        }
+                    }
+                    if encode_codec_opt(raw_val, codec)? is .Some(ev) {
+                        o.push(pair.0, ev)
+                    }
+                }
+                out.push(o.finish())
+            }
+            return .Some(tm.json_list(out))
+        }
+        if j_get(expr, "map") is .Some(m) {
+            let o = std.json.object()
+            let count = 0u64
+            for pair in j_entries(m) {
+                if evaluate_expr(pair.1, ctx, driver)? is .Some(v) {
+                    o.push(pair.0, v)
+                    count += 1u64
+                }
+            }
+            let allow_empty = j_bool_field(expr, "empty") ?? false
+            if count == 0u64 && !allow_empty { return .None }
+            return .Some(o.finish())
+        }
+        if j_get(expr, "list") is .Some(l) {
+            let out: Vec<std.json.Value> = []
+            for inner in j_items(l) {
+                if evaluate_expr(inner, ctx, driver)? is .Some(v) {
+                    out.push(v)
+                }
+            }
+            if out.is_empty() { return .None }
+            return .Some(tm.json_list(out))
+        }
+        return .None
+    }
+
+    let .Some(s) = expr.as_str() else { return .None }
+    if s.starts_with("=") {
+        return .Some(j_str(str_slice(s, 1u64, s.len())))
+    }
+    if s.starts_with("~") {
+        return resolve_text(s, ctx)?
+    }
+    let (path, codec) = split_codec(s)
+    if path == r#"$name"# {
+        let v: Option<std.json.Value> = match ctx.name { .Some(n) => .Some(j_str(n)), .None => .None }
+        return encode_codec_opt(v, codec)?
+    }
+    if path == r#"$physical"# {
+        return match ctx.physical { .Some(p) => .Some(j_str(p)), .None => .None }
+    }
+    if path == r#"$nonce"# {
+        return match ctx.nonce { .Some(n) => .Some(j_str(n)), .None => .None }
+    }
+    if path == r#"$region"# {
+        return match ctx.aws_region { .Some(r) => .Some(j_str(r)), .None => .None }
+    }
+    if path == r#"$account"# {
+        return match ctx.account { .Some(a) => .Some(j_str(a)), .None => .None }
+    }
+    if path.starts_with(r#"$file."#) {
+        return j_get(ctx.files, str_slice(path, 6u64, path.len()))
+    }
+    if path.starts_with(r#"$id"#) {
+        return encode_codec_opt(resolve_text(path, ctx)?, codec)?
+    }
+    if path.starts_with(r#"$out."#) {
+        return encode_codec_opt(walk_value(ctx.out, str_slice(path, 5u64, path.len()), ctx)?, codec)?
+    }
+    if path.starts_with(r#"$item"#) {
+        let .Some(it) = ctx.item else { return .None }
+        let sub = if path.len() > 6u64 { str_slice(path, 6u64, path.len()) } else { "" }
+        return encode_codec_opt(walk_value(it, sub, ctx)?, codec)?
+    }
+    if path == r#"$key"# {
+        return match ctx.key { .Some(k) => .Some(j_str(k)), .None => .None }
+    }
+    if path == r#"$value"# {
+        return encode_codec_opt(ctx.value, codec)?
+    }
+    if path == r#"$untag"# {
+        return ctx.untag.clone()
+    }
+    if path == r#"$tags"# {
+        return encode_codec_opt(ctx.tags, codec)?
+    }
+    if path.starts_with("=") {
+        return .Some(j_str(str_slice(path, 1u64, path.len())))
+    }
+
+    let (prop, rest) = match str_find_byte(path, 46u8, 0u64) {
+        .Some(dot) => (str_slice(path, 0u64, dot), str_slice(path, dot + 1u64, path.len())),
+        .None => (path.clone(), ""),
+    }
+    let val_opt: Option<std.json.Value> = match j_get(ctx.props, prop) {
+        .Some(v) => .Some(v),
+        .None => {
+            let dname = j_str_field(driver, "name") ?? ""
+            if !dname.is_empty() && prop == dname {
+                match ctx.name { .Some(n) => .Some(j_str(n)), .None => .None }
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(raw) = val_opt else { return .None }
+    let stepped = if !rest.is_empty() {
+        walk_value(raw, rest, ctx)?
+    } else {
+        let tree: Option<std.json.Value> = match j_get(driver, "props") {
+            .Some(dp) => match j_get(dp, prop) {
+                .Some(ps) => j_get(ps, "tree"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        to_wire(raw, tree)?
+    }
+    encode_codec_opt(stepped, codec)?
+}
+
+priv fn set_path_rec(target: std.json.Value, parts: Vec<str>, idx: u64, value: std.json.Value) -> std.json.Value {
+    let key = parts[idx]
+    if idx + 1u64 >= parts.len() {
+        return j_set(target, key, value)
+    }
+    let child = match j_get(target, key) {
+        .Some(c) if c.is_object() => c,
+        _ => empty_obj(),
+    }
+    j_set(target, key, set_path_rec(child, parts, idx + 1u64, value))
+}
+
+fn set_path(target: std.json.Value, path: str, value: std.json.Value) -> std.json.Value {
+    let parts = path.split(".")
+    if parts.is_empty() { return target.clone() }
+    set_path_rec(target, parts, 0u64, value)
+}
+
+fn input_of(section: std.json.Value, ctx: EvalCtx, driver: std.json.Value) -> std.json.Value needs { tm.Secrets } fails { tm.DriverError } {
+    let out = empty_obj()
+    let spec = j_get(section, "in") ?? empty_obj()
+    for pair in j_entries(spec) {
+        if evaluate_expr(pair.1, ctx, driver)? is .Some(v) {
+            out = set_path(out, pair.0, v)
+        }
+    }
+    out
+}
+
+fn walk_path(value: std.json.Value, spec: str, ctx: EvalCtx) -> Option<std.json.Value> needs { tm.Secrets } fails { tm.DriverError } {
+    let (path, codec) = split_codec(spec)
+    if path.starts_with(r#"$"#) || path.starts_with("~") {
+        return resolve_text(path, ctx)?
+    }
+    decode_codec_opt(walk_value(value, path, ctx)?, codec)?
+}

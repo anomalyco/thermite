@@ -1,0 +1,120 @@
+/// `github.Label` resource (mirrors `plugins/github/lib/label.js`).
+namespace github
+
+priv fn label_path(repo: RepoHome, name: Option<str>) -> str {
+    match name {
+        .Some(n) => repo_at(repo, "/labels/${encode_uri_component(n)}"),
+        .None => repo_at(repo, "/labels"),
+    }
+}
+
+priv fn label_outputs(repo: RepoHome, lbl: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("id", obj_get(lbl, "id") ?? std.json.Value.Null),
+        ("repositoryId", repo.id.clone()),
+    ])
+}
+
+priv fn label_body(props: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("color", obj_get(props, "color") ?? std.json.Value.Null),
+        ("description", tm.json_str(obj_get_str(props, "description") ?? "")),
+    ])
+}
+
+priv fn label_same(lbl: std.json.Value, props: std.json.Value) -> bool {
+    obj_get_str(lbl, "name") == obj_get_str(props, "name")
+        && obj_get_str(lbl, "color") == obj_get_str(props, "color")
+        && (obj_get_str(lbl, "description") ?? "") == (obj_get_str(props, "description") ?? "")
+}
+
+priv fn label_apply(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get(input, "props") ?? empty_obj()
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    let prop_name = obj_get_str(props, "name") ?? ""
+    let repo = home(api, input, "the label $prop_name")?
+    if op == "update" {
+        let (_, old_name) = held_split(physical)
+        let .Some(live) = api_request(api, "GET", label_path(repo, .Some(old_name.clone())), ReqOpts { missing: true })? else {
+            fail coded_err("E_RESOURCE_GONE", "the label $old_name of ${repo.name} that this update expects no longer exists", .None)
+        }
+        let lbl = if label_same(live, props) {
+            live
+        } else {
+            let patch = obj_set(label_body(props), "new_name", tm.json_str(prop_name))
+            api_request(api, "PATCH", label_path(repo, .Some(old_name)), ReqOpts { json: .Some(patch) })? ?? empty_obj()
+        }
+        let final_name = obj_get_str(lbl, "name") ?? prop_name
+        return tm.json_obj([
+            ("physical", tm.json_str("${repo.name}/$final_name")),
+            ("outputs", label_outputs(repo, lbl)),
+        ])
+    }
+    let live_opt = api_request(api, "GET", label_path(repo, .Some(prop_name.clone())), ReqOpts { missing: true })?
+    if live_opt is .Some(_) && !recovering {
+        fail coded_err(
+            "E_OWNED",
+            "the repository ${repo.name} already has a label named $prop_name, and this stack didn't make it: a new repository comes with some",
+            .Some("adopt it with the option adopt: \"${repo.name}/$prop_name\", or give this label another name"),
+        )
+    }
+    let lbl = match live_opt {
+        .None => {
+            let payload = obj_set(label_body(props), "name", tm.json_str(prop_name))
+            api_request(api, "POST", label_path(repo, .None), ReqOpts { json: .Some(payload) })? ?? empty_obj()
+        }
+        .Some(_) => {
+            api_request(api, "PATCH", label_path(repo, .Some(prop_name.clone())), ReqOpts { json: .Some(label_body(props)) })? ?? empty_obj()
+        }
+    }
+    let final_name = obj_get_str(lbl, "name") ?? prop_name
+    tm.json_obj([
+        ("physical", tm.json_str("${repo.name}/$final_name")),
+        ("outputs", label_outputs(repo, lbl)),
+    ])
+}
+
+priv fn label_read(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (named, name) = held_split(physical)
+    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
+        return std.json.Value.Null
+    }
+    let .Some(lbl) = api_request(api, "GET", label_path(repo, .Some(name)), ReqOpts { missing: true })? else {
+        return std.json.Value.Null
+    }
+    let declared = declared_by(input)
+    let repo_prop = obj_get_non_null(declared, "repository") ?? tm.json_str(named)
+    let props = tm.json_obj([
+        ("repository", repo_prop),
+        ("name", obj_get(lbl, "name") ?? std.json.Value.Null),
+        ("color", obj_get(lbl, "color") ?? std.json.Value.Null),
+        ("description", tm.json_str(obj_get_str(lbl, "description") ?? "")),
+    ])
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("props", props),
+        ("outputs", label_outputs(repo, lbl)),
+    ])
+}
+
+priv fn label_destroy(
+    api: Api,
+    input: std.json.Value,
+) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let .Some(repo) = home_of_row(api, obj_get(input, "row"), physical)? else {
+        return std.json.Value.Null
+    }
+    let (_, name) = held_split(physical)
+    let _ = api_request(api, "DELETE", label_path(repo, .Some(name)), ReqOpts { missing: true })?
+    std.json.Value.Null
+}

@@ -1,0 +1,152 @@
+/// Pure `plan()` function for the `aws` plugin (port of `plugins/aws/plan.js`).
+///
+/// Requires zero capabilities (`needs {}`). Computes:
+/// - known `outputs` when the program fixes the resource's `name` prop
+/// - `replace` for deep create-only `replaceAt` paths (supporting `*` list wildcards)
+/// - `order: "destroy-first"` when a forced replace keeps a fixed `name` or all `id` props
+namespace aws
+
+priv fn plan_at(value: Option<std.json.Value>, parts: Vec<str>, idx: u64) -> Vec<Option<std.json.Value>> {
+    if idx >= parts.len() {
+        return [value.clone()]
+    }
+    let .Some(v) = value else { return [.None] }
+    if v.is_null() || is_marker(v) {
+        return [.None]
+    }
+    let first = parts[idx]
+    if first == "*" {
+        if !v.is_array() { return [.None] }
+        let out: Vec<Option<std.json.Value>> = []
+        for item in j_items(v) {
+            for sub in plan_at(.Some(item.clone()), parts, idx + 1u64) {
+                out.push(sub.clone())
+            }
+        }
+        return out
+    }
+    if is_plain(v) {
+        plan_at(j_get(v, first), parts, idx + 1u64)
+    } else {
+        [.None]
+    }
+}
+
+priv fn plan_known(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(v) => !(is_plain(v) && is_marker(v)),
+        .None => true,
+    }
+}
+
+priv fn opts_to_json_list(xs: Vec<Option<std.json.Value>>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(xs.len())
+    for x in xs {
+        match x {
+            .Some(v) => out.push(v.clone()),
+            .None => out.push(j_null()),
+        }
+    }
+    tm.json_list(out)
+}
+
+priv fn changed_at(before: std.json.Value, after: std.json.Value, path: str) -> bool {
+    let parts = path.split("/")
+    if parts.is_empty() { return false }
+    let head = parts[0u64]
+    let old = plan_at(j_get(before, head), parts, 1u64)
+    let now = plan_at(j_get(after, head), parts, 1u64)
+    for x in now {
+        if !plan_known(x) { return false }
+    }
+    for x in old {
+        if !plan_known(x) { return false }
+    }
+    !shape_same(opts_to_json_list(old), opts_to_json_list(now), false)
+}
+
+/// Pure plan-time hook matching `plugins/aws/plan.js`.
+pub fn plan(input: std.json.Value) -> std.json.Value {
+    let type_name = j_str_field(input, "type") ?? ""
+    let .Some(data) = lookup_plan_data(type_name) else { return empty_obj() }
+    let props = j_get(input, "props") ?? empty_obj()
+    let prior_opt = j_get(input, "prior")
+    let out = std.json.object()
+
+    let name_prop = j_str_field(data, "name")
+    if name_prop is .Some(np) {
+        if j_str_field(props, np) is .Some(nv) {
+            out.push("outputs", tm.json_obj([(np.clone(), j_str(nv))]))
+        }
+    }
+
+    let .Some(prior) = prior_opt else { return out.finish() }
+    if prior.is_null() { return out.finish() }
+    let prior_inputs = j_get(prior, "inputs") ?? empty_obj()
+
+    let replacing: Vec<str> = []
+    if j_get(data, "replaceAt") is .Some(ra) {
+        for path in j_str_list(ra) {
+            if changed_at(prior_inputs, props, path) {
+                let top = match str_find_byte(path, 47u8, 0u64) {
+                    .Some(p) => str_slice(path, 0u64, p),
+                    .None => path.clone(),
+                }
+                if !replacing.contains(top) {
+                    replacing.push(top)
+                }
+            }
+        }
+    }
+    if !replacing.is_empty() {
+        let items: Vec<std.json.Value> = []
+        for r in replacing { items.push(j_str(r)) }
+        out.push("replace", tm.json_list(items))
+    }
+
+    let forcing: Vec<str> = []
+    if j_get(data, "replace") is .Some(rp) {
+        for p in j_str_list(rp) { forcing.push(p.clone()) }
+    }
+    for r in replacing { forcing.push(r.clone()) }
+
+    let forced = false
+    for prop in forcing {
+        let now_v = j_get(props, prop)
+        if plan_known(now_v) {
+            let old_v = j_get(prior_inputs, prop) ?? j_null()
+            let cur_v = now_v ?? j_null()
+            if !shape_same(old_v, cur_v, false) {
+                forced = true
+                break
+            }
+        }
+    }
+
+    let destroy_first = false
+    if forced {
+        if name_prop is .Some(np) {
+            if j_str_field(props, np) is .Some(nv) {
+                if j_str_field(prior_inputs, np) is .Some(ov) {
+                    if ov == nv { destroy_first = true }
+                }
+            }
+        }
+        if j_get(data, "id") is .Some(id_v) {
+            let id_props = j_str_list(id_v)
+            let all_same = true
+            for prop in id_props {
+                let now_v = j_get(props, prop)
+                if !plan_known(now_v) || !shape_same(j_get(prior_inputs, prop) ?? j_null(), now_v ?? j_null(), false) {
+                    all_same = false
+                    break
+                }
+            }
+            if all_same { destroy_first = true }
+        }
+    }
+    if destroy_first {
+        out.push("order", j_str("destroy-first"))
+    }
+    out.finish()
+}

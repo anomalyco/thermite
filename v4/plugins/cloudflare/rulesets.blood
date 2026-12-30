@@ -1,0 +1,122 @@
+/// `cloudflare.rulesets.Ruleset` (port of `plugins/cloudflare/lib/rulesets.js`).
+namespace cloudflare
+
+priv const RULESET_UNNAMED: str = "default"
+
+priv fn ruleset_entry_path(zone_id: str, phase: str) -> str {
+    "/zones/$zone_id/rulesets/phases/${encode_uri_component(phase)}/entrypoint"
+}
+
+/// Only a rule's own top-level fields are respelled; `action_parameters` etc. stay untouched.
+priv fn ruleset_respell_snake(rule: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for pair in obj_entries(rule) {
+        o.push(to_snake(pair.0), pair.1.clone())
+    }
+    o.finish()
+}
+
+priv fn ruleset_respell_camel(rule: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for pair in obj_entries(rule) {
+        o.push(to_camel(pair.0), pair.1.clone())
+    }
+    o.finish()
+}
+
+priv fn ruleset_body(props: std.json.Value, live: std.json.Value) -> std.json.Value {
+    let name = match obj_get_nonnull(props, "name") {
+        .Some(n) => n,
+        .None => if live.is_null() { tm.json_str(RULESET_UNNAMED) } else { obj_get_or_null(live, "name") },
+    }
+    let desc = obj_get_nonnull(props, "description") ?? tm.json_str("")
+    let rules_in = match obj_get(props, "rules") {
+        .Some(rv) => list_items(rv),
+        .None => [],
+    }
+    let rules_out: Vec<std.json.Value> = []
+    for r in rules_in {
+        rules_out.push(ruleset_respell_snake(r))
+    }
+    tm.json_obj([
+        ("name", name),
+        ("description", desc),
+        ("rules", tm.json_list(rules_out)),
+    ])
+}
+
+priv fn rulesets_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+
+    let z = zone_of(api, obj_get_or_null(props, "zoneId"))?
+    let zid = obj_get_str(z, "id") ?? ""
+    let zname = obj_get_str(z, "name") ?? ""
+    let phase = obj_get_str(props, "phase") ?? ""
+    let path = ruleset_entry_path(zid, phase)
+    let live = api_request(api, "GET", path, ReqOpts { missing: true })?
+    if op == "update" && live.is_null() {
+        fail coded_err("E_RESOURCE_GONE", "the $phase ruleset of $zname that this update expects no longer exists", .None)
+    }
+    let live_rules = if live.is_null() {
+        []
+    } else {
+        match obj_get_nonnull(live, "rules") {
+            .Some(rv) => list_items(rv),
+            .None => [],
+        }
+    }
+    if op == "create" && !live_rules.is_empty() && !recovering {
+        let count = live_rules.len()
+        let plural = if count == 1u64 { "" } else { "s" }
+        fail coded_err(
+            "E_OWNED",
+            "the zone $zname already has $count rule$plural in the phase $phase, and this stack didn't make them",
+            .Some("adopt the ruleset with the option adopt: \"${in_zone(zid, phase)}\", and declare the rules it has"),
+        )
+    }
+    let rs = api_request(api, "PUT", path, ReqOpts { json: .Some(ruleset_body(props, live)) })?
+    apply_result(in_zone(zid, phase), tm.json_obj([("id", obj_get_or_null(rs, "id"))]))
+}
+
+priv fn rulesets_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (zone_id, phase) = zone_parts(physical, "a ruleset")?
+    if zone_if_there(api, zone_id)? is .None { return std.json.Value.Null }
+    let live = api_request(api, "GET", ruleset_entry_path(zone_id, phase), ReqOpts { missing: true })?
+    if live.is_null() { return std.json.Value.Null }
+    let declared = declared_by(input)
+    let raw_rules = match obj_get_nonnull(live, "rules") {
+        .Some(rv) => list_items(rv),
+        .None => [],
+    }
+    let camel_rules: Vec<std.json.Value> = []
+    for r in raw_rules {
+        camel_rules.push(ruleset_respell_camel(r))
+    }
+    let rules_val = tm.json_list(camel_rules)
+    let out_rules = match obj_get(declared, "rules") {
+        .Some(dr) => shape_like(dr, rules_val),
+        .None => rules_val,
+    }
+    let props = tm.json_obj([
+        ("zoneId", tm.json_str(zone_id)),
+        ("phase", tm.json_str(phase)),
+        ("name", obj_get_or_null(live, "name")),
+        ("description", obj_get_nonnull(live, "description") ?? tm.json_str("")),
+        ("rules", out_rules),
+    ])
+    read_result(physical, props, tm.json_obj([("id", obj_get_or_null(live, "id"))]))
+}
+
+priv fn rulesets_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (zone_id, phase) = zone_parts(physical, "a ruleset")?
+    if zone_if_there(api, zone_id)? is .None { return std.json.Value.Null }
+    let live = api_request(api, "GET", ruleset_entry_path(zone_id, phase), ReqOpts { missing: true })?
+    if live.is_null() { return std.json.Value.Null }
+    let id = obj_get_str(live, "id") ?? ""
+    let _ = api_request(api, "DELETE", "/zones/$zone_id/rulesets/$id", ReqOpts { missing: true })?
+    std.json.Value.Null
+}

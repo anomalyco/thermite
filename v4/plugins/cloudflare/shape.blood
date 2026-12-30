@@ -1,0 +1,733 @@
+/// Pure shape, JSON, string, URL-encoding, and timestamp helpers.
+/// Used by both `plan.blood` (pure, zero `needs`) and the driver modules.
+namespace cloudflare
+
+priv fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    std.json.Value.List { items }
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum_lower(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_digit(b)
+}
+
+priv fn is_hex_lower(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Convert `camelCase` to `snake_case`, matching `name.replace(/[A-Z]/g, l => "_" + l.toLowerCase())`.
+priv fn to_snake(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4u64)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte('_')
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+/// Convert `snake_case` to `camelCase`, matching `name.replace(/_+([a-z0-9])/g, (_, l) => l.toUpperCase())`.
+priv fn to_camel(name: str) -> str {
+    let n = name.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b == '_' {
+            let j = i
+            while j < n && name.byte(j) == '_' {
+                j += 1u64
+            }
+            if j < n && is_ascii_alnum_lower(name.byte(j)) {
+                let c = name.byte(j)
+                if is_ascii_lower(c) {
+                    out.push_byte(c - 32u8)
+                } else {
+                    out.push_byte(c)
+                }
+                i = j + 1u64
+            } else {
+                for k in i..j {
+                    out.push_byte(name.byte(k))
+                }
+                i = j
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn str_find_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 {
+        return if from <= hl { .Some(from) } else { .None }
+    }
+    if from > hl || nl > hl - from {
+        return .None
+    }
+    let last = hl - nl
+    let i = from
+    while i <= last {
+        let ok = true
+        for j in 0u64..nl {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn str_find(hay: str, needle: str) -> Option<u64> {
+    str_find_from(hay, needle, 0u64)
+}
+
+priv fn str_find_byte(hay: str, b: u8) -> Option<u64> {
+    for i in 0u64..hay.len() {
+        if hay.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_rfind_byte(hay: str, b: u8) -> Option<u64> {
+    let i = hay.len()
+    while i > 0u64 {
+        i -= 1u64
+        if hay.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == sep {
+            out.push(str_slice(s, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(str_slice(s, start, n))
+    out
+}
+
+priv fn str_replace_all(s: str, from: str, to: str) -> str {
+    if from.is_empty() { return s.clone() }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let fl = from.len()
+    while true {
+        match str_find_from(s, from, pos) {
+            .Some(at) => {
+                if at > pos {
+                    out.push(str_slice(s, pos, at))
+                }
+                out.push(to)
+                pos = at + fl
+            }
+            .None => {
+                if pos < s.len() {
+                    out.push(str_slice(s, pos, s.len()))
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    str_slice(s, 0u64, end)
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == '.' {
+        str_slice(s, 0u64, s.len() - 1u64)
+    } else {
+        s.clone()
+    }
+}
+
+/// Strip a leading `^[a-z]+://` scheme if present.
+priv fn strip_lower_scheme(s: str) -> str {
+    if str_find(s, "://") is .Some(at) {
+        if at > 0u64 {
+            let all_lower = true
+            for i in 0u64..at {
+                if !is_ascii_lower(s.byte(i)) {
+                    all_lower = false
+                    break
+                }
+            }
+            if all_lower {
+                return str_slice(s, at + 3u64, s.len())
+            }
+        }
+    }
+    s.clone()
+}
+
+/// Strip `/.*$` if present.
+priv fn strip_from_slash(s: str) -> str {
+    match str_find_byte(s, '/') {
+        .Some(at) => str_slice(s, 0u64, at),
+        .None => s.clone(),
+    }
+}
+
+/// Percent-encode a string matching JavaScript's `encodeURIComponent`.
+priv fn encode_uri_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let unescaped = is_ascii_upper(b) || is_ascii_lower(b) || is_ascii_digit(b)
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '~'
+            || b == '*' || b == '\'' || b == '(' || b == ')'
+        if unescaped {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Parse an unsigned decimal integer from an ASCII string.
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parse a non-negative decimal number (integer or float) such as HTTP `Retry-After` seconds.
+priv fn parse_nonneg_f64(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let in_frac = false
+    let saw_digit = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_ascii_digit(b) {
+            saw_digit = true
+            let d = (b - '0').to_f64()
+            if in_frac {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        } else if b == '.' && !in_frac {
+            in_frac = true
+        } else {
+            return .None
+        }
+    }
+    if !saw_digit { return .None }
+    .Some(int_part + frac_part)
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let m = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Parse an ISO-8601 UTC/offset timestamp (`YYYY-MM-DDTHH:MM:SS(.sss...)?(Z|[+-]HH:MM|[+-]HHMM)?`) to epoch ms.
+priv fn parse_iso8601_ms(s: str) -> Option<i64> {
+    if s.len() < 19u64 { return .None }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' { return .None }
+    let sep = s.byte(10u64)
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    if s.byte(13u64) != ':' || s.byte(16u64) != ':' { return .None }
+    let year = parse_u64_ascii(str_slice(s, 0u64, 4u64))?.to_i64()
+    let month = parse_u64_ascii(str_slice(s, 5u64, 7u64))?.to_i64()
+    let day = parse_u64_ascii(str_slice(s, 8u64, 10u64))?.to_i64()
+    let hour = parse_u64_ascii(str_slice(s, 11u64, 13u64))?.to_i64()
+    let min = parse_u64_ascii(str_slice(s, 14u64, 16u64))?.to_i64()
+    let sec = parse_u64_ascii(str_slice(s, 17u64, 19u64))?.to_i64()
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 { return .None }
+    if hour > 23i64 || min > 59i64 || sec > 60i64 { return .None }
+    let pos: u64 = 19u64
+    let millis: i64 = 0i64
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1u64
+        let digits: u64 = 0u64
+        while pos < s.len() && is_ascii_digit(s.byte(pos)) {
+            if digits < 3u64 {
+                millis = millis * 10i64 + (s.byte(pos) - '0').to_i64()
+            }
+            digits += 1u64
+            pos += 1u64
+        }
+        while digits < 3u64 {
+            millis = millis * 10i64
+            digits += 1u64
+        }
+    }
+    let offset_min: i64 = 0i64
+    if pos < s.len() {
+        let tz = s.byte(pos)
+        if tz == 'Z' || tz == 'z' {
+            pos += 1u64
+        } else if tz == '+' || tz == '-' {
+            let sign: i64 = if tz == '+' { 1i64 } else { -1i64 }
+            pos += 1u64
+            if pos + 2u64 > s.len() { return .None }
+            let oh = parse_u64_ascii(str_slice(s, pos, pos + 2u64))?.to_i64()
+            pos += 2u64
+            if pos < s.len() && s.byte(pos) == ':' {
+                pos += 1u64
+            }
+            let om: i64 = if pos + 2u64 <= s.len() {
+                let v = parse_u64_ascii(str_slice(s, pos, pos + 2u64))?.to_i64()
+                pos += 2u64
+                v
+            } else {
+                0i64
+            }
+            offset_min = sign * (oh * 60i64 + om)
+        } else {
+            return .None
+        }
+    }
+    if pos != s.len() { return .None }
+    let days = days_from_civil(year, month, day)
+    let total_sec = days * 86400i64 + hour * 3600i64 + (min - offset_min) * 60i64 + sec
+    .Some(total_sec * 1000i64 + millis)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_plain(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+/// Whether `v` is a Thermite wire marker object (any key starts with `$`).
+priv fn is_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether `v` is a `$secret` or `$join` marker directly.
+priv fn is_secret_or_join(v: std.json.Value) -> bool {
+    v.get_view(r#"$secret"#) is .Some(_) || v.get_view(r#"$join"#) is .Some(_)
+}
+
+/// Whether `v` contains any `$`-prefixed marker key at any depth.
+priv fn contains_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if std.buf.get(keys, i).starts_with(r#"$"#) {
+                    return true
+                }
+                if contains_marker(std.buf.get(values, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if contains_marker(std.buf.get(items, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Encode a JSON value for `tm.HttpRequest.body` or a `$multipart` JSON part.
+/// Values containing `$secret` / `$join` (or any `$` marker) are wrapped in
+/// `{"$json": value}` so the host renders and JSON-escapes secrets on egress.
+priv fn encode_json_body(value: std.json.Value) -> std.json.Value {
+    if contains_marker(value) {
+        let o = std.json.object()
+        o.push(r#"$json"#, value.clone())
+        o.finish()
+    } else {
+        tm.json_str(value.encode())
+    }
+}
+
+priv fn obj_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn obj_get_nonnull(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => if x.is_null() { .None } else { .Some(x.to_owned()) },
+        .None => .None,
+    }
+}
+
+priv fn obj_get_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn obj_get_str(v: std.json.Value, key: str) -> Option<str> {
+    tm.json_get_str(v, key)
+}
+
+priv fn obj_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    tm.json_get_bool(v, key)
+}
+
+priv fn obj_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    tm.json_get_u64(v, key)
+}
+
+priv fn obj_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            out.push(std.buf.get(keys, i).clone())
+        }
+    }
+    out
+}
+
+priv fn obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            out.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+        }
+    }
+    out
+}
+
+priv fn obj_len(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, .. } => std.buf.len(keys),
+        _ => 0u64,
+    }
+}
+
+/// Return a copy of object `v` with `key` set to `val` (replacing in place if present).
+priv fn obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k == key {
+                o.push(k.clone(), val.clone())
+                replaced = true
+            } else {
+                o.push(k.clone(), std.buf.get(values, i).clone())
+            }
+        }
+    }
+    if !replaced {
+        o.push(key.clone(), val.clone())
+    }
+    o.finish()
+}
+
+/// Shallow-merge two JSON objects (`{ ...base, ...over }`).
+priv fn obj_merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let acc = if is_plain(base) { base.clone() } else { empty_obj() }
+    if over is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            acc = obj_set(acc, std.buf.get(keys, i).clone(), std.buf.get(values, i).clone())
+        }
+    }
+    acc
+}
+
+priv fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0u64..n {
+            out.push(std.buf.get(items, i).clone())
+        }
+    }
+    out
+}
+
+/// JavaScript-like `String(value)` for scalar JSON values.
+priv fn json_as_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "null",
+        _ => v.encode(),
+    }
+}
+
+/// Whether a JSON value is a number.
+priv fn is_json_number(v: std.json.Value) -> bool {
+    v.as_f64() is .Some(_) && !(v is .Str { .. }) && !(v is .Bool { .. }) && !v.is_null()
+}
+
+/// Whether two JSON values are equal (matching `JSON.stringify(a ?? null) === JSON.stringify(b ?? null)`
+/// while also being robust to object key order and integer/float representation).
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.List { items: xs }, .List { items: ys }) => {
+            let nx = std.buf.len(xs)
+            if nx != std.buf.len(ys) { return false }
+            for i in 0u64..nx {
+                if !json_eq(std.buf.get(xs, i), std.buf.get(ys, i)) { return false }
+            }
+            true
+        }
+        (.Object { keys: kx, values: vx }, .Object { keys: ky, .. }) => {
+            let nx = std.buf.len(kx)
+            if nx != std.buf.len(ky) { return false }
+            for i in 0u64..nx {
+                let k = std.buf.get(kx, i)
+                match b.get_view(k) {
+                    .Some(bv) => if !json_eq(std.buf.get(vx, i), bv.to_owned()) { return false },
+                    .None => return false,
+                }
+            }
+            true
+        }
+        _ => {
+            if is_json_number(a) && is_json_number(b) {
+                match (a.as_i64(), b.as_i64()) {
+                    (.Some(x), .Some(y)) => return x == y,
+                    _ => {}
+                }
+                match (a.as_f64(), b.as_f64()) {
+                    (.Some(x), .Some(y)) => return x == y,
+                    _ => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn json_opt_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    let av = match a { .Some(v) => v, .None => std.json.Value.Null }
+    let bv = match b { .Some(v) => v, .None => std.json.Value.Null }
+    json_eq(av, bv)
+}
+
+/// Respell an object's keys to `snake_case` at every depth (skipping markers).
+priv fn rekey_snake(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0u64..n {
+                std.buf.push(mut out, rekey_snake(std.buf.get(items, i)))
+            }
+            std.json.Value.List { items: out }
+        }
+        .Object { keys, values } => {
+            if is_marker(v) { return v.clone() }
+            let n = std.buf.len(keys)
+            let o = std.json.object()
+            for i in 0u64..n {
+                o.push(to_snake(std.buf.get(keys, i)), rekey_snake(std.buf.get(values, i)))
+            }
+            o.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Respell an object's keys to `camelCase` at every depth (skipping markers).
+priv fn rekey_camel(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0u64..n {
+                std.buf.push(mut out, rekey_camel(std.buf.get(items, i)))
+            }
+            std.json.Value.List { items: out }
+        }
+        .Object { keys, values } => {
+            if is_marker(v) { return v.clone() }
+            let n = std.buf.len(keys)
+            let o = std.json.object()
+            for i in 0u64..n {
+                o.push(to_camel(std.buf.get(keys, i)), rekey_camel(std.buf.get(values, i)))
+            }
+            o.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Cut `live` down to the fields `declared` names (matching `lib/shape.js:like`).
+priv fn shape_like(declared: std.json.Value, live: std.json.Value) -> std.json.Value {
+    if declared is .List { items: d_items } {
+        if live is .List { items: l_items } {
+            let dn = std.buf.len(d_items)
+            let ln = std.buf.len(l_items)
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0u64..ln {
+                let item = std.buf.get(l_items, i)
+                if i < dn {
+                    std.buf.push(mut out, shape_like(std.buf.get(d_items, i), item))
+                } else {
+                    std.buf.push(mut out, item.clone())
+                }
+            }
+            return std.json.Value.List { items: out }
+        }
+    }
+    if !is_plain(declared) || is_marker(declared) || !is_plain(live) {
+        return live.clone()
+    }
+    let o = std.json.object()
+    if declared is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            let dv = std.buf.get(values, i)
+            match live.get_view(k) {
+                .Some(lv) => o.push(k.clone(), shape_like(dv, lv.to_owned())),
+                .None => o.push(k.clone(), std.json.Value.Null),
+            }
+        }
+    }
+    o.finish()
+}
+
+/// What a read compares live state against: `input.row.inputs` for refresh, `input.props` for adopt, or `{}`.
+priv fn declared_by(input: std.json.Value) -> std.json.Value {
+    if obj_get_nonnull(input, "row") is .Some(row) {
+        return obj_get_nonnull(row, "inputs") ?? empty_obj()
+    }
+    obj_get_nonnull(input, "props") ?? empty_obj()
+}
+
+/// Extract `prior` from a driver `input` as `.Some(prior)` when present and non-null.
+priv fn input_prior(input: std.json.Value) -> Option<std.json.Value> {
+    obj_get_nonnull(input, "prior")
+}
+
+/// Extract `row` from a driver `input` as `.Some(row)` when present and non-null.
+priv fn input_row(input: std.json.Value) -> Option<std.json.Value> {
+    obj_get_nonnull(input, "row")
+}
+
+/// Build `{ physical, outputs }`.
+priv fn apply_result(physical: str, outputs: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("outputs", outputs.clone()),
+    ])
+}
+
+/// Build `{ physical, props, outputs }`.
+priv fn read_result(physical: str, props: std.json.Value, outputs: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("physical", tm.json_str(physical)),
+        ("props", props.clone()),
+        ("outputs", outputs.clone()),
+    ])
+}
+
+/// Map a list of `(output, wire)` pairs from `item`, defaulting missing/null to `null`.
+priv fn map_outputs(item: std.json.Value, spec: Vec<(str, str)>) -> std.json.Value {
+    let o = std.json.object()
+    for pair in spec {
+        o.push(pair.0.clone(), obj_get_or_null(item, pair.1))
+    }
+    o.finish()
+}

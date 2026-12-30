@@ -1,0 +1,305 @@
+/// Pure-Blood Thermite v4 `cloudflare` plugin (port of `plugins/cloudflare/driver.js` + `manifest.json`).
+///
+/// The 6.3 MB `types.json` stays outside the Wasm module as the engine's lazy
+/// schema catalog; factory-generated resources and reads receive their `def`
+/// entry in `input.def` (`input.def.driver.generic == true`).
+namespace cloudflare
+
+pub const SOURCE: str = "builtin:cloudflare"
+
+priv const MANIFEST_JSON: str = r#"{
+  "name": "cloudflare",
+  "contract": 1,
+  "config": {
+    "accountId": {
+      "type": "string",
+      "class": "target",
+      "verify": "accountId"
+    },
+    "apiToken": {
+      "type": "string",
+      "class": "access",
+      "secret": true
+    }
+  },
+  "ctx": "cloudflare:{accountId}",
+  "auth": {
+    "whoami": "callerIdentity"
+  },
+  "caps": ["http", "fs", "env", "crypto", "clock"]
+}"#
+
+pub fn manifest() -> std.json.Value {
+    std.json.Value.parse(MANIFEST_JSON) ?? std.json.Value.Null
+}
+
+pub fn caps() -> Vec<tm.DriverCap> {
+    [.Http, .Fs, .Env, .Crypto, .Clock]
+}
+
+priv fn is_generic_def(input: std.json.Value) -> bool {
+    match obj_get_nonnull(input, "def") {
+        .Some(def) => match obj_get_nonnull(def, "driver") {
+            .Some(drv) => obj_get_bool(drv, "generic") == .Some(true),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn is_builtin_type(name: str) -> bool {
+    name == "cloudflare.zones.Zone"
+        || name == "cloudflare.zones.Setting"
+        || name == "cloudflare.dns.Record"
+        || name == "cloudflare.rulesets.Ruleset"
+        || name == "cloudflare.tunnels.Tunnel"
+        || name == "cloudflare.tunnels.Config"
+        || name == "cloudflare.r2.Bucket"
+        || name == "cloudflare.kv.Namespace"
+        || name == "cloudflare.d1.Database"
+        || name == "cloudflare.workers.Script"
+        || name == "cloudflare.workers.Subdomain"
+        || name == "cloudflare.workers.Route"
+        || name == "cloudflare.workers.Domain"
+}
+
+priv fn ensure_known_type(type_name: str, input: std.json.Value) fails { tm.DriverError } {
+    if !is_builtin_type(type_name) && !is_generic_def(input) {
+        fail tm.DriverError.msg("the cloudflare plugin's driver has no type $type_name")
+    }
+}
+
+priv fn input_config(input: std.json.Value) -> std.json.Value {
+    obj_get_nonnull(input, "config") ?? empty_obj()
+}
+
+pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let type_name = obj_get_str(input, "type") ?? ""
+    ensure_known_type(type_name, input)?
+    let api = api_connect(input_config(input))?
+    if type_name == "cloudflare.zones.Zone" { return zone_apply(api, input)? }
+    if type_name == "cloudflare.zones.Setting" { return setting_apply(api, input)? }
+    if type_name == "cloudflare.dns.Record" { return dns_apply(api, input)? }
+    if type_name == "cloudflare.rulesets.Ruleset" { return rulesets_apply(api, input)? }
+    if type_name == "cloudflare.tunnels.Tunnel" { return tunnel_apply(api, input)? }
+    if type_name == "cloudflare.tunnels.Config" { return tunnel_config_apply(api, input)? }
+    if type_name == "cloudflare.r2.Bucket" { return r2_apply(api, input)? }
+    if type_name == "cloudflare.kv.Namespace" { return kv_apply(api, input)? }
+    if type_name == "cloudflare.d1.Database" { return d1_apply(api, input)? }
+    if type_name == "cloudflare.workers.Script" { return script_apply(api, input)? }
+    if type_name == "cloudflare.workers.Subdomain" { return subdomain_apply(api, input)? }
+    if type_name == "cloudflare.workers.Route" { return route_apply(api, input)? }
+    if type_name == "cloudflare.workers.Domain" { return domain_apply(api, input)? }
+    if is_generic_def(input) { return generic_apply(api, input)? }
+    fail tm.DriverError.msg("the cloudflare plugin's driver has no type $type_name")
+}
+
+pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let type_name = obj_get_str(input, "type") ?? ""
+    ensure_known_type(type_name, input)?
+    let api = api_connect(input_config(input))?
+    if type_name == "cloudflare.zones.Zone" { return zone_read(api, input)? }
+    if type_name == "cloudflare.zones.Setting" { return setting_read(api, input)? }
+    if type_name == "cloudflare.dns.Record" { return dns_read(api, input)? }
+    if type_name == "cloudflare.rulesets.Ruleset" { return rulesets_read(api, input)? }
+    if type_name == "cloudflare.tunnels.Tunnel" { return tunnel_read(api, input)? }
+    if type_name == "cloudflare.tunnels.Config" { return tunnel_config_read(api, input)? }
+    if type_name == "cloudflare.r2.Bucket" { return r2_read(api, input)? }
+    if type_name == "cloudflare.kv.Namespace" { return kv_read(api, input)? }
+    if type_name == "cloudflare.d1.Database" { return d1_read(api, input)? }
+    if type_name == "cloudflare.workers.Script" { return script_read(api, input)? }
+    if type_name == "cloudflare.workers.Subdomain" { return subdomain_read(api, input)? }
+    if type_name == "cloudflare.workers.Route" { return route_read(api, input)? }
+    if type_name == "cloudflare.workers.Domain" { return domain_read(api, input)? }
+    if is_generic_def(input) { return generic_read(api, input)? }
+    fail tm.DriverError.msg("the cloudflare plugin's driver has no type $type_name")
+}
+
+pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let type_name = obj_get_str(input, "type") ?? ""
+    ensure_known_type(type_name, input)?
+    let api = api_connect(input_config(input))?
+    if type_name == "cloudflare.zones.Zone" { return zone_destroy(api, input)? }
+    if type_name == "cloudflare.zones.Setting" { return setting_destroy(api, input)? }
+    if type_name == "cloudflare.dns.Record" { return dns_destroy(api, input)? }
+    if type_name == "cloudflare.rulesets.Ruleset" { return rulesets_destroy(api, input)? }
+    if type_name == "cloudflare.tunnels.Tunnel" { return tunnel_destroy(api, input)? }
+    if type_name == "cloudflare.tunnels.Config" { return tunnel_config_destroy(api, input)? }
+    if type_name == "cloudflare.r2.Bucket" { return r2_destroy(api, input)? }
+    if type_name == "cloudflare.kv.Namespace" { return kv_destroy(api, input)? }
+    if type_name == "cloudflare.d1.Database" { return d1_destroy(api, input)? }
+    if type_name == "cloudflare.workers.Script" { return script_destroy(api, input)? }
+    if type_name == "cloudflare.workers.Subdomain" { return subdomain_destroy(api, input)? }
+    if type_name == "cloudflare.workers.Route" { return route_destroy(api, input)? }
+    if type_name == "cloudflare.workers.Domain" { return domain_destroy(api, input)? }
+    if is_generic_def(input) { return generic_destroy(api, input)? }
+    fail tm.DriverError.msg("the cloudflare plugin's driver has no type $type_name")
+}
+
+priv fn is_builtin_read(name: str) -> bool {
+    name == "cloudflare.zones.getZone"
+        || name == "cloudflare.zones.findZone"
+        || name == "cloudflare.zones.getSetting"
+        || name == "cloudflare.tunnels.getTunnel"
+        || name == "cloudflare.tunnels.findTunnel"
+        || name == "cloudflare.workers.getSubdomain"
+        || name == "cloudflare.dns.findRecords"
+}
+
+priv fn dispatch_read(read_name: str, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let args = obj_get_nonnull(input, "args") ?? empty_obj()
+    if read_name == "cloudflare.zones.getZone" || read_name == "cloudflare.zones.findZone" {
+        return zone_by_name(api_connect(input_config(input))?, args)?
+    }
+    if read_name == "cloudflare.zones.getSetting" {
+        return setting_of(api_connect(input_config(input))?, args)?
+    }
+    if read_name == "cloudflare.tunnels.getTunnel" || read_name == "cloudflare.tunnels.findTunnel" {
+        return tunnel_by_name(api_connect(input_config(input))?, args)?
+    }
+    if read_name == "cloudflare.workers.getSubdomain" {
+        return account_subdomain(api_connect(input_config(input))?)?
+    }
+    if read_name == "cloudflare.dns.findRecords" {
+        return dns_find_records(api_connect(input_config(input))?, args)?
+    }
+    if is_generic_def(input) {
+        return generated_read_query(api_connect(input_config(input))?, read_name, input)?
+    }
+    fail tm.DriverError.msg("the cloudflare plugin's driver has no read $read_name")
+}
+
+/// Dispatch any plugin read (`input.read`), returning `null` when nothing is found.
+pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let read_name = obj_get_str(input, "read") ?? ""
+    dispatch_read(read_name, input)?
+}
+
+priv fn account_label(acct: std.json.Value) -> str {
+    let name = obj_get_str(acct, "name") ?? json_as_text(obj_get_or_null(acct, "name"))
+    let id = obj_get_str(acct, "id") ?? json_as_text(obj_get_or_null(acct, "id"))
+    "account $name ($id)"
+}
+
+/// Who the credential in use is, and which account it lands in (`callerIdentity` / `identity`).
+pub fn caller_identity(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let config = input_config(input)
+    let api = api_connect(config)?
+    let accounts_res: Result<Vec<std.json.Value>, tm.DriverError> = try {
+        api_list(api, "/accounts", [], ReqOpts {})?
+    }
+    let accounts = match accounts_res {
+        .Ok(list) => list,
+        .Err(err) => {
+            if err.tag != "cloudflare.Unauthorized" && err.tag != "cloudflare.InvalidRequest" {
+                fail err
+            }
+            fail coded_err(
+                "E_CREDENTIALS_REJECTED",
+                "Cloudflare refused the API token from ${api.via}: ${err.message}",
+                .Some("make a token that is active and can read the account, and put it where ${api.via} takes it from"),
+            )
+        }
+    }
+    let cfg_acct = obj_get_str(config, "accountId")
+    let tried: Vec<std.json.Value> = []
+    for acct in accounts {
+        let aid = obj_get_str(acct, "id")
+        let outcome = match cfg_acct {
+            .None => "reaches",
+            .Some(want) => if aid == .Some(want.clone()) { "reaches" } else { "elsewhere" },
+        }
+        tried.push(tm.json_obj([
+            ("step", tm.json_str(api.via)),
+            ("outcome", tm.json_str(outcome)),
+            ("detail", tm.json_str(account_label(acct))),
+        ]))
+    }
+    let account_id: std.json.Value = match cfg_acct {
+        .Some(want) => {
+            let reached: Option<std.json.Value> = .None
+            for acct in accounts {
+                if obj_get_str(acct, "id") == .Some(want.clone()) {
+                    reached = .Some(acct.clone())
+                    break
+                }
+            }
+            if reached is .None && !accounts.is_empty() {
+                reached = .Some(accounts[0u64].clone())
+            }
+            match reached {
+                .Some(r) => obj_get_or_null(r, "id"),
+                .None => std.json.Value.Null,
+            }
+        }
+        .None => {
+            if accounts.len() == 1u64 {
+                obj_get_or_null(accounts[0u64], "id")
+            } else if accounts.is_empty() {
+                fail coded_err(
+                    "E_CREDENTIALS_AMBIGUOUS",
+                    "the API token from ${api.via} reaches no account",
+                    .Some("use a token that has permissions in the account this stack deploys to"),
+                )
+            } else {
+                let labels: Vec<str> = []
+                for acct in accounts {
+                    labels.push(account_label(acct))
+                }
+                fail coded_err(
+                    "E_CREDENTIALS_AMBIGUOUS",
+                    "the API token from ${api.via} reaches ${accounts.len()} accounts, and the plugin's config names none: ${std.text.join(labels, ", ")}",
+                    .Some("set accountId in the plugin's config to the account this stack deploys to"),
+                )
+            }
+        }
+    }
+
+    let principal: str = "an API token"
+    let user_res: Result<std.json.Value, tm.DriverError> = try {
+        api_request(api, "GET", "/user", ReqOpts {})?
+    }
+    match user_res {
+        .Ok(user) => {
+            if obj_get_str(user, "email") is .Some(email) {
+                principal = email
+            }
+        }
+        .Err(_) => {
+            let verify_res: Result<std.json.Value, tm.DriverError> = try {
+                api_request(api, "GET", "/user/tokens/verify", ReqOpts {})?
+            }
+            if verify_res is .Ok(v) {
+                if obj_get_nonnull(v, "id") is .Some(idv) {
+                    principal = "API token ${json_as_text(idv)}"
+                }
+            }
+        }
+    }
+
+    tm.json_obj([
+        ("accountId", account_id),
+        ("principal", tm.json_str(principal)),
+        ("via", tm.json_str(api.via)),
+        ("tried", tm.json_list(tried)),
+    ])
+}
+
+/// Wasm driver entry dispatcher.
+pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Env, tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let fn_name = tm.json_get_str(req, "fn") ?? ""
+    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    if fn_name == "manifest" { return manifest() }
+    if fn_name == "plan" { return plan(input) }
+    if fn_name == "apply" { return apply(input)? }
+    if fn_name == "read" { return read(input)? }
+    if fn_name == "destroy" { return destroy(input)? }
+    if fn_name == "query" { return query(input)? }
+    if fn_name == "identity" || fn_name == "callerIdentity" || fn_name == "caller_identity" {
+        return caller_identity(input)?
+    }
+    if is_builtin_read(fn_name) || (fn_name.starts_with("cloudflare.") && is_generic_def(input)) {
+        return dispatch_read(fn_name, input)?
+    }
+    fail tm.DriverError.new("unknown_fn", "cloudflare driver has no function '$fn_name'")
+}

@@ -1,0 +1,141 @@
+/// Pure shape comparison and normalization helpers (port of `plugins/aws/lib/shape.js`).
+namespace aws
+
+fn is_plain(v: std.json.Value) -> bool {
+    v.is_object()
+}
+
+/// Cut `live` down to the fields declared in `declared`.
+fn shape_like(declared: std.json.Value, live: std.json.Value) -> std.json.Value {
+    if declared.is_array() && live.is_array() {
+        let d_items = j_items(declared)
+        let l_items = j_items(live)
+        let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(l_items.len())
+        for i in 0u64..l_items.len() {
+            if i < d_items.len() {
+                out.push(shape_like(d_items[i], l_items[i]))
+            } else {
+                out.push(l_items[i].clone())
+            }
+        }
+        return tm.json_list(out)
+    }
+    if !is_plain(declared) || is_marker(declared) || !is_plain(live) {
+        return live.clone()
+    }
+    let o = std.json.object()
+    for pair in j_entries(declared) {
+        match j_get(live, pair.0) {
+            .Some(lv) => o.push(pair.0, shape_like(pair.1, lv)),
+            .None => o.push(pair.0, j_null()),
+        }
+    }
+    o.finish()
+}
+
+fn canonical_json(v: std.json.Value) -> std.json.Value {
+    if v.is_array() {
+        let items = j_items(v)
+        let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+        for item in items {
+            out.push(canonical_json(item))
+        }
+        return tm.json_list(out)
+    }
+    if !is_plain(v) {
+        return v.clone()
+    }
+    let keys = j_keys(v)
+    sort_strings(mut keys)
+    let o = std.json.object()
+    for k in keys {
+        if j_get(v, k) is .Some(val) {
+            o.push(k, canonical_json(val))
+        }
+    }
+    o.finish()
+}
+
+fn canonical_text(v: std.json.Value) -> str {
+    canonical_json(v).encode()
+}
+
+/// Whether two values are equal ignoring object key order, treating numbers/booleans and
+/// their string forms alike, and optionally ignoring list order.
+fn shape_same(a: std.json.Value, b: std.json.Value, unordered: bool = false) -> bool {
+    if j_is_number(a) && b.as_str() is .Some(bs) {
+        return j_to_string(a) == bs
+    }
+    if a.as_str() is .Some(as_) && j_is_number(b) {
+        return as_ == j_to_string(b)
+    }
+    if a.as_bool() is .Some(ab) && b.as_str() is .Some(bs) {
+        return (if ab { "true" } else { "false" }) == bs
+    }
+    if a.is_array() && b.is_array() {
+        let ai = j_items(a)
+        let bi = j_items(b)
+        if ai.len() != bi.len() { return false }
+        if unordered {
+            let left: Vec<str> = []
+            let right: Vec<str> = []
+            for x in ai { left.push(canonical_text(x)) }
+            for x in bi { right.push(canonical_text(x)) }
+            sort_strings(mut left)
+            sort_strings(mut right)
+            for i in 0u64..left.len() {
+                if left[i] != right[i] { return false }
+            }
+            return true
+        }
+        for i in 0u64..ai.len() {
+            if !shape_same(ai[i], bi[i], false) { return false }
+        }
+        return true
+    }
+    if is_plain(a) && is_plain(b) {
+        let seen = Set.new<str>()
+        for k in j_keys(a) {
+            let _ = seen.insert(k.clone())
+            let av = j_get(a, k) ?? j_null()
+            let bv = j_get(b, k) ?? j_null()
+            if !shape_same(av, bv, false) { return false }
+        }
+        for k in j_keys(b) {
+            if !seen.contains(k) {
+                let bv = j_get(b, k) ?? j_null()
+                if !shape_same(j_null(), bv, false) { return false }
+            }
+        }
+        return true
+    }
+    canonical_text(a) == canonical_text(b)
+}
+
+/// Parse a string starting with `{` or `[` as JSON if valid; otherwise return `v` unchanged.
+fn parsed_if_json(v: std.json.Value) -> std.json.Value {
+    let .Some(s) = v.as_str() else { return v.clone() }
+    let trimmed = s.trim()
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") {
+        return v.clone()
+    }
+    try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        _ => v.clone(),
+    }
+}
+
+/// What a read compares live state against: `input.row.inputs` for refresh, else `input.props ?? {}`.
+fn declared_by(input: std.json.Value) -> std.json.Value {
+    if j_get(input, "row") is .Some(row) {
+        if !row.is_null() {
+            return j_get(row, "inputs") ?? empty_obj()
+        }
+    }
+    j_get(input, "props") ?? empty_obj()
+}
+
+fn shape_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    canonical_text(a) == canonical_text(b)
+}

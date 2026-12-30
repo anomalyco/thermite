@@ -1,0 +1,186 @@
+/// AWS Signature Version 4 (port of `plugins/aws/lib/sigv4.js`).
+///
+/// Raw secret bytes and derived signing keys (`kDate`, `kRegion`, `kService`, `kSigning`)
+/// NEVER enter Wasm memory: every link in the HMAC chain stays sealed in the host vault via
+/// `tm.Crypto.hmac_sha256_sealed`, and payload/canonical-request digests use
+/// `tm.Crypto.sha256_value` so `{"$secret": id}`, `{"$join": [...]}`, `{"$json": ...}`, and
+/// `{"$bytes": "..."}` are rendered identically to `HTTP_FETCH`.
+namespace aws
+
+const SIGV4_ALGORITHM: str = "AWS4-HMAC-SHA256"
+const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+struct Credentials {
+    access_key_id: str
+    /// `{"$secret": id}` (or plain string if supplied directly).
+    secret_access_key: std.json.Value
+    /// Optional `{"$secret": id}` (or plain string).
+    session_token: Option<std.json.Value> = .None
+    expiration_ms: Option<i64> = .None
+    account: Option<str> = .None
+}
+
+struct SignRequest {
+    method: str
+    url: str
+    headers: Vec<(str, std.json.Value)>
+    body: std.json.Value
+}
+
+struct SignOptions {
+    aws_region: str
+    service: str
+    now_ms: Option<u64> = .None
+    unsigned_payload: bool = false
+}
+
+/// Derive the sealed SigV4 signing key (`kSigning`) on the host.
+fn signing_key(secret: std.json.Value, date: str, aws_region: str, service: str) -> tm.Secret needs { tm.Crypto } fails { tm.DriverError } {
+    let k_secret = match secret.as_str() {
+        .Some(s) => j_str("AWS4$s"),
+        .None => make_join_wire([j_str("AWS4"), secret.clone()]),
+    }
+    let k_date = tm.Crypto.hmac_sha256_sealed(k_secret, date)?
+    let k_region = tm.Crypto.hmac_sha256_sealed(k_date.to_wire(), aws_region)?
+    let k_service = tm.Crypto.hmac_sha256_sealed(k_region.to_wire(), service)?
+    tm.Crypto.hmac_sha256_sealed(k_service.to_wire(), "aws4_request")?
+}
+
+/// Canonical URI path: S3 uses the path as sent; all other services normalize and double-encode each segment.
+fn canonical_path(pathname: str, service: str) -> str {
+    if service == "s3" {
+        return if pathname.is_empty() { "/" } else { pathname.clone() }
+    }
+    let segments: Vec<str> = []
+    for seg in pathname.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !segments.is_empty() {
+                segments.truncate(segments.len() - 1u64)
+            }
+        } else {
+            segments.push(seg.clone())
+        }
+    }
+    let normalized = "/${std.text.join(segments, "/")}"
+    if pathname.ends_with("/") && !segments.is_empty() {
+        normalized.push("/")
+    }
+    let encoded: Vec<str> = []
+    for seg in normalized.split("/") {
+        let once = uri_encode(uri_decode_safe(seg, false), false)
+        encoded.push(uri_encode(once, false))
+    }
+    std.text.join(encoded, "/")
+}
+
+/// Canonical query string: RFC 3986-encoded and sorted by name then value.
+fn canonical_query(params: Vec<(str, str)>) -> str {
+    let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(params.len())
+    for p in params {
+        pairs.push((uri_encode(p.0, false), uri_encode(p.1, false)))
+    }
+    sort_str_pairs(mut pairs)
+    let out: Vec<str> = Vec.with_capacity<str>(pairs.len())
+    for p in pairs {
+        out.push("${p.0}=${p.1}")
+    }
+    std.text.join(out, "&")
+}
+
+priv fn set_header_lower(mut headers: Vec<(str, std.json.Value)>, name: str, value: std.json.Value) {
+    let lower = ascii_lower_str(name)
+    for i in 0u64..headers.len() {
+        if headers[i].0 == lower {
+            headers[i] = (lower, value.clone())
+            return
+        }
+    }
+    headers.push((lower, value.clone()))
+}
+
+priv fn get_header_lower(headers: Vec<(str, std.json.Value)>, lower: str) -> Option<std.json.Value> {
+    for h in headers {
+        if h.0 == lower {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Sign `request` with SigV4, returning the complete lowercase header list to send.
+fn sign_request(
+    request: SignRequest,
+    credentials: Credentials,
+    opts: SignOptions,
+) -> Vec<(str, std.json.Value)> needs { tm.Crypto, tm.Clock } fails { tm.DriverError } {
+    let parsed = parse_url(request.url)
+    let now = match opts.now_ms {
+        .Some(ms) => ms,
+        .None => tm.Clock.now_ms()?,
+    }
+    let (amz_date, date) = format_amz_stamp(now)
+
+    let headers: Vec<(str, std.json.Value)> = []
+    for h in request.headers {
+        set_header_lower(mut headers, h.0, h.1)
+    }
+    set_header_lower(mut headers, "host", j_str(parsed.host))
+    set_header_lower(mut headers, "x-amz-date", j_str(amz_date))
+    if credentials.session_token is .Some(tok) {
+        if is_present_secret(tok) {
+            set_header_lower(mut headers, "x-amz-security-token", tok)
+        }
+    }
+
+    let payload_hash = if opts.unsigned_payload {
+        "UNSIGNED-PAYLOAD"
+    } else if is_empty_wire_body(request.body) {
+        EMPTY_SHA256
+    } else {
+        tm.Crypto.sha256_value(request.body)?
+    }
+    if opts.service == "s3" {
+        set_header_lower(mut headers, "x-amz-content-sha256", j_str(payload_hash))
+    }
+
+    let names: Vec<str> = Vec.with_capacity<str>(headers.len())
+    for h in headers {
+        names.push(h.0.clone())
+    }
+    sort_strings(mut names)
+    let signed_headers = std.text.join(names, ";")
+
+    let canon = WireBuf.new()
+    canon.push_str(request.method)
+    canon.push_str("\n")
+    canon.push_str(canonical_path(parsed.pathname, opts.service))
+    canon.push_str("\n")
+    canon.push_str(canonical_query(parsed.query))
+    canon.push_str("\n")
+    for name in names {
+        canon.push_str(name)
+        canon.push_str(":")
+        if get_header_lower(headers, name) is .Some(val) {
+            if is_marker(val) {
+                canon.push_wire(val)
+            } else {
+                canon.push_str(collapse_ws(j_to_string(val)))
+            }
+        }
+        canon.push_str("\n")
+    }
+    canon.push_str("\n")
+    canon.push_str(signed_headers)
+    canon.push_str("\n")
+    canon.push_str(payload_hash)
+
+    let canonical_hash = tm.Crypto.sha256_value(canon.finish())?
+    let scope = "$date/${opts.aws_region}/${opts.service}/aws4_request"
+    let to_sign = "$SIGV4_ALGORITHM\n$amz_date\n$scope\n$canonical_hash"
+    let k_signing = signing_key(credentials.secret_access_key, date, opts.aws_region, opts.service)?
+    let signature = tm.Crypto.hmac_sha256(k_signing.to_wire(), to_sign)?
+    let auth = "$SIGV4_ALGORITHM Credential=${credentials.access_key_id}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+    set_header_lower(mut headers, "authorization", j_str(auth))
+    headers
+}

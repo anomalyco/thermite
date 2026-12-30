@@ -1,0 +1,983 @@
+/// Workers resources and read (port of `plugins/cloudflare/lib/workers.js`):
+/// `cloudflare.workers.Script` (including Static Assets direct upload),
+/// `cloudflare.workers.Subdomain`, `cloudflare.workers.Route`,
+/// `cloudflare.workers.Domain`, and `cloudflare.workers.getSubdomain`.
+namespace cloudflare
+
+priv fn worker_script_codes() -> Vec<(str, str)> {
+    [("10021", "cloudflare.workers.ScriptInvalid")]
+}
+
+priv fn worker_route_codes() -> Vec<(str, str)> {
+    [("10020", "cloudflare.workers.RouteExists")]
+}
+
+priv fn worker_domain_codes() -> Vec<(str, str)> {
+    [("100117", "cloudflare.workers.HostnameInUse")]
+}
+
+priv fn is_secret_binding_kind(kind: str) -> bool {
+    kind == "secret_text" || kind == "secret_key"
+}
+
+priv fn worker_script_path(api: Api, name: str) -> str {
+    api_in_account(api, "/workers/scripts/${encode_uri_component(name)}")
+}
+
+priv fn worker_module_type(name: str) -> str fails { tm.DriverError } {
+    let ext = match str_rfind_byte(name, '.') {
+        .Some(dot) => ascii_lower_str(str_slice(name, dot + 1u64, name.len())),
+        .None => ascii_lower_str(name),
+    }
+    if ext == "js" || ext == "mjs" { return "application/javascript+module" }
+    if ext == "cjs" { return "application/javascript" }
+    if ext == "py" { return "text/x-python" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "txt" || ext == "html" || ext == "sql" { return "text/plain" }
+    if ext == "bin" { return "application/octet-stream" }
+    fail typed_err(
+        "cloudflare.workers.ScriptInvalid",
+        "the Worker's code holds $name, and the plugin knows no module type for that extension (it knows js, mjs, cjs, py, wasm, txt, html, sql, bin). Point code at the Worker's built modules and nothing else",
+    )
+}
+
+priv fn asset_extension(name: str) -> str {
+    match str_rfind_byte(name, '.') {
+        .Some(dot) if dot > 0u64 && dot < name.len() - 1u64 => {
+            ascii_lower_str(str_slice(name, dot + 1u64, name.len()))
+        }
+        _ => "",
+    }
+}
+
+priv fn asset_content_type(name: str) -> str {
+    let ext = asset_extension(name)
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "js" || ext == "mjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" || ext == "map" { return "application/json; charset=utf-8" }
+    if ext == "webmanifest" { return "application/manifest+json; charset=utf-8" }
+    if ext == "xml" { return "application/xml; charset=utf-8" }
+    if ext == "txt" { return "text/plain; charset=utf-8" }
+    if ext == "md" { return "text/markdown; charset=utf-8" }
+    if ext == "csv" { return "text/csv; charset=utf-8" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "avif" { return "image/avif" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "woff" { return "font/woff" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "ttf" { return "font/ttf" }
+    if ext == "otf" { return "font/otf" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "pdf" { return "application/pdf" }
+    if ext == "mp4" { return "video/mp4" }
+    if ext == "webm" { return "video/webm" }
+    if ext == "mp3" { return "audio/mpeg" }
+    if ext == "ogg" { return "audio/ogg" }
+    "application/octet-stream"
+}
+
+/// Extract the filesystem path from an asset prop (`{"$asset": "..."}`, or `{"path": "...", "hash": "..."}`).
+priv fn asset_root_path(v: std.json.Value) -> str {
+    let raw = match obj_get_str(v, r#"$asset"#) {
+        .Some(p) => p,
+        .None => match obj_get_str(v, "path") {
+            .Some(p) => p,
+            .None => "",
+        },
+    }
+    strip_trailing_slashes(raw)
+}
+
+priv struct WorkerModule {
+    name: str
+    content_type: str
+    wire_data: std.json.Value
+    raw_bytes: Option<Vec<u8>>
+}
+
+priv struct WorkerModules {
+    main: str
+    modules: Vec<WorkerModule>
+}
+
+priv fn module_from_bytes(name: str, content_type: str, bytes: Vec<u8>) -> WorkerModule {
+    let is_binary = content_type == "application/wasm" || content_type == "application/octet-stream"
+    let wire_data = if is_binary {
+        tm.json_obj([(r#"$bytes"#, tm.json_str(std.enc.base64_str(bytes, .Standard)))])
+    } else {
+        let utf8_opt: Option<str> = try {
+            .Some(std.text.from_utf8(bytes.clone())?)
+        } catch {
+            _ => .None,
+        }
+        match utf8_opt {
+            .Some(text) => tm.json_str(text),
+            .None => tm.json_obj([(r#"$bytes"#, tm.json_str(std.enc.base64_str(bytes, .Standard)))]),
+        }
+    }
+    WorkerModule {
+        name: name.clone(),
+        content_type: content_type.clone(),
+        wire_data,
+        raw_bytes: .Some(bytes.clone()),
+    }
+}
+
+priv fn walk_worker_modules(folder: str, prefix: str, mut out: Vec<WorkerModule>) needs { tm.Fs } fails { tm.DriverError } {
+    let entries = tm.Fs.list(folder)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let full = "$folder/${entry.name}"
+        let rel = "$prefix${entry.name}"
+        if entry.kind == .Directory {
+            walk_worker_modules(full, "$rel/", mut out)?
+        } else {
+            let ct = worker_module_type(entry.name)?
+            let bytes = tm.Fs.read_bytes(full)?
+            out.push(module_from_bytes(rel, ct, bytes))
+        }
+    }
+}
+
+priv fn worker_modules_of(props: std.json.Value) -> WorkerModules needs { tm.Fs } fails { tm.DriverError } {
+    if obj_get(props, "content") is .Some(content_val) {
+        let main = obj_get_str(props, "main") ?? "index.js"
+        let ct = worker_module_type(main)?
+        let raw_bytes: Option<Vec<u8>> = match content_val.as_str() {
+            .Some(s) => .Some(std.bytes.of_str(s)),
+            .None => .None,
+        }
+        let m = WorkerModule { name: main.clone(), content_type: ct, wire_data: content_val, raw_bytes }
+        return WorkerModules { main, modules: [m] }
+    }
+    let code_val = obj_get_or_null(props, "code")
+    let root = asset_root_path(code_val)
+    let found = tm.Fs.stat(root)?
+    if !found.exists {
+        fail typed_err("cloudflare.workers.ScriptInvalid", "the Worker's code $root is no longer there")
+    }
+    if found.kind == .File && !found.is_dir {
+        let name = match str_rfind_byte(root, '/') {
+            .Some(at) => str_slice(root, at + 1u64, root.len()),
+            .None => root.clone(),
+        }
+        let ct = worker_module_type(name)?
+        let bytes = tm.Fs.read_bytes(root)?
+        return WorkerModules { main: name.clone(), modules: [module_from_bytes(name, ct, bytes)] }
+    }
+    let modules: Vec<WorkerModule> = []
+    walk_worker_modules(root, "", mut modules)?
+    let main = obj_get_str(props, "main") ?? "index.js"
+    let has_main = false
+    for m in modules {
+        if m.name == main {
+            has_main = true
+            break
+        }
+    }
+    if !has_main {
+        fail typed_err(
+            "cloudflare.workers.ScriptInvalid",
+            "the folder $root has no module $main: set main to the module requests go to",
+        )
+    }
+    WorkerModules { main, modules }
+}
+
+priv fn binding_wire_name(fields: Vec<(str, str)>, prop: str) -> str {
+    for pair in fields {
+        if pair.0 == prop { return pair.1.clone() }
+    }
+    prop.clone()
+}
+
+priv fn binding_prop_name(fields: Vec<(str, str)>, wire: str) -> str {
+    for pair in fields {
+        if pair.1 == wire { return pair.0.clone() }
+    }
+    wire.clone()
+}
+
+priv fn worker_bindings_of(bindings: std.json.Value) -> std.json.Value {
+    let names = obj_keys(bindings)
+    names.sort()
+    let out: Vec<std.json.Value> = []
+    for name in names {
+        let b = obj_get_or_null(bindings, name)
+        let btype = obj_get_str(b, "type") ?? ""
+        let spec = spec_binding_fields(btype)
+        let o = std.json.object()
+        o.push("name", tm.json_str(name))
+        for pair in obj_entries(b) {
+            o.push(binding_wire_name(spec, pair.0), pair.1.clone())
+        }
+        out.push(o.finish())
+    }
+    tm.json_list(out)
+}
+
+priv fn worker_bindings_from(list_val: Option<std.json.Value>, declared_opt: Option<std.json.Value>) -> std.json.Value {
+    let items = match list_val {
+        .Some(v) => list_items(v),
+        .None => [],
+    }
+    let declared: Option<std.json.Value> = match declared_opt {
+        .Some(d) => if is_plain(d) { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+    let out = std.json.object()
+    for binding in items {
+        let bname = obj_get_str(binding, "name") ?? ""
+        let btype = obj_get_str(binding, "type") ?? ""
+        let spec = spec_binding_fields(btype)
+        let fields_obj = std.json.object()
+        for pair in obj_entries(binding) {
+            if pair.0 == "name" { continue }
+            fields_obj.push(binding_prop_name(spec, pair.0), pair.1.clone())
+        }
+        let fields = fields_obj.finish()
+        let wanted_opt: Option<std.json.Value> = match declared {
+            .Some(d) => obj_get(d, bname),
+            .None => .None,
+        }
+        let same_type = match wanted_opt {
+            .Some(w) => is_plain(w) && obj_get_str(w, "type") == .Some(btype.clone()),
+            .None => false,
+        }
+        if is_secret_binding_kind(btype) && !same_type {
+            continue
+        }
+        if same_type {
+            if wanted_opt is .Some(w) {
+                let merged = if btype == "secret_text" {
+                    match obj_get(w, "text") {
+                        .Some(t) => obj_set(fields, "text", t),
+                        .None => fields,
+                    }
+                } else {
+                    fields
+                }
+                out.push(bname, shape_like(w, merged))
+            }
+        } else {
+            out.push(bname, fields)
+        }
+    }
+    out.finish()
+}
+
+priv struct AssetBlob {
+    b64: str
+    content_type: str
+}
+
+priv fn walk_static_assets(
+    folder: str,
+    prefix: str,
+    mut manifest_entries: Vec<(str, std.json.Value)>,
+    mut by_hash: Map<str, AssetBlob>,
+) needs { tm.Fs } fails { tm.DriverError } {
+    let entries = tm.Fs.list(folder)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let full = "$folder/${entry.name}"
+        let rel = "$prefix${entry.name}"
+        if entry.kind == .Directory {
+            walk_static_assets(full, "$rel/", mut manifest_entries, mut by_hash)?
+            continue
+        }
+        let bytes = tm.Fs.read_bytes(full)?
+        let size = bytes.len()
+        let b64 = std.enc.base64_str(bytes, .Standard)
+        let ext = asset_extension(entry.name)
+        let hash_input = "$b64$ext"
+        let full_hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(hash_input)))
+        let hash = str_slice(full_hex, 0u64, 32u64)
+        manifest_entries.push(("/$rel", tm.json_obj([
+            ("hash", tm.json_str(hash)),
+            ("size", tm.json_u64(size)),
+        ])))
+        if by_hash.lookup_str(hash) is .None {
+            by_hash.insert(hash, AssetBlob { b64, content_type: asset_content_type(entry.name) })
+        }
+    }
+}
+
+/// Upload a folder of static assets via Cloudflare's direct-upload session API and return the completion JWT.
+priv fn worker_upload_assets(
+    api: Api,
+    name: str,
+    assets_val: std.json.Value,
+) -> str needs { tm.Http, tm.Fs, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let root = asset_root_path(assets_val)
+    let found = tm.Fs.stat(root)?
+    if !found.exists {
+        fail typed_err("cloudflare.workers.ScriptInvalid", "the Worker's assets $root is no longer there")
+    }
+    if found.kind != .Directory && !found.is_dir {
+        fail typed_err("cloudflare.workers.ScriptInvalid", "the Worker's assets $root must be a folder, not a file")
+    }
+    let manifest_entries: Vec<(str, std.json.Value)> = []
+    let by_hash = Map.new<str, AssetBlob>()
+    walk_static_assets(root, "", mut manifest_entries, mut by_hash)?
+    if manifest_entries.is_empty() {
+        fail typed_err("cloudflare.workers.ScriptInvalid", "the Worker's assets folder $root is empty")
+    }
+    let manifest_obj = tm.json_obj(manifest_entries)
+    let session = api_request(api, "POST", "${worker_script_path(api, name)}/assets-upload-session", ReqOpts {
+        json: .Some(tm.json_obj([("manifest", manifest_obj)])),
+        codes: worker_script_codes(),
+    })?
+    let session_jwt = obj_get_str(session, "jwt") ?? ""
+    let completion_jwt = session_jwt.clone()
+    let buckets = match obj_get(session, "buckets") {
+        .Some(bv) => if bv.is_array() { list_items(bv) } else { [] },
+        .None => [],
+    }
+    for bucket in buckets {
+        let parts: Vec<std.json.Value> = []
+        for hv in list_items(bucket) {
+            let hash = json_as_text(hv)
+            let .Some(blob) = by_hash.lookup_str(hash) else {
+                fail typed_err("cloudflare.workers.ScriptInvalid", "Cloudflare asked for an unknown asset hash: $hash")
+            }
+            // `/workers/assets/upload?base64=true` expects the base64 ASCII string as the part payload.
+            parts.push(multipart_part(hash, .Some(hash.clone()), .Some(blob.content_type), tm.json_str(blob.b64)))
+        }
+        let uploaded = api_request(api, "POST", api_in_account(api, "/workers/assets/upload"), ReqOpts {
+            query: [("base64", "true")],
+            form: .Some(parts),
+            headers: [("authorization", tm.json_str("Bearer $session_jwt"))],
+            codes: worker_script_codes(),
+        })?
+        if obj_get_str(uploaded, "jwt") is .Some(ujwt) {
+            if !ujwt.is_empty() {
+                completion_jwt = ujwt
+            }
+        }
+    }
+    if completion_jwt.is_empty() {
+        fail typed_err("cloudflare.workers.ScriptInvalid", "Cloudflare did not return a completion JWT for the Worker's static assets")
+    }
+    completion_jwt
+}
+
+priv fn worker_metadata_of(props: std.json.Value, main: str, assets_jwt: Option<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("main_module", tm.json_str(main))
+    let bindings = obj_get_nonnull(props, "bindings") ?? empty_obj()
+    o.push("bindings", worker_bindings_of(bindings))
+    for pair in spec_fields("cloudflare.workers.Script").props {
+        if pair.0 == "main" || pair.0 == "bindings" { continue }
+        if obj_get(props, pair.0) is .Some(v) {
+            o.push(pair.1.clone(), rekey_snake(v))
+        }
+    }
+    if assets_jwt is .Some(jwt) {
+        let a = std.json.object()
+        a.push("jwt", tm.json_str(jwt))
+        if obj_get(props, "assetsConfig") is .Some(ac) {
+            a.push("config", rekey_snake(ac))
+        }
+        o.push("assets", a.finish())
+    }
+    o.finish()
+}
+
+priv struct LiveCode {
+    etag: str
+    main: Option<str>
+    response: tm.HttpResponse
+}
+
+priv fn worker_live_code(api: Api, name: str) -> Option<LiveCode> needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let sent = api_send(api, "GET", worker_script_path(api, name), ReqOpts { raw: true })?
+    if !is_http_ok(sent.response.status) { return .None }
+    let raw_etag = resp_header(sent.response.headers, "etag") ?? ""
+    let no_quotes = str_replace_all(raw_etag, "\"", "")
+    let etag = if no_quotes.starts_with("W/") {
+        str_slice(no_quotes, 2u64, no_quotes.len())
+    } else {
+        no_quotes
+    }
+    let main = resp_header(sent.response.headers, "cf-entrypoint")
+    .Some(LiveCode { etag, main, response: sent.response })
+}
+
+// ---- Minimal RFC 2046 multipart/form-data parser for script downloads ------
+
+priv fn bytes_find_from(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 { return if from <= hl { .Some(from) } else { .None } }
+    if from > hl || nl > hl - from { return .None }
+    let last = hl - nl
+    let i = from
+    while i <= last {
+        let ok = true
+        for j in 0u64..nl {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bytes_slice_vec(hay: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        out.push(hay[i])
+    }
+    out
+}
+
+priv fn extract_header_param(header: str, param_name: str) -> Option<str> {
+    let parts = str_split_byte(header, ';')
+    for part in parts {
+        let t = part.trim()
+        if str_find_byte(t, '=') is .Some(eq) {
+            let k = str_slice(t, 0u64, eq).trim()
+            if std.text.eq_ignore_ascii_case(k, param_name) {
+                let v = str_slice(t, eq + 1u64, t.len()).trim()
+                if v.len() >= 2u64 && v.starts_with("\"") && v.ends_with("\"") {
+                    return .Some(str_slice(v, 1u64, v.len() - 1u64))
+                }
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_multipart_form(content_type: str, body: [u8]) -> Option<Vec<(str, Vec<u8>)>> {
+    if !ascii_lower_str(content_type).contains("multipart/") { return .None }
+    let .Some(boundary) = extract_header_param(content_type, "boundary") else { return .None }
+    if boundary.is_empty() { return .None }
+    let delim = std.bytes.of_str("--$boundary")
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let lflf = std.bytes.of_str("\n\n")
+    let .Some(first) = bytes_find_from(body, delim.view_of(), 0u64) else { return .None }
+    let pos = first + delim.len()
+    let out: Vec<(str, Vec<u8>)> = []
+    while pos < body.len() {
+        if pos + 2u64 <= body.len() && body[pos] == '-' && body[pos + 1u64] == '-' {
+            break
+        }
+        if pos + 2u64 <= body.len() && body[pos] == '\r' && body[pos + 1u64] == '\n' {
+            pos += 2u64
+        } else if body[pos] == '\n' {
+            pos += 1u64
+        } else {
+            return .None
+        }
+        let .Some(next_delim) = bytes_find_from(body, delim.view_of(), pos) else { return .None }
+        let part_end = if next_delim >= 2u64 && body[next_delim - 2u64] == '\r' && body[next_delim - 1u64] == '\n' {
+            next_delim - 2u64
+        } else if next_delim >= 1u64 && body[next_delim - 1u64] == '\n' {
+            next_delim - 1u64
+        } else {
+            next_delim
+        }
+        let (hdr_end, data_start) = match bytes_find_from(body, crlfcrlf.view_of(), pos) {
+            .Some(at) if at <= part_end => (at, at + 4u64),
+            _ => match bytes_find_from(body, lflf.view_of(), pos) {
+                .Some(at) if at <= part_end => (at, at + 2u64),
+                _ => return .None,
+            },
+        }
+        let hdr_bytes = bytes_slice_vec(body, pos, hdr_end)
+        let hdr_str: str = try { std.text.from_utf8(hdr_bytes)? } catch { _ => return .None }
+        let part_name: Option<str> = .None
+        for line in str_split_byte(hdr_str, '\n') {
+            let lt = line.trim()
+            if str_find_byte(lt, ':') is .Some(colon) {
+                let hname = str_slice(lt, 0u64, colon).trim()
+                if std.text.eq_ignore_ascii_case(hname, "content-disposition") {
+                    let hval = str_slice(lt, colon + 1u64, lt.len())
+                    part_name = extract_header_param(hval, "name")
+                }
+            }
+        }
+        if part_name is .Some(pn) {
+            let data = if data_start <= part_end { bytes_slice_vec(body, data_start, part_end) } else { [] }
+            out.push((pn, data))
+        }
+        pos = next_delim + delim.len()
+    }
+    .Some(out)
+}
+
+priv fn parse_response_form(resp: tm.HttpResponse) -> Option<Vec<(str, Vec<u8>)>> {
+    let .Some(ct) = resp_header(resp.headers, "content-type") else { return .None }
+    let body = resp_body_bytes(resp)
+    parse_multipart_form(ct, body.view_of())
+}
+
+priv fn worker_same_code(code: LiveCode, declared: std.json.Value) -> bool needs { tm.Fs } {
+    let wanted_res: Result<WorkerModules, tm.DriverError> = try { worker_modules_of(declared)? }
+    let .Ok(wanted) = wanted_res else { return false }
+    if code.main is .Some(cm) {
+        if cm != wanted.main { return false }
+    }
+    let .Some(live_parts) = parse_response_form(code.response) else { return false }
+    let non_meta: u64 = 0u64
+    for p in live_parts {
+        if p.0 != "metadata" { non_meta += 1u64 }
+    }
+    if non_meta != wanted.modules.len() { return false }
+    for m in wanted.modules {
+        let .Some(wb) = m.raw_bytes else { return false }
+        let matched = false
+        for p in live_parts {
+            if p.0 == m.name {
+                if p.1.len() != wb.len() { return false }
+                for i in 0u64..wb.len() {
+                    if p.1[i] != wb[i] { return false }
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+// ---- cloudflare.workers.Script ---------------------------------------------
+
+priv fn script_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let prior = input_prior(input)
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+
+    let name = if op == "update" { physical.clone() } else { obj_get_str(props, "name") ?? physical.clone() }
+    let live = api_request(api, "GET", "${worker_script_path(api, name)}/settings", ReqOpts { missing: true })?
+    if op == "update" && live.is_null() {
+        fail coded_err("E_RESOURCE_GONE", "the Worker $name that this update expects no longer exists", .None)
+    }
+    if op == "create" && !live.is_null() && !recovering {
+        fail coded_err(
+            "E_OWNED",
+            "the account already has a Worker named $name, and this stack didn't make it",
+            .Some("adopt it with the option adopt: \"$name\", or give this Worker another name"),
+        )
+    }
+    let wm = worker_modules_of(props)?
+    let assets_jwt: Option<str> = match obj_get(props, "assets") {
+        .Some(av) => .Some(worker_upload_assets(api, name, av)?),
+        .None => .None,
+    }
+    let meta = worker_metadata_of(props, wm.main, assets_jwt)
+    let parts: Vec<std.json.Value> = [
+        multipart_part("metadata", .None, .Some("application/json"), encode_json_body(meta)),
+    ]
+    for m in wm.modules {
+        parts.push(multipart_part(m.name, .Some(m.name.clone()), .Some(m.content_type.clone()), m.wire_data.clone()))
+    }
+    let uploaded = api_request(api, "PUT", worker_script_path(api, name), ReqOpts {
+        form: .Some(parts),
+        codes: worker_script_codes(),
+    })?
+
+    // Delete secret bindings that were previously declared by this stack and are no longer declared.
+    let declared_bindings = obj_get_nonnull(props, "bindings") ?? empty_obj()
+    let before_bindings = match prior {
+        .Some(pr) => match obj_get(pr, "inputs") {
+            .Some(inp) => if is_plain(inp) { obj_get_nonnull(inp, "bindings") ?? empty_obj() } else { empty_obj() },
+            .None => empty_obj(),
+        },
+        .None => empty_obj(),
+    }
+    let live_bindings = if live.is_null() {
+        []
+    } else {
+        match obj_get_nonnull(live, "bindings") {
+            .Some(bv) => list_items(bv),
+            .None => [],
+        }
+    }
+    for binding in live_bindings {
+        let btype = obj_get_str(binding, "type") ?? ""
+        let bname = obj_get_str(binding, "name") ?? ""
+        if is_secret_binding_kind(btype) && !obj_has(declared_bindings, bname) && obj_has(before_bindings, bname) {
+            let _ = api_request(
+                api,
+                "DELETE",
+                "${worker_script_path(api, name)}/secrets/${encode_uri_component(bname)}",
+                ReqOpts { missing: true },
+            )?
+        }
+    }
+    apply_result(name.clone(), tm.json_obj([
+        ("name", tm.json_str(name)),
+        ("etag", obj_get_or_null(uploaded, "etag")),
+    ]))
+}
+
+priv fn script_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let row_opt = input_row(input)
+    let settings = api_request(api, "GET", "${worker_script_path(api, physical)}/settings", ReqOpts { missing: true })?
+    if settings.is_null() { return std.json.Value.Null }
+    let .Some(code) = worker_live_code(api, physical)? else { return std.json.Value.Null }
+    let declared = declared_by(input)
+
+    let o = std.json.object()
+    o.push("name", tm.json_str(physical))
+    o.push("compatibilityDate", obj_get_or_null(settings, "compatibility_date"))
+    o.push("compatibilityFlags", obj_get_nonnull(settings, "compatibility_flags") ?? empty_list())
+    o.push("logpush", tm.json_bool(obj_get_bool(settings, "logpush") == .Some(true)))
+    o.push("tags", obj_get_nonnull(settings, "tags") ?? empty_list())
+    o.push("bindings", worker_bindings_from(obj_get_nonnull(settings, "bindings"), obj_get(declared, "bindings")))
+
+    for prop in ["placement", "limits", "observability"] {
+        if obj_get(declared, prop) is .Some(dp) {
+            if obj_get(settings, prop) is .Some(sp) {
+                let sv = if sp.is_null() { empty_obj() } else { sp }
+                o.push(prop, shape_like(dp, rekey_camel(sv)))
+            }
+        }
+    }
+    if obj_get(declared, "assetsConfig") is .Some(dac) {
+        if obj_get_nonnull(settings, "assets") is .Some(sa) {
+            if obj_get(sa, "config") is .Some(sc) {
+                o.push("assetsConfig", shape_like(dac, rekey_camel(sc)))
+            }
+        }
+    }
+
+    let outputs = tm.json_obj([
+        ("name", tm.json_str(physical)),
+        ("etag", tm.json_str(code.etag)),
+    ])
+
+    let .Some(row) = row_opt else {
+        if (obj_has(declared, "content") || obj_has(declared, "code")) && worker_same_code(code, declared) {
+            for prop in ["main", "content", "code"] {
+                if obj_get(declared, prop) is .Some(dv) {
+                    o.push(prop, dv)
+                }
+            }
+        }
+        if obj_get(declared, "assets") is .Some(da) {
+            if obj_has(settings, "assets") {
+                o.push("assets", da)
+            }
+        }
+        return read_result(physical, o.finish(), outputs)
+    }
+
+    let mine = obj_get_nonnull(row, "inputs") ?? empty_obj()
+    let row_outs = obj_get_nonnull(row, "outputs") ?? empty_obj()
+    let changed = obj_get_str(row_outs, "etag") != .Some(code.etag.clone())
+    if obj_get(mine, "main") is .Some(mm) {
+        let mv = match code.main { .Some(cm) => tm.json_str(cm), .None => mm }
+        o.push("main", mv)
+    }
+    if obj_get(mine, "code") is .Some(mc) {
+        let cv = if changed { obj_set(mc, "hash", tm.json_str("etag:${code.etag}")) } else { mc }
+        o.push("code", cv)
+    }
+    if obj_get(mine, "assets") is .Some(ma) {
+        let av = if changed { obj_set(ma, "hash", tm.json_str("etag:${code.etag}")) } else { ma }
+        o.push("assets", av)
+    }
+    if obj_get(mine, "content") is .Some(mc) {
+        if changed {
+            let main_name = code.main ?? ""
+            let found_text: str = ""
+            if parse_response_form(code.response) is .Some(parts) {
+                for p in parts {
+                    if p.0 == main_name {
+                        found_text = try { std.text.from_utf8(p.1.clone())? } catch { _ => "" }
+                        break
+                    }
+                }
+            }
+            o.push("content", tm.json_str(found_text))
+        } else {
+            o.push("content", mc)
+        }
+    }
+    read_result(physical, o.finish(), outputs)
+}
+
+priv fn script_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let _ = api_request(api, "DELETE", worker_script_path(api, physical), ReqOpts { missing: true })?
+    std.json.Value.Null
+}
+
+// ---- cloudflare.workers.Subdomain ------------------------------------------
+
+priv fn subdomain_path(api: Api, script_name: str) -> str {
+    "${worker_script_path(api, script_name)}/subdomain"
+}
+
+priv fn subdomain_url_of(api: Api, script_name: str) -> str needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let acct = api_request(api, "GET", api_in_account(api, "/workers/subdomain"), ReqOpts {})?
+    let sub = obj_get_str(acct, "subdomain") ?? ""
+    "https://$script_name.$sub.workers.dev"
+}
+
+priv fn subdomain_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let script_name = obj_get_str(props, "script") ?? ""
+    let path = subdomain_path(api, script_name)
+    let live = api_request(api, "GET", path, ReqOpts { missing: true })?
+    if live.is_null() {
+        if op == "update" {
+            fail coded_err("E_RESOURCE_GONE", "the Worker $script_name whose workers.dev address this update expects no longer exists", .None)
+        }
+        fail typed_err("cloudflare.NotFound", "there is no Worker named $script_name to give a workers.dev address to")
+    }
+    let want_enabled = obj_get_bool(props, "enabled") ?? true
+    let want_previews = obj_get_bool(props, "previewsEnabled") ?? false
+    let live_enabled = obj_get_bool(live, "enabled")
+    let live_previews = obj_get_bool(live, "previews_enabled")
+    if live_enabled != .Some(want_enabled) || live_previews != .Some(want_previews) {
+        let _ = api_request(api, "POST", path, ReqOpts {
+            json: .Some(tm.json_obj([
+                ("enabled", tm.json_bool(want_enabled)),
+                ("previews_enabled", tm.json_bool(want_previews)),
+            ])),
+        })?
+    }
+    let url = subdomain_url_of(api, script_name)?
+    apply_result(script_name, tm.json_obj([("url", tm.json_str(url))]))
+}
+
+priv fn subdomain_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let live = api_request(api, "GET", subdomain_path(api, physical), ReqOpts { missing: true })?
+    if live.is_null() { return std.json.Value.Null }
+    let row_opt = input_row(input)
+    let live_enabled = obj_get_bool(live, "enabled") == .Some(true)
+    if row_opt is .Some(row) {
+        let declared = obj_get_nonnull(row, "inputs") ?? empty_obj()
+        if !obj_has(declared, "enabled") && !live_enabled {
+            return std.json.Value.Null
+        }
+    }
+    let props = tm.json_obj([
+        ("script", tm.json_str(physical)),
+        ("enabled", tm.json_bool(live_enabled)),
+        ("previewsEnabled", tm.json_bool(obj_get_bool(live, "previews_enabled") == .Some(true))),
+    ])
+    let url = subdomain_url_of(api, physical)?
+    read_result(physical, props, tm.json_obj([("url", tm.json_str(url))]))
+}
+
+priv fn subdomain_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let _ = api_request(api, "POST", subdomain_path(api, physical), ReqOpts {
+        json: .Some(tm.json_obj([
+            ("enabled", tm.json_bool(false)),
+            ("previews_enabled", tm.json_bool(false)),
+        ])),
+        missing: true,
+    })?
+    std.json.Value.Null
+}
+
+// ---- cloudflare.workers.Route ----------------------------------------------
+
+priv fn route_path(zone_id: str, id: Option<str>) -> str {
+    match id {
+        .Some(s) => "/zones/$zone_id/workers/routes/$s",
+        .None => "/zones/$zone_id/workers/routes",
+    }
+}
+
+priv fn route_body(props: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("pattern", obj_get_or_null(props, "pattern"))
+    if obj_get(props, "script") is .Some(s) {
+        o.push("script", s)
+    }
+    o.finish()
+}
+
+priv fn route_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    let pattern = obj_get_str(props, "pattern") ?? ""
+
+    let z = zone_of(api, obj_get_or_null(props, "zoneId"))?
+    let zid = obj_get_str(z, "id") ?? ""
+    let zname = obj_get_str(z, "name") ?? ""
+
+    if op == "update" {
+        let (zone_id, id) = zone_parts(physical, "a route")?
+        let path = route_path(zone_id, .Some(id.clone()))
+        if api_request(api, "GET", path, ReqOpts { missing: true })?.is_null() {
+            fail coded_err("E_RESOURCE_GONE", "the route $pattern that this update expects no longer exists", .None)
+        }
+        let _ = api_request(api, "PUT", path, ReqOpts {
+            json: .Some(route_body(props)),
+            codes: worker_route_codes(),
+        })?
+        return apply_result(physical, tm.json_obj([("id", tm.json_str(id))]))
+    }
+
+    let list_val = api_request(api, "GET", route_path(zid, .None), ReqOpts {})?
+    let there: Option<std.json.Value> = .None
+    for r in list_items(list_val) {
+        if obj_get_str(r, "pattern") == .Some(pattern.clone()) {
+            there = .Some(r.clone())
+            break
+        }
+    }
+    if there is .Some(existing_r) {
+        let eid = obj_get_str(existing_r, "id") ?? ""
+        if !recovering {
+            fail coded_err(
+                "E_OWNED",
+                "the zone $zname already has a route for $pattern, and this stack didn't make it",
+                .Some("adopt it with the option adopt: \"${in_zone(zid, eid)}\", or use another pattern"),
+            )
+        }
+        let _ = api_request(api, "PUT", route_path(zid, .Some(eid.clone())), ReqOpts {
+            json: .Some(route_body(props)),
+            codes: worker_route_codes(),
+        })?
+        return apply_result(in_zone(zid, eid), tm.json_obj([("id", tm.json_str(eid))]))
+    }
+    let created = api_request(api, "POST", route_path(zid, .None), ReqOpts {
+        json: .Some(route_body(props)),
+        codes: worker_route_codes(),
+    })?
+    let rid = obj_get_str(created, "id") ?? ""
+    apply_result(in_zone(zid, rid), tm.json_obj([("id", tm.json_str(rid))]))
+}
+
+priv fn route_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (zone_id, id) = zone_parts(physical, "a route")?
+    let _ = zone_of_str(api, zone_id)?
+    let r = api_request(api, "GET", route_path(zone_id, .Some(id)), ReqOpts { missing: true })?
+    if r.is_null() { return std.json.Value.Null }
+    let props = tm.json_obj([
+        ("zoneId", tm.json_str(zone_id)),
+        ("pattern", obj_get_or_null(r, "pattern")),
+        ("script", obj_get_or_null(r, "script")),
+    ])
+    read_result(physical, props, tm.json_obj([("id", obj_get_or_null(r, "id"))]))
+}
+
+priv fn route_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let (zone_id, id) = zone_parts(physical, "a route")?
+    let _ = api_request(api, "DELETE", route_path(zone_id, .Some(id)), ReqOpts { missing: true })?
+    std.json.Value.Null
+}
+
+// ---- cloudflare.workers.Domain ---------------------------------------------
+
+priv fn domain_path(api: Api, id: Option<str>) -> str {
+    match id {
+        .Some(s) => api_in_account(api, "/workers/domains/$s"),
+        .None => api_in_account(api, "/workers/domains"),
+    }
+}
+
+priv fn domain_body(props: std.json.Value, moving: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("hostname", obj_get_or_null(props, "hostname"))
+    o.push("service", obj_get_or_null(props, "script"))
+    o.push("zone_id", obj_get_or_null(props, "zoneId"))
+    o.push("environment", tm.json_str("production"))
+    if moving {
+        o.push("override_existing_origin", tm.json_bool(true))
+    }
+    o.finish()
+}
+
+priv fn domain_outputs(d: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("id", obj_get_or_null(d, "id")),
+        ("zoneName", obj_get_or_null(d, "zone_name")),
+    ])
+}
+
+priv fn domain_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+    let hostname = obj_get_str(props, "hostname") ?? ""
+
+    let _ = zone_of(api, obj_get_or_null(props, "zoneId"))?
+    if op == "update" {
+        if api_request(api, "GET", domain_path(api, .Some(physical.clone())), ReqOpts { missing: true })?.is_null() {
+            fail coded_err("E_RESOURCE_GONE", "the Worker domain $hostname that this update expects no longer exists", .None)
+        }
+    } else {
+        let list_val = api_request(api, "GET", domain_path(api, .None), ReqOpts {
+            query: [("hostname", hostname.clone())],
+        })?
+        for d in list_items(list_val) {
+            if obj_get_str(d, "hostname") == .Some(hostname.clone()) {
+                if !recovering {
+                    let svc = obj_get_str(d, "service") ?? ""
+                    let eid = obj_get_str(d, "id") ?? ""
+                    fail coded_err(
+                        "E_OWNED",
+                        "the hostname $hostname already belongs to the Worker $svc, and this stack didn't attach it",
+                        .Some("adopt it with the option adopt: \"$eid\", or use another hostname"),
+                    )
+                }
+                break
+            }
+        }
+    }
+    let d = api_request(api, "PUT", domain_path(api, .None), ReqOpts {
+        json: .Some(domain_body(props, op == "update")),
+        codes: worker_domain_codes(),
+    })?
+    let did = obj_get_str(d, "id") ?? ""
+    apply_result(did, domain_outputs(d))
+}
+
+priv fn domain_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let d = api_request(api, "GET", domain_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
+    if d.is_null() { return std.json.Value.Null }
+    let props = tm.json_obj([
+        ("hostname", obj_get_or_null(d, "hostname")),
+        ("script", obj_get_or_null(d, "service")),
+        ("zoneId", obj_get_or_null(d, "zone_id")),
+    ])
+    read_result(physical, props, domain_outputs(d))
+}
+
+priv fn domain_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let _ = api_request(api, "DELETE", domain_path(api, .Some(physical)), ReqOpts { missing: true })?
+    std.json.Value.Null
+}
+
+/// `cloudflare.workers.getSubdomain`.
+priv fn account_subdomain(api: Api) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let found = api_request(api, "GET", api_in_account(api, "/workers/subdomain"), ReqOpts { missing: true })?
+    if found.is_null() { return std.json.Value.Null }
+    let .Some(sub) = obj_get_str(found, "subdomain") else { return std.json.Value.Null }
+    tm.json_obj([
+        ("subdomain", tm.json_str(sub)),
+        ("host", tm.json_str("$sub.workers.dev")),
+    ])
+}

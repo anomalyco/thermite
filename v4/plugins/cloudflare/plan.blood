@@ -1,0 +1,376 @@
+/// Pure plan-time validation and known-output projection (port of `plugins/cloudflare/plan.js`).
+/// Zero `needs`: safe to run in every planning pass and during apply.
+namespace cloudflare
+
+priv fn plan_refuse(message: str, fix: str) -> std.json.Value {
+    tm.json_obj([
+        ("refuse", tm.json_obj([
+            ("message", tm.json_str(message)),
+            ("fix", tm.json_str(fix)),
+        ])),
+    ])
+}
+
+priv fn plan_article(word: str) -> str {
+    if !word.is_empty() {
+        let b = word.byte(0u64)
+        let an = b == 'A' || b == 'E' || b == 'F' || b == 'H' || b == 'I'
+            || b == 'L' || b == 'M' || b == 'N' || b == 'O' || b == 'R'
+            || b == 'S' || b == 'X'
+        if an { return "an $word" }
+    }
+    "a $word"
+}
+
+priv fn plan_is_proxiable(rt: str) -> bool {
+    rt == "A" || rt == "AAAA" || rt == "CNAME"
+}
+
+/// An output that follows a prop, or stays what it was in `prior` while no replacing prop changed.
+priv fn plan_follows(
+    prior: Option<std.json.Value>,
+    props: std.json.Value,
+    prop: str,
+    output: str,
+    replacing: Vec<str>,
+) -> std.json.Value {
+    if obj_get(props, prop) is .Some(v) {
+        return tm.json_obj([(output.clone(), v)])
+    }
+    if prior is .Some(pr) {
+        if obj_get(pr, "outputs") is .Some(outs) {
+            if is_plain(outs) {
+                if obj_get(outs, output) is .Some(kept_val) {
+                    let inputs = obj_get_nonnull(pr, "inputs") ?? empty_obj()
+                    let same = true
+                    for name in replacing {
+                        if !json_opt_eq(obj_get(inputs, name), obj_get(props, name)) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return tm.json_obj([(output.clone(), kept_val)])
+                    }
+                }
+            }
+        }
+    }
+    empty_obj()
+}
+
+/// Return `.Some("destroy-first")` when a fixed-name resource is replaced.
+priv fn plan_order_of(prior: Option<std.json.Value>, props: std.json.Value, replacing: Vec<str>) -> Option<str> {
+    let .Some(pr) = prior else { return .None }
+    let .Some(name) = obj_get_str(props, "name") else { return .None }
+    let inputs = obj_get_nonnull(pr, "inputs") ?? empty_obj()
+    let .Some(old_name) = obj_get_str(inputs, "name") else { return .None }
+    if old_name != name { return .None }
+    for prop in replacing {
+        if !json_opt_eq(obj_get(inputs, prop), obj_get(props, prop)) {
+            return .Some("destroy-first")
+        }
+    }
+    .None
+}
+
+priv fn plan_with_order_and_outputs(order: Option<str>, outputs: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if order is .Some(ord) {
+        o.push("order", tm.json_str(ord))
+    }
+    o.push("outputs", outputs)
+    o.finish()
+}
+
+priv fn plan_record(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if prior is .Some(pr) {
+        if obj_get(pr, "outputs") is .Some(outs) {
+            if is_plain(outs) {
+                let inputs = obj_get_nonnull(pr, "inputs") ?? empty_obj()
+                let same = json_opt_eq(obj_get(inputs, "zoneId"), obj_get(props, "zoneId"))
+                    && json_opt_eq(obj_get(inputs, "name"), obj_get(props, "name"))
+                    && json_opt_eq(obj_get(inputs, "type"), obj_get(props, "type"))
+                if same {
+                    let kept = std.json.object()
+                    if obj_get(outs, "fqdn") is .Some(f) { kept.push("fqdn", f) }
+                    if obj_get(outs, "proxiable") is .Some(p) { kept.push("proxiable", p) }
+                    out.push("outputs", kept.finish())
+                }
+            }
+        }
+    }
+    if obj_get_str(props, "name") is .Some(name) {
+        if name.trim().is_empty() {
+            return plan_refuse("the record's name is empty", "write the name, or \"@\" for the zone itself")
+        }
+    }
+    let .Some(rt) = obj_get_str(props, "type") else { return out.finish() }
+    let .Some(kind) = spec_record_kind(rt) else { return out.finish() }
+    if kind.has_data {
+        let shape = "data: { ${std.text.join(kind.data_keys, ", ")} }"
+        if obj_has(props, "content") {
+            return plan_refuse("${plan_article(rt)} record takes its value as data, not as content", "write $shape")
+        }
+        if !obj_has(props, "data") {
+            return plan_refuse("${plan_article(rt)} record needs data", "add $shape")
+        }
+    } else if !obj_has(props, "content") && !obj_has(props, "data") {
+        return plan_refuse("${plan_article(rt)} record needs content", "add content: \"...\"")
+    }
+    if obj_has(props, "priority") && !kind.priority {
+        let in_data = kind.has_data && kind.data_keys.contains("priority")
+        let fix = if in_data { "write it in data: { priority }" } else { "remove priority" }
+        return plan_refuse("${plan_article(rt)} record has no priority of its own", fix)
+    }
+    if rt == "MX" && !obj_has(props, "priority") {
+        return plan_refuse("an MX record needs a priority", "add priority: 10")
+    }
+    let proxied = obj_get_bool(props, "proxied") == .Some(true)
+    if proxied && !plan_is_proxiable(rt) {
+        return plan_refuse(
+            "${plan_article(rt)} record can't be proxied: Cloudflare proxies A, AAAA, CNAME records only",
+            "remove proxied, or set it to false",
+        )
+    }
+    if obj_get(props, "ttl") is .Some(ttl_v) {
+        if is_json_number(ttl_v) {
+            let ttl_f = ttl_v.as_f64() ?? 0.0
+            let ttl_i_opt = ttl_v.as_i64()
+            let is_int = match ttl_i_opt {
+                .Some(n) => n.to_f64() == ttl_f,
+                .None => false,
+            }
+            let ttl_str = ttl_v.encode()
+            let valid = if is_int {
+                let n = ttl_i_opt ?? 0i64
+                n == 1i64 || (n >= 30i64 && n <= 86400i64)
+            } else {
+                false
+            }
+            if !valid {
+                return plan_refuse(
+                    "ttl is $ttl_str, and a record's TTL is 1 for automatic or 30 to 86400 seconds",
+                    "set ttl to 1, or to a whole number of seconds from 60",
+                )
+            }
+            if proxied && (ttl_i_opt ?? 0i64) != 1i64 {
+                return plan_refuse(
+                    "ttl is $ttl_str on a proxied record, and a proxied record's TTL is always automatic",
+                    "remove ttl, or set it to 1",
+                )
+            }
+        }
+    }
+    out.finish()
+}
+
+/// `^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`
+priv fn is_valid_bucket_name(s: str) -> bool {
+    let n = s.len()
+    if n < 3u64 || n > 63u64 { return false }
+    if !is_ascii_alnum_lower(s.byte(0u64)) || !is_ascii_alnum_lower(s.byte(n - 1u64)) {
+        return false
+    }
+    for i in 1u64..(n - 1u64) {
+        let b = s.byte(i)
+        if !is_ascii_alnum_lower(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn plan_bucket(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
+    if obj_get_str(props, "name") is .Some(name) {
+        if !is_valid_bucket_name(name) {
+            return plan_refuse(
+                "\"$name\" is not a name a bucket can have",
+                "use 3 to 63 lower-case letters, digits and hyphens, beginning and ending with a letter or a digit",
+            )
+        }
+    }
+    let ord = plan_order_of(prior, props, ["location", "jurisdiction"])
+    let outs = plan_follows(prior, props, "name", "name", ["name", "location", "jurisdiction"])
+    plan_with_order_and_outputs(ord, outs)
+}
+
+priv fn plan_namespace(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
+    if obj_get_str(props, "title") is .Some(title) {
+        if title.trim().is_empty() {
+            return plan_refuse("the namespace's title is empty", "write a title, or leave it out and let thermite choose one")
+        }
+    }
+    tm.json_obj([("outputs", plan_follows(prior, props, "title", "title", []))])
+}
+
+priv fn plan_database(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
+    let ord = plan_order_of(prior, props, ["primaryLocationHint", "jurisdiction"])
+    let outs = plan_follows(prior, props, "name", "name", ["name", "primaryLocationHint", "jurisdiction"])
+    plan_with_order_and_outputs(ord, outs)
+}
+
+/// `^[a-z0-9][a-z0-9_-]{0,62}$`
+priv fn is_valid_worker_name(s: str) -> bool {
+    let n = s.len()
+    if n < 1u64 || n > 63u64 { return false }
+    if !is_ascii_alnum_lower(s.byte(0u64)) { return false }
+    for i in 1u64..n {
+        let b = s.byte(i)
+        if !is_ascii_alnum_lower(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// `^\d{4}-\d{2}-\d{2}$`
+priv fn is_valid_date(s: str) -> bool {
+    if s.len() != 10u64 { return false }
+    for i in 0u64..10u64 {
+        let b = s.byte(i)
+        if i == 4u64 || i == 7u64 {
+            if b != '-' { return false }
+        } else if !is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn plan_script(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
+    let has_code = obj_has(props, "code")
+    let has_content = obj_has(props, "content")
+    if has_code == has_content {
+        let fix = if !has_code {
+            "add code: thermite.asset(\"./worker\"), or content: \"export default { ... }\""
+        } else {
+            "remove code or content"
+        }
+        return plan_refuse("a Worker's code is either code, the asset of its modules, or content, the text of its one module", fix)
+    }
+    if obj_get(props, "code") is .Some(code) {
+        if !(is_marker(code) && !obj_has(code, r#"$secret"#)) {
+            return plan_refuse("code is not an asset", "write code: thermite.asset(\"./worker\"): a file, or a folder of the Worker's modules")
+        }
+    }
+    if obj_get(props, "assets") is .Some(assets) {
+        if !(is_marker(assets) && !obj_has(assets, r#"$secret"#)) {
+            return plan_refuse("assets is not an asset", "write assets: thermite.asset(\"./assets\"): a folder of static assets")
+        }
+    }
+    if obj_has(props, "assetsConfig") && !obj_has(props, "assets") {
+        return plan_refuse("assetsConfig needs assets", "add assets: thermite.asset(\"./assets\"), or remove assetsConfig")
+    }
+    if obj_get_str(props, "name") is .Some(name) {
+        if !is_valid_worker_name(name) {
+            return plan_refuse(
+                "\"$name\" is not a name a Worker can have",
+                "use up to 63 lower-case letters, digits, hyphens and underscores, beginning with a letter or a digit",
+            )
+        }
+    }
+    if obj_get_str(props, "compatibilityDate") is .Some(cd) {
+        if !is_valid_date(cd) {
+            return plan_refuse("compatibilityDate is \"$cd\", and a compatibility date is a day", "write it as \"2026-11-01\"")
+        }
+    }
+    tm.json_obj([("outputs", plan_follows(prior, props, "name", "name", ["name"]))])
+}
+
+priv fn plan_route(props: std.json.Value) -> std.json.Value {
+    if obj_get_str(props, "pattern") is .Some(pattern) {
+        if pattern.contains("://") {
+            return plan_refuse("the pattern $pattern has a scheme, and a route matches a host and a path", "write it as example.com/*")
+        }
+    }
+    empty_obj()
+}
+
+/// `^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`
+priv fn is_valid_zone_name(s: str) -> bool {
+    let labels = str_split_byte(s, '.')
+    if labels.len() < 2u64 { return false }
+    for label in labels {
+        let n = label.len()
+        if n == 0u64 { return false }
+        if !is_ascii_alnum_lower(label.byte(0u64)) || !is_ascii_alnum_lower(label.byte(n - 1u64)) {
+            return false
+        }
+        for i in 0u64..n {
+            let b = label.byte(i)
+            if !is_ascii_alnum_lower(b) && b != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn plan_zone(props: std.json.Value) -> std.json.Value {
+    if obj_get_str(props, "name") is .Some(name) {
+        if !is_valid_zone_name(name) {
+            let cleaned = strip_trailing_dot(strip_from_slash(strip_lower_scheme(ascii_lower_str(name.trim()))))
+            return plan_refuse(
+                "\"$name\" is not a name a zone can have: a zone is a domain, in lower case, without a scheme and without a dot at its end",
+                "write it as \"$cleaned\"",
+            )
+        }
+    }
+    empty_obj()
+}
+
+priv fn plan_tunnel(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
+    if obj_get_str(props, "name") is .Some(name) {
+        if name.trim().is_empty() {
+            return plan_refuse("the tunnel's name is empty", "write a name, or leave it out and let thermite choose one")
+        }
+    }
+    tm.json_obj([("outputs", plan_follows(prior, props, "name", "name", ["configSrc"]))])
+}
+
+priv fn plan_tunnel_config(props: std.json.Value) -> std.json.Value {
+    if obj_get(props, "ingress") is .Some(ing) {
+        for rule in list_items(ing) {
+            if is_plain(rule) {
+                if obj_get_str(rule, "hostname") is .Some(hostname) {
+                    if hostname.contains("://") || hostname.contains("/") {
+                        let cleaned = strip_from_slash(strip_lower_scheme(hostname))
+                        return plan_refuse(
+                            "the hostname $hostname of a rule is not a name: a rule matches a hostname, and a path beside it",
+                            "write hostname: \"$cleaned\", and the path as path",
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if obj_get_str(props, "catchAll") is .Some(ca) {
+        if ca.trim().is_empty() {
+            return plan_refuse(
+                "catchAll is empty, and it is the service a request goes to that no rule takes",
+                "remove it, or write a service such as \"http_status:404\"",
+            )
+        }
+    }
+    empty_obj()
+}
+
+/// Pure plan-time hook matching `plugins/cloudflare/plan.js`.
+pub fn plan(input: std.json.Value) -> std.json.Value {
+    let type_name = obj_get_str(input, "type") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    // A row that only holds the intent of a create that didn't finish is no resource yet.
+    let before: Option<std.json.Value> = match obj_get_nonnull(input, "prior") {
+        .Some(pr) => match obj_get(pr, "inputs") {
+            .Some(inp) => if is_plain(inp) { .Some(pr) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if type_name == "cloudflare.zones.Zone" { return plan_zone(props) }
+    if type_name == "cloudflare.tunnels.Tunnel" { return plan_tunnel(before, props) }
+    if type_name == "cloudflare.tunnels.Config" { return plan_tunnel_config(props) }
+    if type_name == "cloudflare.dns.Record" { return plan_record(before, props) }
+    if type_name == "cloudflare.r2.Bucket" { return plan_bucket(before, props) }
+    if type_name == "cloudflare.kv.Namespace" { return plan_namespace(before, props) }
+    if type_name == "cloudflare.d1.Database" { return plan_database(before, props) }
+    if type_name == "cloudflare.workers.Script" { return plan_script(before, props) }
+    if type_name == "cloudflare.workers.Route" { return plan_route(props) }
+    empty_obj()
+}

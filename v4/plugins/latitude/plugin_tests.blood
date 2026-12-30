@@ -1,0 +1,662 @@
+/// In-memory unit tests for the `latitude` plugin against fake `tm.*` layers.
+namespace latitude
+
+priv enum QueuedHttp {
+    Resp { status: u64, headers: Vec<(str, str)>, body: str }
+    Err { code: str, message: str }
+}
+
+priv struct FakeState {
+    next_secret: u64
+    now_ms: u64
+    sleeps: Vec<u64>
+    env: Map<str, str>
+    env_secrets: Map<str, u64>
+    queue: Vec<QueuedHttp>
+    q_idx: u64
+    requests: Vec<tm.HttpRequest>
+    secret_ops: Vec<str>
+    last_join: Vec<tm.SecretPart>
+}
+
+priv service FakeCtl {
+    fn set_env(name: str, val: str)
+    fn set_env_secret(name: str, id: u64)
+    fn push_resp(status: u64, headers: Vec<(str, str)>, body: str)
+    fn push_err(code: str, message: str)
+    fn requests() -> Vec<tm.HttpRequest>
+    fn sleeps() -> Vec<u64>
+    fn secret_ops() -> Vec<str>
+    fn last_join() -> Vec<tm.SecretPart>
+    fn reset_http()
+}
+
+priv layer FakeHost: tm.Http, tm.Env, tm.Clock, tm.Crypto, tm.Secrets, FakeCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> =
+        std.sync.Shared.new_mutex(FakeState {
+            next_secret: 700u64,
+            now_ms: 1_700_000_000_000u64,
+            sleeps: [],
+            env: Map.new<str, str>(),
+            env_secrets: Map.new<str, u64>(),
+            queue: [],
+            q_idx: 0u64,
+            requests: [],
+            secret_ops: [],
+            last_join: [],
+        })
+
+    fn set_env(name: str, val: str) {
+        state.with_mutex { mut st => st.env.insert(name.clone(), val.clone()) }
+    }
+
+    fn set_env_secret(name: str, id: u64) {
+        state.with_mutex { mut st => st.env_secrets.insert(name.clone(), id) }
+    }
+
+    fn push_resp(status: u64, headers: Vec<(str, str)>, body: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Resp { status, headers: headers.clone(), body: body.clone() })
+        }
+    }
+
+    fn push_err(code: str, message: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Err { code: code.clone(), message: message.clone() })
+        }
+    }
+
+    fn requests() -> Vec<tm.HttpRequest> {
+        state.with_mutex { mut st => st.requests.clone() }
+    }
+
+    fn sleeps() -> Vec<u64> {
+        state.with_mutex { mut st => st.sleeps.clone() }
+    }
+
+    fn secret_ops() -> Vec<str> {
+        state.with_mutex { mut st => st.secret_ops.clone() }
+    }
+
+    fn last_join() -> Vec<tm.SecretPart> {
+        state.with_mutex { mut st => st.last_join.clone() }
+    }
+
+    fn reset_http() {
+        state.with_mutex { mut st =>
+            st.queue = []
+            st.q_idx = 0u64
+            st.requests = []
+            st.sleeps = []
+            st.secret_ops = []
+        }
+    }
+
+    fn fetch(req: tm.HttpRequest) -> tm.HttpResponse fails { tm.DriverError } {
+        let item: Option<QueuedHttp> = state.with_mutex { mut st =>
+            st.requests.push(req.clone())
+            if st.q_idx < st.queue.len() {
+                let q = st.queue[st.q_idx].clone()
+                st.q_idx += 1u64
+                .Some(q)
+            } else {
+                .None
+            }
+        }
+        match item {
+            .Some(.Resp { status, headers, body }) => tm.HttpResponse {
+                status: status.to_u16(),
+                headers,
+                body: tm.json_str(body),
+            },
+            .Some(.Err { code, message }) => fail tm.DriverError.new(code, message),
+            .None => tm.HttpResponse { status: 200u16, headers: [], body: tm.json_str("{}") },
+        }
+    }
+
+    fn get(name: str) -> Option<str> fails { tm.DriverError } {
+        state.with_mutex { mut st => st.env.lookup_str(name) }
+    }
+
+    fn get_secret(name: str) -> Option<tm.Secret> fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            match st.env_secrets.lookup_str(name) {
+                .Some(id) => .Some(tm.Secret.from_id(id)),
+                .None => .None,
+            }
+        }
+    }
+
+    fn now_ms() -> u64 fails { tm.DriverError } {
+        state.with_mutex { mut st => st.now_ms }
+    }
+
+    fn sleep_ms(ms: u64) fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.sleeps.push(ms)
+            st.now_ms += ms
+        }
+    }
+
+    fn call(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        let op = tm.json_get_str(req, "op") ?? ""
+        if op == "random_bytes" {
+            let n = tm.json_get_u64(req, "len") ?? 4u64
+            let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+            for _ in 0u64..n { bs.push(0u8) }
+            return tm.json_str(std.enc.base64_str(bs, .Standard))
+        }
+        fail tm.DriverError.new("unsupported_crypto_op", "unknown op: $op")
+    }
+
+    fn join(parts: Vec<tm.SecretPart>) -> u64 {
+        state.with_mutex { mut st =>
+            st.last_join = parts.clone()
+            let id = st.next_secret
+            st.next_secret += 1u64
+            st.secret_ops.push("join->$id")
+            id
+        }
+    }
+
+    fn transform(id: u64, op: str) -> u64 {
+        state.with_mutex { mut st =>
+            let out = st.next_secret
+            st.next_secret += 1u64
+            st.secret_ops.push("$op($id)->$out")
+            out
+        }
+    }
+}
+
+priv fn j(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn hdr(req: tm.HttpRequest, name: str) -> std.json.Value {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return h.1.clone()
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn body_val(req: tm.HttpRequest) -> std.json.Value {
+    req.body.clone() ?? std.json.Value.Null
+}
+
+priv fn body_json(req: tm.HttpRequest) -> std.json.Value fails { std.json.Bad } {
+    let s = body_val(req).as_str() ?? "null"
+    std.json.Value.parse(s)?
+}
+
+priv fn project_def() -> std.json.Value fails { std.json.Bad } {
+    j(r#"{
+      "outputs": { "id": { "type": "string" }, "slug": { "type": "string" }, "secretKey": { "type": "string", "secret": true } },
+      "driver": {
+        "generic": true,
+        "resource": "latitude.projects.Project",
+        "kind": "collection",
+        "resourceType": "projects",
+        "updateType": "projects_update",
+        "own": "project_id",
+        "idField": "id",
+        "name": "name",
+        "ops": {
+          "create": "POST /projects",
+          "read": "GET /projects/{project_id}",
+          "update": "PATCH /projects/{project_id}",
+          "delete": "DELETE /projects/{project_id}",
+          "list": "GET /projects"
+        },
+        "identity": { "fields": ["name"] },
+        "props": {
+          "name": { "field": "name" },
+          "environment": { "field": "environment" },
+          "description": { "field": "description", "default": "" }
+        },
+        "updateFields": ["name", "description"],
+        "updateChanged": true,
+        "outputs": { "id": "$own", "slug": "slug", "secretKey": "secret_key" },
+        "errors": { "PROJ_DUP": "latitude.projects.Duplicate" }
+      }
+    }"#)?
+}
+
+test "latitude manifest, auth chain, and callerIdentity" {
+    provide { FakeHost } {
+        let m = handle(j(r#"{"fn":"manifest"}"#)?)?
+        assert tm.json_get_str(m, "name") == .Some("latitude")
+        assert caps() == [.Http, .Crypto, .Env, .Clock]
+
+        // Missing credentials -> E_NO_CREDENTIALS.
+        let no_cred = try caller_identity(j(r#"{"config":{}}"#)?)
+        if no_cred is .Err(e) {
+            assert e.code == "E_NO_CREDENTIALS"
+        } else {
+            assert false
+        }
+
+        // Env secret token -> $join Bearer header, custom LATITUDESH_API_URL stripped of trailing slash.
+        FakeCtl.set_env_secret("LATITUDESH_AUTH_TOKEN", 42u64)
+        FakeCtl.set_env("LATITUDESH_API_URL", "https://fake.latitude.test///")
+        FakeCtl.push_resp(200, [], r#"{"data":[{"id":"t1","type":"teams","attributes":{"slug":"acme","name":"Acme"}}]}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"u1","type":"users","attributes":{"email":"ops@acme.test"}}}"#)
+        let id = handle(j(r#"{"fn":"identity","input":{"config":{"team":"acme"}}}"#)?)?
+        assert tm.json_get_str(id, "team") == .Some("acme")
+        assert tm.json_get_str(id, "principal") == .Some("ops@acme.test")
+        assert tm.json_get_str(id, "via") == .Some("env LATITUDESH_AUTH_TOKEN")
+        let reqs = FakeCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].url.as_str() == .Some("https://fake.latitude.test/team")
+        assert hdr(reqs[0u64], "authorization").encode() == r#"{"$join":["Bearer ",{"$secret":42}]}"#
+        assert hdr(reqs[0u64], "api-version").as_str() == .Some("2023-06-01")
+        assert hdr(reqs[0u64], "accept").as_str() == .Some("application/vnd.api+json")
+
+        // 401 -> E_CREDENTIALS_REJECTED; config.apiToken takes precedence.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(401, [], r#"{"errors":[{"code":"unauthorized","title":"Bad key"}]}"#)
+        let rej = try caller_identity(j(r#"{"config":{"apiToken":{"$secret":99}}}"#)?)
+        if rej is .Err(e) {
+            assert e.code == "E_CREDENTIALS_REJECTED"
+            assert e.message.contains("config apiToken")
+        } else {
+            assert false
+        }
+
+        // Profile 403 is ignored -> principal "an API key"; mismatched team -> "elsewhere".
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"t1","attributes":{"slug":"acme"}}}"#)
+        FakeCtl.push_resp(403, [], r#"{}"#)
+        let id2 = handle(j(r#"{"fn":"callerIdentity","input":{"config":{"team":"other"}}}"#)?)?
+        assert tm.json_get_str(id2, "principal") == .Some("an API key")
+        let tried0 = id2.get("tried")?.at(0u64)?
+        assert tm.json_get_str(tried0, "outcome") == .Some("elsewhere")
+    }
+}
+
+test "latitude retries (429 meta.retry_after, 500 idempotent, network) and error tags" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("LATITUDESH_AUTH_TOKEN", 1u64)
+        // 429 with meta.retry_after = 2 -> sleeps 2000ms; 503 -> sleeps 500ms (attempt 2, jitter 0: 500*2*0.5=500); then 200.
+        FakeCtl.push_resp(429, [], r#"{"errors":[{"code":"rate_limit","meta":{"retry_after":2}}]}"#)
+        FakeCtl.push_resp(503, [], r#"{}"#)
+        FakeCtl.push_err("E_HTTP", "connection reset")
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"t1","attributes":{"slug":"acme"}}}"#)
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        let id = caller_identity(j(r#"{"config":{}}"#)?)?
+        assert tm.json_get_str(id, "team") == .Some("acme")
+        let sl = FakeCtl.sleeps()
+        assert sl == [2000u64, 500u64, 1000u64]
+
+        // Non-network host error (E_CAP_DENIED) is NOT retried.
+        FakeCtl.reset_http()
+        FakeCtl.push_err("E_CAP_DENIED", "denied")
+        let cap = try caller_identity(j(r#"{"config":{}}"#)?)
+        if cap is .Err(e) { assert e.code == "E_CAP_DENIED" } else { assert false }
+        assert FakeCtl.requests().len() == 1u64
+
+        // Mapped error code on POST, and POST 500 is NOT retried.
+        let def = project_def()?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":[]}"#)
+        FakeCtl.push_resp(422, [], r#"{"errors":[{"code":"PROJ_DUP","title":"Duplicate","detail":"exists"}]}"#)
+        let dup_in = tm.json_obj([
+            ("type", tm.json_str("latitude.projects.Project")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"name":"web"}"#)?),
+            ("def", def.clone()),
+        ])
+        let dup = try apply(dup_in)
+        if dup is .Err(e) {
+            assert e.tag == "latitude.projects.Duplicate"
+            assert !e.transient
+        } else {
+            assert false
+        }
+
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":[]}"#)
+        FakeCtl.push_resp(500, [], r#"{}"#)
+        let p500 = try apply(tm.json_obj([
+            ("type", tm.json_str("latitude.projects.Project")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"name":"web"}"#)?),
+            ("def", def),
+        ]))
+        if p500 is .Err(e) {
+            assert e.tag == "latitude.Unavailable"
+            assert e.transient
+        } else {
+            assert false
+        }
+        assert FakeCtl.requests().len() == 2u64
+    }
+}
+
+test "latitude generic CRUD, JSON:API envelope, seal paths, E_OWNED, and destroy fallback" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("LATITUDESH_AUTH_TOKEN", 7u64)
+        let def = project_def()?
+
+        // Create: list empty -> POST -> GET (secretKey only on POST, preserved in outputs!).
+        FakeCtl.push_resp(200, [], r#"{"data":[]}"#)
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"proj_1","type":"projects","attributes":{"name":"web","slug":"web","secret_key":{"$secret":88}}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"proj_1","type":"projects","attributes":{"name":"web","slug":"web"}}}"#)
+        let created = apply(tm.json_obj([
+            ("type", tm.json_str("latitude.projects.Project")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"name":"web","environment":"Production"}"#)?),
+            ("def", def.clone()),
+        ]))?
+        assert tm.json_get_str(created, "physical") == .Some("proj_1")
+        assert created.get("outputs")?.get("id")?.as_str() == .Some("proj_1")
+        assert created.get("outputs")?.get("secretKey")?.get(r#"$secret"#)?.as_u64() == .Some(88u64)
+        let post_req = FakeCtl.requests()[1u64].clone()
+        assert post_req.seal == ["$$.data.attributes.secret_key"]
+        let post_body = body_json(post_req)?
+        assert post_body.get("data")?.get("type")?.as_str() == .Some("projects")
+        assert post_body.get("data")?.get("attributes")?.get("name")?.as_str() == .Some("web")
+
+        // Create when already existing & not recovering -> E_OWNED.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":[{"id":"proj_1","attributes":{"name":"web"}}]}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":[]}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"proj_1","attributes":{"name":"web"}}}"#)
+        let owned = try apply(tm.json_obj([
+            ("type", tm.json_str("latitude.projects.Project")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"name":"web"}"#)?),
+            ("def", def.clone()),
+        ]))
+        if owned is .Err(e) { assert e.code == "E_OWNED" } else { assert false }
+
+        // Update: uses updateType, includes id, filters by updateFields + updateChanged.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"proj_1","attributes":{"name":"web","description":"old","slug":"web"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"proj_1","attributes":{"name":"web","description":"new","slug":"web"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"proj_1","attributes":{"name":"web","description":"new","slug":"web"}}}"#)
+        let _ = apply(tm.json_obj([
+            ("type", tm.json_str("latitude.projects.Project")),
+            ("op", tm.json_str("update")),
+            ("physical", tm.json_str("proj_1")),
+            ("config", empty_obj()),
+            ("prior", j(r#"{"inputs":{"name":"web","description":"old","environment":"Dev"},"outputs":{"id":"proj_1"}}"#)?),
+            ("props", j(r#"{"name":"web","description":"new","environment":"Prod"}"#)?),
+            ("def", def.clone()),
+        ]))?
+        let patch_req = FakeCtl.requests()[1u64].clone()
+        let patch_body = body_json(patch_req)?
+        assert patch_body.get("data")?.get("type")?.as_str() == .Some("projects_update")
+        assert patch_body.get("data")?.get("id")?.as_str() == .Some("proj_1")
+        let attrs = patch_body.get("data")?.get("attributes")?
+        assert attrs.get("description")?.as_str() == .Some("new")
+        assert attrs.get_view("name") is .None
+        assert attrs.get_view("environment") is .None
+
+        // Destroy: 400 followed by 404 read -> treated as already gone.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(400, [], r#"{"errors":[{"code":"gone"}]}"#)
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        let d = destroy(tm.json_obj([
+            ("type", tm.json_str("latitude.projects.Project")),
+            ("physical", tm.json_str("proj_1")),
+            ("config", empty_obj()),
+            ("def", def),
+        ]))?
+        assert d.is_null()
+    }
+}
+
+test "latitude base64 codec with plain string, $secret, and $join, plus decode on read" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("LATITUDESH_AUTH_TOKEN", 7u64)
+        let ud_def = j(r#"{
+          "outputs": { "id": { "type": "string" } },
+          "driver": {
+            "generic": true,
+            "resource": "latitude.team.UserData",
+            "kind": "collection",
+            "resourceType": "user_data",
+            "own": "user_data_id",
+            "idField": "id",
+            "ops": {
+              "create": "POST /user_data",
+              "read": "GET /user_data/{user_data_id}",
+              "delete": "DELETE /user_data/{user_data_id}"
+            },
+            "props": {
+              "description": { "field": "description" },
+              "content": { "field": "content", "codec": "base64" }
+            },
+            "outputs": { "id": "$own" }
+          }
+        }"#)?
+
+        // Plain string -> encoded with std.enc.base64_str, plain JSON string body.
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"ud_1","attributes":{"description":"hi","content":"aGVsbG8="}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"ud_1","attributes":{"description":"hi","content":"aGVsbG8="}}}"#)
+        let _ = apply(tm.json_obj([
+            ("type", tm.json_str("latitude.team.UserData")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"description":"hi","content":"hello"}"#)?),
+            ("def", ud_def.clone()),
+        ]))?
+        let b1 = body_json(FakeCtl.requests()[0u64])?
+        assert b1.get("data")?.get("attributes")?.get("content")?.as_str() == .Some("aGVsbG8=")
+        assert FakeCtl.secret_ops().is_empty()
+
+        // Single $secret -> tm.Secrets.transform(55, "base64"), body wrapped in {"$json": ...}.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"ud_2","attributes":{}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"ud_2","attributes":{}}}"#)
+        let _ = apply(tm.json_obj([
+            ("type", tm.json_str("latitude.team.UserData")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"description":"sec","content":{"$secret":55}}"#)?),
+            ("def", ud_def.clone()),
+        ]))?
+        assert FakeCtl.secret_ops() == ["base64(55)->700"]
+        let raw2 = body_val(FakeCtl.requests()[0u64])
+        assert raw2.get(r#"$json"#)?.get("data")?.get("attributes")?.get("content")?.get(r#"$secret"#)?.as_u64() == .Some(700u64)
+
+        // $join -> tm.Secrets.join + tm.Secrets.transform(..., "base64"), body wrapped in {"$json": ...}.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"ud_3","attributes":{}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"ud_3","attributes":{}}}"#)
+        let _ = apply(tm.json_obj([
+            ("type", tm.json_str("latitude.team.UserData")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r##"{"description":"join","content":{"$join":["#!/bin/sh\nKEY=",{"$secret":55}]}}"##)?),
+            ("def", ud_def.clone()),
+        ]))?
+        assert FakeCtl.secret_ops() == ["join->701", "base64(701)->702"]
+        assert FakeCtl.last_join().len() == 2u64
+        let raw3 = body_val(FakeCtl.requests()[0u64])
+        assert raw3.get(r#"$json"#)?.get("data")?.get("attributes")?.get("content")?.get(r#"$secret"#)?.as_u64() == .Some(702u64)
+
+        // Read decodes base64 (ignoring whitespace) and falls back on non-base64.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"ud_1","attributes":{"description":"hi","content":"aGVs\nbG8="}}}"#)
+        let r = read(tm.json_obj([
+            ("type", tm.json_str("latitude.team.UserData")),
+            ("physical", tm.json_str("ud_1")),
+            ("config", empty_obj()),
+            ("row", j(r#"{"inputs":{"description":"hi","content":"hello"}}"#)?),
+            ("def", ud_def),
+        ]))?
+        assert r.get("props")?.get("content")?.as_str() == .Some("hello")
+    }
+}
+
+test "latitude waiters, references, fromList, pagination, and generated reads" {
+    provide { FakeHost } {
+        FakeCtl.set_env_secret("LATITUDESH_AUTH_TOKEN", 7u64)
+        let srv_def = j(r#"{
+          "outputs": { "id": { "type": "string" }, "status": { "type": "string" } },
+          "driver": {
+            "generic": true,
+            "resource": "latitude.servers.Server",
+            "kind": "collection",
+            "resourceType": "servers",
+            "own": "server_id",
+            "idField": "id",
+            "ops": { "create": "POST /servers", "read": "GET /servers/{server_id}" },
+            "props": { "plan": { "field": "plan" } },
+            "references": ["plan"],
+            "waiter": { "field": "status", "ready": ["on"], "failed": ["failed_deployment"], "timeoutMs": 1200 },
+            "outputs": { "id": "$own", "status": "status" }
+          }
+        }"#)?
+
+        // Waiter transitions deploying -> on.
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"sv_1","attributes":{"status":"deploying"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_1","attributes":{"status":"deploying"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_1","attributes":{"status":"on"}}}"#)
+        let ok = apply(tm.json_obj([
+            ("type", tm.json_str("latitude.servers.Server")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"plan":"c2-small-x86"}"#)?),
+            ("def", srv_def.clone()),
+        ]))?
+        assert ok.get("outputs")?.get("status")?.as_str() == .Some("on")
+        assert FakeCtl.sleeps() == [500u64]
+
+        // Waiter failed -> latitude.Failed.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"sv_2","attributes":{"status":"failed_deployment"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_2","attributes":{"status":"failed_deployment"}}}"#)
+        let failed = try apply(tm.json_obj([
+            ("type", tm.json_str("latitude.servers.Server")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"plan":"c2-small-x86"}"#)?),
+            ("def", srv_def.clone()),
+        ]))
+        if failed is .Err(e) { assert e.tag == "latitude.Failed" } else { assert false }
+
+        // Waiter timeout -> latitude.Timeout (transient).
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(201, [], r#"{"data":{"id":"sv_3","attributes":{"status":"deploying"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_3","attributes":{"status":"deploying"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_3","attributes":{"status":"deploying"}}}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_3","attributes":{"status":"deploying"}}}"#)
+        let to = try apply(tm.json_obj([
+            ("type", tm.json_str("latitude.servers.Server")),
+            ("op", tm.json_str("create")),
+            ("config", empty_obj()),
+            ("props", j(r#"{"plan":"c2-small-x86"}"#)?),
+            ("def", srv_def.clone()),
+        ]))
+        if to is .Err(e) {
+            assert e.tag == "latitude.Timeout"
+            assert e.transient
+        } else {
+            assert false
+        }
+
+        // Reference field matches slug case-insensitively and preserves declared spelling.
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"sv_1","attributes":{"status":"on","plan":{"id":"plan_9","slug":"c2-small-x86"}}}}"#)
+        let rd = read(tm.json_obj([
+            ("type", tm.json_str("latitude.servers.Server")),
+            ("physical", tm.json_str("sv_1")),
+            ("config", empty_obj()),
+            ("row", j(r#"{"inputs":{"plan":"C2-SMALL-X86"}}"#)?),
+            ("def", srv_def),
+        ]))?
+        assert rd.get("props")?.get("plan")?.as_str() == .Some("C2-SMALL-X86")
+
+        // Pagination stops when page 2 repeats page 1's first ID (unpaged endpoint like tags),
+        // and fromList finds the matching item.
+        let tag_def = j(r#"{
+          "outputs": { "id": { "type": "string" } },
+          "driver": {
+            "generic": true,
+            "resource": "latitude.team.Tag",
+            "kind": "collection",
+            "own": "tag_id",
+            "idField": "id",
+            "answer": { "fromList": true },
+            "ops": { "read": "GET /tags/{tag_id}", "list": "GET /tags" },
+            "props": { "name": { "field": "name" } },
+            "outputs": { "id": "$own" }
+          }
+        }"#)?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":[{"id":"tag_1","attributes":{"name":"a"}},{"id":"tag_2","attributes":{"name":"b"}}]}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":[{"id":"tag_1","attributes":{"name":"a"}},{"id":"tag_2","attributes":{"name":"b"}}]}"#)
+        let tr = read(tm.json_obj([
+            ("type", tm.json_str("latitude.team.Tag")),
+            ("physical", tm.json_str("tag_2")),
+            ("config", empty_obj()),
+            ("def", tag_def),
+        ]))?
+        assert tr.get("props")?.get("name")?.as_str() == .Some("b")
+        assert FakeCtl.requests().len() == 2u64
+
+        // Generated read (many) across 2 pages + empty page 3, with query filter.
+        let read_def = j(r#"{
+          "driver": {
+            "generic": true,
+            "many": true,
+            "idField": "id",
+            "ops": { "list": "GET /plans" },
+            "args": { "inStock": { "query": "filter[in_stock]" } },
+            "fields": { "id": { "own": true }, "slug": { "field": "slug" } }
+          }
+        }"#)?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(200, [], r#"{"data":[{"id":"p1","attributes":{"slug":"s1"}}]}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":[{"id":"p2","attributes":{"slug":"s2"}}]}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":[]}"#)
+        let plans = handle(tm.json_obj([
+            ("fn", tm.json_str("query")),
+            ("input", tm.json_obj([
+                ("read", tm.json_str("latitude.findPlans")),
+                ("config", empty_obj()),
+                ("args", j(r#"{"inStock":true}"#)?),
+                ("def", read_def),
+            ])),
+        ]))?
+        assert plans.len() == 2u64
+        assert plans.at(1u64)?.get("slug")?.as_str() == .Some("s2")
+        let u0 = FakeCtl.requests()[0u64].url.as_str() ?? ""
+        assert u0.contains("filter%5Bin_stock%5D=true")
+        assert u0.contains("page%5Bsize%5D=100")
+        assert u0.contains("page%5Bnumber%5D=1")
+
+        // Generated read (one, get*) retries on 404 within consistency window.
+        let get_def = j(r#"{
+          "driver": {
+            "generic": true,
+            "many": false,
+            "own": "id",
+            "consistency": 1000,
+            "ops": { "read": "GET /plans/{id}" },
+            "args": { "id": { "param": "id" } },
+            "fields": { "id": { "own": true }, "slug": { "field": "slug" } }
+          }
+        }"#)?
+        FakeCtl.reset_http()
+        FakeCtl.push_resp(404, [], r#"{}"#)
+        FakeCtl.push_resp(200, [], r#"{"data":{"id":"p1","attributes":{"slug":"s1"}}}"#)
+        let one = query(tm.json_obj([
+            ("read", tm.json_str("latitude.getPlan")),
+            ("config", empty_obj()),
+            ("args", j(r#"{"id":"p1"}"#)?),
+            ("def", get_def),
+        ]))?
+        assert one.get("slug")?.as_str() == .Some("s1")
+        assert FakeCtl.sleeps() == [250u64]
+    }
+}

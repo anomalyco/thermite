@@ -1,0 +1,1117 @@
+/// Unit tests for the pure-Blood `aws` plugin using in-memory fake `tm.*` layers.
+namespace aws
+
+// ---------------------------------------------------------------------------
+// In-memory fake `tm.*` layers
+// ---------------------------------------------------------------------------
+
+priv struct FakeState {
+    next_secret: u64
+    now_ms: u64
+    sleeps: Vec<u64>
+    uuid_seq: u64
+    env: Map<str, str>
+    env_secrets: Map<str, u64>
+    files: Map<str, str>
+    dirs: Map<str, Vec<tm.FsEntry>>
+    ini_files: Map<str, std.json.Value>
+    sealed_files: Map<str, std.json.Value>
+    secret_files: Map<str, u64>
+    writes: Vec<(str, std.json.Value, Option<u64>)>
+    ini_calls: Vec<(str, Vec<str>)>
+    sealed_calls: Vec<(str, Vec<str>)>
+    http_queue: Vec<Result<tm.HttpResponse, tm.DriverError>>
+    http_idx: u64
+    http_reqs: Vec<tm.HttpRequest>
+    crypto_calls: Vec<std.json.Value>
+    secret_transforms: Vec<(u64, str)>
+    exec_result: tm.ExecResult
+    exec_reqs: Vec<tm.ExecRequest>
+}
+
+priv fn fake_state_new() -> FakeState {
+    FakeState {
+        next_secret: 500u64,
+        // 2026-12-11T03:38:21.000Z = 1796960301000 ms
+        now_ms: 1_796_960_301_000u64,
+        sleeps: [],
+        uuid_seq: 1u64,
+        env: Map.new<str, str>(),
+        env_secrets: Map.new<str, u64>(),
+        files: Map.new<str, str>(),
+        dirs: Map.new<str, Vec<tm.FsEntry>>(),
+        ini_files: Map.new<str, std.json.Value>(),
+        sealed_files: Map.new<str, std.json.Value>(),
+        secret_files: Map.new<str, u64>(),
+        writes: [],
+        ini_calls: [],
+        sealed_calls: [],
+        http_queue: [],
+        http_idx: 0u64,
+        http_reqs: [],
+        crypto_calls: [],
+        secret_transforms: [],
+        exec_result: tm.ExecResult { code: .Some(0i32), stdout: "", stderr: "" },
+        exec_reqs: [],
+    }
+}
+
+priv service FakeCtl {
+    fn set_now(ms: u64)
+    fn sleeps() -> Vec<u64>
+    fn set_env(k: str, v: str)
+    fn set_env_secret(k: str, id: u64)
+    fn set_file(path: str, content: str)
+    fn set_dir(path: str, entries: Vec<tm.FsEntry>)
+    fn set_ini(path: str, doc: std.json.Value)
+    fn set_sealed_file(path: str, doc: std.json.Value)
+    fn set_secret_file(path: str, id: u64)
+    fn writes() -> Vec<(str, std.json.Value, Option<u64>)>
+    fn ini_calls() -> Vec<(str, Vec<str>)>
+    fn sealed_calls() -> Vec<(str, Vec<str>)>
+    fn push_http(status: u16, headers: Vec<(str, str)>, body: str)
+    fn push_http_err(code: str, message: str)
+    fn http_reqs() -> Vec<tm.HttpRequest>
+    fn crypto_calls() -> Vec<std.json.Value>
+    fn clear_crypto_calls()
+    fn secret_transforms() -> Vec<(u64, str)>
+    fn set_exec(code: i32, stdout: str, stderr: str)
+    fn exec_reqs() -> Vec<tm.ExecRequest>
+}
+
+priv fn fake_hex64(seed: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(seed))
+    std.enc.hex_str(digest)
+}
+
+priv layer FakeAwsCore: tm.Http, tm.Fs, tm.Env, tm.Crypto, tm.Process, tm.Clock, tm.Secrets, FakeCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> =
+        std.sync.Shared.new_mutex(fake_state_new())
+
+    // --- FakeCtl ---
+    fn set_now(ms: u64) { state.with_mutex { mut st => st.now_ms = ms } }
+    fn sleeps() -> Vec<u64> { state.with_mutex { mut st => st.sleeps.clone() } }
+    fn set_env(k: str, v: str) { state.with_mutex { mut st => st.env.insert(k.clone(), v.clone()) } }
+    fn set_env_secret(k: str, id: u64) { state.with_mutex { mut st => st.env_secrets.insert(k.clone(), id) } }
+    fn set_file(path: str, content: str) { state.with_mutex { mut st => st.files.insert(path.clone(), content.clone()) } }
+    fn set_dir(path: str, entries: Vec<tm.FsEntry>) { state.with_mutex { mut st => st.dirs.insert(path.clone(), entries.clone()) } }
+    fn set_ini(path: str, doc: std.json.Value) { state.with_mutex { mut st => st.ini_files.insert(path.clone(), doc.clone()) } }
+    fn set_sealed_file(path: str, doc: std.json.Value) { state.with_mutex { mut st => st.sealed_files.insert(path.clone(), doc.clone()) } }
+    fn set_secret_file(path: str, id: u64) { state.with_mutex { mut st => st.secret_files.insert(path.clone(), id) } }
+    fn writes() -> Vec<(str, std.json.Value, Option<u64>)> { state.with_mutex { mut st => st.writes.clone() } }
+    fn ini_calls() -> Vec<(str, Vec<str>)> { state.with_mutex { mut st => st.ini_calls.clone() } }
+    fn sealed_calls() -> Vec<(str, Vec<str>)> { state.with_mutex { mut st => st.sealed_calls.clone() } }
+    fn push_http(status: u16, headers: Vec<(str, str)>, body: str) {
+        state.with_mutex { mut st =>
+            st.http_queue.push(.Ok(tm.HttpResponse { status, headers: headers.clone(), body: tm.json_str(body) }))
+        }
+    }
+    fn push_http_err(code: str, message: str) {
+        state.with_mutex { mut st =>
+            st.http_queue.push(.Err(tm.DriverError.new(code, message)))
+        }
+    }
+    fn http_reqs() -> Vec<tm.HttpRequest> { state.with_mutex { mut st => st.http_reqs.clone() } }
+    fn crypto_calls() -> Vec<std.json.Value> { state.with_mutex { mut st => st.crypto_calls.clone() } }
+    fn clear_crypto_calls() { state.with_mutex { mut st => st.crypto_calls = [] } }
+    fn secret_transforms() -> Vec<(u64, str)> { state.with_mutex { mut st => st.secret_transforms.clone() } }
+    fn set_exec(code: i32, stdout: str, stderr: str) {
+        state.with_mutex { mut st =>
+            st.exec_result = tm.ExecResult { code: .Some(code), stdout: stdout.clone(), stderr: stderr.clone() }
+        }
+    }
+    fn exec_reqs() -> Vec<tm.ExecRequest> { state.with_mutex { mut st => st.exec_reqs.clone() } }
+
+    // --- tm.Secrets ---
+    fn join(_parts: Vec<tm.SecretPart>) -> u64 {
+        state.with_mutex { mut st =>
+            let id = st.next_secret
+            st.next_secret += 1u64
+            id
+        }
+    }
+    fn transform(id: u64, op: str) -> u64 {
+        state.with_mutex { mut st =>
+            st.secret_transforms.push((id, op.clone()))
+            let nid = st.next_secret
+            st.next_secret += 1u64
+            nid
+        }
+    }
+
+    // --- tm.Http ---
+    fn fetch(req: tm.HttpRequest) -> tm.HttpResponse fails { tm.DriverError } {
+        let item: Result<tm.HttpResponse, tm.DriverError> = state.with_mutex { mut st =>
+            st.http_reqs.push(req.clone())
+            if st.http_idx < st.http_queue.len() {
+                let r = st.http_queue[st.http_idx].clone()
+                st.http_idx += 1u64
+                r
+            } else {
+                .Err(tm.DriverError.new("unexpected_http", "no queued HTTP response for ${req.method} ${req.url.encode()}"))
+            }
+        }
+        match item {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+    }
+
+    // --- tm.Crypto ---
+    fn call(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        state.with_mutex { mut st => st.crypto_calls.push(req.clone()) }
+        let op = tm.json_get_str(req, "op") ?? ""
+        if op == "sha256" {
+            let data = tm.json_get_opt(req, "data") ?? tm.json_str("")
+            let seed = match data.as_str() { .Some(s) => s, .None => data.encode() }
+            tm.json_str(fake_hex64(seed))
+        } else if op == "sha1" {
+            let data = tm.json_get_str(req, "data") ?? ""
+            tm.json_str(str_slice(fake_hex64("sha1:$data"), 0u64, 40u64))
+        } else if op == "hmac_sha256" {
+            let seal = tm.json_get_bool(req, "seal") ?? false
+            if seal {
+                let id = state.with_mutex { mut st =>
+                    let cur = st.next_secret
+                    st.next_secret += 1u64
+                    cur
+                }
+                tm.json_obj([(r#"$secret"#, tm.json_u64(id))])
+            } else {
+                let key = tm.json_get_opt(req, "key") ?? tm.json_null()
+                let data = tm.json_get_str(req, "data") ?? ""
+                tm.json_str(fake_hex64("hmac:${key.encode()}:$data"))
+            }
+        } else if op == "random_bytes" {
+            let n = tm.json_get_u64(req, "len") ?? 4u64
+            let bs = Vec.zeroed_u8(n)
+            tm.json_str(std.enc.base64_str(bs, .Standard))
+        } else if op == "random_uuid" {
+            let seq = state.with_mutex { mut st =>
+                let c = st.uuid_seq
+                st.uuid_seq += 1u64
+                c
+            }
+            tm.json_str("00000000-0000-4000-8000-00000000000$seq")
+        } else {
+            fail tm.DriverError.new("unsupported_crypto", "unsupported op $op")
+        }
+    }
+
+    // --- tm.Fs ---
+    fn read(path: str) -> str fails { tm.DriverError } {
+        let found = state.with_mutex { mut st => st.files.lookup_str(path) }
+        match found {
+            .Some(s) => s,
+            .None => fail tm.DriverError.new("ENOENT", "missing $path"),
+        }
+    }
+    fn read_bytes(path: str) -> Vec<u8> fails { tm.DriverError } {
+        let found = state.with_mutex { mut st => st.files.lookup_str(path) }
+        match found {
+            .Some(s) => std.bytes.of_str(s),
+            .None => fail tm.DriverError.new("ENOENT", "missing $path"),
+        }
+    }
+    fn read_secret(path: str) -> tm.Secret fails { tm.DriverError } {
+        let found = state.with_mutex { mut st => st.secret_files.lookup_str(path) }
+        match found {
+            .Some(id) => tm.Secret.from_id(id),
+            .None => fail tm.DriverError.new("ENOENT", "missing secret $path"),
+        }
+    }
+    fn read_sealed(path: str, seal: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        let found = state.with_mutex { mut st =>
+            st.sealed_calls.push((path.clone(), seal.clone()))
+            st.sealed_files.lookup_str(path)
+        }
+        match found {
+            .Some(v) => v,
+            .None => fail tm.DriverError.new("ENOENT", "missing sealed $path"),
+        }
+    }
+    fn read_ini_sealed(path: str, secret_keys: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        let found = state.with_mutex { mut st =>
+            st.ini_calls.push((path.clone(), secret_keys.clone()))
+            st.ini_files.lookup_str(path)
+        }
+        match found {
+            .Some(v) => v,
+            .None => fail tm.DriverError.new("ENOENT", "missing ini $path"),
+        }
+    }
+    fn write(path: str, content: std.json.Value, mode: Option<u64>) fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.writes.push((path.clone(), content.clone(), mode))
+            if secret_id_of(content) is .Some(id) {
+                st.secret_files.insert(path.clone(), id)
+            } else if content.as_str() is .Some(s) {
+                st.files.insert(path.clone(), s)
+            } else {
+                st.files.insert(path.clone(), content.encode())
+            }
+        }
+    }
+    fn list(path: str) -> Vec<tm.FsEntry> fails { tm.DriverError } {
+        let found = state.with_mutex { mut st => st.dirs.lookup_str(path) }
+        match found {
+            .Some(es) => es,
+            .None => fail tm.DriverError.new("ENOENT", "missing dir $path"),
+        }
+    }
+    fn stat(path: str) -> tm.FsStat fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            if st.dirs.contains(path) {
+                tm.FsStat { exists: true, kind: .Directory, is_dir: true, size: 0u64, mode: 0o755u64 }
+            } else if st.files.lookup_str(path) is .Some(s) {
+                tm.FsStat { exists: true, kind: .File, is_dir: false, size: s.len(), mode: 0o644u64 }
+            } else if st.ini_files.contains(path) || st.sealed_files.contains(path) || st.secret_files.contains(path) {
+                tm.FsStat { exists: true, kind: .File, is_dir: false, size: 1u64, mode: 0o600u64 }
+            } else {
+                tm.FsStat { exists: false, kind: .Other, is_dir: false, size: 0u64, mode: 0u64 }
+            }
+        }
+    }
+    fn remove(path: str) fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            let _ = st.files.remove(path)
+        }
+    }
+
+    // --- tm.Env ---
+    fn get(name: str) -> Option<str> fails { tm.DriverError } {
+        state.with_mutex { mut st => st.env.lookup_str(name) }
+    }
+    fn get_secret(name: str) -> Option<tm.Secret> fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            match st.env_secrets.lookup_str(name) {
+                .Some(id) => .Some(tm.Secret.from_id(id)),
+                .None => .None,
+            }
+        }
+    }
+
+    // --- tm.Process ---
+    fn exec(req: tm.ExecRequest) -> tm.ExecResult fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.exec_reqs.push(req.clone())
+            st.exec_result.clone()
+        }
+    }
+
+    // --- tm.Clock ---
+    fn now_ms() -> u64 fails { tm.DriverError } {
+        state.with_mutex { mut st => st.now_ms }
+    }
+    fn sleep_ms(ms: u64) fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.sleeps.push(ms)
+            st.now_ms += ms
+        }
+    }
+}
+
+priv struct FakeZipState {
+    reply: std.json.Value
+    reqs: Vec<std.json.Value>
+}
+
+priv service FakeZipCtl {
+    fn set_reply(v: std.json.Value)
+    fn reqs() -> Vec<std.json.Value>
+}
+
+priv layer FakeZip: tm.Zip, FakeZipCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeZipState>> =
+        std.sync.Shared.new_mutex(FakeZipState {
+            reply: make_bytes_wire("UEsDBBQ="),
+            reqs: [],
+        })
+
+    fn set_reply(v: std.json.Value) { state.with_mutex { mut st => st.reply = v.clone() } }
+    fn reqs() -> Vec<std.json.Value> { state.with_mutex { mut st => st.reqs.clone() } }
+
+    fn create(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.reqs.push(req.clone())
+            st.reply.clone()
+        }
+    }
+    fn read(_req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        tm.json_obj([("entries", tm.json_list([]))])
+    }
+}
+
+priv layer FakeAws = { FakeAwsCore, FakeZip }
+
+priv fn jp(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn find_hdr(headers: Vec<(str, std.json.Value)>, name: str) -> Option<std.json.Value> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn sts_whoami_json(account: str, arn: str) -> str {
+    "{\"GetCallerIdentityResponse\":{\"GetCallerIdentityResult\":{\"Account\":\"$account\",\"Arn\":\"$arn\",\"UserId\":\"AIDA123\"}}}"
+}
+
+priv fn seed_env_creds() needs { FakeCtl } {
+    FakeCtl.set_env("HOME", "/home/test")
+    FakeCtl.set_env("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+    FakeCtl.set_env_secret("AWS_SECRET_ACCESS_KEY", 7u64)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "manifest, caps, and handle dispatch" {
+    let m = manifest()
+    assert j_str_field(m, "name") == .Some("aws")
+    assert j_u64_field(m, "contract") == .Some(1u64)
+    assert caps().len() == 7u64
+    provide { FakeAws } {
+        let hm = handle(jp(r#"{"fn":"manifest"}"#)?)?
+        assert j_str_field(hm, "ctx") == .Some("aws:{account}/{region}")
+        let bad = try handle(jp(r#"{"fn":"nope"}"#)?)
+        if bad is .Err(e) {
+            assert e.code == "unknown_fn"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "plan is pure and uses plandata for outputs and destroy-first" {
+    // Unknown type -> {}
+    assert plan(jp(r#"{"type":"aws.nope.Thing","prior":null,"props":{}}"#)?).len() == 0u64
+
+    // Known name prop surfaced as output on create (prior: null)
+    let c = plan(jp(r#"{
+        "type": "aws.alb.LoadBalancer",
+        "prior": null,
+        "props": { "name": "web-lb", "internal": false }
+    }"#)?)
+    assert j_str_field(j_get(c, "outputs") ?? empty_obj(), "name") == .Some("web-lb")
+    assert !j_has(c, "order")
+
+    // Changing a replace prop while keeping fixed name -> destroy-first
+    let r = plan(jp(r#"{
+        "type": "aws.alb.LoadBalancer",
+        "prior": { "inputs": { "name": "web-lb", "internal": false } },
+        "props": { "name": "web-lb", "internal": true }
+    }"#)?)
+    assert j_str_field(r, "order") == .Some("destroy-first")
+
+    // Changing the fixed name itself -> no destroy-first
+    let rn = plan(jp(r#"{
+        "type": "aws.alb.LoadBalancer",
+        "prior": { "inputs": { "name": "web-lb-1", "internal": false } },
+        "props": { "name": "web-lb-2", "internal": true }
+    }"#)?)
+    assert !j_has(rn, "order")
+
+    // Pending $ref marker on replace prop does not trigger forced replace yet
+    let rp = plan(jp(r#"{
+        "type": "aws.alb.LoadBalancer",
+        "prior": { "inputs": { "name": "web-lb", "internal": false } },
+        "props": { "name": "web-lb", "internal": { "$ref": 42 } }
+    }"#)?)
+    assert !j_has(rp, "order")
+
+    // Composite id staying the same while another replace prop changes -> destroy-first
+    let idr = plan(jp(r#"{
+        "type": "aws.accessanalyzer.Analyzer",
+        "prior": { "inputs": { "analyzerName": "main", "type": "ACCOUNT" } },
+        "props": { "analyzerName": "main", "type": "ORGANIZATION" }
+    }"#)?)
+    assert j_str_field(idr, "order") == .Some("destroy-first")
+}
+
+test "sigv4 uri_encode, canonical_path, canonical_query, and utc timestamps" {
+    assert uri_encode("a b/c~d-e_f.g!*", false) == "a%20b%2Fc~d-e_f.g%21%2A"
+    assert uri_encode("a b/c", true) == "a%20b/c"
+    assert canonical_path("/a/b/../c/./my%20file", "iam") == "/a/c/my%2520file"
+    assert canonical_path("/bucket/a//b/my%20file", "s3") == "/bucket/a//b/my%20file"
+    assert canonical_query([("b", "2"), ("a", "z"), ("a", "a b")]) == "a=a%20b&a=z&b=2"
+
+    // 2015-08-30T12:36:00Z = 1440938160000 ms (AWS SigV4 test suite timestamp)
+    let (amz, date) = format_amz_stamp(1_440_938_160_000u64)
+    assert amz == "20150830T123600Z"
+    assert date == "20150830"
+    assert format_iso_ms(1_440_938_160_000i64, true) == "2015-08-30T12:36:00Z"
+    assert format_iso_ms(1_440_938_160_250i64, false) == "2015-08-30T12:36:00.250Z"
+    assert format_http_date_ms(1_445_412_480_000i64) == "Wed, 21 Oct 2015 07:28:00 GMT"
+    assert parse_date_ms("2015-08-30T12:36:00Z") == .Some(1_440_938_160_000i64)
+    assert parse_date_ms("2015-08-30T14:36:00+02:00") == .Some(1_440_938_160_000i64)
+    assert parse_date_ms("Wed, 21 Oct 2015 07:28:00 GMT") == .Some(1_445_412_480_000i64)
+}
+
+test "sigv4 uses chained hmac_sha256_sealed, secret session token in $join, and sha256_value on $json body" {
+    provide { FakeAws } {
+        let creds = Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            secret_access_key: tm.Secret.from_id(7u64).to_wire(),
+            session_token: .Some(tm.Secret.from_id(8u64).to_wire()),
+        }
+        let body = encode_json_body(jp(r#"{"SecretString":{"$secret":99}}"#)?)
+        assert j_has(body, r#"$json"#)
+
+        let hdrs = sign_request(
+            SignRequest {
+                method: "POST",
+                url: "https://secretsmanager.us-east-1.amazonaws.com:443/?b=1&a=2",
+                headers: [("Content-Type", j_str("application/x-amz-json-1.1")), ("X-Custom", j_str("  hi   there "))],
+                body,
+            },
+            creds,
+            SignOptions { aws_region: "us-east-1", service: "secretsmanager", now_ms: .Some(1_440_938_160_000u64) },
+        )?
+
+        assert (find_hdr(hdrs, "host") ?? j_null()).as_str() == .Some("secretsmanager.us-east-1.amazonaws.com")
+        assert (find_hdr(hdrs, "x-amz-date") ?? j_null()).as_str() == .Some("20150830T123600Z")
+        assert secret_id_of(find_hdr(hdrs, "x-amz-security-token") ?? j_null()) == .Some(8u64)
+        let auth = (find_hdr(hdrs, "authorization") ?? j_null()).as_str() ?? ""
+        assert auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20150830/us-east-1/secretsmanager/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-custom, Signature=")
+
+        let calls = FakeCtl.crypto_calls()
+        // 0: payload sha256_value, 1: canonical sha256_value, 2..5: 4 sealed HMACs, 6: final HMAC
+        assert calls.len() == 7u64
+        assert j_str_field(calls[0u64], "op") == .Some("sha256")
+        assert j_bool_field(calls[0u64], "seal") == .Some(false)
+        assert j_has(j_get(calls[0u64], "data") ?? j_null(), r#"$json"#)
+
+        assert j_str_field(calls[1u64], "op") == .Some("sha256")
+        let canon_data = j_get(calls[1u64], "data") ?? j_null()
+        assert j_has(canon_data, r#"$join"#)
+        assert canon_data.encode().contains(r#"{"$secret":8}"#)
+        assert canon_data.encode().contains("x-custom:hi there")
+
+        // kDate uses {"$join": ["AWS4", {"$secret": 7}]}
+        let k_secret = j_get(calls[2u64], "key") ?? j_null()
+        assert k_secret.encode() == r#"{"$join":["AWS4",{"$secret":7}]}"#
+        assert j_bool_field(calls[2u64], "seal") == .Some(true)
+        assert j_str_field(calls[2u64], "data") == .Some("20150830")
+        assert j_bool_field(calls[3u64], "seal") == .Some(true)
+        assert j_str_field(calls[3u64], "data") == .Some("us-east-1")
+        assert j_bool_field(calls[4u64], "seal") == .Some(true)
+        assert j_str_field(calls[4u64], "data") == .Some("secretsmanager")
+        assert j_bool_field(calls[5u64], "seal") == .Some(true)
+        assert j_str_field(calls[5u64], "data") == .Some("aws4_request")
+        // Final signature uses kSigning secret handle and is NOT sealed
+        assert j_str_field(calls[6u64], "op") == .Some("hmac_sha256")
+        assert !j_has(calls[6u64], "seal")
+        assert secret_id_of(j_get(calls[6u64], "key") ?? j_null()) is .Some(_)
+    }
+}
+
+test "credentials: env, INI read_ini_sealed, and credential_process with seal" {
+    // 1. Env
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.set_env_secret("AWS_SESSION_TOKEN", 8u64)
+        let .Some(c) = from_environment()? else { assert false; return }
+        assert c.access_key_id == "AKIAIOSFODNN7EXAMPLE"
+        assert secret_id_of(c.secret_access_key) == .Some(7u64)
+        assert secret_id_of(c.session_token ?? j_null()) == .Some(8u64)
+    }
+
+    // 2. INI via read_ini_sealed
+    provide { FakeAws } {
+        FakeCtl.set_env("HOME", "/home/test")
+        FakeCtl.set_env("AWS_PROFILE", "work")
+        FakeCtl.set_ini("/home/test/.aws/config", jp(r#"{
+            "profile work": { "region": "us-west-2" }
+        }"#)?)
+        FakeCtl.set_ini("/home/test/.aws/credentials", jp(r#"{
+            "work": {
+                "aws_access_key_id": "AKIAWORK",
+                "aws_secret_access_key": { "$secret": 21 },
+                "aws_session_token": { "$secret": 22 }
+            }
+        }"#)?)
+        FakeCtl.push_http(200u16, [], sts_whoami_json("111122223333", "arn:aws:iam::111122223333:user/dev"))
+        let sel = select_identity(jp(r#"{"region":"us-west-2"}"#)?)?
+        assert j_str_field(sel.identity, "account") == .Some("111122223333")
+        assert sel.via == "profile work (AWS_PROFILE)"
+        let .Some(creds) = sel.credentials else { assert false; return }
+        assert secret_id_of(creds.secret_access_key) == .Some(21u64)
+        assert secret_id_of(creds.session_token ?? j_null()) == .Some(22u64)
+        let ic = FakeCtl.ini_calls()
+        assert ic.len() == 2u64
+        assert ic[0u64].1.contains("aws_secret_access_key")
+        assert ic[0u64].1.contains("aws_session_token")
+    }
+
+    // 3. credential_process with seal
+    provide { FakeAws } {
+        FakeCtl.set_env("HOME", "/home/test")
+        FakeCtl.set_env("AWS_PROFILE", "proc")
+        FakeCtl.set_ini("/home/test/.aws/config", jp(r#"{
+            "profile proc": { "credential_process": "my-cred-helper --json" }
+        }"#)?)
+        FakeCtl.set_exec(0i32, r#"{"Version":1,"AccessKeyId":"ASIAPROC","SecretAccessKey":{"$secret":31},"SessionToken":{"$secret":32},"Expiration":"2026-12-11T05:00:00Z"}"#, "")
+        FakeCtl.push_http(200u16, [], sts_whoami_json("444455556666", "arn:aws:iam::444455556666:user/proc"))
+        let sel = select_identity(jp(r#"{"region":"us-east-1"}"#)?)?
+        let .Some(creds) = sel.credentials else { assert false; return }
+        assert creds.access_key_id == "ASIAPROC"
+        assert secret_id_of(creds.secret_access_key) == .Some(31u64)
+        let ereqs = FakeCtl.exec_reqs()
+        assert ereqs.len() == 1u64
+        assert ereqs[0u64].seal.contains(r#"$.SecretAccessKey"#)
+        assert ereqs[0u64].seal.contains(r#"$.SessionToken"#)
+    }
+}
+
+test "credentials: SSO cache via sha1 + read_sealed, portal fetch, and 0600 cache hit" {
+    provide { FakeAws } {
+        FakeCtl.set_env("HOME", "/home/test")
+        FakeCtl.set_env("AWS_PROFILE", "sso-dev")
+        FakeCtl.set_ini("/home/test/.aws/config", jp(r#"{
+            "sso-session corp": {
+                "sso_start_url": "https://corp.awsapps.com/start",
+                "sso_region": "us-east-1"
+            },
+            "profile sso-dev": {
+                "sso_session": "corp",
+                "sso_account_id": "123456789012",
+                "sso_role_name": "Admin"
+            }
+        }"#)?)
+        let key_hash = str_slice(fake_hex64("sha1:corp"), 0u64, 40u64)
+        FakeCtl.set_sealed_file("/home/test/.aws/sso/cache/$key_hash.json", jp(r#"{
+            "accessToken": { "$secret": 55 },
+            "expiresAt": "2026-12-11T08:00:00Z",
+            "region": "us-east-1"
+        }"#)?)
+        // Portal response + STS GetCallerIdentity
+        FakeCtl.push_http(200u16, [], r#"{"roleCredentials":{"accessKeyId":"ASIASSO","secretAccessKey":{"$secret":61},"sessionToken":{"$secret":62},"expiration":1796963901000}}"#)
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:sts::123456789012:assumed-role/Admin/dax"))
+
+        let sel = select_identity(jp(r#"{"region":"us-east-1","account":"123456789012"}"#)?)?
+        let .Some(creds) = sel.credentials else { assert false; return }
+        assert creds.access_key_id == "ASIASSO"
+        assert secret_id_of(creds.secret_access_key) == .Some(61u64)
+
+        let sc = FakeCtl.sealed_calls()
+        assert sc.len() == 1u64
+        assert sc[0u64].1.contains(r#"$.accessToken"#)
+
+        let reqs = FakeCtl.http_reqs()
+        assert reqs.len() == 2u64
+        assert secret_id_of(find_hdr(reqs[0u64].headers, "x-amz-sso_bearer_token") ?? j_null()) == .Some(55u64)
+        assert reqs[0u64].seal.contains(r#"$.roleCredentials.secretAccessKey"#)
+        assert reqs[0u64].seal.contains(r#"$.roleCredentials.sessionToken"#)
+
+        // Cache wrote .secret, .token, .json with mode 0o600
+        let ws = FakeCtl.writes()
+        assert ws.len() == 3u64
+        for w in ws {
+            assert w.2 == .Some(0o600u64)
+        }
+
+        // Second call hits cache (only 1 more HTTP request for STS GetCallerIdentity, no portal call)
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:sts::123456789012:assumed-role/Admin/dax"))
+        let sel2 = select_identity(jp(r#"{"region":"us-east-1","account":"123456789012"}"#)?)?
+        assert (sel2.credentials is .Some(_))
+        assert FakeCtl.http_reqs().len() == 3u64
+    }
+
+    // Expired SSO token -> E_LOGIN_REQUIRED
+    provide { FakeAws } {
+        FakeCtl.set_env("HOME", "/home/test")
+        FakeCtl.set_env("AWS_PROFILE", "sso-exp")
+        FakeCtl.set_ini("/home/test/.aws/config", jp(r#"{
+            "profile sso-exp": {
+                "sso_start_url": "https://corp.awsapps.com/start",
+                "sso_region": "us-east-1",
+                "sso_account_id": "123456789012",
+                "sso_role_name": "Admin"
+            }
+        }"#)?)
+        let key_hash = str_slice(fake_hex64("sha1:https://corp.awsapps.com/start"), 0u64, 40u64)
+        FakeCtl.set_sealed_file("/home/test/.aws/sso/cache/$key_hash.json", jp(r#"{
+            "accessToken": { "$secret": 55 },
+            "expiresAt": "2020-01-01T00:00:00Z"
+        }"#)?)
+        let res = try select_identity(jp(r#"{"region":"us-east-1"}"#)?)
+        if res is .Err(e) {
+            assert e.code == "E_LOGIN_REQUIRED"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "credentials: web identity and STS AssumeRole" {
+    // Web identity
+    provide { FakeAws } {
+        FakeCtl.set_env("HOME", "/home/test")
+        FakeCtl.set_env("AWS_ROLE_ARN", "arn:aws:iam::999988887777:role/ci")
+        FakeCtl.set_env("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/token")
+        FakeCtl.set_secret_file("/var/run/token", 77u64)
+        FakeCtl.push_http(200u16, [], r#"{"AssumeRoleWithWebIdentityResponse":{"AssumeRoleWithWebIdentityResult":{"Credentials":{"AccessKeyId":"ASIAWEB","SecretAccessKey":{"$secret":78},"SessionToken":{"$secret":79},"Expiration":"2026-12-11T05:00:00Z"}}}}"#)
+        FakeCtl.push_http(200u16, [], sts_whoami_json("999988887777", "arn:aws:sts::999988887777:assumed-role/ci/thermite"))
+        let sel = select_identity(jp(r#"{"region":"us-east-1"}"#)?)?
+        assert j_str_field(sel.identity, "account") == .Some("999988887777")
+        let reqs = FakeCtl.http_reqs()
+        // Unsigned STS call with WebIdentityToken spliced via $join
+        assert find_hdr(reqs[0u64].headers, "authorization") is .None
+        let b = reqs[0u64].body ?? j_null()
+        assert j_has(b, r#"$join"#)
+        assert b.encode().contains(r#"{"$secret":77}"#)
+        assert reqs[0u64].seal.contains(r#"$.AssumeRoleWithWebIdentityResponse.AssumeRoleWithWebIdentityResult.Credentials.SecretAccessKey"#)
+    }
+
+    // STS AssumeRole from config.role
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(200u16, [], r#"{"AssumeRoleResponse":{"AssumeRoleResult":{"Credentials":{"AccessKeyId":"ASIAROLE","SecretAccessKey":{"$secret":88},"SessionToken":{"$secret":89},"Expiration":1796963901}}}}"#)
+        FakeCtl.push_http(200u16, [], sts_whoami_json("222233334444", "arn:aws:sts::222233334444:assumed-role/deploy/thermite"))
+        let sel = select_identity(jp(r#"{"region":"us-east-1","role":"arn:aws:iam::222233334444:role/deploy","externalId":"ext-1"}"#)?)?
+        assert sel.via.contains("assuming arn:aws:iam::222233334444:role/deploy")
+        let reqs = FakeCtl.http_reqs()
+        assert find_hdr(reqs[0u64].headers, "authorization") is .Some(_)
+        assert (reqs[0u64].body ?? j_null()).encode().contains("ExternalId=ext-1")
+        assert reqs[0u64].seal.contains(r#"$.AssumeRoleResponse.AssumeRoleResult.Credentials.SecretAccessKey"#)
+    }
+}
+
+test "xml parse, unescape, CDATA, build, and secret-safe xml_escape" {
+    assert unescape_xml("a &lt; b &amp; &#65; &#x42; &quot;x&apos;") == "a < b & A B \"x'"
+    assert escape_xml("<a&\"'>") == "&lt;a&amp;&quot;&apos;&gt;"
+    let doc = r#"<?xml version="1.0"?><!-- hi --><ns:Root id="1"><Name>foo &amp; bar</Name><Raw><![CDATA[<tag>]]></Raw><item>x</item><Empty/></ns:Root>"#
+    let .Some(root) = parse_xml(doc)? else { assert false; return }
+    assert root.name == "Root"
+    assert xml_text_of(root, "Name") == .Some("foo & bar")
+    assert xml_text_of(root, "Raw") == .Some("<tag>")
+    let flat = xml_plain_of(root)
+    assert (j_get(flat, "item") ?? j_null()).is_array()
+    assert build_xml("Tag", jp(r#"{"Key":"a","Value":"1<2"}"#)?, .Some("http://example.com")) == r#"<Tag xmlns="http://example.com"><Key>a</Key><Value>1&lt;2</Value></Tag>"#
+
+    provide { FakeAws } {
+        let shapes = jp(r#"{"Cfg":{"t":"s","m":{"Token":{"s":"S"},"Name":{"s":"S"}}}}"#)?
+        let wire = smithy_xml_of(shapes, .Some("Cfg"), jp(r#"{"Name":"a&b","Token":{"$secret":42}}"#)?, "Cfg", .None)
+        assert j_has(wire, r#"$join"#)
+        assert wire.encode().contains("a&amp;b")
+        let tf = FakeCtl.secret_transforms()
+        assert tf.len() == 1u64
+        assert tf[0u64].0 == 42u64
+        assert tf[0u64].1 == "xml_escape"
+    }
+}
+
+test "smithy protocols: awsJson1_1, restJson1, restXml (checksum + s3 host), awsQuery, ec2Query" {
+    provide { FakeAws } {
+        let api = Api {
+            aws_region: "us-east-1",
+            account: .Some("123456789012"),
+            via: "test",
+            credentials: Credentials { access_key_id: "AKIA", secret_access_key: tm.Secret.from_id(1u64).to_wire() },
+        }
+
+        // 1. restJson1 with label, query, header, body, and apigateway accept header
+        let rj_svc = jp(r#"{"k":"apigateway","p":"restJson1","e":"apigateway","g":"apigateway","id":"API_GATEWAY"}"#)?
+        let rj_op = jp(r#"{"n":"UpdateItem","i":"In","o":"Out","h":{"m":"PUT","u":"/items/{id}?mode=fast"}}"#)?
+        let rj_shapes = jp(r#"{
+            "In":{"t":"s","m":{
+                "Id":{"s":"S","l":"label","n":"id"},
+                "Dry":{"s":"B","l":"query","n":"dry"},
+                "Tag":{"s":"S","l":"header","n":"x-tag"},
+                "Title":{"s":"S","j":"title"}
+            }},
+            "Out":{"t":"s","m":{
+                "ETag":{"s":"S","l":"header","n":"etag"},
+                "Count":{"s":"N","j":"count"}
+            }}
+        }"#)?
+        FakeCtl.push_http(200u16, [("ETag", "v1")], r#"{"count":3}"#)
+        let rj_out = invoke(api, rj_svc, rj_op, rj_shapes, jp(r#"{"Id":"a/b","Dry":true,"Tag":"t1","Title":"hi"}"#)?, SendOptions {})?
+        assert j_str_field(rj_out, "ETag") == .Some("v1")
+        assert j_u64_field(rj_out, "Count") == .Some(3u64)
+        let r0 = FakeCtl.http_reqs()[0u64]
+        assert r0.url.as_str() == .Some("https://apigateway.us-east-1.amazonaws.com/items/a%2Fb?mode=fast&dry=true")
+        assert (find_hdr(r0.headers, "accept") ?? j_null()).as_str() == .Some("application/json")
+        assert (r0.body ?? j_null()).as_str() == .Some(r#"{"title":"hi"}"#)
+
+        // 2. restXml with S3 virtual-hosted bucket + op.ck == 1 (x-amz-checksum-sha256)
+        let s3_svc = jp(r#"{"k":"s3","p":"restXml","e":"s3","g":"s3","id":"S3","ns":"http://s3.amazonaws.com/doc/2006-03-01/"}"#)?
+        let s3_op = jp(r#"{"n":"PutBucketVersioning","i":"In","o":null,"ck":1,"h":{"m":"PUT","u":"/{Bucket}?versioning"}}"#)?
+        let s3_shapes = jp(r#"{
+            "In":{"t":"s","m":{
+                "Bucket":{"s":"S","l":"label","n":"Bucket"},
+                "VersioningConfiguration":{"s":"VC","l":"payload","x":"VersioningConfiguration"}
+            }},
+            "VC":{"t":"s","m":{"Status":{"s":"S"}}}
+        }"#)?
+        FakeCtl.push_http(200u16, [], "")
+        let _ = invoke(api, s3_svc, s3_op, s3_shapes, jp(r#"{"Bucket":"my-bkt","VersioningConfiguration":{"Status":"Enabled"}}"#)?, SendOptions {})?
+        let r1 = FakeCtl.http_reqs()[1u64]
+        assert r1.url.as_str() == .Some("https://my-bkt.s3.us-east-1.amazonaws.com/?versioning")
+        assert (find_hdr(r1.headers, "x-amz-sdk-checksum-algorithm") ?? j_null()).as_str() == .Some("SHA256")
+        assert find_hdr(r1.headers, "x-amz-checksum-sha256") is .Some(_)
+        assert find_hdr(r1.headers, "x-amz-content-sha256") is .Some(_)
+
+        // 3. awsQuery (form encoded, JSON response)
+        let q_svc = jp(r#"{"k":"iam","p":"awsQuery","e":"iam","g":"iam","v":"2010-05-08","id":"IAM","gl":"https://iam.amazonaws.com","gr":"us-east-1"}"#)?
+        let q_op = jp(r#"{"n":"CreateUser","i":"In","o":"Out"}"#)?
+        let q_shapes = jp(r#"{
+            "In":{"t":"s","m":{"UserName":{"s":"S"},"Tags":{"s":"TagList"}}},
+            "TagList":{"t":"l","i":"Tag"},
+            "Tag":{"t":"s","m":{"Key":{"s":"S"},"Value":{"s":"S"}}},
+            "Out":{"t":"s","m":{"User":{"s":"User"}}},
+            "User":{"t":"s","m":{"UserName":{"s":"S"},"Arn":{"s":"S"}}}
+        }"#)?
+        FakeCtl.push_http(200u16, [], r#"{"CreateUserResponse":{"CreateUserResult":{"User":{"UserName":"alice","Arn":"arn:aws:iam::123:user/alice"}}}}"#)
+        let q_out = invoke(api, q_svc, q_op, q_shapes, jp(r#"{"UserName":"alice","Tags":[{"Key":"env","Value":"dev"}]}"#)?, SendOptions {})?
+        assert j_str_field(j_get(q_out, "User") ?? j_null(), "UserName") == .Some("alice")
+        let r2 = FakeCtl.http_reqs()[2u64]
+        let r2b = (r2.body ?? j_null()).as_str() ?? ""
+        assert r2b.contains("Action=CreateUser")
+        assert r2b.contains("Tags.member.1.Key=env")
+
+        // 4. ec2Query (capitalized query names, XML response)
+        let ec2_svc = jp(r#"{"k":"ec2","p":"ec2Query","e":"ec2","g":"ec2","v":"2016-11-15","id":"EC2"}"#)?
+        let ec2_op = jp(r#"{"n":"DescribeVpcs","i":"In","o":"Out"}"#)?
+        let ec2_shapes = jp(r#"{
+            "In":{"t":"s","m":{"VpcIds":{"s":"Ids","x":"VpcId"}}},
+            "Ids":{"t":"l","i":"S"},
+            "Out":{"t":"s","m":{"Vpcs":{"s":"VpcList","x":"vpcSet"}}},
+            "VpcList":{"t":"l","i":"Vpc","x":"item"},
+            "Vpc":{"t":"s","m":{"VpcId":{"s":"S","x":"vpcId"},"IsDefault":{"s":"B","x":"isDefault"}}}
+        }"#)?
+        FakeCtl.push_http(200u16, [], r#"<DescribeVpcsResponse><vpcSet><item><vpcId>vpc-1</vpcId><isDefault>true</isDefault></item></vpcSet></DescribeVpcsResponse>"#)
+        let ec2_out = invoke(api, ec2_svc, ec2_op, ec2_shapes, jp(r#"{"VpcIds":["vpc-1"]}"#)?, SendOptions {})?
+        let vpcs = j_items(j_get(ec2_out, "Vpcs") ?? empty_list())
+        assert vpcs.len() == 1u64
+        assert j_str_field(vpcs[0u64], "VpcId") == .Some("vpc-1")
+        assert j_bool_field(vpcs[0u64], "IsDefault") == .Some(true)
+        let r3b = (FakeCtl.http_reqs()[3u64].body ?? j_null()).as_str() ?? ""
+        assert r3b.contains("VpcId.1=vpc-1")
+    }
+}
+
+test "identity: wrong account, rejected credentials, and no credentials" {
+    // No credentials -> E_NO_CREDENTIALS
+    provide { FakeAws } {
+        FakeCtl.set_env("HOME", "/home/empty")
+        let res = try caller_identity(jp(r#"{"config":{"region":"us-east-1"}}"#)?)
+        if res is .Err(e) { assert e.code == "E_NO_CREDENTIALS" } else { assert false }
+    }
+
+    // Wrong account -> caller_identity reports landed account; connect fails E_WRONG_ACCOUNT
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(200u16, [], sts_whoami_json("111111111111", "arn:aws:iam::111111111111:user/a"))
+        let id = caller_identity(jp(r#"{"config":{"region":"us-east-1","account":"222222222222"}}"#)?)?
+        assert j_str_field(id, "account") == .Some("111111111111")
+
+        FakeCtl.push_http(200u16, [], sts_whoami_json("111111111111", "arn:aws:iam::111111111111:user/a"))
+        let conn = try connect(jp(r#"{"region":"us-east-1","account":"222222222222"}"#)?)
+        if conn is .Err(e) { assert e.code == "E_WRONG_ACCOUNT" } else { assert false }
+    }
+
+    // Rejected -> E_CREDENTIALS_REJECTED
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(403u16, [], r#"{"Error":{"Code":"InvalidClientTokenId","Message":"bad key"}}"#)
+        let res = try caller_identity(jp(r#"{"config":{"region":"us-east-1"}}"#)?)
+        if res is .Err(e) { assert e.code == "E_CREDENTIALS_REJECTED" } else { assert false }
+    }
+}
+
+test "reads: secretsmanager.getSecretVersion returns sealed secretString and null on NotFound" {
+    let def_json = r#"{
+        "driver": {
+            "generic": true,
+            "service": {"k":"secrets-manager","p":"awsJson1_1","e":"secretsmanager","g":"secretsmanager","v":"2017-10-17","id":"SECRETS_MANAGER","t":"secretsmanager"},
+            "ops": {"GetSecretValue":{"n":"GetSecretValue","i":"Req","o":"Resp"}},
+            "shapes": {
+                "Req":{"t":"s","m":{"SecretId":{"s":"S"}}},
+                "Resp":{"t":"s","m":{"ARN":{"s":"S"},"Name":{"s":"S"},"VersionId":{"s":"S"},"SecretString":{"s":"S"}}}
+            },
+            "call": {
+                "op": "GetSecretValue",
+                "in": {"SecretId": "secretId"},
+                "seal": ["$.SecretString"],
+                "result": {"arn":"ARN","name":"Name","secretString":"SecretString","version":"VersionId"}
+            },
+            "missing": ["ResourceNotFoundException"]
+        }
+    }"#
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(200u16, [], r#"{"ARN":"arn:aws:secretsmanager:us-east-1:123:secret:db","Name":"db","VersionId":"v1","SecretString":{"$secret":900}}"#)
+        let inp = tm.json_obj([
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("args", jp(r#"{"secretId":"db"}"#)?),
+            ("def", jp(def_json)?),
+        ])
+        let out = handle(tm.json_obj([("fn", j_str("aws.secretsmanager.getSecretVersion")), ("input", inp.clone())]))?
+        assert j_str_field(out, "name") == .Some("db")
+        assert secret_id_of(j_get(out, "secretString") ?? j_null()) == .Some(900u64)
+        let sm_req = FakeCtl.http_reqs()[1u64]
+        assert sm_req.seal.contains(r#"$.SecretString"#)
+        assert (find_hdr(sm_req.headers, "x-amz-target") ?? j_null()).as_str() == .Some("secretsmanager.GetSecretValue")
+
+        // Missing -> null
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(400u16, [], r#"{"__type":"ResourceNotFoundException","Message":"nope"}"#)
+        let miss = query(inp)?
+        assert miss.is_null()
+    }
+}
+
+test "generic CRUD, E_OWNED, E_RESOURCE_GONE, waiters, retries, tags, and error mapping" {
+    let def_json = r#"{
+        "props": {
+            "name": {"type":"string"},
+            "description": {"type":"string"},
+            "tags": {"type":{"map":"string"}}
+        },
+        "outputs": {
+            "arn": {"type":"string"},
+            "name": {"type":"string"}
+        },
+        "driver": {
+            "generic": true,
+            "service": {"k":"demo","p":"awsJson1_1","e":"demo","g":"demo","v":"2020-01-01","id":"DEMO","t":"Demo"},
+            "ops": {
+                "Create":{"n":"Create","i":"CreateIn","o":"ItemOut"},
+                "Get":{"n":"Get","i":"NameIn","o":"ItemOut"},
+                "Update":{"n":"Update","i":"UpdateIn","o":"ItemOut"},
+                "Delete":{"n":"Delete","i":"NameIn","o":null},
+                "Tag":{"n":"Tag","i":"TagIn","o":null},
+                "Untag":{"n":"Untag","i":"UntagIn","o":null}
+            },
+            "shapes": {
+                "NameIn":{"t":"s","m":{"Name":{"s":"S"}}},
+                "CreateIn":{"t":"s","m":{"Name":{"s":"S"},"Description":{"s":"S"},"ClientToken":{"s":"S","it":1}}},
+                "UpdateIn":{"t":"s","m":{"Name":{"s":"S"},"Description":{"s":"S"}}},
+                "ItemOut":{"t":"s","m":{"Name":{"s":"S"},"Arn":{"s":"S"},"Description":{"s":"S"},"Status":{"s":"S"},"Tags":{"s":"TagMap"}}},
+                "TagMap":{"t":"m","k":"S","v":"S"},
+                "TagIn":{"t":"s","m":{"Name":{"s":"S"},"Tags":{"s":"TagMap"}}},
+                "UntagIn":{"t":"s","m":{"Name":{"s":"S"},"Keys":{"s":"StrList"}}},
+                "StrList":{"t":"l","i":"S"}
+            },
+            "id": ["$name"],
+            "name": "name",
+            "props": {},
+            "create": {
+                "op": "Create",
+                "in": {"Name":"$name","Description":"description"},
+                "retry": [{"code":"InvalidParameterValueException","message":"role","timeoutMs":10000}]
+            },
+            "read": {
+                "op": "Get",
+                "in": {"Name":"$id.0"},
+                "props": {"name":"Name","description":"Description","tags":"Tags"},
+                "outputs": {"arn":"Arn","name":"Name"}
+            },
+            "update": [
+                {"props":["description"],"op":"Update","in":{"Name":"$id.0","Description":"description"}}
+            ],
+            "tags": {
+                "onCreate": false,
+                "tag": {"op":"Tag","in":{"Name":"$id.0","Tags":"$tags"}},
+                "untag": {"op":"Untag","in":{"Name":"$id.0","Keys":"$untag"}}
+            },
+            "delete": {"op":"Delete","in":{"Name":"$id.0"}},
+            "waiters": {
+                "create": {
+                    "op": "Get",
+                    "in": {"Name":"$id.0"},
+                    "minDelay": 1,
+                    "maxDelay": 4,
+                    "timeoutMs": 30000,
+                    "acceptors": [
+                        {"state":"success","matcher":{"output":{"path":"Status","comparator":"stringEquals","expected":"ACTIVE"}}},
+                        {"state":"failure","matcher":{"output":{"path":"Status","comparator":"stringEquals","expected":"FAILED"}}}
+                    ]
+                }
+            },
+            "missing": ["ResourceNotFoundException"]
+        }
+    }"#
+    let def = jp(def_json)?
+
+    // 1. Create with section retry (same idempotency token!), throttle retry, waiter (CREATING -> ACTIVE), and onCreate:false tags
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        // pre-create read -> 404
+        FakeCtl.push_http(404u16, [], r#"{"__type":"ResourceNotFoundException","Message":"no"}"#)
+        // create attempt 1 -> section retry (IAM role propagation)
+        FakeCtl.push_http(400u16, [], r#"{"__type":"InvalidParameterValueException","Message":"cannot assume role yet"}"#)
+        // create attempt 2 -> 429 throttled (client retry)
+        FakeCtl.push_http(429u16, [], r#"{"__type":"ThrottlingException","Message":"slow down"}"#)
+        // create attempt 2b -> 200 OK
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Status":"CREATING"}"#)
+        // waiter poll 1 -> CREATING, poll 2 -> ACTIVE
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Status":"CREATING"}"#)
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Status":"ACTIVE"}"#)
+        // tag call
+        FakeCtl.push_http(200u16, [], "{}")
+        // final readLive
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Description":"v1","Status":"ACTIVE","Tags":{"env":"dev"}}"#)
+
+        let res = apply(tm.json_obj([
+            ("op", j_str("create")),
+            ("type", j_str("aws.demo.Widget")),
+            ("physical", j_str("widget")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("props", jp(r#"{"name":"widget","description":"v1","tags":{"env":"dev"}}"#)?),
+            ("def", def.clone()),
+        ]))?
+        assert j_str_field(res, "physical") == .Some("widget")
+        assert j_str_field(j_get(res, "outputs") ?? j_null(), "arn") == .Some("arn:demo:widget")
+        // Verify idempotency token was identical across section retry
+        let reqs = FakeCtl.http_reqs()
+        assert (reqs[2u64].body ?? j_null()).encode() == (reqs[4u64].body ?? j_null()).encode()
+        assert !FakeCtl.sleeps().is_empty()
+    }
+
+    // 2. Create when already exists (not recovering) -> E_OWNED
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Status":"ACTIVE"}"#)
+        let err = try apply(tm.json_obj([
+            ("op", j_str("create")),
+            ("type", j_str("aws.demo.Widget")),
+            ("physical", j_str("widget")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("props", jp(r#"{"name":"widget"}"#)?),
+            ("def", def.clone()),
+        ]))
+        if err is .Err(e) { assert e.code == "E_OWNED" } else { assert false }
+    }
+
+    // 3. Update when missing -> E_RESOURCE_GONE; update when present -> updates prop & diffs tags
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(404u16, [], r#"{"__type":"ResourceNotFoundException","Message":"gone"}"#)
+        let err = try apply(tm.json_obj([
+            ("op", j_str("update")),
+            ("type", j_str("aws.demo.Widget")),
+            ("physical", j_str("widget")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("props", jp(r#"{"name":"widget","description":"v2"}"#)?),
+            ("def", def.clone()),
+        ]))
+        if err is .Err(e) { assert e.code == "E_RESOURCE_GONE" } else { assert false }
+
+        // Present update: description v1 -> v2, tags {old:"1",keep:"x"} -> {keep:"x",new:"2"}
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Description":"v1","Status":"ACTIVE","Tags":{"old":"1","keep":"x"}}"#)
+        FakeCtl.push_http(200u16, [], "{}") // Update
+        FakeCtl.push_http(200u16, [], "{}") // Untag
+        FakeCtl.push_http(200u16, [], "{}") // Tag
+        FakeCtl.push_http(200u16, [], r#"{"Name":"widget","Arn":"arn:demo:widget","Description":"v2","Status":"ACTIVE","Tags":{"keep":"x","new":"2"}}"#)
+        let upd = apply(tm.json_obj([
+            ("op", j_str("update")),
+            ("type", j_str("aws.demo.Widget")),
+            ("physical", j_str("widget")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("prior", jp(r#"{"inputs":{"name":"widget","description":"v1","tags":{"old":"1","keep":"x"}}}"#)?),
+            ("props", jp(r#"{"name":"widget","description":"v2","tags":{"keep":"x","new":"2"}}"#)?),
+            ("def", def.clone()),
+        ]))?
+        assert j_str_field(upd, "physical") == .Some("widget")
+
+        // Destroy tolerates already-missing resource
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(404u16, [], r#"{"__type":"ResourceNotFoundException","Message":"already gone"}"#)
+        let d = destroy(tm.json_obj([
+            ("type", j_str("aws.demo.Widget")),
+            ("physical", j_str("widget")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("def", def.clone()),
+        ]))?
+        assert d.is_null()
+    }
+
+    // 4. Error tag mapping
+    assert tag_of("ThrottlingException", 400u64, empty_obj()).tag == "aws.Throttled"
+    assert tag_of("ThrottlingException", 400u64, empty_obj()).transient
+    assert tag_of("InvalidVpcID.NotFound", 400u64, empty_obj()).tag == "aws.NotFound"
+    assert tag_of("CacheSubnetGroupNotFoundFault", 400u64, empty_obj()).tag == "aws.NotFound"
+    assert tag_of("BucketAlreadyOwnedByYou", 409u64, empty_obj()).tag == "aws.AlreadyExists"
+    assert tag_of("DependencyViolation", 400u64, empty_obj()).tag == "aws.Conflict"
+    assert tag_of("ServiceQuotaExceededException", 400u64, empty_obj()).tag == "aws.LimitExceeded"
+    assert tag_of("InternalError", 500u64, empty_obj()).tag == "aws.Unavailable"
+    assert tag_of("InternalError", 500u64, empty_obj()).transient
+    assert tag_of("AccessDenied", 403u64, empty_obj()).tag == "aws.AccessDenied"
+}
+
+test "generic assets: folder zipped via tm.Zip.create for $bytes and $secret" {
+    let def_json = r#"{
+        "props": {"name":{"type":"string"},"code":{"type":"any"}},
+        "outputs": {"name":{"type":"string"}},
+        "driver": {
+            "generic": true,
+            "service": {"k":"lambda","p":"awsJson1_1","e":"lambda","g":"lambda","v":"2015-03-31","id":"LAMBDA","t":"Lambda"},
+            "ops": {
+                "Create":{"n":"Create","i":"In","o":"Out"},
+                "Get":{"n":"Get","i":"GetIn","o":"Out"}
+            },
+            "shapes": {
+                "In":{"t":"s","m":{"Name":{"s":"S"},"ZipFile":{"s":"L"}}},
+                "GetIn":{"t":"s","m":{"Name":{"s":"S"}}},
+                "Out":{"t":"s","m":{"Name":{"s":"S"}}}
+            },
+            "id": ["$out.Name"],
+            "name": "name",
+            "props": {"code":{"asset":"zip"}},
+            "create": {"op":"Create","in":{"Name":"$name","ZipFile":"$file.code"}},
+            "read": {"op":"Get","in":{"Name":"$id.0"},"props":{"name":"Name"},"outputs":{"name":"Name"}}
+        }
+    }"#
+    provide { FakeAws } {
+        seed_env_creds()
+        FakeCtl.set_dir("/app/dist", [tm.FsEntry { name: "index.js", kind: .File }])
+        FakeCtl.set_file("/app/dist/index.js", "export const ok = true;")
+        FakeZipCtl.set_reply(make_bytes_wire("UEsDBBQ="))
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(200u16, [], r#"{"Name":"fn1"}"#)
+        FakeCtl.push_http(200u16, [], r#"{"Name":"fn1"}"#)
+        let _ = apply(tm.json_obj([
+            ("op", j_str("create")),
+            ("type", j_str("aws.lambda.Function")),
+            ("physical", j_str("fn1")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("props", jp(r#"{"name":"fn1","code":{"$asset":"/app/dist"}}"#)?),
+            ("def", jp(def_json)?),
+        ]))?
+        assert FakeZipCtl.reqs().len() == 1u64
+        assert (FakeCtl.http_reqs()[1u64].body ?? j_null()).as_str() == .Some(r#"{"Name":"fn1","ZipFile":"UEsDBBQ="}"#)
+
+        // When Zip.create returns a sealed secret, blob_to_base64_wire transforms it via "base64" and wraps body in $json
+        FakeZipCtl.set_reply(tm.Secret.from_id(303u64).to_wire())
+        FakeCtl.push_http(200u16, [], sts_whoami_json("123456789012", "arn:aws:iam::123456789012:user/a"))
+        FakeCtl.push_http(200u16, [], r#"{"Name":"fn2"}"#)
+        FakeCtl.push_http(200u16, [], r#"{"Name":"fn2"}"#)
+        let _ = apply(tm.json_obj([
+            ("op", j_str("create")),
+            ("type", j_str("aws.lambda.Function")),
+            ("physical", j_str("fn2")),
+            ("config", jp(r#"{"region":"us-east-1"}"#)?),
+            ("props", jp(r#"{"name":"fn2","code":{"$asset":"/app/dist"}}"#)?),
+            ("def", jp(def_json)?),
+        ]))?
+        let b2 = FakeCtl.http_reqs()[4u64].body ?? j_null()
+        assert j_has(b2, r#"$json"#)
+        let tfs = FakeCtl.secret_transforms()
+        assert tfs.len() == 1u64
+        assert tfs[0u64].0 == 303u64
+        assert tfs[0u64].1 == "base64"
+    }
+}

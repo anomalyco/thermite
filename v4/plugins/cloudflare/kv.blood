@@ -1,0 +1,95 @@
+/// `cloudflare.kv.Namespace` (port of `plugins/cloudflare/lib/kv.js`).
+namespace cloudflare
+
+priv fn kv_codes() -> Vec<(str, str)> {
+    [("10014", "cloudflare.kv.TitleTaken")]
+}
+
+priv fn kv_path(api: Api, id: Option<str>) -> str {
+    match id {
+        .Some(s) => api_in_account(api, "/storage/kv/namespaces/$s"),
+        .None => api_in_account(api, "/storage/kv/namespaces"),
+    }
+}
+
+priv fn kv_outputs(ns: std.json.Value) -> std.json.Value {
+    map_outputs(ns, spec_fields("cloudflare.kv.Namespace").outputs)
+}
+
+priv fn kv_apply(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let op = obj_get_str(input, "op") ?? ""
+    let props = obj_get_nonnull(input, "props") ?? empty_obj()
+    let prior = input_prior(input)
+    let physical = obj_get_str(input, "physical") ?? ""
+    let recovering = obj_get_bool(input, "recovering") == .Some(true)
+
+    if op == "update" {
+        let live = api_request(api, "GET", kv_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
+        if live.is_null() {
+            fail coded_err("E_RESOURCE_GONE", "the KV namespace $physical that this update expects no longer exists", .None)
+        }
+        let title_opt: Option<str> = match obj_get_str(props, "title") {
+            .Some(t) => .Some(t),
+            .None => match prior {
+                .Some(pr) => match obj_get_nonnull(pr, "outputs") {
+                    .Some(outs) => obj_get_str(outs, "title"),
+                    .None => .None,
+                },
+                .None => .None,
+            },
+        }
+        let current = live
+        if title_opt is .Some(title) {
+            if obj_get_str(current, "title") != .Some(title.clone()) {
+                let updated = api_request(api, "PUT", kv_path(api, .Some(physical.clone())), ReqOpts {
+                    json: .Some(tm.json_obj([("title", tm.json_str(title))])),
+                    codes: kv_codes(),
+                })?
+                current = obj_merge(current, updated)
+            }
+        }
+        return apply_result(physical, kv_outputs(current))
+    }
+
+    let title = obj_get_str(props, "title") ?? physical.clone()
+    let list = api_list(api, kv_path(api, .None), [], ReqOpts {})?
+    let there: Option<std.json.Value> = .None
+    for ns in list {
+        if obj_get_str(ns, "title") == .Some(title.clone()) {
+            there = .Some(ns.clone())
+            break
+        }
+    }
+    if there is .Some(existing_ns) {
+        if !recovering {
+            let eid = obj_get_str(existing_ns, "id") ?? ""
+            fail coded_err(
+                "E_OWNED",
+                "the account already has a KV namespace titled $title, and this stack didn't make it",
+                .Some("adopt it with the option adopt: \"$eid\", or give this namespace another title"),
+            )
+        }
+    }
+    let ns = match there {
+        .Some(existing_ns) => existing_ns,
+        .None => api_request(api, "POST", kv_path(api, .None), ReqOpts {
+            json: .Some(tm.json_obj([("title", tm.json_str(title))])),
+            codes: kv_codes(),
+        })?,
+    }
+    let id = obj_get_str(ns, "id") ?? ""
+    apply_result(id, kv_outputs(ns))
+}
+
+priv fn kv_read(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let ns = api_request(api, "GET", kv_path(api, .Some(physical.clone())), ReqOpts { missing: true })?
+    if ns.is_null() { return std.json.Value.Null }
+    read_result(physical, tm.json_obj([("title", obj_get_or_null(ns, "title"))]), kv_outputs(ns))
+}
+
+priv fn kv_destroy(api: Api, input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let physical = obj_get_str(input, "physical") ?? ""
+    let _ = api_request(api, "DELETE", kv_path(api, .Some(physical)), ReqOpts { missing: true })?
+    std.json.Value.Null
+}

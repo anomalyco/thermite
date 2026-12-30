@@ -1,0 +1,900 @@
+/// In-memory unit tests for the pure-Blood `cloudflare` plugin.
+/// Uses fake `tm.{Http, Fs, Env, Crypto, Clock, Secrets}` layers (zero network, zero FFI).
+namespace cloudflare
+
+priv enum QueuedHttp {
+    Resp(tm.HttpResponse)
+    Err(tm.DriverError)
+}
+
+priv struct FakeCfState {
+    next_secret_id: u64
+    now_ms: u64
+    sleeps: Vec<u64>
+    env: Map<str, str>
+    env_secrets: Map<str, u64>
+    files: Map<str, Vec<u8>>
+    dirs: Vec<str>
+    queue: Vec<QueuedHttp>
+    q_idx: u64
+    recorded: Vec<tm.HttpRequest>
+}
+
+priv fn fake_cf_empty() -> FakeCfState {
+    FakeCfState {
+        next_secret_id: 900u64,
+        now_ms: 1_700_000_000_000u64,
+        sleeps: [],
+        env: Map.new<str, str>(),
+        env_secrets: Map.new<str, u64>(),
+        files: Map.new<str, Vec<u8>>(),
+        dirs: [],
+        queue: [],
+        q_idx: 0u64,
+        recorded: [],
+    }
+}
+
+priv service FakeCfCtl {
+    fn set_env(name: str, val: str)
+    fn set_env_secret(name: str, id: u64)
+    fn set_now(ms: u64)
+    fn sleeps() -> Vec<u64>
+    fn add_dir(path: str)
+    fn put_file(path: str, text: str)
+    fn put_bytes(path: str, data: Vec<u8>)
+    fn push_resp(status: u64, headers: Vec<(str, str)>, body: str)
+    fn push_json(status: u64, body: str)
+    fn push_val(status: u64, body: std.json.Value)
+    fn push_err(code: str, message: str)
+    fn requests() -> Vec<tm.HttpRequest>
+    fn clear_requests()
+}
+
+priv fn ensure_parent_dirs(mut dirs: Vec<str>, path: str) {
+    let cur = path.clone()
+    while true {
+        match str_rfind_byte(cur, '/') {
+            .Some(at) if at > 0u64 => {
+                let parent = str_slice(cur, 0u64, at)
+                if !dirs.contains(parent) {
+                    dirs.push(parent.clone())
+                }
+                cur = parent
+            }
+            _ => break,
+        }
+    }
+}
+
+priv layer FakeCf: tm.Http, tm.Fs, tm.Env, tm.Crypto, tm.Clock, tm.Secrets, FakeCfCtl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeCfState>> =
+        std.sync.Shared.new_mutex(fake_cf_empty())
+
+    // -- FakeCfCtl --
+    fn set_env(name: str, val: str) {
+        state.with_mutex { mut st => st.env.insert(name.clone(), val.clone()) }
+    }
+    fn set_env_secret(name: str, id: u64) {
+        state.with_mutex { mut st => st.env_secrets.insert(name.clone(), id) }
+    }
+    fn set_now(ms: u64) {
+        state.with_mutex { mut st => st.now_ms = ms }
+    }
+    fn sleeps() -> Vec<u64> {
+        state.with_mutex { mut st => st.sleeps.clone() }
+    }
+    fn add_dir(path: str) {
+        let p = strip_trailing_slashes(path)
+        state.with_mutex { mut st =>
+            if !st.dirs.contains(p) { st.dirs.push(p.clone()) }
+            ensure_parent_dirs(mut st.dirs, p)
+        }
+    }
+    fn put_file(path: str, text: str) {
+        state.with_mutex { mut st =>
+            st.files.insert(path.clone(), std.bytes.of_str(text))
+            ensure_parent_dirs(mut st.dirs, path)
+        }
+    }
+    fn put_bytes(path: str, data: Vec<u8>) {
+        state.with_mutex { mut st =>
+            st.files.insert(path.clone(), data.clone())
+            ensure_parent_dirs(mut st.dirs, path)
+        }
+    }
+    fn push_resp(status: u64, headers: Vec<(str, str)>, body: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Resp(tm.HttpResponse {
+                status: status.to_u16(),
+                headers: headers.clone(),
+                body: tm.json_str(body),
+            }))
+        }
+    }
+    fn push_json(status: u64, body: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Resp(tm.HttpResponse {
+                status: status.to_u16(),
+                headers: [("content-type", "application/json")],
+                body: tm.json_str(body),
+            }))
+        }
+    }
+    fn push_val(status: u64, body: std.json.Value) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Resp(tm.HttpResponse {
+                status: status.to_u16(),
+                headers: [("content-type", "application/json")],
+                body: body.clone(),
+            }))
+        }
+    }
+    fn push_err(code: str, message: str) {
+        state.with_mutex { mut st =>
+            st.queue.push(.Err(tm.DriverError.new(code, message)))
+        }
+    }
+    fn requests() -> Vec<tm.HttpRequest> {
+        state.with_mutex { mut st => st.recorded.clone() }
+    }
+    fn clear_requests() {
+        state.with_mutex { mut st => st.recorded = [] }
+    }
+
+    // -- tm.Http --
+    fn fetch(req: tm.HttpRequest) -> tm.HttpResponse fails { tm.DriverError } {
+        let item: Option<QueuedHttp> = state.with_mutex { mut st =>
+            st.recorded.push(req.clone())
+            if st.q_idx < st.queue.len() {
+                let q = st.queue[st.q_idx].clone()
+                st.q_idx += 1u64
+                .Some(q)
+            } else {
+                .None
+            }
+        }
+        match item {
+            .Some(.Resp(r)) => r,
+            .Some(.Err(e)) => fail e,
+            .None => fail tm.DriverError.new("fake_http_empty", "unexpected HTTP request: ${req.method} ${req.url.encode()}"),
+        }
+    }
+
+    // -- tm.Fs --
+    fn read(path: str) -> str fails { tm.DriverError } {
+        let found = state.with_mutex { mut st => st.files.lookup_str(path) }
+        let .Some(bs) = found else { fail tm.DriverError.new("ENOENT", "no such file: $path") }
+        try { std.text.from_utf8(bs)? } catch { _ => fail tm.DriverError.new("EILSEQ", "not utf8: $path") }
+    }
+    fn read_bytes(path: str) -> Vec<u8> fails { tm.DriverError } {
+        let found = state.with_mutex { mut st => st.files.lookup_str(path) }
+        match found {
+            .Some(bs) => bs,
+            .None => fail tm.DriverError.new("ENOENT", "no such file: $path"),
+        }
+    }
+    fn read_secret(path: str) -> tm.Secret fails { tm.DriverError } {
+        fail tm.DriverError.new("ENOENT", "unused: $path")
+    }
+    fn read_sealed(path: str, _seal: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        fail tm.DriverError.new("ENOENT", "unused: $path")
+    }
+    fn read_ini_sealed(path: str, _secret_keys: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        fail tm.DriverError.new("ENOENT", "unused: $path")
+    }
+    fn write(path: str, content: std.json.Value, _mode: Option<u64>) fails { tm.DriverError } {
+        let text = match content.as_str() { .Some(s) => s, .None => content.encode() }
+        state.with_mutex { mut st =>
+            st.files.insert(path.clone(), std.bytes.of_str(text))
+            ensure_parent_dirs(mut st.dirs, path)
+        }
+    }
+    fn list(path: str) -> Vec<tm.FsEntry> fails { tm.DriverError } {
+        let root = strip_trailing_slashes(path)
+        let prefix = "$root/"
+        state.with_mutex { mut st =>
+            let out: Vec<tm.FsEntry> = []
+            let seen: Vec<str> = []
+            for d in st.dirs {
+                if d.starts_with(prefix) {
+                    let rest = str_slice(d, prefix.len(), d.len())
+                    if !rest.is_empty() && str_find_byte(rest, '/') is .None && !seen.contains(rest) {
+                        seen.push(rest.clone())
+                        out.push(tm.FsEntry { name: rest, kind: .Directory })
+                    }
+                }
+            }
+            for k in st.files.keys() {
+                if k.starts_with(prefix) {
+                    let rest = str_slice(k, prefix.len(), k.len())
+                    if !rest.is_empty() && str_find_byte(rest, '/') is .None && !seen.contains(rest) {
+                        seen.push(rest.clone())
+                        out.push(tm.FsEntry { name: rest, kind: .File })
+                    }
+                }
+            }
+            out
+        }
+    }
+    fn stat(path: str) -> tm.FsStat fails { tm.DriverError } {
+        let p = strip_trailing_slashes(path)
+        state.with_mutex { mut st =>
+            if st.files.lookup_str(p) is .Some(bs) {
+                return tm.FsStat { exists: true, kind: .File, is_dir: false, size: bs.len(), mode: 0o644u64 }
+            }
+            if st.dirs.contains(p) {
+                return tm.FsStat { exists: true, kind: .Directory, is_dir: true, size: 0u64, mode: 0o755u64 }
+            }
+            tm.FsStat { exists: false, kind: .Other, is_dir: false, size: 0u64, mode: 0u64 }
+        }
+    }
+    fn remove(path: str) fails { tm.DriverError } {
+        state.with_mutex { mut st => let _ = st.files.remove(path) }
+    }
+
+    // -- tm.Env --
+    fn get(name: str) -> Option<str> fails { tm.DriverError } {
+        state.with_mutex { mut st => st.env.lookup_str(name) }
+    }
+    fn get_secret(name: str) -> Option<tm.Secret> fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            match st.env_secrets.lookup_str(name) {
+                .Some(id) => .Some(tm.Secret.from_id(id)),
+                .None => .None,
+            }
+        }
+    }
+
+    // -- tm.Crypto --
+    fn call(req: std.json.Value) -> std.json.Value fails { tm.DriverError } {
+        let op = tm.json_get_str(req, "op") ?? ""
+        if op == "random_bytes" {
+            let n = tm.json_get_u64(req, "len") ?? 4u64
+            let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+            for _i in 0u64..n { bs.push(0u8) }
+            return tm.json_str(std.enc.base64_str(bs, .Standard))
+        }
+        if op == "sha256" {
+            let d = tm.json_get_str(req, "data") ?? ""
+            return tm.json_str(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(d))))
+        }
+        fail tm.DriverError.new("unsupported_crypto_op", op)
+    }
+
+    // -- tm.Clock --
+    fn now_ms() -> u64 fails { tm.DriverError } {
+        state.with_mutex { mut st => st.now_ms }
+    }
+    fn sleep_ms(ms: u64) fails { tm.DriverError } {
+        state.with_mutex { mut st =>
+            st.sleeps.push(ms)
+            st.now_ms += ms
+        }
+    }
+
+    // -- tm.Secrets --
+    fn join(_parts: Vec<tm.SecretPart>) -> u64 {
+        state.with_mutex { mut st =>
+            let id = st.next_secret_id
+            st.next_secret_id += 1u64
+            id
+        }
+    }
+    fn transform(_id: u64, _op: str) -> u64 {
+        state.with_mutex { mut st =>
+            let id = st.next_secret_id
+            st.next_secret_id += 1u64
+            id
+        }
+    }
+}
+
+priv fn jp(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn req_hdr(req: tm.HttpRequest, name: str) -> Option<std.json.Value> {
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn req_url(req: tm.HttpRequest) -> str {
+    req.url.as_str() ?? ""
+}
+
+priv const ZID: str = "0123456789abcdef0123456789abcdef"
+
+priv fn zone_ok_json() -> str {
+    r#"{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef","name":"example.com","status":"active","type":"full","paused":false,"name_servers":["ns1.cf.com"],"account":{"id":"acct1"}}}"#
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure plan() tests (no `provide`!)
+// ---------------------------------------------------------------------------
+
+test "plan is pure and validates resources, outputs, and destroy-first order" {
+    // Manifest & caps
+    let m = manifest()
+    assert obj_get_str(m, "name") == .Some("cloudflare")
+    assert obj_get_str(m, "ctx") == .Some("cloudflare:{accountId}")
+    assert caps() == [.Http, .Fs, .Env, .Crypto, .Clock]
+
+    // DNS record checks
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"  ","type":"A","content":"1.2.3.4"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"SRV","content":"bad"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"SRV"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"A"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"MX","content":"mail.example.com"}}"#)?), "refuse")
+    let srv_prio = plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"_sip","type":"SRV","data":{"port":5060},"priority":10}}"#)?)
+    assert (obj_get_str(obj_get_or_null(srv_prio, "refuse"), "fix") ?? "").contains("data: { priority }")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"TXT","content":"hi","proxied":true}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"A","content":"1.2.3.4","ttl":10}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"A","content":"1.2.3.4","ttl":60.5}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.dns.Record","prior":null,"props":{"name":"@","type":"A","content":"1.2.3.4","proxied":true,"ttl":300}}"#)?), "refuse")
+    let kept_rec = plan(jp(r#"{"type":"cloudflare.dns.Record","prior":{"inputs":{"zoneId":"z","name":"www","type":"A"},"outputs":{"fqdn":"www.example.com","proxiable":true}},"props":{"zoneId":"z","name":"www","type":"A","content":"1.2.3.4","proxied":true,"ttl":1}}"#)?)
+    assert !obj_has(kept_rec, "refuse")
+    assert obj_get_str(obj_get_or_null(kept_rec, "outputs"), "fqdn") == .Some("www.example.com")
+
+    // R2 bucket name & destroy-first order
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.r2.Bucket","prior":null,"props":{"name":"Bad_Name"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.r2.Bucket","prior":null,"props":{"name":"ab"}}"#)?), "refuse")
+    let r2_rep = plan(jp(r#"{"type":"cloudflare.r2.Bucket","prior":{"inputs":{"name":"assets","location":"enam"},"outputs":{"name":"assets"}},"props":{"name":"assets","location":"weur"}}"#)?)
+    assert obj_get_str(r2_rep, "order") == .Some("destroy-first")
+    assert obj_get_str(obj_get_or_null(r2_rep, "outputs"), "name") == .Some("assets")
+
+    // D1 destroy-first & intent-only prior ignored
+    let d1_rep = plan(jp(r#"{"type":"cloudflare.d1.Database","prior":{"inputs":{"name":"db","jurisdiction":"eu"},"outputs":{"name":"db"}},"props":{"name":"db"}}"#)?)
+    assert obj_get_str(d1_rep, "order") == .Some("destroy-first")
+    let d1_intent = plan(jp(r#"{"type":"cloudflare.d1.Database","prior":{"outputs":{"name":"db"}},"props":{}}"#)?)
+    assert !obj_has(d1_intent, "order")
+    assert obj_len(obj_get_or_null(d1_intent, "outputs")) == 0u64
+
+    // KV, Worker Script, Route, Zone, Tunnel, Config
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.kv.Namespace","prior":null,"props":{"title":"  "}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"code":{"$asset":"./w"},"content":"x"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"code":"./w"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"code":{"$secret":1}}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"content":"x","assetsConfig":{"htmlHandling":"auto-trailing-slash"}}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"content":"x","name":"-bad"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"content":"x","compatibilityDate":"2026-1-1"}}"#)?), "refuse")
+    let ok_script = plan(jp(r#"{"type":"cloudflare.workers.Script","prior":null,"props":{"name":"api_1","code":{"$asset":"./w"},"assets":{"$asset":"./pub"},"assetsConfig":{},"compatibilityDate":"2026-11-01"}}"#)?)
+    assert !obj_has(ok_script, "refuse")
+    assert obj_get_str(obj_get_or_null(ok_script, "outputs"), "name") == .Some("api_1")
+
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.workers.Route","prior":null,"props":{"pattern":"https://example.com/*"}}"#)?), "refuse")
+    let bad_zone = plan(jp(r#"{"type":"cloudflare.zones.Zone","prior":null,"props":{"name":"HTTPS://Example.COM/foo"}}"#)?)
+    assert (obj_get_str(obj_get_or_null(bad_zone, "refuse"), "fix") ?? "") == "write it as \"example.com\""
+    assert !obj_has(plan(jp(r#"{"type":"cloudflare.zones.Zone","prior":null,"props":{"name":"example.com"}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.tunnels.Tunnel","prior":null,"props":{"name":""}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.tunnels.Config","prior":null,"props":{"ingress":[{"hostname":"https://app.example.com/x","service":"http://localhost:80"}]}}"#)?), "refuse")
+    assert obj_has(plan(jp(r#"{"type":"cloudflare.tunnels.Config","prior":null,"props":{"ingress":[],"catchAll":" "}}"#)?), "refuse")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Identity, credentials, auth header, retries, error mapping
+// ---------------------------------------------------------------------------
+
+test "identity and api auth header, missing/rejected/ambiguous creds, retries, error tags" {
+    provide { FakeCf } {
+        // Missing token -> E_NO_CREDENTIALS
+        let no_cred = try handle(jp(r#"{"fn":"identity","input":{"config":{}}}"#)?)
+        if no_cred is .Err(e) { assert e.code == "E_NO_CREDENTIALS" } else { assert false }
+
+        // Env secret token -> $join ["Bearer ", {"$secret": 42}]
+        FakeCfCtl.set_env_secret("CLOUDFLARE_API_TOKEN", 42u64)
+        FakeCfCtl.set_env("CLOUDFLARE_BASE_URL", "https://cf.test/v4///")
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"acct1","name":"Main"}],"result_info":{"total_pages":1}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"email":"dax@anoma.ly"}}"#)
+        let id1 = handle(jp(r#"{"fn":"callerIdentity","input":{"config":{}}}"#)?)?
+        assert obj_get_str(id1, "accountId") == .Some("acct1")
+        assert obj_get_str(id1, "principal") == .Some("dax@anoma.ly")
+        assert obj_get_str(id1, "via") == .Some("env CLOUDFLARE_API_TOKEN")
+
+        let reqs = FakeCfCtl.requests()
+        assert req_url(reqs[0u64]) == "https://cf.test/v4/accounts?page=1&per_page=100"
+        let .Some(auth) = req_hdr(reqs[0u64], "authorization") else { assert false; return }
+        assert json_eq(auth, jp(r#"{"$join":["Bearer ",{"$secret":42}]}"#)?)
+
+        // Config apiToken marker overrides env; /user fails -> falls back to /user/tokens/verify
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"a1","name":"One"},{"id":"a2","name":"Two"}]}"#)
+        FakeCfCtl.push_json(403, r#"{"success":false,"errors":[{"code":9109,"message":"nope"}]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"tok-99"}}"#)
+        let id2 = handle(jp(r#"{"fn":"identity","input":{"config":{"accountId":"a2","apiToken":{"$secret":77}}}}"#)?)?
+        assert obj_get_str(id2, "accountId") == .Some("a2")
+        assert obj_get_str(id2, "principal") == .Some("API token tok-99")
+        assert obj_get_str(id2, "via") == .Some("config apiToken")
+        let .Some(auth2) = req_hdr(FakeCfCtl.requests()[0u64], "authorization") else { assert false; return }
+        assert json_eq(auth2, jp(r#"{"$join":["Bearer ",{"$secret":77}]}"#)?)
+
+        // Ambiguous accounts without accountId
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"a1","name":"One"},{"id":"a2","name":"Two"}]}"#)
+        let amb = try caller_identity(jp(r#"{"config":{}}"#)?)
+        if amb is .Err(e) { assert e.code == "E_CREDENTIALS_AMBIGUOUS" } else { assert false }
+
+        // Rejected credentials -> E_CREDENTIALS_REJECTED
+        FakeCfCtl.push_json(401, r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#)
+        let rej = try caller_identity(jp(r#"{"config":{}}"#)?)
+        if rej is .Err(e) { assert e.code == "E_CREDENTIALS_REJECTED" } else { assert false }
+
+        // Retry on 429 (with Retry-After), 503 (GET), and timeout error, then 200
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_resp(429, [("retry-after", "2")], r#"{"success":false,"errors":[]}"#)
+        FakeCfCtl.push_json(503, r#"{"success":false,"errors":[]}"#)
+        FakeCfCtl.push_err("timed_out", "deadline exceeded")
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"subdomain":"acme"}}"#)
+        let sub = handle(jp(r#"{"fn":"cloudflare.workers.getSubdomain","input":{"config":{"accountId":"acct1"}}}"#)?)?
+        assert obj_get_str(sub, "host") == .Some("acme.workers.dev")
+        assert FakeCfCtl.requests().len() == 4u64
+        let sl = FakeCfCtl.sleeps()
+        assert sl.len() == 3u64
+        assert sl[0u64] == 2000u64 // Retry-After: 2
+        assert sl[1u64] == 400u64  // attempt 2, jitter 0 -> 400 * 2 * 0.5 = 400
+        assert sl[2u64] == 800u64  // attempt 3, jitter 0 -> 400 * 4 * 0.5 = 800
+
+        // POST 500 is NOT retried and is tagged cloudflare.Unavailable (transient)
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#) // list KV
+        FakeCfCtl.push_json(500, r#"{"success":false,"errors":[{"code":1,"message":"boom"}]}"#)
+        let p500 = try apply(jp(r#"{"type":"cloudflare.kv.Namespace","op":"create","config":{"accountId":"acct1"},"props":{"title":"ns1"}}"#)?)
+        if p500 is .Err(e) {
+            assert e.tag == "cloudflare.Unavailable"
+            assert e.transient
+        } else { assert false }
+        assert FakeCfCtl.requests().len() == 2u64
+
+        // Exhausted 429 -> cloudflare.RateLimited (transient)
+        for _i in 0u64..5u64 {
+            FakeCfCtl.push_resp(429, [("retry-after", "0")], r#"{"success":false,"errors":[]}"#)
+        }
+        let r429 = try query(jp(r#"{"read":"cloudflare.workers.getSubdomain","config":{"accountId":"acct1"}}"#)?)
+        if r429 is .Err(e) {
+            assert e.tag == "cloudflare.RateLimited"
+            assert e.transient
+        } else { assert false }
+
+        // Unknown fn
+        let ufn = try handle(jp(r#"{"fn":"nope","input":{}}"#)?)
+        if ufn is .Err(e) { assert e.code == "unknown_fn" } else { assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Workers: Script (content, dir+wasm, secret_text, Static Assets), Subdomain, Route, Domain
+// ---------------------------------------------------------------------------
+
+test "workers.Script single-file, secret_text in $multipart $json, dir+wasm, and secret cleanup" {
+    provide { FakeCf } {
+        FakeCfCtl.set_env_secret("CLOUDFLARE_API_TOKEN", 1u64)
+
+        // Create with inline content + secret_text + kv_namespace binding
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#) // GET /settings
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"app","etag":"e1"}}"#) // PUT
+        let res = apply(jp(r#"{
+            "type": "cloudflare.workers.Script",
+            "op": "create",
+            "config": {"accountId": "acct1"},
+            "props": {
+                "name": "app",
+                "content": "export default { fetch() { return new Response('ok') } }",
+                "compatibilityDate": "2026-11-01",
+                "bindings": {
+                    "API_KEY": {"type": "secret_text", "text": {"$secret": 55}},
+                    "KV": {"type": "kv_namespace", "namespaceId": "kv123"}
+                }
+            }
+        }"#)?)?
+        assert obj_get_str(res, "physical") == .Some("app")
+        assert obj_get_str(obj_get_or_null(res, "outputs"), "etag") == .Some("e1")
+
+        let put_req = FakeCfCtl.requests()[1u64].clone()
+        assert put_req.method == "PUT"
+        assert req_hdr(put_req, "content-type") is .None // host sets multipart boundary
+        let .Some(body) = put_req.body else { assert false; return }
+        let parts = list_items(obj_get_or_null(body, r#"$multipart"#))
+        assert parts.len() == 2u64
+        let meta_part = parts[0u64].clone()
+        assert obj_get_str(meta_part, "name") == .Some("metadata")
+        assert obj_get_str(meta_part, "contentType") == .Some("application/json")
+        let meta_json = obj_get_or_null(obj_get_or_null(meta_part, "data"), r#"$json"#)
+        assert obj_get_str(meta_json, "main_module") == .Some("index.js")
+        assert obj_get_str(meta_json, "compatibility_date") == .Some("2026-11-01")
+        let bindings = list_items(obj_get_or_null(meta_json, "bindings"))
+        assert bindings.len() == 2u64
+        // Sorted by name: API_KEY then KV
+        assert json_eq(obj_get_or_null(bindings[0u64], "text"), jp(r#"{"$secret":55}"#)?)
+        assert obj_get_str(bindings[1u64], "namespace_id") == .Some("kv123")
+
+        // Dir modules with nested JS and binary .wasm -> $bytes
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.put_file("/work/dist/index.js", "import './lib/h.js';")
+        FakeCfCtl.put_file("/work/dist/lib/h.js", "export const x = 1;")
+        FakeCfCtl.put_bytes("/work/dist/mod.wasm", [0u8, 97u8, 115u8, 109u8]) // "\0asm" -> "AGFzbQ=="
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"dirw","etag":"e2"}}"#)
+        let _ = apply(jp(r#"{
+            "type": "cloudflare.workers.Script",
+            "op": "create",
+            "config": {"accountId": "acct1"},
+            "props": {"name": "dirw", "code": {"$asset": "/work/dist/", "hash": "h1"}}
+        }"#)?)?
+        let .Some(dbody) = FakeCfCtl.requests()[1u64].body.clone() else { assert false; return }
+        let dparts = list_items(obj_get_or_null(dbody, r#"$multipart"#))
+        assert dparts.len() == 4u64 // metadata + index.js + lib/h.js + mod.wasm
+        let wasm_part = dparts[3u64].clone()
+        assert obj_get_str(wasm_part, "name") == .Some("mod.wasm")
+        assert obj_get_str(wasm_part, "contentType") == .Some("application/wasm")
+        assert json_eq(obj_get_or_null(wasm_part, "data"), jp(r#"{"$bytes":"AGFzbQ=="}"#)?)
+
+        // Update deletes removed stack-owned secret, leaves unmanaged secret alone
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"bindings":[{"name":"OLD_SEC","type":"secret_text"},{"name":"EXT_SEC","type":"secret_text"}]}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"app","etag":"e3"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{}}"#) // DELETE OLD_SEC
+        let _ = apply(jp(r#"{
+            "type": "cloudflare.workers.Script",
+            "op": "update",
+            "physical": "app",
+            "config": {"accountId": "acct1"},
+            "prior": {"inputs": {"bindings": {"OLD_SEC": {"type": "secret_text", "text": {"$secret": 1}}}}},
+            "props": {"name": "app", "content": "export default {}"}
+        }"#)?)?
+        let ureqs = FakeCfCtl.requests()
+        assert ureqs.len() == 3u64
+        assert ureqs[2u64].method == "DELETE"
+        assert req_url(ureqs[2u64]).ends_with("/workers/scripts/app/secrets/OLD_SEC")
+
+        // Read with changed etag parses multipart/form-data response
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"compatibility_date":"2026-11-01","bindings":[{"name":"EXT","type":"secret_text"},{"name":"API_KEY","type":"secret_text"}]}}"#)
+        let mp = "--bnd\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: application/javascript+module\r\n\r\nexport default 2;\r\n--bnd--\r\n"
+        FakeCfCtl.push_resp(200, [
+            ("etag", "W/\"newetag\""),
+            ("cf-entrypoint", "index.js"),
+            ("content-type", "multipart/form-data; boundary=bnd"),
+        ], mp)
+        let rd = read(jp(r#"{
+            "type": "cloudflare.workers.Script",
+            "physical": "app",
+            "config": {"accountId": "acct1"},
+            "row": {
+                "inputs": {"content": "export default 1;", "bindings": {"API_KEY": {"type": "secret_text", "text": {"$secret": 55}}}},
+                "outputs": {"etag": "oldetag"}
+            }
+        }"#)?)?
+        assert obj_get_str(obj_get_or_null(rd, "outputs"), "etag") == .Some("newetag")
+        let rprops = obj_get_or_null(rd, "props")
+        assert obj_get_str(rprops, "content") == .Some("export default 2;")
+        let rb = obj_get_or_null(rprops, "bindings")
+        assert !obj_has(rb, "EXT")
+        assert json_eq(obj_get_or_null(obj_get_or_null(rb, "API_KEY"), "text"), jp(r#"{"$secret":55}"#)?)
+    }
+}
+
+test "workers.Script Static Assets upload flow, Subdomain, Route, and Domain" {
+    provide { FakeCf } {
+        FakeCfCtl.set_env_secret("CLOUDFLARE_API_TOKEN", 1u64)
+        FakeCfCtl.put_file("/pub/index.html", "<h1>hi</h1>")
+        let b64 = std.enc.base64_str(std.bytes.of_str("<h1>hi</h1>"), .Standard)
+        let expected_hash = str_slice(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${b64}html"))), 0u64, 32u64)
+
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#) // GET /settings
+        FakeCfCtl.push_json(200, "{\"success\":true,\"result\":{\"jwt\":\"sess-jwt\",\"buckets\":[[\"$expected_hash\"]]}}")
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"jwt":"done-jwt"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"site","etag":"ea"}}"#)
+
+        let res = apply(jp(r#"{
+            "type": "cloudflare.workers.Script",
+            "op": "create",
+            "config": {"accountId": "acct1"},
+            "props": {
+                "name": "site",
+                "content": "export default {}",
+                "assets": {"$asset": "/pub", "hash": "ah"},
+                "assetsConfig": {"htmlHandling": "auto-trailing-slash", "notFoundHandling": "single-page-application"}
+            }
+        }"#)?)?
+        assert obj_get_str(res, "physical") == .Some("site")
+        let reqs = FakeCfCtl.requests()
+        assert reqs.len() == 4u64
+        assert req_url(reqs[1u64]).ends_with("/workers/scripts/site/assets-upload-session")
+        assert req_url(reqs[2u64]).ends_with("/workers/assets/upload?base64=true")
+        assert req_hdr(reqs[2u64], "authorization") == .Some(tm.json_str("Bearer sess-jwt"))
+        let .Some(ubody) = reqs[2u64].body.clone() else { assert false; return }
+        let uparts = list_items(obj_get_or_null(ubody, r#"$multipart"#))
+        assert uparts.len() == 1u64
+        assert obj_get_str(uparts[0u64], "name") == .Some(expected_hash)
+        assert obj_get_str(uparts[0u64], "contentType") == .Some("text/html; charset=utf-8")
+        assert obj_get_str(uparts[0u64], "data") == .Some(b64)
+
+        let .Some(pbody) = reqs[3u64].body.clone() else { assert false; return }
+        let mstr = obj_get_str(list_items(obj_get_or_null(pbody, r#"$multipart"#))[0u64], "data") ?? ""
+        let mval = jp(mstr)?
+        let ma = obj_get_or_null(mval, "assets")
+        assert obj_get_str(ma, "jwt") == .Some("done-jwt")
+        assert obj_get_str(obj_get_or_null(ma, "config"), "html_handling") == .Some("auto-trailing-slash")
+
+        // Subdomain apply + read (disabled without declared enabled -> null) + destroy
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"enabled":false,"previews_enabled":false}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"enabled":true,"previews_enabled":false}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"subdomain":"acme"}}"#)
+        let sub = apply(jp(r#"{"type":"cloudflare.workers.Subdomain","op":"create","config":{"accountId":"acct1"},"props":{"script":"site"}}"#)?)?
+        assert obj_get_str(obj_get_or_null(sub, "outputs"), "url") == .Some("https://site.acme.workers.dev")
+
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"enabled":false,"previews_enabled":false}}"#)
+        let sub_gone = read(jp(r#"{"type":"cloudflare.workers.Subdomain","physical":"site","config":{"accountId":"acct1"},"row":{"inputs":{"script":"site"}}}"#)?)?
+        assert sub_gone.is_null()
+
+        // Route create & E_OWNED
+        FakeCfCtl.push_json(200, zone_ok_json())
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"rt1"}}"#)
+        let rt = apply(jp("{\"type\":\"cloudflare.workers.Route\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"props\":{\"zoneId\":\"$ZID\",\"pattern\":\"example.com/*\",\"script\":\"site\"}}")?)?
+        assert obj_get_str(rt, "physical") == .Some("$ZID/rt1")
+
+        // Domain update sets override_existing_origin
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, zone_ok_json())
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"dom1"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"dom1","zone_name":"example.com"}}"#)
+        let dom = apply(jp("{\"type\":\"cloudflare.workers.Domain\",\"op\":\"update\",\"physical\":\"dom1\",\"config\":{\"accountId\":\"acct1\"},\"props\":{\"zoneId\":\"$ZID\",\"hostname\":\"api.example.com\",\"script\":\"site\"}}")?)?
+        assert obj_get_str(obj_get_or_null(dom, "outputs"), "zoneName") == .Some("example.com")
+        let .Some(dom_body) = FakeCfCtl.requests()[2u64].body.clone() else { assert false; return }
+        assert (dom_body.as_str() ?? "").contains("\"override_existing_origin\":true")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zones, DNS, R2, KV, D1, Rulesets, Tunnels
+// ---------------------------------------------------------------------------
+
+test "zones, dns, r2, kv, d1, rulesets, and tunnels" {
+    provide { FakeCf } {
+        FakeCfCtl.set_env_secret("CLOUDFLARE_API_TOKEN", 1u64)
+
+        // zones.getZone / findZone
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","name":"example.com","status":"active","type":"full","paused":false,"name_servers":["ns1"],"account":{"id":"acct1"}}]}"#)
+        let gz = query(jp(r#"{"read":"cloudflare.zones.getZone","config":{"accountId":"acct1"},"args":{"name":"example.com"}}"#)?)?
+        assert obj_get_str(gz, "id") == .Some(ZID)
+        assert obj_get_str(gz, "accountId") == .Some("acct1")
+
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#)
+        assert query(jp(r#"{"read":"cloudflare.zones.findZone","config":{"accountId":"acct1"},"args":{"name":"missing.com"}}"#)?)?.is_null()
+
+        // zones.Setting create & destroy restores initialValue
+        FakeCfCtl.push_json(200, zone_ok_json())
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"ssl","value":"flexible"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"ssl","value":"strict"}}"#)
+        let st = apply(jp("{\"type\":\"cloudflare.zones.Setting\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"props\":{\"zoneId\":\"$ZID\",\"setting\":\"ssl\",\"value\":\"strict\"}}")?)?
+        assert obj_get_str(obj_get_or_null(st, "outputs"), "initialValue") == .Some("flexible")
+
+        // dns.Record create, E_OWNED, read preserving "@", findRecords, WrongAccount
+        FakeCfCtl.push_json(200, zone_ok_json())
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"rec1","name":"example.com","type":"A","content":"1.2.3.4","proxiable":true}}"#)
+        let dr = apply(jp("{\"type\":\"cloudflare.dns.Record\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"props\":{\"zoneId\":\"$ZID\",\"name\":\"@\",\"type\":\"A\",\"content\":\"1.2.3.4\"}}")?)?
+        assert obj_get_str(dr, "physical") == .Some("$ZID/rec1")
+
+        FakeCfCtl.push_json(200, zone_ok_json())
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"rec1","name":"example.com","type":"TXT","content":"\"hello\" \"world\"","ttl":300,"proxied":false}}"#)
+        let dr_read = read(jp("{\"type\":\"cloudflare.dns.Record\",\"physical\":\"$ZID/rec1\",\"config\":{\"accountId\":\"acct1\"},\"row\":{\"inputs\":{\"name\":\"@\",\"content\":\"helloworld\"}}}")?)?
+        assert obj_get_str(obj_get_or_null(dr_read, "props"), "name") == .Some("@")
+        assert obj_get_str(obj_get_or_null(dr_read, "props"), "content") == .Some("helloworld")
+
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef","name":"other.com","account":{"id":"other"}}}"#)
+        let wa = try apply(jp("{\"type\":\"cloudflare.dns.Record\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"props\":{\"zoneId\":\"$ZID\",\"name\":\"@\",\"type\":\"A\",\"content\":\"1.2.3.4\"}}")?)
+        if wa is .Err(e) { assert e.tag == "cloudflare.WrongAccount" } else { assert false }
+
+        // r2.Bucket with eu jurisdiction + 10073 recreation-blocked wait + BucketNotEmpty
+        FakeCfCtl.set_now(1_700_000_000_000u64) // 2023-11-14T22:13:20Z
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#)
+        FakeCfCtl.push_json(409, r#"{"success":false,"errors":[{"code":10073,"message":"recreation blocked until 2023-11-14T22:13:25Z."}]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"name":"assets","jurisdiction":"eu","location":"WEUR"}}"#)
+        let bkt = apply(jp(r#"{"type":"cloudflare.r2.Bucket","op":"create","config":{"accountId":"acct1"},"props":{"name":"assets","jurisdiction":"eu","location":"weur"}}"#)?)?
+        assert obj_get_str(bkt, "physical") == .Some("eu/assets")
+        assert req_hdr(FakeCfCtl.requests()[0u64], "cf-r2-jurisdiction") == .Some(tm.json_str("eu"))
+        let sl = FakeCfCtl.sleeps()
+        assert sl[sl.len() - 1u64] == 6000u64 // 5s + 1s
+
+        FakeCfCtl.push_json(409, r#"{"success":false,"errors":[{"code":10008,"message":"not empty"}]}"#)
+        let bne = try destroy(jp(r#"{"type":"cloudflare.r2.Bucket","physical":"eu/assets","config":{"accountId":"acct1"}}"#)?)
+        if bne is .Err(e) { assert e.tag == "cloudflare.r2.BucketNotEmpty" } else { assert false }
+
+        // kv.Namespace create + update rename
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"kv1","title":"cache","supports_url_encoding":true}}"#)
+        let kv = apply(jp(r#"{"type":"cloudflare.kv.Namespace","op":"create","config":{"accountId":"acct1"},"props":{"title":"cache"}}"#)?)?
+        assert obj_get_str(kv, "physical") == .Some("kv1")
+
+        // d1.Database create + update clearing readReplication
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"uuid":"d1-1","name":"mydb","version":"production"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{}}"#)
+        let d1 = apply(jp(r#"{"type":"cloudflare.d1.Database","op":"update","physical":"d1-1","config":{"accountId":"acct1"},"prior":{"inputs":{"name":"mydb","readReplication":{"mode":"auto"}}},"props":{"name":"mydb"}}"#)?)?
+        assert obj_get_str(obj_get_or_null(d1, "outputs"), "id") == .Some("d1-1")
+        let .Some(d1_body) = FakeCfCtl.requests()[1u64].body.clone() else { assert false; return }
+        assert (d1_body.as_str() ?? "").contains("\"disabled\"")
+
+        // rulesets.Ruleset create respells only top-level rule keys
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, zone_ok_json())
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"rs1"}}"#)
+        let rs = apply(jp("{\"type\":\"cloudflare.rulesets.Ruleset\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"props\":{\"zoneId\":\"$ZID\",\"phase\":\"http_request_dynamic_redirect\",\"rules\":[{\"action\":\"redirect\",\"actionParameters\":{\"fromValue\":{\"keepCase\":true}},\"expression\":\"true\"}]}}")?)?
+        assert obj_get_str(rs, "physical") == .Some("$ZID/http_request_dynamic_redirect")
+        let .Some(rs_body) = FakeCfCtl.requests()[2u64].body.clone() else { assert false; return }
+        let rs_txt = rs_body.as_str() ?? ""
+        assert rs_txt.contains("\"action_parameters\"")
+        assert rs_txt.contains("\"keepCase\"") // nested key untouched
+
+        // tunnels.Tunnel create (secret body -> $json, seal paths) + destroy 1022 retry + Config
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"tun1","name":"edge","created_at":"2026-01-01T00:00:00Z"}}"#)
+        FakeCfCtl.push_val(200, jp(r#"{"success":true,"result":{"$secret":88}}"#)?)
+        let tun = apply(jp(r#"{"type":"cloudflare.tunnels.Tunnel","op":"create","config":{"accountId":"acct1"},"props":{"name":"edge","configSrc":"cloudflare","tunnelSecret":{"$secret":12}}}"#)?)?
+        assert obj_get_str(obj_get_or_null(tun, "outputs"), "cname") == .Some("tun1.cfargotunnel.com")
+        assert json_eq(obj_get_or_null(obj_get_or_null(tun, "outputs"), "token"), jp(r#"{"$secret":88}"#)?)
+        let treqs = FakeCfCtl.requests()
+        assert treqs[1u64].seal == [r#"$.result.token"#, r#"$.result.credentials_file"#]
+        let .Some(tb) = treqs[1u64].body.clone() else { assert false; return }
+        assert obj_has(tb, r#"$json"#)
+        assert treqs[2u64].seal == [r#"$.result"#]
+
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"tun1","name":"edge"}}"#)
+        FakeCfCtl.push_json(409, r#"{"success":false,"errors":[{"code":1022,"message":"active connections"}]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{}}"#) // DELETE /connections
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{}}"#) // DELETE retry
+        let _ = destroy(jp(r#"{"type":"cloudflare.tunnels.Tunnel","physical":"tun1","config":{"accountId":"acct1"}}"#)?)?
+
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"tun1","name":"edge"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"config":{"ingress":[{"hostname":"a.example.com","service":"http://localhost:80"},{"service":"http_status:404"}]}}}"#)
+        let tc = read(jp(r#"{"type":"cloudflare.tunnels.Config","physical":"tun1","config":{"accountId":"acct1"}}"#)?)?
+        assert obj_get_str(obj_get_or_null(tc, "props"), "catchAll") == .Some("http_status:404")
+        assert obj_get_or_null(obj_get_or_null(tc, "props"), "ingress").len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Generic CRUD (async, waiter, multipart, pagination, setting) & reads
+// ---------------------------------------------------------------------------
+
+test "generic CRUD, async op, waiter, multipart, pagination, and generated reads" {
+    provide { FakeCf } {
+        FakeCfCtl.set_env_secret("CLOUDFLARE_API_TOKEN", 1u64)
+
+        let def_str = r#"{
+            "outputs": {"id": {}, "secretKey": {"secret": true}},
+            "driver": {
+                "generic": true,
+                "resource": "cloudflare.demo.Widget",
+                "kind": "collection",
+                "own": "widget_id",
+                "idField": "id",
+                "named": false,
+                "name": "name",
+                "ops": {
+                    "create": "POST /accounts/{account_id}/widgets",
+                    "read": "GET /accounts/{account_id}/widgets/{widget_id}",
+                    "update": "PATCH /accounts/{account_id}/widgets/{widget_id}",
+                    "delete": "DELETE /accounts/{account_id}/widgets",
+                    "list": "GET /accounts/{account_id}/widgets"
+                },
+                "identity": {"fields": ["name"], "query": {"name": "{name}"}},
+                "pageSize": 2,
+                "props": {
+                    "name": {"field": "name"},
+                    "tags": {"field": "tags"},
+                    "cfg": {"field": "cfg", "tree": {"o": {"maxItems": ["max_items", 0]}}, "writeOnlyFields": ["auth.pass"]}
+                },
+                "outputs": {"id": "$own", "secretKey": "secret_key"},
+                "updateFields": ["tags", "cfg"],
+                "updateChanged": true,
+                "normalize": {"tags": "sorted", "name": "lowercase"},
+                "waiter": {"field": "status", "ready": ["ready"], "failed": ["failed"], "timeoutMs": 5000},
+                "bodies": {"delete": {"items": [{"id": "{widget_id}"}]}}
+            }
+        }"#
+
+        // Create: paginated list (2 pages, no match) -> POST -> read (pending) -> waiter read (ready)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"x1","name":"other1"},{"id":"x2","name":"other2"}],"result_info":{"total_pages":2}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"x3","name":"other3"}],"result_info":{"total_pages":2}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","secret_key":{"$secret":99},"status":"pending"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","status":"pending"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","status":"ready"}}"#)
+        let created = apply(jp("{\"type\":\"cloudflare.demo.Widget\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"def\":$def_str,\"props\":{\"name\":\"alpha\",\"cfg\":{\"maxItems\":5,\"auth\":{\"pass\":{\"$$secret\":7}}}}}")?)?
+        assert obj_get_str(created, "physical") == .Some("w1")
+        // One-time secret from POST is preserved even when GET omits it
+        assert json_eq(obj_get_or_null(obj_get_or_null(created, "outputs"), "secretKey"), jp(r#"{"$secret":99}"#)?)
+        let creqs = FakeCfCtl.requests()
+        assert creqs[2u64].seal == [r#"$.result.secret_key"#]
+        let .Some(cb) = creqs[2u64].body.clone() else { assert false; return }
+        assert obj_get_u64(obj_get_or_null(obj_get_or_null(cb, r#"$json"#), "cfg"), "max_items") == .Some(5u64)
+
+        // Read: normalize sorted + lowercase + writeOnlyFields preserved
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","tags":["a","b"],"cfg":{"max_items":5,"auth":{}},"status":"ready"}}"#)
+        let rd = read(jp("{\"type\":\"cloudflare.demo.Widget\",\"physical\":\"w1\",\"config\":{\"accountId\":\"acct1\"},\"def\":$def_str,\"row\":{\"inputs\":{\"name\":\"ALPHA\",\"tags\":[\"b\",\"a\"],\"cfg\":{\"maxItems\":5,\"auth\":{\"pass\":\"s\"}}},\"outputs\":{\"secretKey\":{\"$$secret\":99}}}}")?)?
+        let rp = obj_get_or_null(rd, "props")
+        assert obj_get_str(rp, "name") == .Some("ALPHA")
+        assert json_eq(obj_get_or_null(rp, "tags"), jp(r#"["b","a"]"#)?)
+        assert obj_get_str(obj_get_or_null(obj_get_or_null(rp, "cfg"), "auth"), "pass") == .Some("s")
+
+        // Update with updateChanged: only tags sent
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","tags":["a"],"status":"ready"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","tags":["c"],"status":"ready"}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w1","name":"alpha","tags":["c"],"status":"ready"}}"#)
+        let _ = apply(jp("{\"type\":\"cloudflare.demo.Widget\",\"op\":\"update\",\"physical\":\"w1\",\"config\":{\"accountId\":\"acct1\"},\"def\":$def_str,\"prior\":{\"inputs\":{\"name\":\"alpha\",\"tags\":[\"a\"],\"cfg\":{\"maxItems\":5}}},\"props\":{\"name\":\"alpha\",\"tags\":[\"c\"],\"cfg\":{\"maxItems\":5}}}")?)?
+        let .Some(ub) = FakeCfCtl.requests()[1u64].body.clone() else { assert false; return }
+        assert json_eq(jp(ub.as_str() ?? "")?, jp(r#"{"tags":["c"]}"#)?)
+
+        // Destroy with bodies.delete + 400 fallback when read returns 404
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(400, r#"{"success":false,"errors":[{"code":999,"message":"already gone"}]}"#)
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#)
+        let _ = destroy(jp("{\"type\":\"cloudflare.demo.Widget\",\"physical\":\"w1\",\"config\":{\"accountId\":\"acct1\"},\"def\":$def_str}")?)?
+        let .Some(db) = FakeCfCtl.requests()[0u64].body.clone() else { assert false; return }
+        assert json_eq(jp(db.as_str() ?? "")?, jp(r#"{"items":[{"id":"w1"}]}"#)?)
+
+        // Generic async op + idFrom: "list" + multipart body
+        FakeCfCtl.clear_requests()
+        let mp_def = r#"{
+            "outputs": {"id": {}},
+            "driver": {
+                "generic": true,
+                "resource": "cloudflare.demo.Upload",
+                "kind": "collection",
+                "own": "id",
+                "idField": "id",
+                "idFrom": "list",
+                "body": "multipart",
+                "parts": {"file": {"type": "text/plain", "filename": "data.txt"}},
+                "ops": {
+                    "create": "POST /accounts/{account_id}/uploads",
+                    "read": "GET /accounts/{account_id}/uploads/{id}",
+                    "list": "GET /accounts/{account_id}/uploads"
+                },
+                "identity": {"fields": ["label"]},
+                "async": {"answers": "operation_id", "path": "GET /accounts/{account_id}/ops/{op_id}", "field": "status", "ready": ["completed"], "failed": ["failed"], "timeoutMs": 5000},
+                "props": {"label": {"field": "label"}, "file": {"field": "file"}, "meta": {"field": "meta"}},
+                "outputs": {"id": "$own"}
+            }
+        }"#
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[]}"#) // initial list
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"operation_id":"op-1"}}"#) // POST
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"status":"running"}}"#) // poll 1
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"status":"completed"}}"#) // poll 2
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":[{"id":"u1","label":"L1"}]}"#) // idFrom list
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"u1","label":"L1"}}"#) // existing readAfter
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"u1","label":"L1"}}"#) // create readAfter
+        let up = apply(jp("{\"type\":\"cloudflare.demo.Upload\",\"op\":\"create\",\"config\":{\"accountId\":\"acct1\"},\"def\":$mp_def,\"props\":{\"label\":\"L1\",\"file\":\"hello\",\"meta\":{\"k\":{\"$$secret\":3}}}}")?)?
+        assert obj_get_str(up, "physical") == .Some("u1")
+        let .Some(mpb) = FakeCfCtl.requests()[1u64].body.clone() else { assert false; return }
+        let mpp = list_items(obj_get_or_null(mpb, r#"$multipart"#))
+        assert mpp.len() == 3u64
+        assert obj_get_str(mpp[1u64], "filename") == .Some("data.txt")
+        assert obj_has(obj_get_or_null(mpp[2u64], "data"), r#"$json"#)
+
+        // Generated reads: get* with consistency retry + many with cursor pagination
+        let get_def = r#"{"driver":{"generic":true,"many":false,"own":"id","consistency":1000,"ops":{"read":"GET /accounts/{account_id}/widgets/{id}"},"args":{"id":{"param":"id"}},"fields":{"id":{"own":true},"name":{"field":"name"}}}}"#
+        FakeCfCtl.push_json(404, r#"{"success":false,"errors":[]}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"id":"w9","name":"nine"}}"#)
+        let gr = query(jp("{\"read\":\"cloudflare.demo.getWidget\",\"config\":{\"accountId\":\"acct1\"},\"def\":$get_def,\"args\":{\"id\":\"w9\"}}")?)?
+        assert obj_get_str(gr, "name") == .Some("nine")
+
+        let many_def = r#"{"driver":{"generic":true,"many":true,"idField":"id","ops":{"list":"GET /widgets"},"args":{"accountId":{"query":"account.id"}},"fields":{"id":{"own":true},"name":{"field":"name"}},"paging":{"cursor":"cursor"}}}"#
+        FakeCfCtl.clear_requests()
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"widgets":[{"id":"1","name":"one"}]},"result_info":{"cursors":{"after":"c2"}}}"#)
+        FakeCfCtl.push_json(200, r#"{"success":true,"result":{"widgets":[{"id":"2","name":"two"}]},"result_info":{"cursors":{"after":""}}}"#)
+        let mr = query(jp("{\"read\":\"cloudflare.demo.findWidgets\",\"config\":{\"accountId\":\"acct1\"},\"def\":$many_def,\"args\":{}}")?)?
+        assert mr.len() == 2u64
+        assert req_url(FakeCfCtl.requests()[0u64]).contains("account.id=acct1")
+        assert req_url(FakeCfCtl.requests()[1u64]).contains("cursor=c2")
+    }
+}
