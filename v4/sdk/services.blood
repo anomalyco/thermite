@@ -181,6 +181,45 @@ pub fn Crypto.random_secret(len: u64, alphabet: str = "") -> Secret needs { Cryp
     }
 }
 
+/// Compute SHA-1 hex digest of `data` (e.g. AWS SSO cache key filenames).
+pub fn Crypto.sha1(data: str) -> str needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("sha1")), ("data", json_str(data))]))?
+    match res.as_str() {
+        .Some(s) => s,
+        .None => fail DriverError.new("crypto_reply", "expected string from sha1"),
+    }
+}
+
+/// Compute SHA-256 hex digest of a JSON wire value (plain string, `{"$secret": id}`,
+/// `{"$join": [...]}`, `{"$json": ...}`, or `{"$bytes": "<base64>"}`), rendered on the host.
+pub fn Crypto.sha256_value(data: std.json.Value) -> str needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("sha256")), ("data", data.clone()), ("seal", json_bool(false))]))?
+    match res.as_str() {
+        .Some(s) => s,
+        .None => fail DriverError.new("crypto_reply", "expected string from sha256"),
+    }
+}
+
+/// Compute HMAC-SHA256 on the host and return the raw 32-byte MAC as a sealed `Secret`
+/// (used for chained key derivation such as AWS SigV4 `kDate -> kRegion -> kService -> kSigning`).
+pub fn Crypto.hmac_sha256_sealed(key: std.json.Value, data: str) -> Secret needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("hmac_sha256")), ("key", key.clone()), ("data", json_str(data)), ("seal", json_bool(true))]))?
+    match json_get_u64(res, "$$secret") {
+        .Some(id) => Secret.from_id(id),
+        .None => fail DriverError.new("crypto_reply", "expected {\"$$secret\": u64} from hmac_sha256_sealed"),
+    }
+}
+
+/// Encrypt `message` (plain string or `{"$secret": id}` / `{"$join": [...]}`) with libsodium's
+/// X25519 `crypto_box_seal` using a 32-byte base64-encoded `public_key_b64`; returns base64 ciphertext.
+pub fn Crypto.sealed_box(public_key_b64: str, message: std.json.Value) -> str needs { Crypto } fails { DriverError } {
+    let res = Crypto.call(json_obj([("op", json_str("sealed_box")), ("publicKey", json_str(public_key_b64)), ("message", message.clone())]))?
+    match res.as_str() {
+        .Some(s) => s,
+        .None => fail DriverError.new("crypto_reply", "expected base64 string from sealed_box"),
+    }
+}
+
 /// Generate a random UUID string.
 pub fn Crypto.random_uuid() -> str needs { Crypto } fails { DriverError } {
     let res = Crypto.call(json_obj([("op", json_str("random_uuid"))]))?
@@ -247,6 +286,13 @@ pub struct FsEntry {
 pub service Fs {
     fn read(path: str) -> str fails { DriverError }
     fn read_bytes(path: str) -> Vec<u8> fails { DriverError }
+    /// Read a whole file into the host secret vault, returning an opaque `Secret`.
+    fn read_secret(path: str) -> Secret fails { DriverError }
+    /// Read a JSON file on the host, sealing the listed JSON paths into `{"$secret": id}` handles.
+    fn read_sealed(path: str, seal: Vec<str>) -> std.json.Value fails { DriverError }
+    /// Read an INI file on the host into `{ "<section>": { "<key>": "<val>" | {"$secret": id} } }`,
+    /// sealing values whose lowercased key is in `secret_keys` (e.g. `aws_secret_access_key`).
+    fn read_ini_sealed(path: str, secret_keys: Vec<str>) -> std.json.Value fails { DriverError }
     fn write(path: str, content: std.json.Value, mode: Option<u64>) fails { DriverError }
     fn list(path: str) -> Vec<FsEntry> fails { DriverError }
     fn stat(path: str) -> FsStat fails { DriverError }
@@ -266,6 +312,8 @@ pub struct ExecRequest {
     pub env: Vec<(str, std.json.Value)> = []
     pub stdin: Option<std.json.Value> = .None
     pub timeout_ms: Option<u64> = .None
+    /// Optional JSON paths to seal inside JSON `stdout` before returning to Wasm.
+    pub seal: Vec<str> = []
 }
 
 /// Encode an `ExecRequest` as the `OP_PROCESS_EXEC` wire JSON object.
@@ -287,6 +335,9 @@ pub fn ExecRequest.to_json(req: ExecRequest) -> std.json.Value {
     }
     if req.timeout_ms is .Some(ms) {
         o.push("timeoutMs", json_u64(ms))
+    }
+    if !req.seal.is_empty() {
+        o.push("seal", ToJson.to_json(req.seal))
     }
     o.finish()
 }

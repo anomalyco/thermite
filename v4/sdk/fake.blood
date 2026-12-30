@@ -429,6 +429,36 @@ pub layer DriverCoreTest: Secrets, Http, Crypto, Fs, Env, Process, Clock, Driver
         }
     }
 
+    fn read_secret(path: str) -> Secret fails { DriverError } {
+        let found = std.sync.Shared.with_mutex<FakeDriverState, Option<u64>>(state, { (mut st: FakeDriverState) -> Option<u64> =>
+            if st.files.lookup_str(path).is_some() {
+                let id = st.next_secret_id
+                st.next_secret_id += 1u64
+                .Some(id)
+            } else {
+                .None
+            }
+        })
+        match found {
+            .Some(id) => Secret.from_id(id),
+            .None => fail DriverError.new("not_found", "file not found: $path"),
+        }
+    }
+
+    fn read_sealed(path: str, _seal: Vec<str>) -> std.json.Value fails { DriverError } {
+        let found = std.sync.Shared.with_mutex<FakeDriverState, Option<str>>(state, { (mut st: FakeDriverState) -> Option<str> =>
+            st.files.lookup_str(path)
+        })
+        let .Some(s) = found else {
+            fail DriverError.new("not_found", "file not found: $path")
+        }
+        try { std.json.decode<std.json.Value>(s)? } catch { _ => fail DriverError.new("invalid_json", "invalid json: $path") }
+    }
+
+    fn read_ini_sealed(path: str, _secret_keys: Vec<str>) -> std.json.Value fails { DriverError } {
+        fail DriverError.new("not_found", "file not found: $path")
+    }
+
     fn write(path: str, content: std.json.Value, _mode: Option<u64>) fails { DriverError } {
         let text = match content.as_str() {
             .Some(s) => s,

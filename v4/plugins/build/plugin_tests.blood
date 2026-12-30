@@ -74,6 +74,15 @@ priv layer FakeWorld: tm.Fs, tm.Process, tm.Env, WorldCtl {
         }
     }
 
+    fn read_secret(path: str) -> tm.Secret fails { tm.DriverError } {
+        fail tm.DriverError.new("not_found", "file not found: $path")
+    }
+    fn read_sealed(path: str, _seal: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        fail tm.DriverError.new("not_found", "file not found: $path")
+    }
+    fn read_ini_sealed(path: str, _secret_keys: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        fail tm.DriverError.new("not_found", "file not found: $path")
+    }
     fn read_bytes(path: str) -> Vec<u8> fails { tm.DriverError } {
         let got: Option<Vec<u8>> = state.with_mutex { mut st =>
             match st.nodes.get_view(path) {

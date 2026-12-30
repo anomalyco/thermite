@@ -474,6 +474,30 @@ pub layer HostFs: tm.Fs needs { HostAbi } {
         }
     }
 
+    fn read_secret(path: str) -> tm.Secret fails { tm.DriverError } {
+        let res = expect_driver_ok(tm.OP_FS, tm.json_obj([("op", tm.json_str("read_secret")), ("path", tm.json_str(path))]))?
+        match tm.json_get_u64(res, "$$secret") {
+            .Some(id) => tm.Secret.from_id(id),
+            .None => fail tm.DriverError.new("invalid_reply", "fs.read_secret expected {\"$$secret\": u64}"),
+        }
+    }
+
+    fn read_sealed(path: str, seal: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        expect_driver_ok(tm.OP_FS, tm.json_obj([
+            ("op", tm.json_str("read_sealed")),
+            ("path", tm.json_str(path)),
+            ("seal", tm.ToJson.to_json(seal)),
+        ]))?
+    }
+
+    fn read_ini_sealed(path: str, secret_keys: Vec<str>) -> std.json.Value fails { tm.DriverError } {
+        expect_driver_ok(tm.OP_FS, tm.json_obj([
+            ("op", tm.json_str("read_ini_sealed")),
+            ("path", tm.json_str(path)),
+            ("secretKeys", tm.ToJson.to_json(secret_keys)),
+        ]))?
+    }
+
     fn write(path: str, content: std.json.Value, mode: Option<u64>) fails { tm.DriverError } {
         let o = std.json.object()
         o.push("op", tm.json_str("write"))
