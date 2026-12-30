@@ -28,7 +28,7 @@ function hasTool(name) {
   return r.status === 0 && r.stdout.trim().length > 0
 }
 
-const canCompileWasm = (Boolean(process.env.BLOOD_BIN) || hasTool("blood")) && hasTool("wasm-ld")
+const canCompileWasm = (Boolean(process.env.BLOOD_BIN) || hasTool("blood")) && (Boolean(process.env.BLOOD_WASM_LD) || hasTool("wasm-ld"))
 
 function walkFiles(dir) {
   const out = []
@@ -59,7 +59,25 @@ function makeProject(t, label) {
     BLOOD_THREADS: process.env.BLOOD_THREADS || "2",
     BLOOD_TOOLCHAIN: process.env.BLOOD_TOOLCHAIN || "local",
     CI: "true",
-    ...(process.env.BLOOD_BIN ? { BLOOD_BIN: process.env.BLOOD_BIN } : {}),
+    ...Object.fromEntries(
+      [
+        "BLOOD_BIN",
+        "BLOOD_CC",
+        "BLOOD_WASM_LD",
+        "BLOOD_DEV_CC",
+        "BLOOD_RELEASE_CC",
+        "BLOOD_TEST_CC",
+        "BLOOD_NO_LTO",
+        "BLOOD_NO_VERDICT_CACHE",
+        "BLOOD_CACHE_DIR",
+        "BB_BIN",
+        "BB_REAL_CC",
+        "BB_CC_OPT",
+        "BB_CC_EXTRA",
+        "BB_CC_LOG",
+        "BB_CC_WASM_NO_DEBUG",
+      ].filter(k => process.env[k]).map(k => [k, process.env[k]]),
+    ),
   }
 
   function run(args, { input = "", expectStatus = 0, timeoutMs = 180_000, extraEnv = {} } = {}) {

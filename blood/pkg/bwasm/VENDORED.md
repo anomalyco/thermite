@@ -1,7 +1,7 @@
 # Vendored bwasm (core)
 
 - Package: `bwasm` (vendored pure-Blood WebAssembly 2.0 runtime)
-- Commit: 9a42bffa051c65854ad2570b047f8cf6d462fecb
+- Commit: 226818682c336463287826278baa26a6ac9a9c5a
 - Version: 0.4.0
 - Scope: `core/` only (pure Blood, zero unsafe, `caps: []`, WebAssembly 2.0 runtime)
 - License: MIT (see `LICENSE`)

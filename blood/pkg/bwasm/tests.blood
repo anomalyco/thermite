@@ -369,3 +369,328 @@ test "v040_f64_gt_imm_br_if_no_add" {
     }
     assert(mode == 3u32)
 }
+
+fn make_reent_store(cfg: Config) -> (Store, u32, u32) fails { WasmError } {
+    // Module A: imports h.f (i32)->i32; mem 1..4; mut global g=10;
+    // exports outer, inner, mutate, outer_mem, boom, spin, nest.
+    let wasm_a: [u8; 262] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7F, 0x02, 0x07, 0x01, 0x01, 0x68, 0x01, 0x66, 0x00, 0x00, 0x03, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x01, 0x01, 0x04, 0x06, 0x06, 0x01, 0x7F, 0x01, 0x41, 0x0A, 0x0B, 0x07, 0x3B, 0x07, 0x05, 0x6F, 0x75, 0x74, 0x65, 0x72, 0x00, 0x01, 0x05, 0x69, 0x6E, 0x6E, 0x65, 0x72, 0x00, 0x02, 0x06, 0x6D, 0x75, 0x74, 0x61, 0x74, 0x65, 0x00, 0x03, 0x09, 0x6F, 0x75, 0x74, 0x65, 0x72, 0x5F, 0x6D, 0x65, 0x6D, 0x00, 0x04, 0x04, 0x62, 0x6F, 0x6F, 0x6D, 0x00, 0x05, 0x04, 0x73, 0x70, 0x69, 0x6E, 0x00, 0x06, 0x04, 0x6E, 0x65, 0x73, 0x74, 0x00, 0x07, 0x0A, 0x95, 0x01, 0x07, 0x1F, 0x01, 0x02, 0x7F, 0x20, 0x00, 0x41, 0x03, 0x6C, 0x41, 0x01, 0x6A, 0x21, 0x01, 0x20, 0x00, 0x10, 0x00, 0x21, 0x02, 0x20, 0x01, 0x20, 0x02, 0x6A, 0x23, 0x00, 0x6A, 0x3F, 0x00, 0x6A, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x41, 0xE4, 0x00, 0x6A, 0x0B, 0x16, 0x00, 0x20, 0x00, 0x24, 0x00, 0x41, 0x01, 0x40, 0x00, 0x1A, 0x41, 0x80, 0x80, 0x04, 0x20, 0x00, 0x36, 0x02, 0x00, 0x3F, 0x00, 0x0B, 0x24, 0x01, 0x02, 0x7F, 0x20, 0x00, 0x41, 0x05, 0x6A, 0x21, 0x01, 0x20, 0x00, 0x10, 0x00, 0x21, 0x02, 0x20, 0x01, 0x20, 0x02, 0x6A, 0x23, 0x00, 0x6A, 0x41, 0x80, 0x80, 0x04, 0x28, 0x02, 0x00, 0x6A, 0x3F, 0x00, 0x6A, 0x0B, 0x03, 0x00, 0x00, 0x0B, 0x09, 0x00, 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x41, 0x00, 0x0B, 0x20, 0x01, 0x01, 0x7F, 0x20, 0x00, 0x41, 0x00, 0x4C, 0x04, 0x40, 0x41, 0x01, 0x0F, 0x0B, 0x20, 0x00, 0x41, 0x0A, 0x6C, 0x21, 0x01, 0x20, 0x01, 0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x00, 0x6A, 0x0B]
+    // Module B: global gb=1000; exports add_b(x) = x + 1000.
+    let wasm_b: [u8; 51] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7F, 0x03, 0x02, 0x01, 0x00, 0x06, 0x07, 0x01, 0x7F, 0x00, 0x41, 0xE8, 0x07, 0x0B, 0x07, 0x09, 0x01, 0x05, 0x61, 0x64, 0x64, 0x5F, 0x62, 0x00, 0x00, 0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x23, 0x00, 0x6A, 0x0B]
+    let ma = compile_with(wasm_a, cfg)?
+    let mb = compile_with(wasm_b, cfg)?
+    let s = Store.new(cfg)
+    let l = Linker.new()
+    let hfa = s.add_host_func(func_type_new([VAL_I32], [VAL_I32]), 1u32)
+    l.define("h", "f", ExternVal.Func(hfa))
+    let mida = s.add_module(move ma)
+    let midb = s.add_module(move mb)
+    let ia = s.instantiate(mida, l)?
+    let ib = s.instantiate(midb, l)?
+    (move s, ia, ib)
+}
+
+fn drive_nest(mut s: Store, ia: u32, n: i32) -> i32 fails { WasmError } {
+    let ses = s.call_begin(ia, "nest", [val_i32(n)])?
+    try {
+        while s.call_step(mut ses)? is .HostCall(_) {
+            let arg = s.host_args[0u64].as_i32()
+            let r = drive_nest(mut s, ia, arg)?
+            s.host_results.clear()
+            s.host_results.push(val_i32(r))
+            s.call_resume_host(mut ses)?
+        }
+    } catch {
+        e => { s.call_cancel_session(mut ses); fail e }
+    }
+    s.call_finish(ses)[0u64].as_i32()
+}
+
+test "reentrant_same_cross_instance_and_memory_grow" {
+    let mode: u32 = 0u32
+    while mode < 3u32 {
+        let cfg = Config.default()
+        if mode == 1u32 { cfg.enable_threaded_dispatch = false }
+        if mode == 2u32 { cfg.fuel_metering = true }
+        let (s, ia, ib) = make_reent_store(cfg)?
+        if mode == 2u32 { s.set_fuel(100_000u64) }
+
+        // Same-instance and cross-instance re-entrancy while paused at HostCall.
+        let ses = s.call_begin(ia, "outer", [val_i32(4i32)])?
+        assert(s.call_step(mut ses)? is .HostCall(1u32))
+        let x = s.host_args[0u64].as_i32()
+        assert(x == 4i32)
+        let fuel_before = s.get_fuel()
+        let r_same = s.call(ia, "inner", [val_i32(x)])?[0u64].as_i32()
+        let r_cross = s.call(ib, "add_b", [val_i32(x)])?[0u64].as_i32()
+        assert(r_same == 104i32)
+        assert(r_cross == 1004i32)
+        assert(s.call_i32_1(ia, "inner", x)? == 104i32)
+        let .Some(add_b_ext) = s.find_export(ib, "add_b") else { assert(false); return }
+        let .Func(add_b_fa) = add_b_ext else { assert(false); return }
+        assert(s.call_i32_1_fast(add_b_fa, x)? == 1004i32)
+        if mode == 2u32 { assert(s.get_fuel() < fuel_before) }
+        // Outer host_args and current_inst were preserved across all inner calls.
+        assert(s.host_args.len() == 1u64 && s.host_args[0u64].as_i32() == 4i32)
+        assert(s.current_inst == ia)
+        s.host_results.clear()
+        s.host_results.push(val_i32(r_same + r_cross))
+        s.call_resume_host(mut ses)?
+        assert(s.call_step(mut ses)? is .Done)
+        // (4*3+1) + (104+1004) + 10 (g) + 1 (mem.size) = 1132
+        assert(s.call_finish(ses)[0u64].as_i32() == 1132i32)
+
+        // Inner memory.grow + write to newly grown page + global write observed by outer on resume.
+        let ses2 = s.call_begin(ia, "outer_mem", [val_i32(7i32)])?
+        assert(s.call_step(mut ses2)? is .HostCall(1u32))
+        let new_pages = s.call(ia, "mutate", [val_i32(55i32)])?[0u64].as_i32()
+        assert(new_pages == 2i32)
+        s.host_results.clear()
+        s.host_results.push(val_i32(new_pages))
+        s.call_resume_host(mut ses2)?
+        assert(s.call_step(mut ses2)? is .Done)
+        // (7+5) + 2 + 55 (g) + 55 (mem[65536]) + 2 (mem.size) = 126
+        assert(s.call_finish(ses2)[0u64].as_i32() == 126i32)
+
+        mode = mode + 1u32
+    }
+    assert(mode == 3u32)
+}
+
+test "reentrant_nesting_and_depth_limit" {
+    let (s, ia, _) = make_reent_store(Config.default())?
+    // 3 nested re-entrant calls: nest(3) -> nest(2) -> nest(1) -> nest(0) = 30+20+10+1 = 61
+    assert(drive_nest(mut s, ia, 3i32)? == 61i32)
+
+    // Bounded depth cap: max_call_depth=3 allows 3 concurrent active calls, rejects the 4th.
+    let cfg = Config.default()
+    cfg.max_call_depth = 3u32
+    let (sc, iac, _) = make_reent_store(cfg)?
+    assert(drive_nest(mut sc, iac, 2i32)? == 31i32)
+    let hit_cap: bool = try {
+        let _ = drive_nest(mut sc, iac, 3i32)?
+        false
+    } catch {
+        WasmError.Trap(.CallStackExhausted) => true,
+        e => fail e,
+    }
+    assert(hit_cap)
+    // Store remains usable after unwinding the nested calls.
+    assert(sc.call(iac, "inner", [val_i32(5i32)])?[0u64].as_i32() == 105i32)
+}
+
+test "reentrant_inner_trap_fuel_cancel_and_order_guard" {
+    let cfg = Config.default()
+    cfg.fuel_metering = true
+    let (s, ia, _) = make_reent_store(cfg)?
+    s.set_fuel(10_000u64)
+
+    let outer = s.call_begin(ia, "outer", [val_i32(2i32)])?
+    // Cannot re-enter before outer actually yields HostCall.
+    let early_err: bool = try {
+        let _ = s.call_begin(ia, "inner", [val_i32(1i32)])?
+        false
+    } catch {
+        WasmError.HostError(_) => true,
+        e => fail e,
+    }
+    assert(early_err)
+
+    assert(s.call_step(mut outer)? is .HostCall(1u32))
+
+    // 1) Inner trap caught by host; outer remains intact.
+    let boom_ses = s.call_begin(ia, "boom", [val_i32(0i32)])?
+    let trapped: bool = try {
+        let _ = s.call_step(mut boom_ses)?
+        false
+    } catch {
+        WasmError.Trap(.Unreachable) => true,
+        e => fail e,
+    }
+    assert(trapped)
+    s.call_cancel_session(mut boom_ses)
+
+    // 2) Inner OutOfFuel caught by host, then refuel; outer remains intact.
+    s.set_fuel(50u64)
+    let spin_ses = s.call_begin(ia, "spin", [val_i32(0i32)])?
+    let oof: bool = try {
+        let _ = s.call_step(mut spin_ses)?
+        false
+    } catch {
+        WasmError.Trap(.OutOfFuel) => true,
+        e => fail e,
+    }
+    assert(oof)
+    assert(s.get_fuel() == 0u64)
+    s.call_cancel_session(mut spin_ses)
+    s.set_fuel(10_000u64)
+
+    // 3) Inner paused at HostCall: out-of-order outer resume/step rejected, then call_cancel unwinds inner.
+    let inner = s.call_begin(ia, "outer", [val_i32(9i32)])?
+    assert(s.call_step(mut inner)? is .HostCall(1u32))
+    let bad_resume: bool = try {
+        s.call_resume_host(mut outer)?
+        false
+    } catch {
+        WasmError.HostError(_) => true,
+        e => fail e,
+    }
+    assert(bad_resume)
+    let bad_step: bool = try {
+        let _ = s.call_step(mut outer)?
+        false
+    } catch {
+        WasmError.HostError(_) => true,
+        e => fail e,
+    }
+    assert(bad_step)
+    s.call_cancel()
+    let stale_inner: bool = try {
+        let _ = s.call_step(mut inner)?
+        false
+    } catch {
+        WasmError.HostError(_) => true,
+        e => fail e,
+    }
+    assert(stale_inner)
+
+    // Outer completes with its original locals intact: (2*3+1) + 50 + 10 + 1 = 68.
+    s.host_results.clear()
+    s.host_results.push(val_i32(50i32))
+    s.call_resume_host(mut outer)?
+    assert(s.call_step(mut outer)? is .Done)
+    assert(s.call_finish(outer)[0u64].as_i32() == 68i32)
+}
+
+fn call_hits_out_of_fuel(mut s: Store, iid: u32, name: str, args: [Val], fuel: u64) -> bool fails { WasmError } {
+    s.set_fuel(fuel)
+    try {
+        let _ = s.call(iid, name, args)?
+        false
+    } catch {
+        WasmError.Trap(.OutOfFuel) => true,
+        e => fail e,
+    }
+}
+
+test "bulk_memory_and_table_ops_charge_proportional_fuel" {
+    // table 0: funcref 256..4096; mem 0: 2..16;
+    // passive elem 0: 128 x func 0; passive data 0: 8192 x 0xAB;
+    // exports mfill, mcopy, mgrow, tfill, tgrow, tcopy, minit, tinit.
+    let prefix: [u8; 128] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x11, 0x03, 0x60, 0x03, 0x7F, 0x7F, 0x7F, 0x00, 0x60, 0x01, 0x7F, 0x01, 0x7F, 0x60, 0x02, 0x7F, 0x7F, 0x00, 0x03, 0x09, 0x08, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x04, 0x07, 0x01, 0x70, 0x01, 0x80, 0x02, 0x80, 0x20, 0x05, 0x04, 0x01, 0x01, 0x02, 0x10, 0x07, 0x41, 0x08, 0x05, 0x6D, 0x66, 0x69, 0x6C, 0x6C, 0x00, 0x00, 0x05, 0x6D, 0x63, 0x6F, 0x70, 0x79, 0x00, 0x01, 0x05, 0x6D, 0x67, 0x72, 0x6F, 0x77, 0x00, 0x02, 0x05, 0x74, 0x66, 0x69, 0x6C, 0x6C, 0x00, 0x03, 0x05, 0x74, 0x67, 0x72, 0x6F, 0x77, 0x00, 0x04, 0x05, 0x74, 0x63, 0x6F, 0x70, 0x79, 0x00, 0x05, 0x05, 0x6D, 0x69, 0x6E, 0x69, 0x74, 0x00, 0x06, 0x05, 0x74, 0x69, 0x6E, 0x69, 0x74, 0x00, 0x07, 0x09, 0x85, 0x01, 0x01, 0x01, 0x00, 0x80, 0x01]
+    let middle: [u8; 106] = [0x0C, 0x01, 0x01, 0x0A, 0x5E, 0x08, 0x0B, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0B, 0x00, 0x0B, 0x0C, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0A, 0x00, 0x00, 0x0B, 0x06, 0x00, 0x20, 0x00, 0x40, 0x00, 0x0B, 0x0B, 0x00, 0x20, 0x00, 0xD0, 0x70, 0x20, 0x01, 0xFC, 0x11, 0x00, 0x0B, 0x09, 0x00, 0xD0, 0x70, 0x20, 0x00, 0xFC, 0x0F, 0x00, 0x0B, 0x0C, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0E, 0x00, 0x00, 0x0B, 0x0C, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x08, 0x00, 0x00, 0x0B, 0x0C, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0C, 0x00, 0x00, 0x0B, 0x0B, 0x84, 0x40, 0x01, 0x01, 0x80, 0x40]
+    let wasm: Vec<u8> = std.Vec.with_capacity(8554u64)
+    for b in prefix { wasm.push(b) }
+    let ei: u64 = 0u64
+    while ei < 128u64 { wasm.push(0x00u8); ei = ei + 1u64 }
+    for b in middle { wasm.push(b) }
+    let di: u64 = 0u64
+    while di < 8192u64 { wasm.push(0xABu8); di = di + 1u64 }
+    let cfg = Config.default()
+    cfg.fuel_metering = true
+    let (s, iid) = load_one(wasm, cfg)?
+
+    // memory.fill of 65536 bytes costs 1024 bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "mfill", [val_i32(0i32), val_i32(0x55i32), val_i32(65536i32)], 100u64)?)
+    assert(s.get_fuel() == 0u64)
+    assert(s.memories[0u64].data.byte(0u64) == 0u8)
+    s.set_fuel(2000u64)
+    let _ = s.call(iid, "mfill", [val_i32(0i32), val_i32(0x55i32), val_i32(65536i32)])?
+    assert(s.memories[0u64].data.byte(0u64) == 0x55u8)
+    // Zero-length fill charges 0 extra fuel.
+    s.set_fuel(20u64)
+    let _ = s.call(iid, "mfill", [val_i32(0i32), val_i32(0x11i32), val_i32(0i32)])?
+
+    // memory.copy of 65536 bytes costs 1024 bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "mcopy", [val_i32(65536i32), val_i32(0i32), val_i32(65536i32)], 100u64)?)
+    assert(s.memories[0u64].data.byte(65536u64) == 0u8)
+    s.set_fuel(2000u64)
+    let _ = s.call(iid, "mcopy", [val_i32(65536i32), val_i32(0i32), val_i32(65536i32)])?
+    assert(s.memories[0u64].data.byte(65536u64) == 0x55u8)
+
+    // memory.init of 8192 bytes costs 128 bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "minit", [val_i32(0i32), val_i32(0i32), val_i32(8192i32)], 50u64)?)
+    assert(s.get_fuel() == 0u64)
+    assert(s.memories[0u64].data.byte(0u64) == 0x55u8)
+    s.set_fuel(500u64)
+    let _ = s.call(iid, "minit", [val_i32(0i32), val_i32(0i32), val_i32(8192i32)])?
+    assert(s.memories[0u64].data.byte(0u64) == 0xABu8)
+    assert(s.memories[0u64].data.byte(8191u64) == 0xABu8)
+
+    // Out-of-bounds memory.fill still traps with MemoryOutOfBounds rather than OutOfFuel.
+    s.set_fuel(50u64)
+    let oob: bool = try {
+        let _ = s.call(iid, "mfill", [val_i32(0i32), val_i32(1i32), val_i32(1_000_000i32)])?
+        false
+    } catch {
+        WasmError.Trap(.MemoryOutOfBounds) => true,
+        e => fail e,
+    }
+    assert(oob)
+
+    // memory.grow of 2 pages costs 2048 bulk fuel; over-max returns -1 without charging bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "mgrow", [val_i32(2i32)], 500u64)?)
+    assert(s.memories[0u64].pages() == 2u32)
+    s.set_fuel(50u64)
+    assert(s.call(iid, "mgrow", [val_i32(100i32)])?[0u64].as_i32() == -1i32)
+    s.set_fuel(3000u64)
+    assert(s.call(iid, "mgrow", [val_i32(2i32)])?[0u64].as_i32() == 2i32)
+    assert(s.memories[0u64].pages() == 4u32)
+
+    // table.fill of 256 elements costs 256 bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "tfill", [val_i32(0i32), val_i32(256i32)], 50u64)?)
+    s.set_fuel(500u64)
+    let _ = s.call(iid, "tfill", [val_i32(0i32), val_i32(256i32)])?
+
+    // table.init of 128 elements costs 128 bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "tinit", [val_i32(0i32), val_i32(0i32), val_i32(128i32)], 50u64)?)
+    assert(s.get_fuel() == 0u64)
+    assert(s.tables[0u64].elems[0u64] == REF_NULL)
+    s.set_fuel(500u64)
+    let _ = s.call(iid, "tinit", [val_i32(0i32), val_i32(0i32), val_i32(128i32)])?
+    assert(s.tables[0u64].elems[0u64] != REF_NULL)
+    assert(s.tables[0u64].elems[127u64] != REF_NULL)
+
+    // table.copy of 200 elements (dst != src) costs 200 bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "tcopy", [val_i32(10i32), val_i32(0i32), val_i32(200i32)], 50u64)?)
+    s.set_fuel(500u64)
+    let _ = s.call(iid, "tcopy", [val_i32(10i32), val_i32(0i32), val_i32(200i32)])?
+
+    // table.grow of 1000 elements costs 1000 bulk fuel; over-max returns -1 without charging bulk fuel.
+    assert(call_hits_out_of_fuel(mut s, iid, "tgrow", [val_i32(1000i32)], 100u64)?)
+    assert(s.tables[0u64].size() == 256u32)
+    s.set_fuel(50u64)
+    assert(s.call(iid, "tgrow", [val_i32(10_000i32)])?[0u64].as_i32() == -1i32)
+    s.set_fuel(2000u64)
+    assert(s.call(iid, "tgrow", [val_i32(1000i32)])?[0u64].as_i32() == 256i32)
+    assert(s.tables[0u64].size() == 1256u32)
+
+    // With fuel_metering disabled, bulk ops ignore fuel completely.
+    let (su, iidu) = load_one(wasm, Config.default())?
+    su.set_fuel(1u64)
+    let _ = su.call(iidu, "mfill", [val_i32(0i32), val_i32(0x77i32), val_i32(65536i32)])?
+    assert(su.call(iidu, "mgrow", [val_i32(1i32)])?[0u64].as_i32() == 2i32)
+}
+
+fn compile_is_malformed(bytes: [u8]) -> bool fails { WasmError } {
+    try {
+        let _ = compile(bytes)?
+        false
+    } catch {
+        WasmError.Malformed(_) => true,
+        e => fail e,
+    }
+}
+
+test "decode_rejects_truncated_huge_counts_without_reserving" {
+    // Passive expression element segment declaring 10_000_000 ConstExprs in 17 bytes.
+    let trunc_elem: [u8; 17] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x09, 0x07, 0x01, 0x05, 0x70, 0x80, 0xAD, 0xE2, 0x04]
+    assert(compile_is_malformed(trunc_elem)?)
+
+    // Type section declaring 1_000_000 types in 13 bytes.
+    let trunc_type: [u8; 13] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x03, 0xC0, 0x84, 0x3D]
+    assert(compile_is_malformed(trunc_type)?)
+
+    // br_table declaring 1_000_000 labels in 30 bytes.
+    let trunc_br_table: [u8; 30] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x0A, 0x0A, 0x01, 0x08, 0x00, 0x41, 0x00, 0x0E, 0xC0, 0x84, 0x3D, 0x0B]
+    assert(compile_is_malformed(trunc_br_table)?)
+}

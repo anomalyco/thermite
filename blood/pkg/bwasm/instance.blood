@@ -110,12 +110,29 @@ pub fn Linker.register_instance(mut l: Linker, store: Store, alias: str, inst_id
     }
 }
 
+/// Maximum number of concurrently active (nested `Wasm -> Host -> Wasm`) calls on one `Store`.
+/// Further capped by `Config.max_call_depth` when smaller.
+pub const MAX_REENTRANT_CALLS: u32 = 64u32
+
+/// Saved execution stacks for an outer `ExecSession` suspended at `StepResult.HostCall`.
+struct SuspendedCall {
+    pub call_id: u64,
+    pub regs: Vec<u64>,
+    pub frames: Vec<u64>,
+    pub cross_frames: Vec<CrossFrame>,
+    pub host_args: Vec<Val>,
+    pub host_results: Vec<Val>,
+    pub current_inst: u32,
+}
+
 /// Resumable invocation state (no closures or callbacks needed inside the hot loop,
 /// so callers may use any Blood `service` or mutate any host context on `HostCall`).
 pub struct ExecSession {
     pub cur_inst: u32,
     st: CpuState,
     res_types: Vec<u8>,
+    saved_results: Vec<Val>,
+    call_id: u64,
     pub pending_host_id: u32,
     pub pending_host_fa: u32,
     pending_base: u64,
@@ -153,6 +170,10 @@ pub struct Store {
     pub fuel: u64,
     pub current_inst: u32,
     in_call: bool,
+    at_host_call: bool,
+    active_call_id: u64,
+    next_call_id: u64,
+    suspended: Vec<SuspendedCall>,
     tc_cache: Vec<TcCodeBuf>,
     htc_cache: Vec<HtcRegsBuf>,
 }
@@ -182,6 +203,10 @@ pub fn Store.new(cfg: Config) -> Store {
         fuel: std.u64.MAX,
         current_inst: 0u32,
         in_call: false,
+        at_host_call: false,
+        active_call_id: 0u64,
+        next_call_id: 1u64,
+        suspended: [],
         tc_cache: if cfg.enable_threaded_dispatch && !cfg.fuel_metering && cfg.max_stack_regs >= 8448u32 { tc_cache_alloc() } else { [] },
         htc_cache: [],
     }
@@ -714,9 +739,112 @@ pub fn Store.instantiate_host(mut s: Store, module_id: u32, linker: Linker) -> u
     inst_id
 }
 
+fn alloc_call_id(mut s: Store) -> u64 {
+    let id = s.next_call_id
+    s.next_call_id = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    id
+}
+
+fn read_results_from_regs(regs: [u64], res_types: [u8]) -> Vec<Val> {
+    let results: Vec<Val> = std.Vec.with_capacity(res_types.len())
+    let roff: u64 = 0u64
+    for rt in res_types {
+        if rt == VAL_V128 {
+            results.push(Val { ty: rt, lo: regs[roff], hi: regs[roff + 1u64] })
+            roff = roff + 2u64
+        } else {
+            results.push(Val { ty: rt, lo: regs[roff], hi: 0u64 })
+            roff = roff + 1u64
+        }
+    }
+    results
+}
+
+fn check_can_begin_call(s: Store) fails { WasmError } {
+    if !s.in_call { return }
+    if !s.at_host_call {
+        fail .HostError("reentrant call into active Store")
+    }
+    let cap = if s.config.max_call_depth < MAX_REENTRANT_CALLS {
+        s.config.max_call_depth.to_u64()
+    } else {
+        MAX_REENTRANT_CALLS.to_u64()
+    }
+    if s.suspended.len() + 1u64 >= cap {
+        fail .Trap(.CallStackExhausted)
+    }
+}
+
+fn suspend_active_call(mut s: Store, move new_regs: Vec<u64>, move new_frames: Vec<u64>) {
+    let old_regs = std.mem.replace(mut s.regs, move new_regs)
+    let old_frames = std.mem.replace(mut s.frames, move new_frames)
+    let old_cross = std.mem.replace(mut s.cross_frames, [])
+    let old_args = std.mem.replace(mut s.host_args, [])
+    let old_results = std.mem.replace(mut s.host_results, [])
+    s.suspended.push(SuspendedCall {
+        call_id: s.active_call_id,
+        regs: move old_regs,
+        frames: move old_frames,
+        cross_frames: move old_cross,
+        host_args: move old_args,
+        host_results: move old_results,
+        current_inst: s.current_inst,
+    })
+}
+
+fn restore_suspended_call(mut s: Store) {
+    let prev = s.suspended.pop() catch {
+        NotFound { .. } => {
+            s.in_call = false
+            s.at_host_call = false
+            s.active_call_id = 0u64
+            return
+        },
+    }
+    s.regs = move prev.regs
+    s.frames = move prev.frames
+    s.cross_frames = move prev.cross_frames
+    s.host_args = move prev.host_args
+    s.host_results = move prev.host_results
+    s.current_inst = prev.current_inst
+    s.active_call_id = prev.call_id
+    s.in_call = true
+    s.at_host_call = true
+}
+
+fn finish_active_call(mut s: Store, mut ses: ExecSession) {
+    ses.done = true
+    ses.call_id = 0u64
+    if s.suspended.len() > 0u64 {
+        ses.saved_results = read_results_from_regs(s.regs, ses.res_types)
+        restore_suspended_call(mut s)
+    } else {
+        s.in_call = false
+        s.at_host_call = false
+        s.active_call_id = 0u64
+    }
+}
+
+fn abort_active_call(mut s: Store, mut ses: ExecSession) {
+    ses.call_id = 0u64
+    if s.suspended.len() > 0u64 {
+        restore_suspended_call(mut s)
+    } else {
+        s.cross_frames.clear()
+        s.in_call = false
+        s.at_host_call = false
+        s.active_call_id = 0u64
+    }
+}
+
 /// Begin invoking `func_addr` with `args`. Drive via `Store.call_step` until `.Done`.
+/// May be called re-entrantly while the current active session is paused at `StepResult.HostCall`,
+/// up to `min(MAX_REENTRANT_CALLS, config.max_call_depth)` concurrent active calls; the outer
+/// session's stacks and host argument/result buffers are preserved and restored automatically when
+/// the inner call completes, traps, or is cancelled, while memories, tables, globals, and `fuel`
+/// remain shared.
 pub fn Store.call_func_addr_begin(mut s: Store, func_addr: u32, args: [Val]) -> ExecSession fails { WasmError } {
-    if s.in_call { fail .HostError("reentrant call into active Store") }
+    check_can_begin_call(s)?
     let fa = func_addr.to_u64()
     if fa >= s.funcs.len() { fail .HostError("invalid function") }
 
@@ -736,17 +864,25 @@ pub fn Store.call_func_addr_begin(mut s: Store, func_addr: u32, args: [Val]) -> 
     for rt in s.funcs[fa].ty.results { res_types.push(rt) }
 
     if s.funcs[fa].is_host {
+        if s.in_call {
+            suspend_active_call(mut s, [], [])
+        }
         s.host_args.clear()
         for a in args {
             let lo = if a.ty == VAL_I32 { a.lo & 0xFFFF_FFFFu64 } else { a.lo }
             s.host_args.push(Val { ty: a.ty, lo: lo, hi: a.hi })
         }
         s.host_results.clear()
+        let cid = alloc_call_id(mut s)
+        s.active_call_id = cid
         s.in_call = true
+        s.at_host_call = false
         return ExecSession {
             cur_inst: 0u32,
             st: CpuState { pc: 0u64, fp: 0u64, depth: 0u64, fuel: s.fuel },
             res_types: move res_types,
+            saved_results: [],
+            call_id: cid,
             pending_host_id: s.funcs[fa].host_id,
             pending_host_fa: func_addr,
             pending_base: 0u64,
@@ -760,7 +896,20 @@ pub fn Store.call_func_addr_begin(mut s: Store, func_addr: u32, args: [Val]) -> 
     let lfi = s.funcs[fa].local_func_idx.to_u64()
     let mid = s.instances[cur_inst.to_u64()].module_id.to_u64()
     let cf = s.modules[mid].funcs[lfi]
-    ensure_regs_cap(mut s, cf.frame_words.to_u64() + 16u64)?
+    let need_regs = cf.frame_words.to_u64() + 16u64
+    if need_regs > s.config.max_stack_regs.to_u64() {
+        fail .Trap(.CallStackExhausted)
+    }
+    if s.in_call {
+        let init_regs: u64 = if s.config.max_stack_regs < 8448u32 { s.config.max_stack_regs.to_u64() } else { 8448u64 }
+        let alloc_regs = if need_regs > init_regs { need_regs } else { init_regs }
+        let new_regs = std.Vec.filled(alloc_regs, 0u64)
+        let new_frames = std.Vec.filled(s.config.max_call_depth.to_u64(), 0u64)
+        suspend_active_call(mut s, move new_regs, move new_frames)
+    } else {
+        ensure_regs_cap(mut s, need_regs)?
+        s.cross_frames.clear()
+    }
 
     let off: u64 = 0u64
     for v in args {
@@ -772,13 +921,17 @@ pub fn Store.call_func_addr_begin(mut s: Store, func_addr: u32, args: [Val]) -> 
         }
     }
 
-    s.cross_frames.clear()
+    let cid = alloc_call_id(mut s)
     s.current_inst = cur_inst
+    s.active_call_id = cid
     s.in_call = true
+    s.at_host_call = false
     ExecSession {
         cur_inst: cur_inst,
         st: CpuState { pc: cf.entry_pc.to_u64(), fp: 0u64, depth: 0u64, fuel: s.fuel },
         res_types: move res_types,
+        saved_results: [],
+        call_id: cid,
         pending_host_id: 0u32,
         pending_host_fa: 0u32,
         pending_base: 0u64,
@@ -802,14 +955,20 @@ pub fn Store.call_begin(mut s: Store, inst_id: u32, name: str, args: [Val]) -> E
 /// After handling `StepResult.HostCall(hid)` and pushing return values into `s.host_results`,
 /// call this before calling `call_step` again.
 pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmError } {
+    if !s.in_call || ses.call_id != s.active_call_id {
+        fail .HostError("session is not the active call")
+    }
+    if !s.at_host_call {
+        fail .HostError("session is not paused at a host call")
+    }
     let hfa = ses.pending_host_fa.to_u64()
     if hfa >= s.funcs.len() || !s.funcs[hfa].is_host {
-        s.in_call = false
+        abort_active_call(mut s, mut ses)
         fail .HostError("invalid pending host function")
     }
     let exp_n = s.funcs[hfa].ty.results.len()
     if s.host_results.len() != exp_n {
-        s.in_call = false
+        abort_active_call(mut s, mut ses)
         fail .HostError("host function returned wrong number of results")
     }
     let need_words: u64 = 0u64
@@ -817,7 +976,7 @@ pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmEr
     while ri < exp_n {
         let rt = s.funcs[hfa].ty.results[ri]
         if s.host_results[ri].ty != rt {
-            s.in_call = false
+            abort_active_call(mut s, mut ses)
             fail .HostError("host function result type mismatch")
         }
         need_words = need_words + if rt == VAL_V128 { 2u64 } else { 1u64 }
@@ -825,7 +984,7 @@ pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmEr
     }
     if ses.is_root_host {
         if need_words > s.regs.len() {
-            ensure_regs_cap(mut s, need_words)?
+            ensure_regs_cap(mut s, need_words) catch { e => { abort_active_call(mut s, mut ses); fail e } }
         }
         let roff: u64 = 0u64
         for rv in s.host_results {
@@ -837,13 +996,12 @@ pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmEr
             }
         }
         ses.is_root_host = false
-        ses.done = true
-        s.in_call = false
+        finish_active_call(mut s, mut ses)
         return
     }
     let roff = ses.pending_base
     if roff + need_words > s.regs.len() {
-        ensure_regs_cap(mut s, roff + need_words)?
+        ensure_regs_cap(mut s, roff + need_words) catch { e => { abort_active_call(mut s, mut ses); fail e } }
     }
     for rv in s.host_results {
         s.regs[roff] = if rv.ty == VAL_I32 { rv.lo & 0xFFFF_FFFFu64 } else { rv.lo }
@@ -855,14 +1013,18 @@ pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmEr
     }
     if ses.pending_is_tail {
         if ses.st.depth == 0u64 {
-            ses.done = true
-            s.in_call = false
+            finish_active_call(mut s, mut ses)
             return
         }
         ses.st.depth = ses.st.depth - 1u64
         let fr = s.frames[ses.st.depth]
         if (fr & FRAME_CROSS_BIT) != 0u64 {
-            let cf_ret = s.cross_frames.pop() catch { NotFound { .. } => fail .Trap(.Unreachable) }
+            let cf_ret = s.cross_frames.pop() catch {
+                NotFound { .. } => {
+                    abort_active_call(mut s, mut ses)
+                    fail .Trap(.Unreachable)
+                },
+            }
             ses.cur_inst = cf_ret.prev_inst
             s.current_inst = ses.cur_inst
             ses.st.pc = cf_ret.ret_pc.to_u64()
@@ -872,22 +1034,17 @@ pub fn Store.call_resume_host(mut s: Store, mut ses: ExecSession) fails { WasmEr
             ses.st.pc = fr >> 32u64
         }
     }
+    s.at_host_call = false
 }
 
 /// Extract the final return values once `call_step` returned `StepResult.Done`.
 pub fn Store.call_finish(s: Store, ses: ExecSession) -> Vec<Val> {
-    let results: Vec<Val> = std.Vec.with_capacity(ses.res_types.len())
-    let roff: u64 = 0u64
-    for rt in ses.res_types {
-        if rt == VAL_V128 {
-            results.push(Val { ty: rt, lo: s.regs[roff], hi: s.regs[roff + 1u64] })
-            roff = roff + 2u64
-        } else {
-            results.push(Val { ty: rt, lo: s.regs[roff], hi: 0u64 })
-            roff = roff + 1u64
-        }
+    if ses.saved_results.len() > 0u64 {
+        let out: Vec<Val> = std.Vec.with_capacity(ses.saved_results.len())
+        for v in ses.saved_results { out.push(v) }
+        return out
     }
-    results
+    read_results_from_regs(s.regs, ses.res_types)
 }
 
 fn enter_call_target(mut s: Store, mut ses: ExecSession, target_fa: u32, call_base: u16, is_tail: bool) -> Option<u32> fails { WasmError } {
@@ -962,6 +1119,30 @@ fn enter_call_target(mut s: Store, mut ses: ExecSession, target_fa: u32, call_ba
     .None
 }
 
+const FUEL_BYTES_PER_UNIT: u64 = 64u64
+const FUEL_PER_MEM_PAGE: u64 = 1024u64 // WASM_PAGE_SIZE (65536) / 64
+
+fn bulk_bytes_fuel(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { (n - 1u64) / FUEL_BYTES_PER_UNIT + 1u64 }
+}
+
+fn bulk_pages_fuel(pages: u64) -> u64 {
+    if pages > std.u64.MAX / FUEL_PER_MEM_PAGE {
+        std.u64.MAX
+    } else {
+        pages * FUEL_PER_MEM_PAGE
+    }
+}
+
+fn charge_bulk_fuel(mut s: Store, cost: u64) fails { WasmError } {
+    if !s.config.fuel_metering || cost == 0u64 { return }
+    if s.fuel < cost {
+        s.fuel = 0u64
+        fail .Trap(.OutOfFuel)
+    }
+    s.fuel = s.fuel - cost
+}
+
 fn copy_misc_table_init(mut s: Store, cur_inst: u64, d: u64, a: u64, b: u64, fp: u64, elem_idx: u64, table_idx: u64) fails { WasmError } {
     let dst = s.regs[fp + d] & 0xFFFF_FFFFu64
     let src = s.regs[fp + a] & 0xFFFF_FFFFu64
@@ -971,6 +1152,7 @@ fn copy_misc_table_init(mut s: Store, cur_inst: u64, d: u64, a: u64, b: u64, fp:
     if dst + len > s.tables[ta].elems.len() || src + len > s.elems[ea].items.len() {
         fail .Trap(.TableOutOfBounds)
     }
+    charge_bulk_fuel(mut s, len)?
     let i: u64 = 0u64
     while i < len {
         s.tables[ta].elems[dst + i] = s.elems[ea].items[src + i]
@@ -985,6 +1167,13 @@ fn copy_misc_table_copy(mut s: Store, cur_inst: u64, d: u64, a: u64, b: u64, fp:
     let dta = s.instances[cur_inst].table_addrs[dst_ti].to_u64()
     let sta = s.instances[cur_inst].table_addrs[src_ti].to_u64()
     if dta == sta {
+        let tlen = s.tables[dta].elems.len()
+        if dst + len > tlen || src + len > tlen {
+            fail .Trap(.TableOutOfBounds)
+        }
+        if dst != src {
+            charge_bulk_fuel(mut s, len)?
+        }
         table_copy_within(mut s.tables[dta], dst.to_u32(), src.to_u32(), len.to_u32())?
     } else {
         let dlen = s.tables[dta].elems.len()
@@ -992,6 +1181,7 @@ fn copy_misc_table_copy(mut s: Store, cur_inst: u64, d: u64, a: u64, b: u64, fp:
         if dst + len > dlen || src + len > slen {
             fail .Trap(.TableOutOfBounds)
         }
+        charge_bulk_fuel(mut s, len)?
         let i: u64 = 0u64
         while i < len {
             let v = s.tables[sta].elems[src + i]
@@ -1007,6 +1197,13 @@ fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: 
         0u8 => {
             let delta = s.regs[fp + a].to_u32()
             let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            if s.config.fuel_metering && delta > 0u32 {
+                let old_pages = s.memories[ma].data.len() >> 16u64
+                let new_pages = old_pages + delta.to_u64()
+                if new_pages <= s.memories[ma].max_pages.to_u64() && new_pages <= 32768u64 {
+                    charge_bulk_fuel(mut s, bulk_pages_fuel(delta.to_u64()))?
+                }
+            }
             let old = s.memories[ma].grow(delta)
             s.regs[fp + d] = old.to_u32().to_u64()
         },
@@ -1018,6 +1215,13 @@ fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: 
             let len = s.regs[fp + b].to_u32()
             let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
             let da = s.instances[cur_inst].data_addrs[data_idx].to_u64()
+            if s.config.fuel_metering {
+                let n = len.to_u64()
+                if dst.to_u64() + n > s.memories[ma].data.len() || src.to_u64() + n > s.datas[da].bytes.len() {
+                    fail .Trap(.MemoryOutOfBounds)
+                }
+                charge_bulk_fuel(mut s, bulk_bytes_fuel(n))?
+            }
             s.memories[ma].mem_init(dst, src, len, s.datas[da].bytes)?
         },
         2u8 => {
@@ -1031,6 +1235,14 @@ fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: 
             let src = s.regs[fp + a].to_u32()
             let len = s.regs[fp + b].to_u32()
             let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            if s.config.fuel_metering {
+                let n = len.to_u64()
+                let mlen = s.memories[ma].data.len()
+                if dst.to_u64() + n > mlen || src.to_u64() + n > mlen {
+                    fail .Trap(.MemoryOutOfBounds)
+                }
+                charge_bulk_fuel(mut s, bulk_bytes_fuel(n))?
+            }
             s.memories[ma].mem_copy(dst, src, len)?
         },
         4u8 => {
@@ -1038,6 +1250,13 @@ fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: 
             let val = s.regs[fp + a].to_u8()
             let len = s.regs[fp + b].to_u32()
             let ma = s.instances[cur_inst].mem_addrs[0u64].to_u64()
+            if s.config.fuel_metering {
+                let n = len.to_u64()
+                if dst.to_u64() + n > s.memories[ma].data.len() {
+                    fail .Trap(.MemoryOutOfBounds)
+                }
+                charge_bulk_fuel(mut s, bulk_bytes_fuel(n))?
+            }
             s.memories[ma].mem_fill(dst, val, len)?
         },
         5u8 => {
@@ -1079,6 +1298,12 @@ fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: 
             let init = s.regs[fp + a]
             let delta = s.regs[fp + b].to_u32()
             let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            if s.config.fuel_metering && delta > 0u32 {
+                let new_len = s.tables[ta].elems.len() + delta.to_u64()
+                if new_len <= s.tables[ta].max_elems.to_u64() && new_len <= MAX_TABLE_INIT_ELEMS.to_u64() {
+                    charge_bulk_fuel(mut s, delta.to_u64())?
+                }
+            }
             let old = s.tables[ta].grow(delta, init)
             s.regs[fp + d] = old.to_u32().to_u64()
         },
@@ -1095,19 +1320,58 @@ fn handle_misc_store(mut s: Store, cur_inst: u64, mid: u64, sub: u8, d: u64, a: 
             let val = s.regs[fp + a]
             let len = s.regs[fp + b].to_u32()
             let ta = s.instances[cur_inst].table_addrs[table_idx].to_u64()
+            if s.config.fuel_metering {
+                let n = len.to_u64()
+                if dst.to_u64() + n > s.tables[ta].elems.len() {
+                    fail .Trap(.TableOutOfBounds)
+                }
+                charge_bulk_fuel(mut s, n)?
+            }
             s.tables[ta].fill(dst, val, len)?
         },
         _ => fail .Trap(.Unreachable),
     }
+    st.fuel = s.fuel
+}
+
+/// Cancel the innermost active `ExecSession`, restoring any enclosing suspended session.
+/// Note: `call_step` and `call_resume_host` already unwind the active session on error;
+/// in re-entrant `catch` blocks prefer `Store.call_cancel_session` so an already-unwound
+/// inner session cannot cancel its enclosing outer session.
+pub fn Store.call_cancel(mut s: Store) {
+    if !s.in_call { return }
+    if s.suspended.len() > 0u64 {
+        restore_suspended_call(mut s)
+    } else {
+        s.cross_frames.clear()
+        s.in_call = false
+        s.at_host_call = false
+        s.active_call_id = 0u64
+    }
+}
+
+/// Cancel `ses` if and only if it is currently the innermost active call on `s`.
+/// Idempotent and safe to call after `call_step` or `call_resume_host` has already failed.
+pub fn Store.call_cancel_session(mut s: Store, mut ses: ExecSession) {
+    if ses.done || !s.in_call || ses.call_id != s.active_call_id { return }
+    abort_active_call(mut s, mut ses)
 }
 
 /// Advance execution until completion (`.Done`), a host call (`.HostCall(id)`), or a trap/error.
-/// Clear an abandoned `ExecSession`'s active-call flag so the `Store` can be reused.
-pub fn Store.call_cancel(mut s: Store) { s.in_call = false }
-
 pub fn Store.call_step(mut s: Store, mut ses: ExecSession) -> StepResult fails { WasmError } {
-    let r = try { s.call_step_inner(mut ses)? } catch { e => { s.in_call = false; fail e } }
-    if r is .Done { s.in_call = false }
+    if ses.done { return .Done }
+    if !s.in_call || ses.call_id != s.active_call_id {
+        fail .HostError("session is not the active call")
+    }
+    if s.at_host_call {
+        fail .HostError("session is paused at a host call")
+    }
+    let r = try { s.call_step_inner(mut ses)? } catch { e => { abort_active_call(mut s, mut ses); fail e } }
+    if r is .Done {
+        finish_active_call(mut s, mut ses)
+    } else {
+        s.at_host_call = true
+    }
     r
 }
 
@@ -1486,7 +1750,7 @@ fn Store.call_step_inner(mut s: Store, mut ses: ExecSession) -> StepResult fails
 pub fn Store.call_func_addr(mut s: Store, func_addr: u32, args: [Val]) -> Vec<Val> fails { WasmError } {
     let ses = s.call_func_addr_begin(func_addr, args)?
     while s.call_step(mut ses)? is .HostCall(hid) {
-        s.in_call = false
+        s.call_cancel_session(mut ses)
         fail .HostError("unhandled host function $hid")
     }
     s.call_finish(ses)
@@ -1495,7 +1759,7 @@ pub fn Store.call_func_addr(mut s: Store, func_addr: u32, args: [Val]) -> Vec<Va
 pub fn Store.call(mut s: Store, inst_id: u32, name: str, args: [Val]) -> Vec<Val> fails { WasmError } {
     let ses = s.call_begin(inst_id, name, args)?
     while s.call_step(mut ses)? is .HostCall(hid) {
-        s.in_call = false
+        s.call_cancel_session(mut ses)
         fail .HostError("unhandled host function $hid")
     }
     s.call_finish(ses)
@@ -1513,7 +1777,7 @@ pub fn Store.call_func_addr_host(mut s: Store, func_addr: u32, args: [Val]) -> V
             s.call_resume_host(mut ses)?
         }
     } catch {
-        e => { s.in_call = false; fail e }
+        e => { s.call_cancel_session(mut ses); fail e }
     }
     s.call_finish(ses)
 }
@@ -1530,7 +1794,7 @@ pub fn Store.call_host(mut s: Store, inst_id: u32, name: str, args: [Val]) -> Ve
             s.call_resume_host(mut ses)?
         }
     } catch {
-        e => { s.in_call = false; fail e }
+        e => { s.call_cancel_session(mut ses); fail e }
     }
     s.call_finish(ses)
 }
@@ -1580,12 +1844,15 @@ pub fn register_spectest(mut s: Store, mut l: Linker) fails { WasmError } {
 /// Zero-allocation fast-path invoke for a pre-resolved pure `(i32) -> i32` function.
 /// Fails on host call, trap, or type mismatch.
 pub fn Store.call_i32_1_fast(mut s: Store, func_addr: u32, a0: i32) -> i32 fails { WasmError } {
-    if s.in_call { fail .HostError("reentrant call into active Store") }
+    check_can_begin_call(s)?
     let fa = func_addr.to_u64()
     if fa >= s.funcs.len() || s.funcs[fa].is_host { fail .HostError("invalid fast target") }
     if s.funcs[fa].ty.params.len() != 1u64 || s.funcs[fa].ty.params[0u64] != VAL_I32
         || s.funcs[fa].ty.results.len() != 1u64 || s.funcs[fa].ty.results[0u64] != VAL_I32 {
         fail .Invalid("expected (i32) -> i32 signature")
+    }
+    if s.in_call {
+        return s.call_func_addr(func_addr, [val_i32(a0)])?[0u64].as_i32()
     }
     let cur_inst = s.funcs[fa].inst_id
     let lfi = s.funcs[fa].local_func_idx.to_u64()
@@ -1595,10 +1862,13 @@ pub fn Store.call_i32_1_fast(mut s: Store, func_addr: u32, a0: i32) -> i32 fails
         ensure_regs_cap(mut s, cf.frame_words.to_u64() + 16u64)?
     }
     s.regs[0u64] = a0.to_u32().to_u64()
+    let cid = alloc_call_id(mut s)
     let ses = ExecSession {
         cur_inst: cur_inst,
         st: CpuState { pc: cf.entry_pc.to_u64(), fp: 0u64, depth: 0u64, fuel: s.fuel },
         res_types: [],
+        saved_results: [],
+        call_id: cid,
         pending_host_id: 0u32,
         pending_host_fa: 0u32,
         pending_base: 0u64,
@@ -1608,9 +1878,11 @@ pub fn Store.call_i32_1_fast(mut s: Store, func_addr: u32, a0: i32) -> i32 fails
     }
     s.cross_frames.clear()
     s.current_inst = cur_inst
+    s.active_call_id = cid
     s.in_call = true
+    s.at_host_call = false
     while s.call_step(mut ses)? is .HostCall(hid) {
-        s.in_call = false
+        s.call_cancel_session(mut ses)
         fail .HostError("unhandled host function $hid")
     }
     s.regs[0u64].to_u32().to_i32()

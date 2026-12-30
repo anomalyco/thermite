@@ -250,6 +250,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
             if sec_id == 1u8 {
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_TYPES { fail .Malformed("too many types") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.types.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -259,6 +260,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                     }
                     let np = read_u32_leb(data, mut sr)?
                     if np > MAX_PARAMS { fail .Malformed("too many parameters") }
+                    if np.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                     let params: Vec<u8> = std.Vec.with_capacity(np.to_u64())
                     let pi: u32 = 0u32
                     while pi < np {
@@ -269,6 +271,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                     }
                     let nr = read_u32_leb(data, mut sr)?
                     if nr > MAX_RESULTS { fail .Malformed("too many results") }
+                    if nr.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                     let results: Vec<u8> = std.Vec.with_capacity(nr.to_u64())
                     let ri: u32 = 0u32
                     while ri < nr {
@@ -283,6 +286,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
             } else if sec_id == 2u8 {
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_IMPORTS { fail .Malformed("too many imports") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.imports.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -328,6 +332,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
             } else if sec_id == 3u8 {
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_FUNCTIONS { fail .Malformed("too many functions") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.func_type_idxs.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -341,6 +346,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
             } else if sec_id == 4u8 {
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_TABLES { fail .Malformed("too many tables") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.tables.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -361,6 +367,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                 ensure_declared_vec(mut m)
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_GLOBALS { fail .Malformed("too many globals") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.globals.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -374,6 +381,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                 ensure_declared_vec(mut m)
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_EXPORTS { fail .Malformed("too many exports") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.exports.reserve(count.to_u64())
                 let seen: Map<str, u8> = Map.new()
                 let i: u32 = 0u32
@@ -412,6 +420,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                 ensure_declared_vec(mut m)
                 let count = read_u32_leb(data, mut sr)?
                 if count > MAX_ELEM_SEGMENTS { fail .Malformed("too many element segments") }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.elems.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -457,6 +466,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                     }
                     let n = read_u32_leb(data, mut sr)?
                     if n > MAX_TABLE_INIT_ELEMS { fail .Malformed("element segment too large") }
+                    if n.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                     let items: Vec<ConstExpr> = std.Vec.with_capacity(n.to_u64())
                     if uses_exprs {
                         let j: u32 = 0u32
@@ -496,6 +506,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                 if count.to_u64() != m.func_type_idxs.len() {
                     fail .Malformed("function and code section have inconsistent lengths")
                 }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 bodies.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {
@@ -516,6 +527,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                         fail .Malformed("data count and data section have inconsistent lengths")
                     }
                 }
+                if count.to_u64() > sr.remaining() { fail .Malformed("unexpected end") }
                 m.datas.reserve(count.to_u64())
                 let i: u32 = 0u32
                 while i < count {

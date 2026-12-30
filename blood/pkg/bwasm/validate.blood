@@ -2890,6 +2890,7 @@ fn compile_body(data: [u8], m: Module, mut c: Compiler, local_func_idx: u32, spa
             0x0Eu8 => { // br_table l* l_N
                 let cnt = read_u32_leb(data, mut r)?
                 if cnt > MAX_BR_TABLE_LEN { fail .Malformed("br_table too large") }
+                if cnt.to_u64() + 1u64 > r.remaining() { fail .Malformed("unexpected end") }
                 let labels: Vec<u32> = std.Vec.with_capacity(cnt.to_u64() + 1u64)
                 let li: u32 = 0u32
                 while li <= cnt {
