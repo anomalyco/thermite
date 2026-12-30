@@ -485,8 +485,37 @@ function workers(request, state, rest, body = {}) {
   }
   if (rest.length === 1 && request.method === "DELETE") return ok({ ...state, scripts: without(scripts, name) }, { id: name })
   if (rest[1] === "settings" && request.method === "GET") {
-    // A secret's text is never given back.
-    const bindings = found.bindings.map((binding) => (binding.type === "secret_text" ? { name: binding.name, type: "secret_text" } : binding))
+    // A secret's text is never given back. Federated bindings return computed defaults (and sorted GCP scopes),
+    // while oidc_token omits default alg/typ.
+    const defaultAudience = (binding) => {
+      if (binding.provider === "aws") return "sts.amazonaws.com"
+      if (binding.provider === "gcp") return "https://iam.googleapis.com/" + binding.workload_identity_provider
+      if (binding.provider === "anthropic") return "https://api.anthropic.com"
+      if (binding.provider === "openai") return "https://api.openai.com/v1"
+      return undefined
+    }
+    const bindings = found.bindings.map((binding) => {
+      if (binding.type === "secret_text") return { name: binding.name, type: "secret_text" }
+      if (binding.type === "federated_credential") {
+        const out = { ...binding }
+        if (out.audience === undefined) {
+          const audience = defaultAudience(out)
+          if (audience !== undefined) out.audience = audience
+        }
+        if (out.provider === "gcp") {
+          if (Array.isArray(out.scopes)) out.scopes = [...out.scopes].sort()
+          else if (out.target_url === undefined) out.scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+        return out
+      }
+      if (binding.type === "oidc_token") {
+        const out = { ...binding }
+        if (out.alg === "ES256") delete out.alg
+        if (out.typ === "JWT") delete out.typ
+        return out
+      }
+      return binding
+    })
     return ok(state, { bindings, ...(found.assets === undefined ? {} : { assets: found.assets }), compatibility_date: found.compatibility_date, compatibility_flags: found.compatibility_flags, logpush: false, tags: [], placement: {} })
   }
   if (rest[1] === "secrets" && rest.length === 3 && request.method === "DELETE") {

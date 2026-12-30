@@ -15,6 +15,14 @@ import { RECORD_KINDS } from "./lib/spec.js"
 // The record types Cloudflare can proxy.
 const PROXIABLE = ["A", "AAAA", "CNAME"]
 
+// The fields a federated credential binding of each provider requires and takes, besides type, provider and audience.
+const FEDERATED_PROVIDERS = {
+  aws: { required: ["roleArn", "region"], optional: [] },
+  gcp: { required: ["workloadIdentityProvider"], optional: ["serviceAccount", "scopes", "subject", "targetUrl"] },
+  anthropic: { required: ["organizationId", "federationRuleId"], optional: ["serviceAccountId", "workspaceId"] },
+  openai: { required: ["identityProviderId", "serviceAccountId"], optional: [] },
+}
+
 const refuse = (message, fix) => ({ refuse: { message, fix } })
 const text = (value) => typeof value === "string"
 const article = (word) => (/^[AEFHILMNORSX]/.test(word) ? "an " : "a ") + word
@@ -97,6 +105,133 @@ function database({ prior, props }) {
   }
 }
 
+const AUDIENCE = /^[\x21-\x7e]{1,2048}$/
+
+function audienceRefusal(name, audience) {
+  if (text(audience) && !AUDIENCE.test(audience)) {
+    return refuse(
+      "the Worker's binding " + name + " has an invalid audience: it must be 1 to 2048 printable ASCII characters with no whitespace",
+      "set bindings." + name + ".audience to a non-empty printable ASCII string without spaces",
+    )
+  }
+  return null
+}
+
+function validHttpsIssuer(value) {
+  if (!AUDIENCE.test(value) || !value.startsWith("https://") || value.includes("?") || value.includes("#")) return false
+  const rest = value.slice(8)
+  const slash = rest.indexOf("/")
+  const authority = slash < 0 ? rest : rest.slice(0, slash)
+  if (authority === "" || authority.includes("@")) return false
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]")
+    if (close <= 1) return false
+    const tail = authority.slice(close + 1)
+    if (tail === "") return true
+    if (!/^:\d{1,5}$/.test(tail)) return false
+    const port = Number(tail.slice(1))
+    return port >= 1 && port <= 65535
+  }
+  const colon = authority.indexOf(":")
+  const host = colon < 0 ? authority : authority.slice(0, colon)
+  if (host === "") return false
+  if (colon < 0) return true
+  const portText = authority.slice(colon + 1)
+  if (!/^\d{1,5}$/.test(portText)) return false
+  const port = Number(portText)
+  return port >= 1 && port <= 65535
+}
+
+function federatedBinding(name, binding) {
+  if (!plain(binding) || marker(binding) || binding.type !== "federated_credential" || !text(binding.provider)) return null
+  const provider = binding.provider
+  const rule = FEDERATED_PROVIDERS[provider]
+  if (rule === undefined) return null
+  for (const field of rule.required) {
+    if (binding[field] === undefined) {
+      return refuse(
+        "the Worker's binding " + name + " is a federated credential, and provider " + provider + " needs " + field,
+        "add " + field + " to bindings." + name,
+      )
+    }
+  }
+  const allowed = ["type", "provider", "audience", ...rule.required, ...rule.optional]
+  for (const field of Object.keys(binding)) {
+    if (!allowed.includes(field)) {
+      return refuse(
+        "the Worker's binding " + name + " is a federated credential, and provider " + provider + " has no field " + field,
+        "remove " + field + " from bindings." + name,
+      )
+    }
+  }
+  if (binding.audience !== undefined) {
+    const refused = audienceRefusal(name, binding.audience)
+    if (refused !== null) return refused
+  }
+  if (provider === "gcp") {
+    if (binding.targetUrl !== undefined) {
+      if (binding.serviceAccount === undefined) {
+        return refuse(
+          "the Worker's binding " + name + " has targetUrl, which takes serviceAccount",
+          "add serviceAccount to bindings." + name,
+        )
+      }
+      const conflict = [
+        ...(binding.scopes !== undefined ? ["scopes"] : []),
+        ...(binding.subject !== undefined ? ["subject"] : []),
+      ]
+      if (conflict.length > 0) {
+        return refuse(
+          "the Worker's binding " + name + " has targetUrl, which can't be combined with scopes or subject",
+          "remove " + conflict.join(" and ") + " from bindings." + name,
+        )
+      }
+    }
+    if (Array.isArray(binding.scopes) && (binding.scopes.length < 1 || binding.scopes.length > 20)) {
+      return refuse(
+        "the Worker's binding " + name + " has " + binding.scopes.length + " scopes, and GCP takes 1 to 20",
+        binding.scopes.length < 1
+          ? "add at least one scope to bindings." + name + ".scopes" + (binding.subject === undefined ? ", or remove scopes" : "")
+          : "keep at most 20 scopes in bindings." + name + ".scopes",
+      )
+    }
+    if (binding.subject !== undefined) {
+      if (binding.serviceAccount === undefined) {
+        return refuse(
+          "the Worker's binding " + name + " has subject, which takes serviceAccount",
+          "add serviceAccount to bindings." + name,
+        )
+      }
+      if (binding.scopes === undefined) {
+        return refuse("the Worker's binding " + name + " has subject, which takes scopes", "add scopes to bindings." + name)
+      }
+    }
+  }
+  return null
+}
+
+function oidcTokenBinding(name, binding) {
+  if (!plain(binding) || marker(binding) || binding.type !== "oidc_token") return null
+  const refused = audienceRefusal(name, binding.audience)
+  if (refused !== null) return refused
+  if (binding.typ === "oauth-wag+jwt" && text(binding.audience) && !validHttpsIssuer(binding.audience)) {
+    return refuse(
+      "the Worker's binding " + name + " has typ oauth-wag+jwt, whose audience must be an https issuer URL with no query, fragment or userinfo",
+      "set bindings." + name + ".audience to an https URL such as \"https://auth.example.com\"",
+    )
+  }
+  return null
+}
+
+function bindingsRefusal(bindings) {
+  if (!plain(bindings) || marker(bindings)) return null
+  for (const [name, binding] of Object.entries(bindings)) {
+    const refused = federatedBinding(name, binding) ?? oidcTokenBinding(name, binding)
+    if (refused !== null) return refused
+  }
+  return null
+}
+
 function script({ prior, props }) {
   if ((props.code === undefined) === (props.content === undefined)) {
     return refuse(
@@ -122,6 +257,8 @@ function script({ prior, props }) {
   if (text(props.compatibilityDate) && !/^\d{4}-\d{2}-\d{2}$/.test(props.compatibilityDate)) {
     return refuse("compatibilityDate is \"" + props.compatibilityDate + "\", and a compatibility date is a day", "write it as \"2026-11-01\"")
   }
+  const refused = bindingsRefusal(props.bindings)
+  if (refused !== null) return refused
   return { outputs: follows(prior, props, "name", "name", ["name"]) }
 }
 
