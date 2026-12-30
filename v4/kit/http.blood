@@ -1,0 +1,240 @@
+/// Shared secret-safe HTTP helpers: bearer headers, response inspection, retry
+/// classification, jittered backoff, and `{"$multipart": [...]}` builders.
+namespace tm.kit
+
+/// Build an `("authorization", "Bearer ...")` header tuple, preserving secret/join
+/// markers via `{"$join": ["Bearer ", token]}` so raw tokens never enter Wasm.
+pub fn bearer_header(token: std.json.Value) -> (str, std.json.Value) {
+    let val = match token.as_str() {
+        .Some(s) => tm.json_str("Bearer $s"),
+        .None => tm.json_obj([
+            (r#"$join"#, tm.json_list([tm.json_str("Bearer "), token.clone()])),
+        ]),
+    }
+    ("authorization", val)
+}
+
+/// Case-insensitive header lookup on a `tm.HttpResponse`.
+pub fn resp_header(resp: tm.HttpResponse, name: str) -> Option<str> {
+    for h in resp.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Return a response body as text (empty string for `null`, encoded JSON otherwise).
+pub fn resp_text(resp: tm.HttpResponse) -> str {
+    match resp.body {
+        .Str { value } => value.clone(),
+        .Null => "",
+        _ => resp.body.encode(),
+    }
+}
+
+/// Return a response body as raw bytes, decoding `{"$bytes": "<base64>"}` when present.
+pub fn resp_bytes(resp: tm.HttpResponse) -> Vec<u8> {
+    if resp.body is .Str { value } {
+        return std.bytes.of_str(value)
+    }
+    if resp.body.get_view(r#"$bytes"#) is .Some(bv) {
+        if bv.as_str() is .Some(b64) {
+            let decoded: Option<Vec<u8>> = try {
+                .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?)
+            } catch {
+                _ => .None,
+            }
+            if decoded is .Some(bs) { return bs }
+        }
+    }
+    if resp.body.is_null() { return [] }
+    std.bytes.of_str(resp.body.encode())
+}
+
+/// Parse a response body as JSON (returning already-structured JSON bodies as-is,
+/// and `null` on empty, `null`, or unparseable text).
+pub fn resp_json(resp: tm.HttpResponse) -> std.json.Value {
+    match resp.body {
+        .Str { value } => try { std.json.Value.parse(value)? } catch { _ => std.json.Value.Null },
+        .Null => std.json.Value.Null,
+        _ => resp.body.clone(),
+    }
+}
+
+/// Whether an HTTP status code is in `200..=299`.
+pub fn is_ok(status: u16) -> bool {
+    status >= 200u16 && status <= 299u16
+}
+
+/// Whether an HTTP method is treated as safe to retry on transient/5xx failure
+/// (matches v4 plugin conventions: `GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`).
+pub fn is_idempotent(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "PUT" || method == "PATCH" || method == "DELETE"
+}
+
+/// Whether a `tm.DriverError` from `tm.Http.fetch` represents a transport/timeout
+/// failure where no HTTP response was received.
+pub fn is_unanswered(err: tm.DriverError) -> bool {
+    err.transient
+        || err.code == "timed_out"
+        || err.code == "ETIMEDOUT"
+        || err.code == "TimeoutError"
+        || err.code == "unreachable"
+        || err.code == "ECONNREFUSED"
+        || err.code == "ECONNRESET"
+        || err.code == "ENOTFOUND"
+        || err.code == "network_error"
+        || err.code == "fetch_failed"
+        || err.code == "E_HTTP"
+        || err.message.starts_with("fetch failed")
+}
+
+/// Parse a non-negative decimal number of seconds (e.g. HTTP `Retry-After`).
+priv fn parse_nonneg_secs(raw: str) -> Option<f64> {
+    let s = std.text.trim(raw)
+    if s.is_empty() { return .None }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let in_frac = false
+    let saw_digit = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_digit(b) {
+            saw_digit = true
+            let d = (b - '0').to_f64()
+            if in_frac {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        } else if b == '.' && !in_frac {
+            in_frac = true
+        } else {
+            return .None
+        }
+    }
+    if !saw_digit { return .None }
+    .Some(int_part + frac_part)
+}
+
+/// Sleep before retrying `attempt` (1-based). Honors a numeric `Retry-After` header
+/// (in seconds); otherwise uses exponential backoff `base_ms * 2^(attempt-1) * (0.5 + u)`
+/// with `u` in `[0, 1)` drawn from `tm.Crypto.random_bytes(4)`, clamped to `max_ms`.
+pub fn backoff_sleep(
+    attempt: u64,
+    retry_after: Option<str>,
+    base_ms: u64,
+    max_ms: u64,
+) needs { tm.Clock, tm.Crypto } fails { tm.DriverError } {
+    let asked: Option<f64> = match retry_after {
+        .Some(ra) => parse_nonneg_secs(ra),
+        .None => .None,
+    }
+    let raw_ms: f64 = match asked {
+        .Some(secs) => secs * 1000.0,
+        .None => {
+            let bs = tm.Crypto.random_bytes(4u64)?
+            let r: u64 = if bs.len() >= 4u64 {
+                bs[0u64].to_u64()
+                    | (bs[1u64].to_u64() << 8u64)
+                    | (bs[2u64].to_u64() << 16u64)
+                    | (bs[3u64].to_u64() << 24u64)
+            } else {
+                0u64
+            }
+            let jitter = r.to_f64() / 4294967296.0
+            let shift = if attempt > 1u64 { std.num.min(attempt - 1u64, 20u64) } else { 0u64 }
+            let mult = (1u64 << shift).to_f64()
+            base_ms.to_f64() * mult * (0.5 + jitter)
+        }
+    }
+    let cap = max_ms.to_f64()
+    let wait_ms: u64 = if raw_ms >= cap {
+        max_ms
+    } else if raw_ms <= 0.0 {
+        0u64
+    } else {
+        raw_ms.to_u64()
+    }
+    tm.Clock.sleep_ms(wait_ms)?
+}
+
+/// One entry of a host-rendered `{"$multipart": [...]}` HTTP request body.
+pub struct Part {
+    pub name: str
+    pub filename: Option<str> = .None
+    pub content_type: Option<str> = .None
+    pub data: std.json.Value
+}
+
+/// Construct a plain-text multipart form field.
+pub fn Part.text(name: str, value: str) -> Part {
+    Part { name: name.clone(), data: tm.json_str(value) }
+}
+
+/// Construct an `application/json` multipart part (wrapping in `{"$json": ...}` iff it contains markers).
+pub fn Part.json(name: str, value: std.json.Value, filename: Option<str> = .None) -> Part {
+    Part {
+        name: name.clone(),
+        filename: filename.clone(),
+        content_type: .Some("application/json"),
+        data: encode_body(value),
+    }
+}
+
+/// Construct a binary multipart part encoded as `{"$bytes": "<base64>"}`.
+pub fn Part.bytes(
+    name: str,
+    data: Vec<u8>,
+    content_type: Option<str> = .None,
+    filename: Option<str> = .None,
+) -> Part {
+    let b64 = std.enc.base64_str(data, .Standard)
+    Part {
+        name: name.clone(),
+        filename: filename.clone(),
+        content_type: content_type.clone(),
+        data: tm.json_obj([(r#"$bytes"#, tm.json_str(b64))]),
+    }
+}
+
+/// Construct a file multipart part from a wire value (plain string, `$secret`, `$join`, or `$bytes`).
+pub fn Part.file(
+    name: str,
+    filename: str,
+    data: std.json.Value,
+    content_type: Option<str> = .None,
+) -> Part {
+    Part {
+        name: name.clone(),
+        filename: .Some(filename.clone()),
+        content_type: content_type.clone(),
+        data: data.clone(),
+    }
+}
+
+/// Encode a `Part` as its wire object for `{"$multipart": [...]}`.
+pub fn Part.to_json(p: Part) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", tm.json_str(p.name))
+    if p.filename is .Some(f) {
+        o.push("filename", tm.json_str(f))
+    }
+    if p.content_type is .Some(ct) {
+        o.push("contentType", tm.json_str(ct))
+    }
+    o.push("data", p.data.clone())
+    o.finish()
+}
+
+/// Encode a list of `Part`s as `{"$multipart": [...]}` for `tm.HttpRequest.body`.
+pub fn multipart_body(parts: Vec<Part>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(parts.len())
+    for p in parts {
+        items.push(p.to_json())
+    }
+    tm.json_obj([(r#"$multipart"#, tm.json_list(items))])
+}

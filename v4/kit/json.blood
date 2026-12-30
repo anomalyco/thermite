@@ -1,0 +1,341 @@
+/// Concise dynamic `std.json.Value` helpers for generic drivers and untyped fields.
+namespace tm.kit
+
+/// Return an empty JSON object `{}`.
+pub fn empty_obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+/// Return an empty JSON array `[]`.
+pub fn empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    std.json.Value.List { items }
+}
+
+/// Parse a non-negative ASCII integer for dotted array-index segments.
+priv fn parse_index(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Look up a value along a dotted path such as `"a.b.c"` (or `"items.0.id"` on arrays).
+/// An empty path returns `.Some(v.clone())`.
+pub fn at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.is_empty() {
+        return .Some(v.clone())
+    }
+    let cur = v.clone()
+    let parts = std.text.split(path, ".")
+    for seg in parts {
+        if cur.is_object() {
+            match cur.get_view(seg) {
+                .Some(next) => cur = next.to_owned(),
+                .None => return .None,
+            }
+        } else if cur.is_array() {
+            let .Some(idx) = parse_index(seg) else { return .None }
+            match cur.at_view(idx) {
+                .Some(next) => cur = next.to_owned(),
+                .None => return .None,
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
+/// Look up a string at a dotted path.
+pub fn str_at(v: std.json.Value, path: str) -> Option<str> {
+    match at(v, path) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+/// Look up a boolean at a dotted path.
+pub fn bool_at(v: std.json.Value, path: str) -> Option<bool> {
+    match at(v, path) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Look up a `u64` at a dotted path.
+pub fn u64_at(v: std.json.Value, path: str) -> Option<u64> {
+    match at(v, path) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Look up an `i64` at a dotted path.
+pub fn i64_at(v: std.json.Value, path: str) -> Option<i64> {
+    match at(v, path) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+/// Look up an `f64` at a dotted path.
+pub fn f64_at(v: std.json.Value, path: str) -> Option<f64> {
+    match at(v, path) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+/// Look up a non-null value at a dotted path.
+pub fn nonnull_at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    match at(v, path) {
+        .Some(x) => if x.is_null() { .None } else { .Some(x) },
+        .None => .None,
+    }
+}
+
+/// Look up a value at a dotted path, returning JSON `null` when absent.
+pub fn or_null(v: std.json.Value, path: str) -> std.json.Value {
+    at(v, path) ?? std.json.Value.Null
+}
+
+/// Return a copy of object `v` with `key` set to `val` (replacing in place if present).
+/// Non-object inputs start from `{}`.
+pub fn set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k == key {
+                o.push(k.clone(), val.clone())
+                replaced = true
+            } else {
+                o.push(k.clone(), std.buf.get(values, i).clone())
+            }
+        }
+    }
+    if !replaced {
+        o.push(key.clone(), val.clone())
+    }
+    o.finish()
+}
+
+/// Return a copy of object `v` with `drop_key` removed. Non-object inputs return `{}`.
+pub fn without(v: std.json.Value, drop_key: str) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            if k != drop_key {
+                o.push(k.clone(), std.buf.get(values, i).clone())
+            }
+        }
+    }
+    o.finish()
+}
+
+/// Shallow-merge two JSON objects (`{ ...base, ...over }`).
+pub fn merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let acc = if base.is_object() { base.clone() } else { empty_obj() }
+    if over is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            acc = set(acc, std.buf.get(keys, i), std.buf.get(values, i))
+        }
+    }
+    acc
+}
+
+/// Key-order-independent structural equality for JSON values.
+pub fn eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { value: x }, .Number { value: y }) => {
+            if x.text == y.text { return true }
+            match (a.as_i64(), b.as_i64()) {
+                (.Some(ix), .Some(iy)) => return ix == iy,
+                _ => {}
+            }
+            match (a.as_u64(), b.as_u64()) {
+                (.Some(ux), .Some(uy)) => return ux == uy,
+                _ => {}
+            }
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fx), .Some(fy)) => fx == fy,
+                _ => false,
+            }
+        }
+        (.List { items: xs }, .List { items: ys }) => {
+            let nx = std.buf.len(xs)
+            if nx != std.buf.len(ys) { return false }
+            for i in 0u64..nx {
+                if !eq(std.buf.get(xs, i), std.buf.get(ys, i)) { return false }
+            }
+            true
+        }
+        (.Object { keys: kx, values: vx }, .Object { keys: ky, .. }) => {
+            let nx = std.buf.len(kx)
+            if nx != std.buf.len(ky) { return false }
+            for i in 0u64..nx {
+                let k = std.buf.get(kx, i)
+                match b.get_view(k) {
+                    .Some(bv) => if !eq(std.buf.get(vx, i), bv.to_owned()) { return false },
+                    .None => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Return a copy of `v` with all object keys recursively sorted in lexicographical order.
+pub fn canonical(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let n = std.buf.len(items)
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0u64..n {
+                std.buf.push(mut out, canonical(std.buf.get(items, i)))
+            }
+            std.json.Value.List { items: out }
+        }
+        .Object { keys, .. } => {
+            let n = std.buf.len(keys)
+            let sorted: Vec<str> = Vec.with_capacity<str>(n)
+            for i in 0u64..n {
+                sorted.push(std.buf.get(keys, i).clone())
+            }
+            std.slice.sort<str>(mut sorted)
+            let o = std.json.object()
+            for k in sorted {
+                if v.get_view(k) is .Some(val) {
+                    o.push(k, canonical(val.to_owned()))
+                }
+            }
+            o.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn is_marker_key(k: str) -> bool {
+    k == r#"$secret"#
+        || k == r#"$join"#
+        || k == r#"$json"#
+        || k == r#"$bytes"#
+        || k == r#"$multipart"#
+        || k == r#"$ref"#
+        || k == r#"$asset"#
+}
+
+/// Whether `v` is directly a Thermite wire marker object (any key in
+/// `$secret`, `$join`, `$json`, `$bytes`, `$multipart`, `$ref`, `$asset`).
+pub fn is_marker(v: std.json.Value) -> bool {
+    if v is .Object { keys, .. } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            if is_marker_key(std.buf.get(keys, i)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `v` is directly a `{"$secret": ...}` marker object.
+pub fn is_secret_marker(v: std.json.Value) -> bool {
+    v.get_view(r#"$secret"#) is .Some(_)
+}
+
+/// Whether `v` contains any Thermite wire marker key (`$secret`, `$join`, `$json`,
+/// `$bytes`, `$multipart`, `$ref`, `$asset`) at any depth.
+pub fn has_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                if is_marker_key(std.buf.get(keys, i)) {
+                    return true
+                }
+                if has_marker(std.buf.get(values, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if has_marker(std.buf.get(items, i)) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Encode a JSON value for `tm.HttpRequest.body` or a `$multipart` JSON part.
+/// Wraps in `{"$json": v}` iff `has_marker(v)` so the host renders secrets on egress;
+/// otherwise returns a plain JSON string.
+pub fn encode_body(v: std.json.Value) -> std.json.Value {
+    if has_marker(v) {
+        tm.json_obj([(r#"$json"#, v.clone())])
+    } else {
+        tm.json_str(v.encode())
+    }
+}
+
+/// Project `live` down to the fields `declared` names, matching v3 `shape.js:like`.
+///
+/// - Arrays are projected element-by-element; extra trailing `live` items are kept as-is.
+/// - Non-objects and marker objects in `declared` (or non-object `live`) return `live`.
+/// - Declared object keys absent from `live` become JSON `null`.
+pub fn like(declared: std.json.Value, live: std.json.Value) -> std.json.Value {
+    if declared is .List { items: d_items } {
+        if live is .List { items: l_items } {
+            let dn = std.buf.len(d_items)
+            let ln = std.buf.len(l_items)
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0u64..ln {
+                let item = std.buf.get(l_items, i)
+                if i < dn {
+                    std.buf.push(mut out, like(std.buf.get(d_items, i), item))
+                } else {
+                    std.buf.push(mut out, item.clone())
+                }
+            }
+            return std.json.Value.List { items: out }
+        }
+    }
+    if !declared.is_object() || is_marker(declared) || !live.is_object() {
+        return live.clone()
+    }
+    let o = std.json.object()
+    if declared is .Object { keys, values } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            let dv = std.buf.get(values, i)
+            match live.get_view(k) {
+                .Some(lv) => o.push(k.clone(), like(dv, lv.to_owned())),
+                .None => o.push(k.clone(), std.json.Value.Null),
+            }
+        }
+    }
+    o.finish()
+}

@@ -1,0 +1,214 @@
+/// Shared string, URL-encoding, ISO-8601 timestamp, and secret-safe Base64 helpers,
+/// delegating to `std.text`, `std.url`, `std.time`, and `std.enc`.
+namespace tm.kit
+
+/// Convert `camelCase` to `snake_case`, matching v3 `shape.js`
+/// (`name.replace(/[A-Z]/g, l => "_" + l.toLowerCase())`).
+pub fn to_snake(name: str) -> str {
+    let out = std.text.with_capacity(name.len() + 4u64)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_upper(b) {
+            out.push_byte('_')
+            out.push_byte(std.text.ascii_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Convert `snake_case` to `camelCase`, matching v3 `shape.js`
+/// (`name.replace(/_+([a-z0-9])/g, (_, l) => l.toUpperCase())`).
+pub fn to_camel(name: str) -> str {
+    let n = name.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b == '_' {
+            let j = i
+            while j < n && name.byte(j) == '_' {
+                j += 1u64
+            }
+            if j < n && (std.text.is_ascii_lower(name.byte(j)) || std.text.is_ascii_digit(name.byte(j))) {
+                out.push_byte(std.text.ascii_upper(name.byte(j)))
+                i = j + 1u64
+            } else {
+                for k in i..j {
+                    out.push_byte(name.byte(k))
+                }
+                i = j
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Lowercase ASCII bytes in `s` (delegates to `std.text.ascii_lower_str`).
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// RFC 3986 §2.3 percent-encode a single component (keeps `A-Za-z0-9-._~`, delegates to `std.url.encode_component`).
+pub fn encode_uri_component(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// RFC 3986 percent-encode a URI path, keeping `/` separators and encoding each segment
+/// with `std.url.encode_component`.
+pub fn encode_uri_path(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let parts = std.text.split(s, "/")
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push_byte('/')
+        }
+        std.url.encode_component(mut out, parts[i])
+    }
+    out
+}
+
+priv fn ns_to_ms_floor(ns: i64) -> i64 {
+    let q = ns / 1_000_000i64
+    let r = ns % 1_000_000i64
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn try_rfc3339_ms(s: str) -> Option<i64> {
+    try {
+        let ts = std.time.parse_rfc3339(s)?
+        .Some(ns_to_ms_floor(ts.ns))
+    } catch {
+        _ => .None
+    }
+}
+
+/// Parse an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DD[Tt ]HH:MM:SS(.frac)?(Z|[+-]HH:MM|[+-]HHMM)?`)
+/// into Unix epoch milliseconds, delegating parsing and calendar validation to `std.time.parse_rfc3339`.
+pub fn parse_iso8601_ms(s: str) -> Option<i64> {
+    if try_rfc3339_ms(s) is .Some(ms) {
+        return .Some(ms)
+    }
+    let n = s.len()
+    if n < 19u64 { return .None }
+    // Normalize space separator at index 10, missing timezone (assume UTC `Z`),
+    // and compact `[+-]HHMM` offset into strict RFC 3339 for `std.time.parse_rfc3339`.
+    let norm = std.text.with_capacity(n + 2u64)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if i == 10u64 && b == ' ' {
+            norm.push_byte('T')
+        } else {
+            norm.push_byte(b)
+        }
+    }
+    let pos: u64 = 19u64
+    if pos < n && norm.byte(pos) == '.' {
+        pos += 1u64
+        while pos < n && std.text.is_ascii_digit(norm.byte(pos)) {
+            pos += 1u64
+        }
+    }
+    if pos == n {
+        norm.push_byte('Z')
+    } else if n - pos == 5u64 && (norm.byte(pos) == '+' || norm.byte(pos) == '-') {
+        let head: view str = norm[0u64..(pos + 3u64)]
+        let tail: view str = norm[(pos + 3u64)..n]
+        let rebuilt = "${head.to_owned()}:${tail.to_owned()}"
+        return try_rfc3339_ms(rebuilt)
+    }
+    try_rfc3339_ms(norm)
+}
+
+/// Largest UTF-8 character boundary `<= at` in `s` (delegates to `std.text.floor_char_boundary`).
+pub fn floor_char_boundary(s: str, at: u64) -> u64 {
+    std.text.floor_char_boundary(s, at)
+}
+
+/// Truncate `s` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        s.clone()
+    } else {
+        let end = std.text.floor_char_boundary(s, max_bytes)
+        let v: view str = s[0u64..end]
+        v.to_owned()
+    }
+}
+
+priv fn collect_secret_parts(v: std.json.Value, mut out: Vec<tm.SecretPart>) -> bool {
+    if v.as_str() is .Some(s) {
+        if !s.is_empty() {
+            out.push(.Lit { text: s })
+        }
+        return true
+    }
+    if !v.is_object() { return false }
+    if tm.json_get_u64(v, r#"$secret"#) is .Some(id) {
+        out.push(.Secret { id })
+        return true
+    }
+    if tm.json_get_u64(v, "secret") is .Some(id) {
+        out.push(.Secret { id })
+        return true
+    }
+    if tm.json_get_str(v, "lit") is .Some(s) {
+        if !s.is_empty() {
+            out.push(.Lit { text: s })
+        }
+        return true
+    }
+    if tm.json_get_u64(v, r#"$ref"#) is .Some(id) {
+        out.push(.Ref { id })
+        return true
+    }
+    if tm.json_get_u64(v, "ref") is .Some(id) {
+        out.push(.Ref { id })
+        return true
+    }
+    if v.get_view(r#"$join"#) is .Some(arr_v) {
+        let arr = arr_v.to_owned()
+        if arr is .List { items } {
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                if !collect_secret_parts(std.buf.get(items, i), mut out) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Base64-encode a plain string in Wasm (`std.enc.base64_str`) or a `{"$secret": id}` /
+/// `{"$join": [...]}` marker on the host (`tm.Secrets.join` + `tm.Secrets.transform(..., "base64")`).
+/// Returns `.None` for unsupported JSON shapes.
+pub fn base64_encode_value(v: std.json.Value) -> Option<std.json.Value> needs { tm.Secrets } {
+    if v.as_str() is .Some(s) {
+        return .Some(tm.json_str(std.enc.base64_str(std.bytes.of_str(s), .Standard)))
+    }
+    if v.is_object() {
+        if tm.json_get_u64(v, r#"$secret"#) is .Some(id) {
+            let b64_id = tm.Secrets.transform(id, "base64")
+            return .Some(tm.Secret.from_id(b64_id).to_wire())
+        }
+        if v.get_view(r#"$join"#) is .Some(arr_v) {
+            if arr_v.is_array() {
+                let parts: Vec<tm.SecretPart> = []
+                if collect_secret_parts(v, mut parts) {
+                    let joined = tm.Secrets.join(parts)
+                    let b64_id = tm.Secrets.transform(joined, "base64")
+                    return .Some(tm.Secret.from_id(b64_id).to_wire())
+                }
+            }
+        }
+    }
+    .None
+}

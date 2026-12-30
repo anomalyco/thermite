@@ -1,0 +1,312 @@
+/// Typed boundary envelopes, `std.Json` <-> `std.json.Value` bridges, `SecretField`,
+/// and standard `tm.DriverError` constructors for handwritten Thermite v4 handlers.
+namespace tm.kit
+
+/// Apply operation requested by the engine.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Op {
+    Create
+    Update
+}
+
+/// Newtype wrapper around `tm.Secret` implementing `std.Json` for the wire marker
+/// `{"$secret": <u64>}` (needed in `tm.kit` because `impl std.Json for tm.Secret`
+/// would be an orphan impl outside `tm`).
+///
+/// Intentionally does NOT implement `Show`, matching `tm.Secret`.
+@derive(Copy, Eq)
+pub struct SecretField {
+    pub secret: tm.Secret
+}
+
+/// Wrap a `tm.Secret` in a `SecretField`.
+pub fn SecretField.new(secret: tm.Secret) -> SecretField {
+    SecretField { secret }
+}
+
+/// Wrap a raw host secret ID in a `SecretField`.
+pub fn SecretField.from_id(id: u64) -> SecretField {
+    SecretField { secret: tm.Secret.from_id(id) }
+}
+
+/// Return the raw host secret ID.
+pub fn SecretField.id(s: SecretField) -> u64 {
+    s.secret.id()
+}
+
+/// Encode as the wire marker `{"$secret": id}`.
+pub fn SecretField.to_wire(s: SecretField) -> std.json.Value {
+    s.secret.to_wire()
+}
+
+priv fn token_of_value(v: std.json.Value) -> std.json.Token {
+    match v {
+        .Null => .Null,
+        .Bool { value } => if value { .True } else { .False },
+        .Number { .. } => .Number,
+        .Str { .. } => .Str,
+        .List { .. } => .OpenList,
+        .Object { .. } => .Open,
+    }
+}
+
+impl std.Json for SecretField {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, r#"{"$secret":"#)
+        std.Json.to_json(x.secret.id(), mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> SecretField fails { std.json.Bad } {
+        std.Json.from_json_at<SecretField>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SecretField fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let v = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        if v.is_object() && v.len() == 1u64 {
+            if tm.json_get_u64(v, r#"$secret"#) is .Some(id) {
+                return SecretField.from_id(id)
+            }
+        }
+        fail std.json.Bad {
+            at: start,
+            expected: r#"{"$secret": u64}"#,
+            found: token_of_value(v),
+        }
+    }
+
+    fn absent() -> SecretField fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64,
+            expected: r#"{"$secret": u64}"#,
+            found: .Missing,
+        }
+    }
+}
+
+/// Prior state row carried in `apply.prior`, `read.row`, or `destroy.row`.
+pub struct Prior<P, O> {
+    pub physical: str = ""
+    pub inputs: Option<P> = .None
+    pub outputs: Option<O> = .None
+}
+
+/// Typed `apply` request envelope decoded from the v3 driver wire format.
+pub struct Apply<P, O> {
+    pub op: Op
+    pub props: P
+    pub prior: Option<Prior<P, O>> = .None
+    pub physical: str = ""
+    pub recovering: bool = false
+    pub resource_type: str = ""
+}
+
+/// Typed `apply` response envelope encoded as `{"physical", "outputs"}`.
+pub struct Applied<O> {
+    pub physical: str
+    pub outputs: O
+}
+
+/// Typed `read` request envelope decoded from the v3 driver wire format.
+pub struct Read<P, O> {
+    pub physical: str
+    pub row: Option<Prior<P, O>> = .None
+    pub props: Option<P> = .None
+    pub resource_type: str = ""
+}
+
+/// Typed `read` response envelope encoded as `{"physical", "props", "outputs"}`.
+pub struct ReadOut<P, O> {
+    pub physical: str
+    pub props: P
+    pub outputs: O
+}
+
+/// Typed `destroy` request envelope decoded from the v3 driver wire format.
+pub struct Destroy<P, O> {
+    pub physical: str
+    pub row: Option<Prior<P, O>> = .None
+    pub resource_type: str = ""
+}
+
+/// Return `row.inputs` (refresh) if present, else `props` (adopt), matching v3 `declaredBy`.
+pub fn Read.declared<P: std.Clone, O>(r: Read<P, O>) -> Option<P> {
+    if r.row is .Some(row) {
+        return row.inputs.clone()
+    }
+    r.props.clone()
+}
+
+/// Return `prior.outputs` when both `prior` and its `outputs` are present.
+pub fn Apply.prior_outputs<P, O: std.Clone>(a: Apply<P, O>) -> Option<O> {
+    match a.prior {
+        .Some(p) => p.outputs.clone(),
+        .None => .None,
+    }
+}
+
+/// Decode a `std.json.Value` into `T` via `std.Json`, mapping `std.json.Bad` to `tm.DriverError`.
+pub fn decode_value<T: std.Json>(v: std.json.Value, label: str = "value") -> T fails { tm.DriverError } {
+    let raw = v.encode()
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        bad => fail tm.DriverError.new("invalid_input", "invalid $label: ${bad.format()}")
+    }
+}
+
+/// Encode `x` via `std.Json` into a `std.json.Value`, mapping parse failure to `tm.DriverError`.
+pub fn encode_value<T: std.Json>(x: T) -> std.json.Value fails { tm.DriverError } {
+    let raw = std.json.encode<T>(x)
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        bad => fail tm.DriverError.new("invalid_output", "failed to encode JSON value: ${bad.format()}")
+    }
+}
+
+priv fn decode_prior<P: std.Json, O: std.Json>(v: std.json.Value, label: str) -> Prior<P, O> fails { tm.DriverError } {
+    if !v.is_object() {
+        fail tm.DriverError.new("invalid_input", "invalid $label: expected JSON object")
+    }
+    let physical = tm.json_get_str(v, "physical") ?? ""
+    let inputs: Option<P> = match nonnull_field(v, "inputs") {
+        .Some(iv) => .Some(decode_value<P>(iv, "$label.inputs")?),
+        .None => .None,
+    }
+    let outputs: Option<O> = match nonnull_field(v, "outputs") {
+        .Some(ov) => .Some(decode_value<O>(ov, "$label.outputs")?),
+        .None => .None,
+    }
+    Prior<P, O> { physical, inputs, outputs }
+}
+
+priv fn nonnull_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => if x.is_null() { .None } else { .Some(x.to_owned()) },
+        .None => .None,
+    }
+}
+
+/// Decode a v3 `apply` wire object into `Apply<P, O>`.
+pub fn decode_apply<P: std.Json, O: std.Json>(input: std.json.Value) -> Apply<P, O> fails { tm.DriverError } {
+    if !input.is_object() {
+        fail tm.DriverError.new("invalid_input", "invalid apply input: expected JSON object")
+    }
+    let op_str = tm.json_get_str(input, "op") ?? ""
+    let op: Op = if op_str == "create" {
+        .Create
+    } else if op_str == "update" {
+        .Update
+    } else {
+        fail tm.DriverError.new("invalid_input", "invalid apply.op: expected \"create\" or \"update\", got \"$op_str\"")
+    }
+    let props_raw = nonnull_field(input, "props") ?? empty_obj()
+    let props = decode_value<P>(props_raw, "apply.props")?
+    let prior: Option<Prior<P, O>> = match nonnull_field(input, "prior") {
+        .Some(pv) => .Some(decode_prior<P, O>(pv, "apply.prior")?),
+        .None => .None,
+    }
+    let physical = tm.json_get_str(input, "physical") ?? ""
+    let recovering = tm.json_get_bool(input, "recovering") == .Some(true)
+    let resource_type = tm.json_get_str(input, "type") ?? ""
+    Apply<P, O> { op, props, prior, physical, recovering, resource_type }
+}
+
+/// Encode an `Applied<O>` into the v3 wire object `{"physical", "outputs"}`.
+pub fn encode_applied<O: std.Json>(out: Applied<O>) -> std.json.Value fails { tm.DriverError } {
+    let outputs = encode_value<O>(out.outputs)?
+    tm.json_obj([
+        ("physical", tm.json_str(out.physical)),
+        ("outputs", outputs),
+    ])
+}
+
+/// Decode a v3 `read` wire object into `Read<P, O>`.
+pub fn decode_read<P: std.Json, O: std.Json>(input: std.json.Value) -> Read<P, O> fails { tm.DriverError } {
+    if !input.is_object() {
+        fail tm.DriverError.new("invalid_input", "invalid read input: expected JSON object")
+    }
+    let .Some(physical) = tm.json_get_str(input, "physical") else {
+        fail tm.DriverError.new("invalid_input", "invalid read.physical: expected string")
+    }
+    let row: Option<Prior<P, O>> = match nonnull_field(input, "row") {
+        .Some(rv) => .Some(decode_prior<P, O>(rv, "read.row")?),
+        .None => .None,
+    }
+    let props: Option<P> = match nonnull_field(input, "props") {
+        .Some(pv) => .Some(decode_value<P>(pv, "read.props")?),
+        .None => .None,
+    }
+    let resource_type = tm.json_get_str(input, "type") ?? ""
+    Read<P, O> { physical, row, props, resource_type }
+}
+
+/// Encode an `Option<ReadOut<P, O>>` into `{"physical", "props", "outputs"}`, or `null` when `.None`.
+pub fn encode_read_out<P: std.Json, O: std.Json>(out: Option<ReadOut<P, O>>) -> std.json.Value fails { tm.DriverError } {
+    let .Some(r) = out else {
+        return std.json.Value.Null
+    }
+    let props = encode_value<P>(r.props)?
+    let outputs = encode_value<O>(r.outputs)?
+    tm.json_obj([
+        ("physical", tm.json_str(r.physical)),
+        ("props", props),
+        ("outputs", outputs),
+    ])
+}
+
+/// Decode a v3 `destroy` wire object into `Destroy<P, O>`.
+pub fn decode_destroy<P: std.Json, O: std.Json>(input: std.json.Value) -> Destroy<P, O> fails { tm.DriverError } {
+    if !input.is_object() {
+        fail tm.DriverError.new("invalid_input", "invalid destroy input: expected JSON object")
+    }
+    let .Some(physical) = tm.json_get_str(input, "physical") else {
+        fail tm.DriverError.new("invalid_input", "invalid destroy.physical: expected string")
+    }
+    let row: Option<Prior<P, O>> = match nonnull_field(input, "row") {
+        .Some(rv) => .Some(decode_prior<P, O>(rv, "destroy.row")?),
+        .None => .None,
+    }
+    let resource_type = tm.json_get_str(input, "type") ?? ""
+    Destroy<P, O> { physical, row, resource_type }
+}
+
+/// Construct a coded `tm.DriverError` with an optional fix hint.
+pub fn coded(code: str, msg: str, fix: Option<str> = .None) -> tm.DriverError {
+    tm.DriverError.coded(code, msg, fix)
+}
+
+/// Construct an `E_RESOURCE_GONE` error (resource disappeared before an update).
+pub fn gone(msg: str) -> tm.DriverError {
+    tm.DriverError.coded("E_RESOURCE_GONE", msg, .None)
+}
+
+/// Construct an `E_OWNED` error (pre-existing resource not owned by this stack).
+pub fn owned(msg: str, fix: str) -> tm.DriverError {
+    tm.DriverError.coded("E_OWNED", msg, .Some(fix.clone()))
+}
+
+/// Construct a non-transient tagged `tm.DriverError` (e.g. `"cloudflare.NotFound"`).
+pub fn typed(tag: str, msg: str) -> tm.DriverError {
+    tm.DriverError {
+        code: tag.clone(),
+        tag: tag.clone(),
+        message: msg.clone(),
+        fix: .None,
+        transient: false,
+    }
+}
+
+/// Construct a transient tagged `tm.DriverError` (e.g. `"cloudflare.RateLimited"`).
+pub fn transient(tag: str, msg: str) -> tm.DriverError {
+    tm.DriverError {
+        code: tag.clone(),
+        tag: tag.clone(),
+        message: msg.clone(),
+        fix: .None,
+        transient: true,
+    }
+}

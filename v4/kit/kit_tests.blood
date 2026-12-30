@@ -1,0 +1,487 @@
+/// Unit tests for `tm.kit` and a typed prototype rewrite of `cloudflare.kv.Namespace`.
+namespace tm.kit
+
+// ---------------------------------------------------------------------------
+// Minimal typed Cloudflare API wrapper (for the `kv` prototype test)
+// ---------------------------------------------------------------------------
+
+priv struct CfApi {
+    base: str
+    account: str
+    token: std.json.Value
+}
+
+priv fn CfApi.in_account(api: CfApi, path: str) -> str {
+    "/accounts/${api.account}$path"
+}
+
+priv struct CfReqOpts {
+    json: Option<std.json.Value> = .None
+    codes: Vec<(str, str)> = []
+    missing: bool = false
+}
+
+priv fn CfApi.request(
+    api: CfApi,
+    method: str,
+    path: str,
+    opts: CfReqOpts = CfReqOpts {},
+) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
+    let headers: Vec<(str, std.json.Value)> = [bearer_header(api.token)]
+    let body: Option<std.json.Value> = match opts.json {
+        .Some(jv) => {
+            headers.push(tm.header_str("content-type", "application/json"))
+            .Some(encode_body(jv))
+        }
+        .None => .None,
+    }
+    let resp = tm.Http.fetch(tm.HttpRequest {
+        method: method.clone(),
+        url: tm.json_str("${api.base}$path"),
+        headers,
+        body,
+    })?
+    let parsed = resp_json(resp)
+    if is_ok(resp.status) && bool_at(parsed, "success") != .Some(false) {
+        return or_null(parsed, "result")
+    }
+    if opts.missing && resp.status == 404u16 {
+        return std.json.Value.Null
+    }
+    if u64_at(parsed, "errors.0.code") is .Some(c) {
+        let cs = "$c"
+        for pair in opts.codes {
+            if pair.0 == cs {
+                fail typed(pair.1, str_at(parsed, "errors.0.message") ?? "HTTP ${resp.status}")
+            }
+        }
+    }
+    fail typed("cloudflare.InvalidRequest", "HTTP ${resp.status}")
+}
+
+priv fn CfApi.get_opt<T: std.Json>(api: CfApi, path: str) -> Option<T> needs { tm.Http } fails { tm.DriverError } {
+    let raw = api.request("GET", path, missing: true)?
+    if raw.is_null() { .None } else { .Some(decode_value<T>(raw, path)?) }
+}
+
+priv fn CfApi.list<T: std.Json>(api: CfApi, path: str) -> Vec<T> needs { tm.Http } fails { tm.DriverError } {
+    decode_value<Vec<T>>(api.request("GET", path)?, path)?
+}
+
+// ---------------------------------------------------------------------------
+// BEGIN typed `cloudflare.kv.Namespace` prototype (compare to 95-line kv.blood / 56-line kv.js)
+// ---------------------------------------------------------------------------
+@derive(Eq, Show, std.Json)
+priv struct KvProps {
+    @std.Json(omit_empty: true)
+    title: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct KvOutputs {
+    id: str
+    title: str
+    @std.Json(alias: "supports_url_encoding")
+    supports_url_encoding: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct KvTitleBody { title: str }
+
+priv fn kv_codes() -> Vec<(str, str)> { [("10014", "cloudflare.kv.TitleTaken")] }
+
+priv fn kv_path(api: CfApi, id: str = "") -> str {
+    api.in_account(if id.is_empty() { "/storage/kv/namespaces" } else { "/storage/kv/namespaces/$id" })
+}
+
+priv fn kv_apply(api: CfApi, req: Apply<KvProps, KvOutputs>) -> Applied<KvOutputs> needs { tm.Http } fails { tm.DriverError } {
+    if req.op == .Update {
+        let live_raw = api.request("GET", kv_path(api, req.physical), missing: true)?
+        if live_raw.is_null() {
+            fail gone("the KV namespace ${req.physical} that this update expects no longer exists")
+        }
+        let live = decode_value<KvOutputs>(live_raw, "kv.live")?
+        let title: Option<str> = match req.props.title {
+            .Some(t) => .Some(t.clone()),
+            .None => match req.prior_outputs() { .Some(o) => .Some(o.title), .None => .None },
+        }
+        let out = if title is .Some(t) && live.title != t {
+            let body = encode_value(KvTitleBody { title: t })?
+            let updated = api.request("PUT", kv_path(api, req.physical), json: .Some(body), codes: kv_codes())?
+            decode_value<KvOutputs>(merge(live_raw, updated), "kv.updated")?
+        } else { live }
+        return Applied { physical: req.physical.clone(), outputs: out }
+    }
+    let title = req.props.title.clone() ?? req.physical.clone()
+    let there: Option<KvOutputs> = .None
+    for ns in api.list<KvOutputs>(kv_path(api))? {
+        if ns.title == title { there = .Some(ns.clone()); break }
+    }
+    if there is .Some(ex) && !req.recovering {
+        fail owned(
+            "the account already has a KV namespace titled $title, and this stack didn't make it",
+            "adopt it with the option adopt: \"${ex.id}\", or give this namespace another title",
+        )
+    }
+    let ns = match there {
+        .Some(ex) => ex,
+        .None => {
+            let body = encode_value(KvTitleBody { title })?
+            decode_value<KvOutputs>(api.request("POST", kv_path(api), json: .Some(body), codes: kv_codes())?, "kv.created")?
+        }
+    }
+    Applied { physical: ns.id.clone(), outputs: ns }
+}
+
+priv fn kv_read(api: CfApi, req: Read<KvProps, KvOutputs>) -> Option<ReadOut<KvProps, KvOutputs>> needs { tm.Http } fails { tm.DriverError } {
+    let .Some(ns) = api.get_opt<KvOutputs>(kv_path(api, req.physical))? else { return .None }
+    .Some(ReadOut { physical: req.physical.clone(), props: KvProps { title: .Some(ns.title.clone()) }, outputs: ns })
+}
+
+priv fn kv_destroy(api: CfApi, req: Destroy<KvProps, KvOutputs>) needs { tm.Http } fails { tm.DriverError } {
+    let _ = api.request("DELETE", kv_path(api, req.physical), missing: true)?
+}
+// ---------------------------------------------------------------------------
+// END typed `cloudflare.kv.Namespace` prototype
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// resource.blood + @derive(std.Json) + SecretField tests
+// ---------------------------------------------------------------------------
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CredProps {
+    api_token: SecretField
+    @std.Json(omit_empty: true)
+    note: Option<str> = .None
+    retries: u64 = 3u64
+    extra: Option<str> = .None
+}
+
+test "SecretField and @derive(std.Json) Option/default/rename_all" {
+    let p = CredProps { api_token: SecretField.from_id(42u64) }
+    let wire = std.json.encode(p)
+    // `note` has omit_empty so it is omitted; `extra` does not, so it encodes as null.
+    assert wire == r#"{"apiToken":{"$secret":42},"retries":3,"extra":null}"#
+
+    let decoded = std.json.decode<CredProps>(r#"{"apiToken":{"$secret":42},"unknown":true}"#)?
+    assert decoded == p
+    assert decoded.api_token.id() == 42u64
+    assert decoded.api_token.to_wire().encode() == r#"{"$secret":42}"#
+
+    // Rejects plain string or malformed marker.
+    let bad_str = try { let _ = std.json.decode<SecretField>(r#""nope""#)?; false } catch { _ => true }
+    let bad_extra = try { let _ = std.json.decode<SecretField>(r#"{"$secret":1,"x":2}"#)?; false } catch { _ => true }
+    assert bad_str && bad_extra
+}
+
+test "resource envelopes decode, encode, and error constructors" {
+    let raw_apply = std.json.Value.parse(r#"{
+        "type": "cloudflare.kv.Namespace",
+        "op": "update",
+        "physical": "ns-1",
+        "recovering": true,
+        "props": {},
+        "prior": { "physical": "ns-1", "inputs": {"title": "old"}, "outputs": {"id": "ns-1", "title": "old", "supportsUrlEncoding": true} }
+    }"#)?
+    let a = decode_apply<KvProps, KvOutputs>(raw_apply)?
+    assert a.op == .Update
+    assert a.physical == "ns-1"
+    assert a.recovering
+    assert a.resource_type == "cloudflare.kv.Namespace"
+    assert a.props.title is .None
+    assert a.prior_outputs() == .Some(KvOutputs { id: "ns-1", title: "old", supports_url_encoding: .Some(true) })
+
+    let bad_op_in = std.json.Value.parse(r#"{"op":"bogus","props":{}}"#)?
+    let bad_op = try {
+        let _ = decode_apply<KvProps, KvOutputs>(bad_op_in)?
+        false
+    } catch {
+        tm.DriverError { code, .. } => code == "invalid_input"
+    }
+    assert bad_op
+
+    let bad_props_in = std.json.Value.parse(r#"{"op":"create","props":{"title":123}}"#)?
+    let bad_props = try {
+        let _ = decode_apply<KvProps, KvOutputs>(bad_props_in)?
+        false
+    } catch {
+        tm.DriverError { code, .. } => code == "invalid_input"
+    }
+    assert bad_props
+
+    let enc_a = encode_applied(Applied {
+        physical: "ns-1",
+        outputs: KvOutputs { id: "ns-1", title: "new", supports_url_encoding: .None },
+    })?
+    assert str_at(enc_a, "physical") == .Some("ns-1")
+    assert str_at(enc_a, "outputs.title") == .Some("new")
+    assert or_null(enc_a, "outputs.supportsUrlEncoding").is_null()
+
+    let r_refresh = decode_read<KvProps, KvOutputs>(std.json.Value.parse(
+        r#"{"physical":"ns-1","row":{"inputs":{"title":"from-row"}},"props":{"title":"from-props"}}"#
+    )?)?
+    assert r_refresh.declared() == .Some(KvProps { title: .Some("from-row") })
+
+    let r_adopt = decode_read<KvProps, KvOutputs>(std.json.Value.parse(
+        r#"{"physical":"ns-1","props":{"title":"from-props"}}"#
+    )?)?
+    assert r_adopt.declared() == .Some(KvProps { title: .Some("from-props") })
+
+    assert encode_read_out<KvProps, KvOutputs>(.None)?.is_null()
+    let d = decode_destroy<KvProps, KvOutputs>(std.json.Value.parse(r#"{"physical":"ns-1"}"#)?)?
+    assert d.physical == "ns-1" && d.row is .None
+
+    let eg = gone("missing")
+    assert eg.code == "E_RESOURCE_GONE" && eg.fix is .None
+    let eo = owned("exists", "adopt it")
+    assert eo.code == "E_OWNED" && eo.fix == .Some("adopt it")
+    let et = typed("cf.Bad", "nope")
+    assert et.code == "cf.Bad" && et.tag == "cf.Bad" && !et.transient
+    let er = transient("cf.Busy", "later")
+    assert er.tag == "cf.Busy" && er.transient
+    let ec = coded("E_X", "msg")
+    assert ec.code == "E_X" && ec.fix is .None
+}
+
+// ---------------------------------------------------------------------------
+// json.blood tests
+// ---------------------------------------------------------------------------
+
+test "json dotted paths, mutations, eq, canonical, markers, and like" {
+    assert empty_obj().encode() == "{}"
+    assert empty_list().encode() == "[]"
+
+    let doc = std.json.Value.parse(r#"{"a":{"b":{"c":"hi","n":7,"neg":-3,"f":2.5,"ok":true,"z":null}},"arr":[{"id":"x"}]}"#)?
+    assert str_at(doc, "a.b.c") == .Some("hi")
+    assert u64_at(doc, "a.b.n") == .Some(7u64)
+    assert i64_at(doc, "a.b.neg") == .Some(-3i64)
+    assert f64_at(doc, "a.b.f") == .Some(2.5)
+    assert bool_at(doc, "a.b.ok") == .Some(true)
+    assert nonnull_at(doc, "a.b.z") is .None
+    assert nonnull_at(doc, "a.b.missing") is .None
+    assert or_null(doc, "a.b.missing").is_null()
+    assert str_at(doc, "arr.0.id") == .Some("x")
+    assert at(doc, "arr.5.id") is .None
+    assert at(doc, "") is .Some(_)
+
+    let o1 = set(empty_obj(), "a", tm.json_u64(1u64))
+    let o2 = set(o1, "b", tm.json_u64(2u64))
+    let o3 = merge(o2, std.json.Value.parse(r#"{"b":20,"c":3}"#)?)
+    let o4 = without(o3, "a")
+    assert eq(o4, std.json.Value.parse(r#"{"c":3,"b":20}"#)?)
+    assert !eq(o4, std.json.Value.parse(r#"{"c":3,"b":21}"#)?)
+    assert eq(std.json.Value.parse("1")?, std.json.Value.parse("1.0")?)
+
+    let messy = std.json.Value.parse(r#"{"z":1,"a":{"d":4,"b":2},"m":[{"y":1,"x":2}]}"#)?
+    assert canonical(messy).encode() == r#"{"a":{"b":2,"d":4},"m":[{"x":2,"y":1}],"z":1}"#
+
+    let plain = std.json.Value.parse(r#"{"name":"ok","$other":1}"#)?
+    assert !has_marker(plain)
+    assert !is_secret_marker(plain)
+    assert encode_body(plain).as_str() == .Some(r#"{"name":"ok","$other":1}"#)
+
+    let sec = std.json.Value.parse(r#"{"$secret":9}"#)?
+    assert is_secret_marker(sec)
+    assert has_marker(sec)
+    let nested = std.json.Value.parse(r#"{"items":[{"$asset":"h"}]}"#)?
+    assert has_marker(nested)
+    let wrapped = encode_body(nested)
+    assert wrapped.get_view(r#"$json"#) is .Some(_)
+
+    let declared = std.json.Value.parse(r#"{"keep":1,"gone":"x","sub":{"k":true},"list":[{"a":1}],"tok":{"$secret":5}}"#)?
+    let live = std.json.Value.parse(r#"{"keep":1,"extra":99,"sub":{"k":false,"def":0},"list":[{"a":2,"b":3},{"a":4,"b":5}],"tok":"redacted"}"#)?
+    let proj = like(declared, live)
+    let want = std.json.Value.parse(r#"{"keep":1,"gone":null,"sub":{"k":false},"list":[{"a":2},{"a":4,"b":5}],"tok":"redacted"}"#)?
+    assert eq(proj, want)
+}
+
+// ---------------------------------------------------------------------------
+// http.blood tests
+// ---------------------------------------------------------------------------
+
+test "http helpers, multipart, and backoff_sleep" {
+    let (hk1, hv1) = bearer_header(tm.json_str("abc"))
+    assert hk1 == "authorization" && hv1.as_str() == .Some("Bearer abc")
+    let (hk2, hv2) = bearer_header(tm.Secret.from_id(7u64).to_wire())
+    assert hk2 == "authorization" && hv2.encode() == r#"{"$join":["Bearer ",{"$secret":7}]}"#
+
+    let r1 = tm.HttpResponse {
+        status: 201u16,
+        headers: [("Content-Type", "application/json"), ("Retry-After", "2")],
+        body: tm.json_str(r#"{"ok":true}"#),
+    }
+    assert is_ok(r1.status) && !is_ok(404u16)
+    assert resp_header(r1, "content-type") == .Some("application/json")
+    assert resp_header(r1, "x-missing") is .None
+    assert resp_text(r1) == r#"{"ok":true}"#
+    assert bool_at(resp_json(r1), "ok") == .Some(true)
+
+    let r_bin = tm.HttpResponse {
+        status: 200u16,
+        headers: [],
+        body: tm.json_obj([(r#"$bytes"#, tm.json_str("aGk="))]),
+    }
+    assert resp_bytes(r_bin) == [104u8, 105u8]
+
+    let r_bad = tm.HttpResponse { status: 502u16, headers: [], body: tm.json_str("<html>") }
+    assert resp_json(r_bad).is_null()
+
+    assert is_idempotent("GET") && is_idempotent("DELETE") && !is_idempotent("POST")
+    assert is_unanswered(tm.DriverError.new("ETIMEDOUT", "boom"))
+    assert is_unanswered(transient("x", "y"))
+    assert is_unanswered(tm.DriverError.msg("fetch failed: reset"))
+    assert !is_unanswered(tm.DriverError.new("E_OWNED", "nope"))
+
+    let mp = multipart_body([
+        Part.text("field", "val"),
+        Part.json("meta", tm.json_obj([("tok", tm.Secret.from_id(3u64).to_wire())])),
+        Part.bytes("bin", [104u8, 105u8], .Some("application/octet-stream")),
+        Part.file("script", "index.js", tm.json_str("export default {}"), .Some("application/javascript")),
+    ])
+    assert str_at(mp, r#"$multipart.0.name"#) == .Some("field")
+    assert str_at(mp, r#"$multipart.1.contentType"#) == .Some("application/json")
+    assert at(mp, r#"$multipart.1.data.$json.tok.$secret"#) is .Some(_)
+    assert str_at(mp, r#"$multipart.2.data.$bytes"#) == .Some("aGk=")
+    assert str_at(mp, r#"$multipart.3.filename"#) == .Some("index.js")
+
+    provide { tm.DriverTest } {
+        let t0 = tm.Clock.now_ms()?
+        backoff_sleep(1u64, .Some("1.5"), 400u64, 30000u64)?
+        assert tm.Clock.now_ms()? - t0 == 1500u64
+
+        let t1 = tm.Clock.now_ms()?
+        backoff_sleep(1u64, .Some("999"), 400u64, 5000u64)?
+        assert tm.Clock.now_ms()? - t1 == 5000u64
+
+        let t2 = tm.Clock.now_ms()?
+        backoff_sleep(2u64, .None, 400u64, 30000u64)?
+        let dt = tm.Clock.now_ms()? - t2
+        // base=400, attempt=2 => 800 * [0.5, 1.5) => [400, 1200)
+        assert dt >= 400u64 && dt < 1200u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// text.blood tests
+// ---------------------------------------------------------------------------
+
+test "text, url, iso8601, utf8, and base64_encode_value" {
+    assert to_snake("supportsUrlEncoding") == "supports_url_encoding"
+    assert to_camel("supports_url_encoding") == "supportsUrlEncoding"
+    assert to_camel("a__b_2_c_") == "aB2C_"
+    assert ascii_lower("HeLLo-123") == "hello-123"
+
+    assert encode_uri_component("a b/c~d!e") == "a%20b%2Fc~d%21e"
+    assert encode_uri_path("/a b/c:d/e~f") == "/a%20b/c%3Ad/e~f"
+
+    assert parse_iso8601_ms("1970-01-01T00:00:00Z") == .Some(0i64)
+    assert parse_iso8601_ms("1970-01-01T00:00:01.250Z") == .Some(1250i64)
+    assert parse_iso8601_ms("1970-01-01 00:00:02") == .Some(2000i64)
+    assert parse_iso8601_ms("1970-01-01T01:00:00+01:00") == .Some(0i64)
+    assert parse_iso8601_ms("1970-01-01T01:00:00+0100") == .Some(0i64)
+    assert parse_iso8601_ms("not-a-date") is .None
+    assert parse_iso8601_ms("2026-02-30T00:00:00Z") is .None
+
+    let s = "héllo"
+    assert floor_char_boundary(s, 2u64) == 1u64
+    assert truncate_utf8(s, 2u64) == "h"
+    assert truncate_utf8(s, 3u64) == "hé"
+    assert truncate_utf8(s, 99u64) == "héllo"
+
+    provide { tm.DriverTest } {
+        let hi_out = base64_encode_value(tm.json_str("hi")) ?? std.json.Value.Null
+        assert hi_out.as_str() == .Some("aGk=")
+        let sec_out = base64_encode_value(tm.Secret.from_id(10u64).to_wire()) ?? std.json.Value.Null
+        assert is_secret_marker(sec_out)
+        let join_in = tm.json_obj([(r#"$join"#, tm.json_list([tm.json_str("u:"), tm.Secret.from_id(10u64).to_wire()]))])
+        let join_out = base64_encode_value(join_in) ?? std.json.Value.Null
+        assert is_secret_marker(join_out)
+        assert base64_encode_value(tm.json_u64(5u64)) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed `cloudflare.kv.Namespace` end-to-end test against fake `tm.Http`
+// ---------------------------------------------------------------------------
+
+priv fn cf_ok(result_json: str) -> tm.HttpResponse {
+    tm.HttpResponse {
+        status: 200u16,
+        headers: [("content-type", "application/json")],
+        body: tm.json_str("{\"success\":true,\"result\":$result_json}"),
+    }
+}
+
+test "typed cloudflare.kv.Namespace apply/read/destroy against fake Http" {
+    provide { tm.DriverTest } {
+        let api = CfApi {
+            base: "https://api.cloudflare.com/client/v4",
+            account: "acc-1",
+            token: tm.Secret.from_id(99u64).to_wire(),
+        }
+
+        // 1. Create (not found in list -> POST).
+        tm.DriverTestControl.push_http_response(cf_ok("[]"))
+        tm.DriverTestControl.push_http_response(cf_ok(r#"{"id":"ns-1","title":"cache","supports_url_encoding":true}"#))
+        let created_in = std.json.Value.parse(r#"{"op":"create","physical":"fallback","props":{"title":"cache"}}"#)?
+        let created = encode_applied(kv_apply(api, decode_apply<KvProps, KvOutputs>(created_in)?)?)?
+        assert str_at(created, "physical") == .Some("ns-1")
+        assert str_at(created, "outputs.title") == .Some("cache")
+        assert bool_at(created, "outputs.supportsUrlEncoding") == .Some(true)
+
+        // 2. Create when title already exists and not recovering -> E_OWNED.
+        tm.DriverTestControl.push_http_response(cf_ok(r#"[{"id":"ns-other","title":"cache"}]"#))
+        let owned_err = try {
+            let _ = kv_apply(api, decode_apply<KvProps, KvOutputs>(created_in)?)?
+            false
+        } catch {
+            tm.DriverError { code, fix, .. } => code == "E_OWNED" && fix is .Some(_)
+        }
+        assert owned_err
+
+        // 3. Create when recovering -> adopts existing without POST.
+        tm.DriverTestControl.push_http_response(cf_ok(r#"[{"id":"ns-1","title":"cache"}]"#))
+        let rec_in = std.json.Value.parse(r#"{"op":"create","physical":"cache","recovering":true,"props":{}}"#)?
+        let rec = kv_apply(api, decode_apply<KvProps, KvOutputs>(rec_in)?)?
+        assert rec.physical == "ns-1"
+
+        // 4. Update with drift -> restores title from prior.outputs via PUT.
+        tm.DriverTestControl.push_http_response(cf_ok(r#"{"id":"ns-1","title":"drifted","supports_url_encoding":true}"#))
+        tm.DriverTestControl.push_http_response(cf_ok(r#"{"title":"cache"}"#))
+        let upd_in = std.json.Value.parse(r#"{"op":"update","physical":"ns-1","props":{},"prior":{"outputs":{"id":"ns-1","title":"cache"}}}"#)?
+        let upd = kv_apply(api, decode_apply<KvProps, KvOutputs>(upd_in)?)?
+        assert upd.outputs.title == "cache" && upd.outputs.supports_url_encoding == .Some(true)
+
+        // 5. Update when gone -> E_RESOURCE_GONE.
+        tm.DriverTestControl.push_http_response(tm.HttpResponse { status: 404u16, headers: [], body: tm.json_str("{}") })
+        let gone_err = try {
+            let _ = kv_apply(api, decode_apply<KvProps, KvOutputs>(upd_in)?)?
+            false
+        } catch {
+            tm.DriverError { code, .. } => code == "E_RESOURCE_GONE"
+        }
+        assert gone_err
+
+        // 6. Read present and missing.
+        tm.DriverTestControl.push_http_response(cf_ok(r#"{"id":"ns-1","title":"cache","supports_url_encoding":false}"#))
+        let r_in = std.json.Value.parse(r#"{"physical":"ns-1"}"#)?
+        let r_out = encode_read_out(kv_read(api, decode_read<KvProps, KvOutputs>(r_in)?)?)?
+        assert str_at(r_out, "props.title") == .Some("cache")
+        assert bool_at(r_out, "outputs.supportsUrlEncoding") == .Some(false)
+
+        tm.DriverTestControl.push_http_response(tm.HttpResponse { status: 404u16, headers: [], body: tm.json_str("{}") })
+        assert encode_read_out(kv_read(api, decode_read<KvProps, KvOutputs>(r_in)?)?)?.is_null()
+
+        // 7. Destroy (404 tolerated).
+        tm.DriverTestControl.push_http_response(tm.HttpResponse { status: 404u16, headers: [], body: tm.json_str("{}") })
+        kv_destroy(api, decode_destroy<KvProps, KvOutputs>(r_in)?)?
+
+        // Verify Authorization header kept the secret marker opaque.
+        let reqs = tm.DriverTestControl.recorded_http_requests()
+        assert reqs.len() == 10u64
+        assert u64_at(reqs[0u64], r#"headers.0.1.$join.1.$secret"#) == .Some(99u64)
+    }
+}
