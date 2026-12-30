@@ -297,7 +297,7 @@ priv fn is_unanswered_error(e: tm.DriverError) -> bool {
         || e.code == "network_error"
 }
 
-fn resolve_credentials(config: std.json.Value) -> (Credentials, str) needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock } fails { tm.DriverError } {
+fn resolve_credentials(config: std.json.Value) -> (Credentials, str) needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock, tm.Secrets } fails { tm.DriverError } {
     let sel = select_identity(config)?
     let .Some(creds) = sel.credentials else {
         let acct = j_str_field(config, "account") ?? ""
@@ -311,7 +311,7 @@ fn resolve_credentials(config: std.json.Value) -> (Credentials, str) needs { tm.
 }
 
 /// Connect an `Api` handle for one plugin instance config.
-fn connect(config: std.json.Value) -> Api needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock } fails { tm.DriverError } {
+fn connect(config: std.json.Value) -> Api needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock, tm.Secrets } fails { tm.DriverError } {
     let aws_region = j_str_field(config, "region") ?? ""
     if aws_region.is_empty() {
         fail coded_err(

@@ -661,11 +661,13 @@ test "credentials: web identity and STS AssumeRole" {
         let sel = select_identity(jp(r#"{"region":"us-east-1"}"#)?)?
         assert j_str_field(sel.identity, "account") == .Some("999988887777")
         let reqs = FakeCtl.http_reqs()
-        // Unsigned STS call with WebIdentityToken spliced via $join
+        // Unsigned STS call with url_encode-transformed WebIdentityToken spliced via $join
         assert find_hdr(reqs[0u64].headers, "authorization") is .None
         let b = reqs[0u64].body ?? j_null()
         assert j_has(b, r#"$join"#)
-        assert b.encode().contains(r#"{"$secret":77}"#)
+        let tf = FakeCtl.secret_transforms()
+        assert tf.len() == 1u64 && tf[0u64].0 == 77u64 && tf[0u64].1 == "url_encode"
+        assert b.encode().contains(r#"{"$secret":500}"#)
         assert reqs[0u64].seal.contains(r#"$.AssumeRoleWithWebIdentityResponse.AssumeRoleWithWebIdentityResult.Credentials.SecretAccessKey"#)
     }
 

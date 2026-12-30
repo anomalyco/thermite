@@ -235,6 +235,11 @@ priv fn is_valid_date(s: str) -> bool {
     true
 }
 
+priv fn is_asset_like(v: std.json.Value) -> bool {
+    (is_marker(v) && !obj_has(v, r#"$secret"#))
+        || (obj_get_str(v, "path").is_some() && obj_get_str(v, "hash").is_some())
+}
+
 priv fn plan_script(prior: Option<std.json.Value>, props: std.json.Value) -> std.json.Value {
     let has_code = obj_has(props, "code")
     let has_content = obj_has(props, "content")
@@ -247,12 +252,12 @@ priv fn plan_script(prior: Option<std.json.Value>, props: std.json.Value) -> std
         return plan_refuse("a Worker's code is either code, the asset of its modules, or content, the text of its one module", fix)
     }
     if obj_get(props, "code") is .Some(code) {
-        if !(is_marker(code) && !obj_has(code, r#"$secret"#)) {
+        if !is_asset_like(code) {
             return plan_refuse("code is not an asset", "write code: thermite.asset(\"./worker\"): a file, or a folder of the Worker's modules")
         }
     }
     if obj_get(props, "assets") is .Some(assets) {
-        if !(is_marker(assets) && !obj_has(assets, r#"$secret"#)) {
+        if !is_asset_like(assets) {
             return plan_refuse("assets is not an asset", "write assets: thermite.asset(\"./assets\"): a folder of static assets")
         }
     }

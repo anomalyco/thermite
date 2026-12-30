@@ -307,9 +307,39 @@ fn WireBuf.finish(move b: WireBuf) -> std.json.Value {
     make_join_wire(parts)
 }
 
-/// Encode `[(name, value)]` as `application/x-www-form-urlencoded`, keeping secret markers
-/// inside a `{"$join": [...]}` wire value so raw secret bytes never enter Wasm.
-fn encode_form_wire(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+/// Append an RFC 3986 percent-encoded wire value to `wb`. Secret handles are encoded on the host
+/// via `tm.Secrets.transform(id, "url_encode")` so raw secret bytes never enter Wasm.
+priv fn push_url_encoded_wire(mut wb: WireBuf, v: std.json.Value) needs { tm.Secrets } {
+    if secret_id_of(v) is .Some(id) {
+        let encoded = tm.Secret.from_id(tm.Secrets.transform(id, "url_encode"))
+        wb.push_wire(encoded.to_wire())
+        return
+    }
+    if v is .Object { keys, values } {
+        if std.buf.len(keys) == 1u64 && std.buf.get(keys, 0u64) == r#"$join"# {
+            let inner = std.buf.get(values, 0u64)
+            for item in j_items(inner) {
+                if item.as_str() is .Some(s) {
+                    wb.push_str(uri_encode(s, false))
+                } else if j_str_field(item, "lit") is .Some(s) {
+                    wb.push_str(uri_encode(s, false))
+                } else if j_u64_field(item, "secret") is .Some(id) {
+                    let encoded = tm.Secret.from_id(tm.Secrets.transform(id, "url_encode"))
+                    wb.push_wire(encoded.to_wire())
+                } else {
+                    push_url_encoded_wire(mut wb, item)
+                }
+            }
+            return
+        }
+    }
+    wb.push_str(uri_encode(j_to_string(v), false))
+}
+
+/// Encode `[(name, value)]` as `application/x-www-form-urlencoded`, percent-encoding secret
+/// markers on the host via `url_encode` inside a `{"$join": [...]}` wire value so raw secret
+/// bytes never enter Wasm.
+fn encode_form_wire(pairs: Vec<(str, std.json.Value)>) -> std.json.Value needs { tm.Secrets } {
     let wb = WireBuf.new()
     let first = true
     for pair in pairs {
@@ -320,7 +350,7 @@ fn encode_form_wire(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
         wb.push_str(uri_encode(pair.0, false))
         wb.push_str("=")
         if is_marker(pair.1) {
-            wb.push_wire(pair.1)
+            push_url_encoded_wire(mut wb, pair.1)
         } else {
             wb.push_str(uri_encode(j_to_string(pair.1), false))
         }

@@ -327,7 +327,16 @@ priv fn compile_via_cli(
     let pid: u32 = std.sys.Process.pid()
     let tmp_wasm = "$wasm_path.tmp.$pid"
 
-    let cmd = std.sys.command(bin)
+    let cmd = if !(std.os.target() is .Windows) && std.sys.Env.var("BLOOD_CPU").is_some() {
+        let env_program: str = std.sys.which("env", std.sys.WhichMode.BinaryOnly) ?? "/usr/bin/env"
+        let c = std.sys.command(env_program)
+        std.sys.arg(mut c, "-u")
+        std.sys.arg(mut c, "BLOOD_CPU")
+        std.sys.arg(mut c, bin)
+        c
+    } else {
+        std.sys.command(bin)
+    }
     std.sys.in_dir(mut cmd, stage_dir)
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, db_dir)

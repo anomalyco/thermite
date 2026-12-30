@@ -296,7 +296,7 @@ pub fn thermite.Stack.test_plugin(target: thermite.Stack, path: str, options: th
     }
     checks.items.push(thermite.pt_check("config", if wrong.len() == 0 { .Ok(()) } else { .Err(std.text.join(wrong, "; ")) }))
     if thermite.Plugin.has_types(plugin) {
-        checks.items.push(thermite.pt_check("driver", if thermite.Plugin.has_module(plugin, "driver.js") { .Ok(()) } else { .Err("the plugin has types and no driver.js") }))
+        checks.items.push(thermite.pt_check("driver", if thermite.Plugin.has_module(plugin, "driver.js") || thermite.Plugin.has_module(plugin, "plugin.blood") { .Ok(()) } else { .Err("the plugin has types and no driver.js") }))
     }
     // plan() runs with no standard library and no clock: what reaches for them fails in a plan.
     if !quick && thermite.Plugin.has_module(plugin, "plan.js") {

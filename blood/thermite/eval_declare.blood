@@ -297,7 +297,7 @@ fn thermite.h_declare(mut w: thermite.World, args: Vec<jv.Json>) -> jv.Json need
     }
 
     let hook: jv.Json = jv.null()
-    if def.plan && thermite.Plugin.has_module(plugin, "plan.js") {
+    if def.plan && (thermite.Plugin.has_module(plugin, "plan.js") || thermite.Plugin.has_module(plugin, "plugin.blood")) {
         // What is there before the change: the row, or what is live of the resource an adoption takes over.
         let prior: jv.Json = jv.null()
         match row {

@@ -467,6 +467,11 @@ pub fn Secret.xml_escape(s: Secret) -> Secret needs { Secrets } {
     Secret.from_id(Secrets.transform(s.id, "xml_escape"))
 }
 
+/// RFC 3986 percent-encode a secret on the host.
+pub fn Secret.to_url_encoded(s: Secret) -> Secret needs { Secrets } {
+    Secret.from_id(Secrets.transform(s.id, "url_encode"))
+}
+
 /// One segment of a `SecretText` / `OP_SECRET_JOIN` request.
 @derive(Eq, Show)
 pub enum SecretPart {
@@ -568,6 +573,11 @@ pub fn SecretText.yaml_quote(st: SecretText) -> Secret needs { Secrets } {
 /// Seal and XML-escape on the host.
 pub fn SecretText.xml_escape(st: SecretText) -> Secret needs { Secrets } {
     st.seal().xml_escape()
+}
+
+/// Seal and RFC 3986 percent-encode on the host.
+pub fn SecretText.to_url_encoded(st: SecretText) -> Secret needs { Secrets } {
+    st.seal().to_url_encoded()
 }
 
 /// Values accepted as interpolation holes inside `SecretText"..."`.

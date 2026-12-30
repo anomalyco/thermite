@@ -2,7 +2,7 @@
 // running through the real `blood/out/thermite` binary.
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import { dirname, join, resolve } from "node:path"
 import test from "node:test"
@@ -62,9 +62,9 @@ function makeProject(t, label) {
     ...(process.env.BLOOD_BIN ? { BLOOD_BIN: process.env.BLOOD_BIN } : {}),
   }
 
-  function run(args, { input = "", expectStatus = 0, timeoutMs = 180_000 } = {}) {
+  function run(args, { input = "", expectStatus = 0, timeoutMs = 180_000, extraEnv = {} } = {}) {
     return new Promise((resolveRun, rejectRun) => {
-      const child = spawn(binary, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] })
+      const child = spawn(binary, args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] })
       let stdout = ""
       let stderr = ""
       const timer = setTimeout(() => {
@@ -320,4 +320,237 @@ pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm
   assert.equal(apply2.data.outcome, "converged", JSON.stringify(apply2.data))
   const inner = readFileSync(join(p.cwd, "out", "inner.txt"), "utf8")
   assert.match(inner, /^inner:[0-9a-f]{8}\n$/)
+})
+
+function stageBloodCloudPlugin(destRoot, name) {
+  const dst = join(destRoot, name)
+  mkdirSync(dst, { recursive: true })
+  copyFileSync(join(repoRoot, "plugins", name, "manifest.json"), join(dst, "manifest.json"))
+  copyFileSync(join(repoRoot, "plugins", name, "types.json"), join(dst, "types.json"))
+  const v4Dir = join(repoRoot, "v4", "plugins", name)
+  for (const entry of readdirSync(v4Dir)) {
+    if (entry.endsWith(".blood") && !entry.endsWith("_tests.blood")) {
+      copyFileSync(join(v4Dir, entry), join(dst, entry))
+    }
+  }
+  assert.equal(existsSync(join(dst, "driver.js")), false)
+  assert.equal(existsSync(join(dst, "plan.js")), false)
+  assert.equal(existsSync(join(dst, "lib")), false)
+  return dst
+}
+
+function assertCleanProjectDir(cwd) {
+  for (const rel of walkFiles(cwd)) {
+    assert.ok(!rel.endsWith(".wasm"), `unexpected ${rel} in project dir`)
+    // `.thermite/packs/` stores verbatim copies of pinned plugin folders (which may contain their own package.blood).
+    if (rel.startsWith(".thermite/packs/")) continue
+    assert.ok(!rel.endsWith("package.blood"), `unexpected ${rel} in project dir`)
+    assert.ok(!rel.endsWith("package.lock"), `unexpected ${rel} in project dir`)
+    assert.ok(!rel.endsWith("workspace.blood"), `unexpected ${rel} in project dir`)
+  }
+}
+
+test("v4/examples/shop and thorn-cache plan via real CLI with pure Blood Wasm aws + cloudflare drivers", { skip: !canCompileWasm }, async t => {
+  const accountId = "15d29c8639fd3733b1b5486a2acfd968"
+  const zoneId = "0123456789abcdef0123456789abcdef"
+  const fakeSecret = "fw_storefront_ultra_secret_token_424242"
+  const seen = []
+
+  const baseUrl = await startLoopback(t, req => {
+    seen.push({ method: req.method, url: req.url, target: req.headers["x-amz-target"] || "" })
+    const target = String(req.headers["x-amz-target"] || "")
+    // AWS STS GetCallerIdentity (awsQuery JSON)
+    if (req.method === "POST" && req.body.includes("Action=GetCallerIdentity")) {
+      return {
+        status: 200,
+        body: {
+          GetCallerIdentityResponse: {
+            GetCallerIdentityResult: {
+              Account: "123456789012",
+              Arn: "arn:aws:iam::123456789012:user/thermite-test",
+              UserId: "AIDATEST1234567890",
+            },
+          },
+        },
+      }
+    }
+    // AWS Secrets Manager GetSecretValue (awsJson1_1)
+    if (req.method === "POST" && target.endsWith("GetSecretValue")) {
+      return {
+        status: 200,
+        body: {
+          ARN: "arn:aws:secretsmanager:us-east-1:123456789012:secret:shop/production/STOREFRONT_TOKEN-AbCdEf",
+          Name: "shop/production/STOREFRONT_TOKEN",
+          VersionId: "00000000-0000-0000-0000-000000000001",
+          SecretString: fakeSecret,
+          VersionStages: ["AWSCURRENT"],
+        },
+      }
+    }
+    // Cloudflare API
+    const path = req.url.split("?")[0]
+    if (req.method === "GET" && path === "/accounts") {
+      return {
+        status: 200,
+        body: {
+          success: true,
+          errors: [],
+          messages: [],
+          result: [{ id: accountId, name: "anomaly" }],
+          result_info: { page: 1, per_page: 20, count: 1, total_count: 1, total_pages: 1 },
+        },
+      }
+    }
+    if (req.method === "GET" && path === "/user") {
+      return { status: 403, body: { success: false, errors: [{ code: 9109, message: "not a user token" }] } }
+    }
+    if (req.method === "GET" && path === "/user/tokens/verify") {
+      return { status: 200, body: { success: true, errors: [], messages: [], result: { id: "tok-test-1", status: "active" } } }
+    }
+    if (req.method === "GET" && path === "/zones") {
+      return {
+        status: 200,
+        body: {
+          success: true,
+          errors: [],
+          messages: [],
+          result: [{
+            id: zoneId,
+            name: "anoma.ly",
+            status: "active",
+            type: "full",
+            paused: false,
+            name_servers: ["ns1.example.com", "ns2.example.com"],
+            account: { id: accountId, name: "anomaly" },
+          }],
+          result_info: { page: 1, per_page: 20, count: 1, total_count: 1, total_pages: 1 },
+        },
+      }
+    }
+    if (req.method === "GET" && path === `/accounts/${accountId}/workers/scripts/thorn-cache-builder/settings`) {
+      return {
+        status: 200,
+        body: {
+          success: true,
+          errors: [],
+          messages: [],
+          result: {
+            bindings: [],
+            compatibility_date: "2026-01-01",
+            compatibility_flags: [],
+            logpush: false,
+            usage_model: "standard",
+          },
+        },
+      }
+    }
+    if (req.method === "GET" && path === `/accounts/${accountId}/r2/buckets/thorn-global-cache-v1`) {
+      return {
+        status: 200,
+        body: {
+          success: true,
+          errors: [],
+          messages: [],
+          result: {
+            name: "thorn-global-cache-v1",
+            location: "ENAM",
+            storage_class: "Standard",
+            creation_date: "2026-01-01T00:00:00Z",
+          },
+        },
+      }
+    }
+    if (req.method === "GET" && path === `/accounts/${accountId}/workers/scripts/thorn-global-cache/settings`) {
+      return {
+        status: 200,
+        body: {
+          success: true,
+          errors: [],
+          messages: [],
+          result: {
+            bindings: [],
+            compatibility_date: "2026-01-01",
+            compatibility_flags: [],
+            logpush: false,
+            usage_model: "standard",
+          },
+        },
+      }
+    }
+    if (req.method === "GET" && path === `/accounts/${accountId}/workers/scripts/thorn-global-cache`) {
+      return { status: 200, body: { success: true, errors: [], messages: [], result: { id: "thorn-global-cache", etag: "etag-1" } } }
+    }
+    if (req.method === "GET" && path === `/accounts/${accountId}/workers/scripts/thorn-global-cache/schedules`) {
+      return { status: 200, body: { success: true, errors: [], messages: [], result: { schedules: [] } } }
+    }
+    return { status: 404, body: { success: false, errors: [{ code: 10007, message: `unhandled ${req.method} ${req.url}` }] } }
+  })
+
+  // Stage pure Blood Wasm aws + cloudflare plugins outside the project directory (no driver.js / plan.js).
+  const stagedRoot = mkdtempSync(join(scratchBase, "bw-cloud-plugins-"))
+  t.after(() => rmSync(stagedRoot, { recursive: true, force: true }))
+  const awsDir = stageBloodCloudPlugin(stagedRoot, "aws")
+  const cfDir = stageBloodCloudPlugin(stagedRoot, "cloudflare")
+
+  const cloudEnv = {
+    AWS_ACCESS_KEY_ID: "AKIATEST123456789012",
+    AWS_SECRET_ACCESS_KEY: "test-secret-access-key-not-real",
+    AWS_REGION: "us-east-1",
+    AWS_ENDPOINT_URL: baseUrl,
+    CLOUDFLARE_API_TOKEN: "cf-test-token-not-real",
+    CLOUDFLARE_BASE_URL: baseUrl,
+    // Ensure CliWasmCompiler strips BLOOD_CPU when compiling wasm32-unknown-unknown.
+    BLOOD_CPU: "native",
+  }
+
+  // --- shop ---
+  const shop = makeProject(t, "shop")
+  await shop.runJson(["init"])
+  rmSync(join(shop.cwd, "thermite.js"))
+  const shopSrc = readFileSync(join(repoRoot, "v4", "examples", "shop", "thermite.blood"), "utf8")
+  shop.write("thermite.blood", `// plugin aws "${awsDir}"\n// plugin cloudflare "${cfDir}"\n${shopSrc}`)
+  shop.write("worker/index.js", "export default { fetch() { return new Response('ok') } }\n")
+
+  await shop.runJson(["stage", "new", "production"])
+  await shop.runJson(["lock"], { extraEnv: cloudEnv, timeoutMs: 300_000 })
+  const shopPlan = await shop.runJson(["plan", "--stage", "production"], { extraEnv: cloudEnv, timeoutMs: 300_000 })
+  assert.equal(shopPlan.data.diagnostics.length, 0, JSON.stringify(shopPlan.data.diagnostics))
+  assert.equal(shopPlan.data.complete, true, JSON.stringify(shopPlan.data))
+  const shopKeys = shopPlan.data.changes.map(c => c.key).sort()
+  assert.deepEqual(shopKeys, [
+    "cloudflare.workers.Route:shop",
+    "cloudflare.workers.Route:shop-pages",
+    "cloudflare.workers.Script:shop",
+    "cloudflare.workers.Subdomain:shop",
+  ])
+
+  // Fake SecretString must never appear in plan stdout/stderr or anywhere on disk in the project.
+  assert.ok(!shopPlan.stdout.includes(fakeSecret), "shop plan stdout leaked SecretString")
+  assert.ok(!shopPlan.stderr.includes(fakeSecret), "shop plan stderr leaked SecretString")
+  for (const rel of walkFiles(shop.cwd)) {
+    const raw = readFileSync(join(shop.cwd, rel), "utf8")
+    assert.ok(!raw.includes(fakeSecret), `shop project file ${rel} leaked SecretString`)
+  }
+  assertCleanProjectDir(shop.cwd)
+
+  // --- thorn-cache ---
+  const thorn = makeProject(t, "thorn-cache")
+  await thorn.runJson(["init"])
+  rmSync(join(thorn.cwd, "thermite.js"))
+  const thornSrc = readFileSync(join(repoRoot, "v4", "examples", "thorn-cache", "thermite.blood"), "utf8")
+  thorn.write("thermite.blood", `// plugin cloudflare "${cfDir}"\n${thornSrc}`)
+  thorn.write("worker.mjs", "export default { fetch() { return new Response('cache') } }\n")
+
+  await thorn.runJson(["stage", "new", "production"])
+  await thorn.runJson(["lock"], { extraEnv: cloudEnv, timeoutMs: 300_000 })
+  const thornPlan = await thorn.runJson(["plan", "--stage", "production"], { extraEnv: cloudEnv, timeoutMs: 300_000 })
+  assert.equal(thornPlan.data.diagnostics.length, 0, JSON.stringify({ diagnostics: thornPlan.data.diagnostics, seen }))
+  assert.equal(thornPlan.data.complete, true, JSON.stringify(thornPlan.data))
+  const thornKeys = thornPlan.data.changes.map(c => c.key).sort()
+  assert.deepEqual(thornKeys, [
+    "cloudflare.r2.Bucket:artifacts",
+    "cloudflare.workers.Route:public",
+    "cloudflare.workers.Script:cache",
+  ])
+  assertCleanProjectDir(thorn.cwd)
 })

@@ -230,9 +230,33 @@ pub fn is_known_transform(op: str) -> bool {
         || op == "base64url"
         || op == "hex"
         || op == "gzip"
+        || op == "url_encode"
         || op == "json_escape"
         || op == "yaml_quote"
         || op == "xml_escape"
+}
+
+priv fn url_encode_bytes(raw: [u8]) -> Vec<u8> {
+    let hex_digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        let unreserved = (b >= 0x41u8 && b <= 0x5au8)
+            || (b >= 0x61u8 && b <= 0x7au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2du8
+            || b == 0x2eu8
+            || b == 0x5fu8
+            || b == 0x7eu8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8)
+            out.push_byte(hex_digits.byte(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(hex_digits.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn escape_json_interior(text: str) -> Vec<u8> {
@@ -296,8 +320,8 @@ priv fn escape_xml(text: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Apply a transform (`base64`, `base64url` [unpadded], `hex`, `gzip`, `json_escape`,
-/// `yaml_quote`, `xml_escape`) to secret `id`, returning a NEW handle ID.
+/// Apply a transform (`base64`, `base64url` [unpadded], `hex`, `gzip`, `url_encode`,
+/// `json_escape`, `yaml_quote`, `xml_escape`) to secret `id`, returning a NEW handle ID.
 pub fn SecretVault.transform(mut v: SecretVault, id: u64, op: str) -> Result<u64, VaultError> {
     if !is_known_transform(op) {
         return .Err(.UnknownTransform(op.clone()))
@@ -321,6 +345,8 @@ pub fn SecretVault.transform(mut v: SecretVault, id: u64, op: str) -> Result<u64
         std.bytes.of_str(std.enc.hex_str(raw))
     } else if op == "gzip" {
         std.compress.gzip.compress(raw)
+    } else if op == "url_encode" {
+        url_encode_bytes(raw)
     } else {
         let text: str = try { std.text.from_utf8(raw)? } catch {
             std.Malformed { .. } => return .Err(.InvalidUtf8(id)),
@@ -563,7 +589,7 @@ pub fn dispatch_secret_transform(mut v: SecretVault, req: std.json.Value, mut sc
         return reply_err("E_BAD_REQUEST", "SECRET_TRANSFORM requires 'id' or 'secret'", "pass {\"id\": <u64>, \"op\": \"base64\"}")
     }
     let .Some(op) = json_field_str(req, "op") else {
-        return reply_err("E_BAD_REQUEST", "SECRET_TRANSFORM requires 'op'", "pass one of base64, base64url, hex, gzip, json_escape, yaml_quote, xml_escape")
+        return reply_err("E_BAD_REQUEST", "SECRET_TRANSFORM requires 'op'", "pass one of base64, base64url, hex, gzip, url_encode, json_escape, yaml_quote, xml_escape")
     }
     let res: Result<u64, VaultError> = match scope {
         .Some(sc) => {

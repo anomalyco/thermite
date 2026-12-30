@@ -129,7 +129,7 @@ pub fn query(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm
     }
 }
 
-pub fn caller_identity(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock } fails { tm.DriverError } {
+pub fn caller_identity(input: std.json.Value) -> std.json.Value needs { tm.Http, tm.Fs, tm.Crypto, tm.Process, tm.Env, tm.Clock, tm.Secrets } fails { tm.DriverError } {
     try {
         let config = j_get(input, "config") ?? empty_obj()
         let sel = select_identity(config)?

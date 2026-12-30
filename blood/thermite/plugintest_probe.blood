@@ -294,7 +294,7 @@ fn thermite.pt_purity(ctx: thermite.PtCtx, project: thermite.PtProject) -> therm
     for row in thermite.pt_one_of_each(thermite.pt_rows_of(ctx, state.rows)) {
         let plugin: thermite.Plugin = match thermite.pt_plugin_of(row) { .Some(p) => p, .None => continue }
         let def: thermite.ResourceDef = match thermite.Plugin.resource(plugin, row.type_name) { .Some(d) => d, .None => continue }
-        if !def.plan || !thermite.Plugin.has_module(plugin, "plan.js") { continue }
+        if !def.plan || (!thermite.Plugin.has_module(plugin, "plan.js") && !thermite.Plugin.has_module(plugin, "plugin.blood")) { continue }
         let prior = jv.obj()
         jv.Json.set(mut prior, "inputs", row.inputs.clone())
         jv.Json.set(mut prior, "outputs", row.outputs.clone())
@@ -482,7 +482,7 @@ fn thermite.pt_meets(a: Vec<str>, b: Vec<str>) -> bool {
 /// Whether plan() lets a resource whose props are "changed" go back to what its row says.
 fn thermite.pt_reversible(row: thermite.Row, changed: jv.Json) -> bool needs { thermite.PtPlugins, thermite.EvalBox, rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } {
     let plugin: thermite.Plugin = match thermite.pt_plugin_of(row) { .Some(p) => p, .None => return false }
-    if !thermite.Plugin.has_module(plugin, "plan.js") { return true }
+    if !thermite.Plugin.has_module(plugin, "plan.js") && !thermite.Plugin.has_module(plugin, "plugin.blood") { return true }
     let prior = jv.obj()
     jv.Json.set(mut prior, "inputs", changed.clone())
     jv.Json.set(mut prior, "outputs", row.outputs.clone())

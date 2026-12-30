@@ -406,6 +406,23 @@ fn thermite.call_driver_within(plugin: thermite.Plugin, cwd: str, function: str,
 /// Calls a plugin's pure plan() (Rust: `call_plan`): no standard library, no I/O, and in plan mode no clock and no
 /// random numbers. Null when the plugin has no plan.js.
 fn thermite.call_plan(plugin: thermite.Plugin, input: jv.Json) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } fails { thermite.DriverError } {
+    let use_wasm: bool = (thermite.Plugin.has_module(plugin, "plugin.blood") && !thermite.Plugin.has_module(plugin, "plan.js"))
+        || thermite.should_use_wasm_driver(plugin, "")
+    if use_wasm {
+        let wkey: str = if plugin.hash.len > 0 {
+            "wasm:${plugin.hash.len}:${plugin.hash}:${jv.Json.write(input)}"
+        } else {
+            ""
+        }
+        if wkey.len > 0 && wkey.len <= 4096 {
+            if thermite.PluginBox.plan(wkey) is .Some(value) { return value }
+        }
+        let value = thermite.call_wasm_plan(plugin, input)?
+        if wkey.len > 0 && wkey.len <= 4096 && jv.Json.write(value).len <= 4096 {
+            thermite.PluginBox.keep_plan(wkey, value)
+        }
+        return value
+    }
     if !thermite.Plugin.has_module(plugin, "plan.js") { return jv.null() }
     // Only this fixed, unlabeled, pure call is a function of the pinned pack and its JSON input.
     // Keep object order and signed zero (observable in JS). Tape replay must consume every call.

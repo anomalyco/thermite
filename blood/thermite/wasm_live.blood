@@ -145,20 +145,19 @@ priv fn wl_export_secret_id(
     .Ok(sealed_id)
 }
 
-/// Convert a v4 driver return value back into v3 plan-form `jv.Json`, exporting newly minted
-/// `SecretVault` handles into `thermite.HandleStore` as `sealed:<n>`.
-fn thermite.WasmSecretBridge.export_driver_value(
+priv fn wl_export_value(
     mut b: thermite.WasmSecretBridge,
     vault: tm.host.SecretVault,
     scope: tm.host.SecretScope,
     value: std.json.Value,
+    allow_plan_markers: bool,
 ) -> Result<jv.Json, str> needs { thermite.HandleStore } {
     match value {
         .List { items } => {
             let n = std.buf.len(items)
             let out: Vec<jv.Json> = Vec.with_capacity<jv.Json>(n)
             for i in 0..n {
-                out.push(thermite.WasmSecretBridge.export_driver_value(mut b, vault, scope, std.buf.get(items, i))?)
+                out.push(wl_export_value(mut b, vault, scope, std.buf.get(items, i), allow_plan_markers)?)
             }
             .Ok(jv.list(out))
         },
@@ -190,9 +189,13 @@ fn thermite.WasmSecretBridge.export_driver_value(
                                 parts.push(thermite.secret_marker(wl_export_secret_id(mut b, vault, scope, sid)?))
                             } else if tm.host.json_field_u64(it, "secret") is .Some(sid) {
                                 parts.push(thermite.secret_marker(wl_export_secret_id(mut b, vault, scope, sid)?))
+                            } else if allow_plan_markers {
+                                parts.push(wl_export_value(mut b, vault, scope, it, true)?)
                             } else {
                                 return .Err("driver returned invalid $$join part")
                             }
+                        } else if allow_plan_markers {
+                            parts.push(wl_export_value(mut b, vault, scope, it, true)?)
                         } else {
                             return .Err("driver returned invalid $$join part")
                         }
@@ -205,16 +208,27 @@ fn thermite.WasmSecretBridge.export_driver_value(
             let out = jv.obj()
             for i in 0..n {
                 let k = std.buf.get(keys, i)
-                if k == "$$secret" || k == "$$pending" || k == "$$join" || k == "$$sealed" || k == "$$from" || k == "$$t" || k == "$$n" {
+                if !allow_plan_markers && (k == "$$secret" || k == "$$pending" || k == "$$join" || k == "$$sealed" || k == "$$from" || k == "$$t" || k == "$$n") {
                     return .Err("driver returned a reserved marker key: $k")
                 }
-                let child = thermite.WasmSecretBridge.export_driver_value(mut b, vault, scope, std.buf.get(values, i))?
+                let child = wl_export_value(mut b, vault, scope, std.buf.get(values, i), allow_plan_markers)?
                 jv.Json.set(mut out, k, child)
             }
             .Ok(out)
         },
         _ => .Ok(thermite.std_json_to_jv(value)),
     }
+}
+
+/// Convert a v4 driver return value back into v3 plan-form `jv.Json`, exporting newly minted
+/// `SecretVault` handles into `thermite.HandleStore` as `sealed:<n>`.
+fn thermite.WasmSecretBridge.export_driver_value(
+    mut b: thermite.WasmSecretBridge,
+    vault: tm.host.SecretVault,
+    scope: tm.host.SecretScope,
+    value: std.json.Value,
+) -> Result<jv.Json, str> needs { thermite.HandleStore } {
+    wl_export_value(mut b, vault, scope, value, false)
 }
 
 // ---- LiveHostHttp -----------------------------------------------------------
@@ -275,6 +289,19 @@ priv fn wl_convert_headers(hdrs: http.ClientHeaders) -> Vec<tm.host.HttpHeader> 
     out
 }
 
+priv fn wl_method_name(m: http.Method) -> str {
+    match m {
+        http.Method.Get => "GET",
+        http.Method.Head => "HEAD",
+        http.Method.Post => "POST",
+        http.Method.Put => "PUT",
+        http.Method.Patch => "PATCH",
+        http.Method.Delete => "DELETE",
+        http.Method.Options => "OPTIONS",
+        _ => "GET",
+    }
+}
+
 priv fn wl_http_fetch_once(
     method: http.Method,
     url: str,
@@ -282,11 +309,48 @@ priv fn wl_http_fetch_once(
     body: [u8],
     timeout_ms: u32,
 ) -> Result<tm.host.HttpResponse, tm.host.HostError>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let ch = http.ClientHeaders.new()
+    needs { rt.Backend, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    // Route through `rt.Engine.fetch` first so `thermite plugin test`'s `PtFakeBackend`
+    // intercepts requests to `tests/fake.js` (including via HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)
+    // and rejects outbound requests leaving the machine. Outside plugin test, `rt.PsBackend`
+    // handles `https://` and returns `Unhandled` for plain `http://`.
+    let ps_headers: Vec<ps.FetchHeader> = Vec.with_capacity<ps.FetchHeader>(headers.len())
     let has_ua: bool = false
     for i in 0..headers.len() {
         if wl_ascii_lower(headers[i].name) == "user-agent" { has_ua = true }
+        ps_headers.push(ps.FetchHeader { name: headers[i].name.clone(), value: headers[i].value.clone() })
+    }
+    if !has_ua {
+        ps_headers.push(ps.FetchHeader { name: "user-agent", value: "thermite/${thermite.VERSION}" })
+    }
+    let body_copy: Vec<u8> = Vec.with_capacity<u8>(body.len())
+    for i in 0..body.len() { body_copy.push(body[i]) }
+    let ps_req = ps.FetchRequest {
+        method: wl_method_name(method),
+        url: url.clone(),
+        headers: move ps_headers,
+        body: body_copy.clone(),
+    }
+    match rt.Engine.fetch(ps_req) {
+        ps.FetchResponse.Ok { status, headers: rh, body: rb, .. } => {
+            let out_h: Vec<tm.host.HttpHeader> = Vec.with_capacity<tm.host.HttpHeader>(rh.len())
+            for h in rh {
+                out_h.push(tm.host.HttpHeader { name: wl_ascii_lower(h.name), value: h.value.clone() })
+            }
+            return .Ok(tm.host.HttpResponse { status: status.to_u16(), headers: move out_h, body: rb })
+        },
+        ps.FetchResponse.Err { message, .. } => {
+            return .Err(tm.host.HostError.new("unreachable", message))
+        },
+        ps.FetchResponse.Unhandled => (),
+    }
+
+    let ch = http.ClientHeaders.new()
+    for i in 0..headers.len() {
+        let ln = wl_ascii_lower(headers[i].name)
+        // pkg/http writes Host from the URL and frames the body itself; it rejects duplicates
+        // (including the Host header a SigV4 signer attaches).
+        if ln == "host" || ln == "content-length" || ln == "transfer-encoding" { continue }
         try { ch.append(headers[i].name, headers[i].value)? } catch {
             _ => return .Err(tm.host.HostError.new("invalid_header", "invalid HTTP header '${headers[i].name}'")),
         }
@@ -294,12 +358,10 @@ priv fn wl_http_fetch_once(
     if !has_ua {
         let _ = try ch.append("user-agent", "thermite/${thermite.VERSION}")
     }
-    let cbody: http.ClientBody = if body.len() == 0 {
+    let cbody: http.ClientBody = if body_copy.len() == 0 {
         http.ClientBody.Empty
     } else {
-        let copy: Vec<u8> = Vec.with_capacity<u8>(body.len())
-        for i in 0..body.len() { copy.push(body[i]) }
-        http.ClientBody.Bytes { data: move copy }
+        http.ClientBody.Bytes { data: move body_copy }
     }
     let total_ms: u64 = if timeout_ms == 0u32 { 30_000u64 } else { timeout_ms.to_u64() }
     let creq = http.ClientRequest {
@@ -345,7 +407,7 @@ priv fn wl_http_fetch_once(
     }
 }
 
-layer thermite.LiveHostHttp: tm.host.HostHttp needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+layer thermite.LiveHostHttp: tm.host.HostHttp needs { rt.Backend, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     fn fetch(req: tm.host.HttpRequest) -> Result<tm.host.HttpResponse, tm.host.HostError> {
         let .Some(m0) = wl_parse_method(req.method) else {
             return .Err(tm.host.HostError.new("invalid_method", "unsupported HTTP method '${req.method}'"))
@@ -846,17 +908,17 @@ layer thermite.LiveHostZip: tm.host.HostZip {
 
 // ---- Wasm driver dispatch ---------------------------------------------------
 
+priv fn wl_is_builtin_plugin(plugin: thermite.Plugin) -> bool {
+    thermite.is_v4_builtin_name(plugin.name)
+        && (plugin.source == "thermite:${plugin.name}" || thermite.builtin_by_hash(plugin.hash).is_some())
+}
+
 /// Whether `call_driver_within` should execute `plugin` as a Blood Wasm driver in `bwasm`.
 fn thermite.should_use_wasm_driver(plugin: thermite.Plugin, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if plugin.folder.len > 0 && (std.sys.Fs.exists(thermite.join(plugin.folder, "plugin.blood")) ?? false) {
         return true
     }
-    if !thermite.is_v4_builtin_name(plugin.name) {
-        return false
-    }
-    let is_builtin = plugin.source == "thermite:${plugin.name}"
-        || (plugin.source.len == 0 && thermite.builtin_by_hash(plugin.hash).is_some())
-    if !is_builtin {
+    if !wl_is_builtin_plugin(plugin) {
         return false
     }
     if (std.sys.Env.var("THERMITE_WASM_DRIVERS") ?? "") == "1" {
@@ -869,23 +931,57 @@ fn thermite.should_use_wasm_driver(plugin: thermite.Plugin, cwd: str) -> bool ne
     cwd.len > 0 && (std.sys.Fs.exists(thermite.join(cwd, "thermite.blood")) ?? false)
 }
 
-priv fn wl_driver_caps_for(plugin: thermite.Plugin) -> tm.host.DriverCaps {
-    if plugin.name == "random" && (plugin.source == "thermite:random" || plugin.source.len == 0) {
-        return tm.host.DriverCaps { crypto: true }
+priv fn wl_add_cap(mut caps: tm.host.DriverCaps, name: str) {
+    if name == "http" { caps.http = true }
+    else if name == "crypto" { caps.crypto = true }
+    else if name == "fs" { caps.fs = true }
+    else if name == "env" { caps.env = true }
+    else if name == "process" { caps.process = true }
+    else if name == "clock" { caps.clock = true }
+    else if name == "zip" { caps.zip = true }
+}
+
+priv fn wl_parse_caps_jv(arr: jv.Json) -> Option<tm.host.DriverCaps> {
+    if !jv.Json.is_arr(arr) { return .None }
+    let caps = tm.host.DriverCaps.none()
+    for item in arr.items {
+        if item.as_str() is .Some(name) {
+            wl_add_cap(mut caps, name)
+        }
     }
-    if plugin.name == "file" && (plugin.source == "thermite:file" || plugin.source.len == 0) {
-        return tm.host.DriverCaps { fs: true }
+    .Some(caps)
+}
+
+priv fn wl_format_caps(caps: tm.host.DriverCaps) -> str {
+    let parts: Vec<str> = []
+    if caps.http { parts.push("http") }
+    if caps.crypto { parts.push("crypto") }
+    if caps.fs { parts.push("fs") }
+    if caps.env { parts.push("env") }
+    if caps.process { parts.push("process") }
+    if caps.clock { parts.push("clock") }
+    if caps.zip { parts.push("zip") }
+    std.text.join(parts, ",")
+}
+
+priv fn wl_parse_caps_cached(text: str) -> tm.host.DriverCaps {
+    if text == "*" { return tm.host.DriverCaps.all() }
+    let caps = tm.host.DriverCaps.none()
+    if text.len == 0 { return caps }
+    for part in text.split(",") {
+        wl_add_cap(mut caps, part)
     }
-    if plugin.name == "http" && (plugin.source == "thermite:http" || plugin.source.len == 0) {
-        return tm.host.DriverCaps { http: true }
-    }
-    if plugin.name == "command" && (plugin.source == "thermite:command" || plugin.source.len == 0) {
-        return tm.host.DriverCaps { process: true, env: true }
-    }
-    if plugin.name == "build" && (plugin.source == "thermite:build" || plugin.source.len == 0) {
-        return tm.host.DriverCaps { fs: true, process: true, env: true }
-    }
-    tm.host.DriverCaps.all()
+    caps
+}
+
+priv fn wl_manifest_file_caps(plugin: thermite.Plugin) -> Option<tm.host.DriverCaps> needs { std.sys.Fs } {
+    if plugin.folder.len == 0 { return .None }
+    let path = thermite.join(plugin.folder, "manifest.json")
+    let bs: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let text: str = try { std.text.from_utf8(bs)? } catch { _ => return .None }
+    let parsed = try { jv.parse(text)? } catch { _ => return .None }
+    if !jv.Json.has(parsed, "caps") { return .None }
+    wl_parse_caps_jv(jv.Json.get(parsed, "caps"))
 }
 
 priv enum WlCallResult {
@@ -900,7 +996,9 @@ priv fn wl_invoke_once(
     cwd: str,
     fn_name: str,
     input: jv.Json,
-) -> WlCallResult needs { thermite.HandleStore, std.sys.Host } {
+    caps: tm.host.DriverCaps,
+    allow_plan_markers: bool,
+) -> WlCallResult needs { rt.Backend, thermite.HandleStore, std.sys.Host } {
     let vault = tm.host.SecretVault.new()
     let bridge = thermite.WasmSecretBridge.new()
     let v4_input = thermite.WasmSecretBridge.import_value(mut bridge, mut vault, input)
@@ -909,7 +1007,6 @@ priv fn wl_invoke_once(
     req_obj.push("input", v4_input)
     let req_bytes = std.bytes.of_str(req_obj.finish().encode())
 
-    let caps = wl_driver_caps_for(plugin)
     let session = tm.host.DriverSession.new(caps, move vault, bridge.allowed)
     let limits = tm.host.Limits {
         fuel: 500_000_000u64,
@@ -953,7 +1050,7 @@ priv fn wl_invoke_once(
                     }),
                 }
             }
-            match thermite.WasmSecretBridge.export_driver_value(mut bridge, session.vault, session.scope, parsed) {
+            match wl_export_value(mut bridge, session.vault, session.scope, parsed, allow_plan_markers) {
                 .Ok(jv_out) => .Ok(jv_out),
                 .Err(msg) => .Err(thermite.DriverError.Bug { message: "plugin ${plugin.name}: $msg" }),
             }
@@ -982,6 +1079,60 @@ priv fn wl_invoke_once(
     }
 }
 
+/// Resolve `DriverCaps` for a Blood Wasm driver: built-in table first, then `manifest.json`'s
+/// `"caps"` array if present, then `handle({"fn": "manifest", "input": {}})` executed with
+/// `DriverCaps.none()` (cached per plugin hash in `PluginBox`). Falls back to `DriverCaps.all()`
+/// only when neither declares `"caps"`.
+priv fn wl_driver_caps_for(
+    plugin: thermite.Plugin,
+    wasm: [u8],
+) -> tm.host.DriverCaps needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host } {
+    if wl_is_builtin_plugin(plugin) {
+        if plugin.name == "random" { return tm.host.DriverCaps { crypto: true } }
+        if plugin.name == "file" { return tm.host.DriverCaps { fs: true } }
+        if plugin.name == "http" { return tm.host.DriverCaps { http: true } }
+        if plugin.name == "command" { return tm.host.DriverCaps { process: true, env: true } }
+        if plugin.name == "build" { return tm.host.DriverCaps { fs: true, process: true, env: true } }
+    }
+    let cache_key = if plugin.hash.len > 0 { "wasm-caps:${plugin.hash}" } else { "" }
+    if cache_key.len > 0 {
+        if thermite.PluginBox.cached(cache_key) is .Some(cached) {
+            return wl_parse_caps_cached(cached)
+        }
+    }
+    if wl_manifest_file_caps(plugin) is .Some(caps) {
+        if cache_key.len > 0 { thermite.PluginBox.keep(cache_key, wl_format_caps(caps)) }
+        return caps
+    }
+    if wl_invoke_once(plugin, wasm, "", "manifest", jv.obj(), tm.host.DriverCaps.none(), false) is .Ok(m) {
+        if jv.Json.has(m, "caps") {
+            if wl_parse_caps_jv(jv.Json.get(m, "caps")) is .Some(caps) {
+                if cache_key.len > 0 { thermite.PluginBox.keep(cache_key, wl_format_caps(caps)) }
+                return caps
+            }
+        }
+    }
+    if cache_key.len > 0 { thermite.PluginBox.keep(cache_key, "*") }
+    tm.host.DriverCaps.all()
+}
+
+/// Compile (with caching) and run a Blood Wasm plugin's pure `plan()` hook in `bwasm` with
+/// `DriverCaps.none()` (zero I/O). Returns `jv.null()` if the plugin has no `plan` (`unknown_fn`).
+fn thermite.call_wasm_plan(
+    plugin: thermite.Plugin,
+    input: jv.Json,
+) -> jv.Json needs { rt.Backend, thermite.HandleStore, std.sys.Host } fails { thermite.DriverError } {
+    let wasm = match thermite.compile_wasm_driver(plugin) {
+        .Ok(bs) => bs,
+        .Err(msg) => fail thermite.DriverError.Bug { message: msg },
+    }
+    match wl_invoke_once(plugin, wasm, "", "plan", input, tm.host.DriverCaps.none(), true) {
+        .Ok(v) => v,
+        .UnknownFn(_) => jv.null(),
+        .Err(e) => fail e,
+    }
+}
+
 /// Compile (with caching) and run a Blood Wasm plugin driver function in `bwasm`.
 fn thermite.call_wasm_driver(
     plugin: thermite.Plugin,
@@ -990,11 +1141,12 @@ fn thermite.call_wasm_driver(
     fallback: Option<str>,
     input: jv.Json,
     _timeout_ms: Option<u64>,
-) -> jv.Json needs { thermite.HandleStore, std.sys.Host } fails { thermite.DriverError } {
+) -> jv.Json needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host } fails { thermite.DriverError } {
     let wasm = match thermite.compile_wasm_driver(plugin) {
         .Ok(bs) => bs,
         .Err(msg) => fail thermite.DriverError.Bug { message: msg },
     }
+    let caps = wl_driver_caps_for(plugin, wasm)
     let candidates: Vec<str> = [function.clone()]
     // Built-in v4 plugins dispatch reads under the qualified read name (e.g. "file.getFile", "http.get").
     if jv.Json.get(input, "read").as_str() is .Some(qread) {
@@ -1009,7 +1161,7 @@ fn thermite.call_wasm_driver(
     }
     let last_msg: str = "the driver of plugin ${plugin.name} exports no function $function"
     for fn_name in candidates {
-        match wl_invoke_once(plugin, wasm, cwd, fn_name, input) {
+        match wl_invoke_once(plugin, wasm, cwd, fn_name, input, caps, false) {
             .Ok(v) => return v,
             .UnknownFn(m) => { last_msg = m },
             .Err(e) => fail e,

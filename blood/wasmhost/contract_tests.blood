@@ -196,3 +196,40 @@ test "driver_session fs sealed reads, structured error codes, and process seal/r
         assert json_field_str(json_field_cloned(p3, "err") ?? .Null, "code") == .Some("E_SEAL_INVALID_JSON")
     }
 }
+
+test "SecretVault url_encode applies RFC 3986 percent-encoding and respects scope" {
+    let v = SecretVault.new()
+    let unres = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    let id_unres = v.put_str(unres)
+    let enc_unres = v.transform(id_unres, "url_encode")?
+    assert std.text.from_utf8(v.get_bytes(enc_unres)?)? == unres
+
+    let id_mix = v.put_str("a b+c/d=e&f%g!*'()é")
+    let enc_mix = v.transform(id_mix, "url_encode")?
+    assert std.text.from_utf8(v.get_bytes(enc_mix)?)? == "a%20b%2Bc%2Fd%3De%26f%25g%21%2A%27%28%29%C3%A9"
+
+    // Raw non-UTF-8 bytes encode with uppercase hex digits.
+    let id_raw = v.put([0x00u8, 0x0au8, 0x7fu8, 0xfeu8, 0xffu8])
+    let enc_raw = v.transform(id_raw, "url_encode")?
+    assert std.text.from_utf8(v.get_bytes(enc_raw)?)? == "%00%0A%7F%FE%FF"
+
+    // Scoped transform denies out-of-scope handles and adds the minted handle to scope.
+    let scope = SecretScope.from_ids([id_mix])
+    assert v.transform_scoped(id_raw, "url_encode", mut scope) == .Err(.Denied(id_raw))
+    let scoped_id = v.transform_scoped(id_mix, "url_encode", mut scope)?
+    assert scope.contains(scoped_id)
+    assert std.text.from_utf8(v.get_bytes_scoped(scoped_id, scope)?)? == "a%20b%2Bc%2Fd%3De%26f%25g%21%2A%27%28%29%C3%A9"
+
+    // Pending propagates.
+    let pend = v.put_pending("tok")
+    let pend_enc = v.transform(pend, "url_encode")?
+    assert v.is_pending(pend_enc)
+
+    // OP_SECRET_TRANSFORM dispatch supports url_encode.
+    let req = std.json.Value.parse("{\"id\":$id_mix,\"op\":\"url_encode\"}")?
+    let sc_opt: Option<SecretScope> = .Some(scope)
+    let rep = std.json.Value.parse_bytes(dispatch_secret_transform(mut v, req, mut sc_opt))?
+    let new_sid = extract_secret_handle(json_field_cloned(rep, "ok") ?? .Null) ?? 0u64
+    assert new_sid != 0u64
+    assert std.text.from_utf8(v.get_bytes(new_sid)?)? == "a%20b%2Bc%2Fd%3De%26f%25g%21%2A%27%28%29%C3%A9"
+}

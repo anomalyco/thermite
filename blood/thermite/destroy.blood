@@ -122,7 +122,7 @@ priv fn thermite_destroy_pool(n: u64, input: std.sync.Channel<thermite.DriverWor
         result
     } else {
         scope {
-            let task = provide { thermite.WorkerEnv, thermite.WorkerProcess, thermite.WorkerTty, std.sys.Signals.Live, rt.PsBackend } {
+            let task = provide { thermite.WorkerEnv, thermite.WorkerExecProcess, thermite.WorkerTty, std.sys.Signals.Live, rt.PsBackend } {
                 fork { thermite_worker(input) }
             }
             let result = thermite_destroy_pool(n - 1, input, mut run, parallel, inline, uses, left)

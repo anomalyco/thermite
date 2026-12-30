@@ -84,7 +84,7 @@ priv fn tried_entry(step: str, outcome: str, detail: str) -> std.json.Value {
 }
 
 /// Walk the credential chain and return the first candidate matching `config.account` (or the first that works).
-fn select_identity(config: std.json.Value) -> SelectedIdentity needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock } fails { tm.DriverError } {
+fn select_identity(config: std.json.Value) -> SelectedIdentity needs { tm.Env, tm.Fs, tm.Http, tm.Crypto, tm.Process, tm.Clock, tm.Secrets } fails { tm.DriverError } {
     let aws_region = match j_str_field(config, "region") {
         .Some(r) if !r.is_empty() => r,
         _ => "us-east-1",
