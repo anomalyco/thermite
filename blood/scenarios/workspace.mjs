@@ -109,7 +109,7 @@ export function workspace(bin, root, scenario, file, url) {
   const plans = new Map()
   const background = new Map()
   const secrets = new Set()
-  const path = { PATH: process.env.PATH ?? "" }
+  const path = { PATH: process.env.PATH ?? "", XDG_CACHE_HOME: join(root, ".cache") }
   let last, previous
 
   function collect() {

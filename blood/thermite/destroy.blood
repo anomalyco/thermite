@@ -34,7 +34,7 @@ fn thermite.destroy_locked(o: thermite.Opened, m: thermite.Machine, run_id: str)
         let plugin: thermite.Plugin = match thermite.run_plugin(row.plugin.hash) {
             .Some(p) => p,
             .None => {
-                diagnostics.push(thermite.diag("E_PLUGIN_MISSING", "the pack of plugin ${row.plugin.name} (${row.plugin.hash}) that ${row.key} was written with is not in the store", "restore .thermite/packs"))
+                diagnostics.push(thermite.diag("E_PLUGIN_MISSING", "the pack of plugin ${row.plugin.name} (${row.plugin.hash}) that ${row.key} was written with is not in the store", "run thermite lock, or restore the pack to the thermite cache"))
                 continue
             },
         }

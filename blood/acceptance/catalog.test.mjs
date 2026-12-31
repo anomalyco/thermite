@@ -2,6 +2,8 @@
 // Equal-length changes distinguish range reads from both eager parsing
 // and accepting unauthenticated catalog bytes.
 import assert from "node:assert/strict"
+import { readFileSync, rmSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import test from "node:test"
 import { project } from "./providers-fixture.mjs"
 
@@ -35,8 +37,9 @@ async function fixture(t) {
   const lock = JSON.parse(p.read("thermite.lock"))
   const pin = lock.plugins["./demo"]
   assert.match(pin.catalog, /^sha256:[0-9a-f]{64}$/)
-  const pack = ".thermite/packs/" + pin.hash.replace(":", "-")
-  const index = ".thermite/catalogs/" + pin.hash.replace(":", "-") + ".json"
+  const cache = join(p.env.HOME, ".cache/thermite")
+  const pack = join(cache, "packs", pin.hash.replace(":", "-"))
+  const index = join(cache, "catalogs", pin.hash.replace(":", "-") + ".json")
   const schema = async (args = [], code = 0) => JSON.parse(await p.run(["schema", ...args, "--json"], code))
   return { p, types, pack, index, schema, lock }
 }
@@ -49,7 +52,7 @@ test("pinned catalogs load only referenced types, including state-only operation
   const full = await schema(["demo"])
   assert.equal(full.types["demo.live.Item"].outputs.id.type, "string")
   assert.equal(full.types["demo.meta.getName"].kind, "read")
-  p.write(`${pack}/types.json`, types.replace("unused", "edited"))
+  writeFileSync(join(pack, "types.json"), types.replace("unused", "edited"))
   assert.deepEqual((await schema()).plugins.demo, listing)
   assert.equal((await schema(["demo.cold.Item"], 1)).diagnostics[0].code, "E_PROVIDER_UNLOCKED")
   assert.equal((await schema(["demo"], 1)).diagnostics[0].code, "E_PROVIDER_UNLOCKED")
@@ -65,18 +68,18 @@ test("pinned catalogs load only referenced types, including state-only operation
 test("tampered metadata, requested definitions and driver code fail closed; lock repairs them", async t => {
   const { p, types, pack, index, lock } = await fixture(t)
   for (const [path, changed] of [
-    [index, p.read(index) + " "],
-    [`${pack}/types.json`, types.replace("active", "forged")],
-    [`${pack}/driver.js`, "export function apply() {}"],
+    [index, readFileSync(index, "utf8") + " "],
+    [join(pack, "types.json"), types.replace("active", "forged")],
+    [join(pack, "driver.js"), "export function apply() {}"],
   ]) {
-    p.write(path, changed)
+    writeFileSync(path, changed)
     const failed = await p.stage("plan", 1)
     assert.equal(failed.diagnostics[0].code, "E_PROVIDER_UNLOCKED")
     await p.run(["lock"])
     assert.deepEqual(JSON.parse(p.read("thermite.lock")), lock)
   }
   const expected = await p.stage("plan")
-  p.remove(index)
+  rmSync(index)
   assert.deepEqual(await p.stage("plan"), expected)
   delete lock.plugins["./demo"].catalog
   p.write("thermite.lock", JSON.stringify(lock))
@@ -108,8 +111,9 @@ test("split types/ pinned catalogs load only referenced service ranges and fail 
   const lock = JSON.parse(p.read("thermite.lock"))
   const pin = lock.plugins["./demo"]
   assert.match(pin.catalog, /^sha256:[0-9a-f]{64}$/)
-  const pack = ".thermite/packs/" + pin.hash.replace(":", "-")
-  const index = ".thermite/catalogs/" + pin.hash.replace(":", "-") + ".json"
+  const cache = join(p.env.HOME, ".cache/thermite")
+  const pack = join(cache, "packs", pin.hash.replace(":", "-"))
+  const index = join(cache, "catalogs", pin.hash.replace(":", "-") + ".json")
   const schema = async (args = [], code = 0) => JSON.parse(await p.run(["schema", ...args, "--json"], code))
 
   const listing = (await schema()).plugins.demo
@@ -120,7 +124,7 @@ test("split types/ pinned catalogs load only referenced service ranges and fail 
   assert.equal(full.types["demo.getRegion"].kind, "read")
 
   // Equal-length tamper of cold service file does not affect listing, live type, or plan/apply.
-  p.write(`${pack}/types/cold.json`, cold.replace("unused", "edited"))
+  writeFileSync(join(pack, "types/cold.json"), cold.replace("unused", "edited"))
   assert.deepEqual((await schema()).plugins.demo, listing)
   assert.equal((await schema(["demo.cold.Item"], 1)).diagnostics[0].code, "E_PROVIDER_UNLOCKED")
   assert.equal((await schema(["demo"], 1)).diagnostics[0].code, "E_PROVIDER_UNLOCKED")
@@ -130,11 +134,11 @@ test("split types/ pinned catalogs load only referenced service ranges and fail 
 
   // Tampering live service, adding an extra file in types/, or adding types.json fails closed; lock repairs.
   for (const [path, changed] of [
-    [`${pack}/types/live.json`, live.replace("active", "forged")],
-    [`${pack}/types/extra.json`, "{}"],
-    [`${pack}/types.json`, "{}"],
+    [join(pack, "types/live.json"), live.replace("active", "forged")],
+    [join(pack, "types/extra.json"), "{}"],
+    [join(pack, "types.json"), "{}"],
   ]) {
-    p.write(path, changed)
+    writeFileSync(path, changed)
     assert.equal((await p.stage("plan", 1)).diagnostics[0].code, "E_PROVIDER_UNLOCKED")
     await p.run(["lock"])
     assert.deepEqual(JSON.parse(p.read("thermite.lock")), lock)
@@ -142,6 +146,6 @@ test("split types/ pinned catalogs load only referenced service ranges and fail 
 
   // Missing catalog falls back to eager split-dir load.
   const expected = await p.stage("plan")
-  p.remove(index)
+  rmSync(index)
   assert.deepEqual(await p.stage("plan"), expected)
 })

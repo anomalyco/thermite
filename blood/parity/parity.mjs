@@ -82,6 +82,7 @@ if (standalone) {
 }
 delete env.THERMITE_RUNTIME_TAPE
 delete env.THERMITE_TAPE
+delete env.XDG_CACHE_HOME
 if (keep) console.log("scratch: " + scratch)
 process.on("exit", () => {
   cloudChild?.kill()
@@ -241,7 +242,7 @@ function fixture(name) {
     if (!Array.isArray(step)) { act(name, made, dir, step); continue }
     const at = step[0] === "@" ? join(dir, step[1]) : dir
     const words = step[0] === "@" ? step.slice(2) : step
-    const got = run(setupBin, words, at, undefined, scenarioEnv(made, dir))
+    const got = run(setupBin, words, at, undefined, { XDG_CACHE_HOME: join(dir, ".cache"), ...scenarioEnv(made, dir) })
     if (got.code !== 0) throw new Error("fixture " + name + ": " + step.join(" ") + ": " + got.stderr + got.stdout)
   }
   fixtures[name] = dir
@@ -259,7 +260,7 @@ function fixture(name) {
 //   { do: "cloud", change }                a change to the fixture's fake cloud (a scenario's "cloud")
 //   { do: "fill", dir, fill }              tokens in dir/thermite.js replaced by the physical ID of the resource with a key
 function act(name, made, dir, step) {
-  const env = { ...scenarioEnv(made, dir), ...(step.env ?? {}) }
+  const env = { XDG_CACHE_HOME: join(dir, ".cache"), ...scenarioEnv(made, dir), ...(step.env ?? {}) }
   if (step.do === "run") {
     const words = step.words.map((w) => (w === "$plan" ? latestPlan(dir) : w))
     const got = run(setupBin, words, join(dir, step.dir ?? "."), undefined, env)
@@ -413,7 +414,7 @@ async function side(bin, c, label, tape) {
   else mkdirSync(dir, { recursive: true })
   const server = c.server ? await startServer(c.server, dir) : null
   const subst = (text) => (server ? text.split("$SERVER").join(server.base) : text)
-  const cloudEnv = scenarioEnv(fixtureMade[c.fixture], dir)
+  const cloudEnv = { XDG_CACHE_HOME: join(dir, ".cache"), ...scenarioEnv(fixtureMade[c.fixture], dir) }
   let extra = { ...cloudEnv, ...Object.fromEntries(Object.entries(c.env ?? {}).map(([k, v]) => [k, subst(v)])) }
   for (const [path, text] of Object.entries(c.write ?? {})) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
@@ -485,7 +486,7 @@ async function side(bin, c, label, tape) {
   const randoms = real && !standalone ? randomValues(dir) : []
   const mask = (text) => (real && !standalone ? untimed(unrandom(masked(text, dir, base), randoms)) : masked(text, dir, base))
   const result = { code: got.code, stdout: mask(got.stdout), stderr: mask(got.stderr), files: {} }
-  if (standalone && c.fixture === "plugin-load-repo") result.catalogDir = join(dir, ".thermite/catalogs")
+  if (standalone && c.fixture === "plugin-load-repo") result.catalogDir = join(dir, ".cache/thermite/catalogs")
   if (got.tape !== undefined) result.tape = got.tape
   if (trace) result.trace = trace
   for (const [path, text] of Object.entries({ ...journal, ...files(dir, c.files) })) result.files[path] = text === null ? null : mask(text)

@@ -16,6 +16,7 @@ function project(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const cwd = `${dir}/shop`
   const path = name => resolve(cwd, name)
+  const cachePath = name => resolve(dir, ".cache/thermite", name)
   const read = name => readFileSync(path(name), "utf8")
   const json = name => JSON.parse(read(name))
   function write(name, value) {
@@ -54,7 +55,7 @@ function project(t) {
     assert.equal(result.outcome, "converged")
   }
   return {
-    path, read, json, write, start, run, init, staged, apply,
+    path, cachePath, read, json, write, start, run, init, staged, apply,
     state: () => json(stateFile),
     plan: code => staged("plan", code),
     check: code => staged("refresh", code, "--check"),
@@ -532,7 +533,7 @@ box.Box("fifth", { size: fourth.id })`)
 test("without cached packs only built-ins can run before lock", async t => {
   const local = await box(t)
   await local.apply()
-  rmSync(local.path(".thermite/packs"), { recursive: true })
+  rmSync(local.cachePath("packs"), { recursive: true })
   const [missing] = (await local.plan(1)).diagnostics
   assert.equal(missing.code, "E_PROVIDER_UNLOCKED")
   assert.equal(missing.fix, "run thermite lock")
@@ -543,7 +544,7 @@ test("without cached packs only built-ins can run before lock", async t => {
   await builtin.init(`const random = thermite.plugin("thermite:random", {})
 random.Id("a", { byteLength: 2 })`)
   await builtin.apply()
-  rmSync(builtin.path(".thermite/packs"), { recursive: true })
+  rmSync(builtin.cachePath("packs"), { recursive: true })
   assert.deepEqual((await builtin.plan()).changes, [])
   assert.equal((await builtin.staged("destroy")).outcome, "converged")
 })

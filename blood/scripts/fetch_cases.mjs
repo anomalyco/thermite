@@ -25,7 +25,7 @@ const entries = (list, comment) => ({ entries: list, ...(comment ? { comment } :
 const manifest = JSON.stringify({ name: "tiny" })
 
 const cases = []
-const base = { area: "fetch", fixture: "empty", env: { THERMITE_GITHUB_URL: "$SERVER" }, files: ["thermite.lock", ".thermite/packs"] }
+const base = { area: "fetch", fixture: "empty", env: { THERMITE_GITHUB_URL: "$SERVER" }, files: ["thermite.lock", ".cache/thermite/packs"] }
 const add = (name, source, phases, more = {}) =>
   cases.push({ ...base, name, write: { "thermite.js": program(source) }, server: { phases }, args: ["lock", "--json"], ...more })
 
@@ -40,13 +40,13 @@ const phases = [
 ]
 add("github folder at a ref", git, phases)
 add("github pin stands while the tag moves", git, phases, { setup: [["lock", "--json"], { phase: 1 }] })
-add("github pack fetched again at the pinned commit", git, phases, { setup: [["lock", "--json"], { rm: [".thermite/packs"], phase: 1 }] })
-add("github pinned commit gives other content", git, phases, { setup: [["lock", "--json"], { rm: [".thermite/packs"], phase: 2 }] })
+add("github pack fetched again at the pinned commit", git, phases, { setup: [["lock", "--json"], { rm: [".cache/thermite/packs"], phase: 1 }] })
+add("github pinned commit gives other content", git, phases, { setup: [["lock", "--json"], { rm: [".cache/thermite/packs"], phase: 2 }] })
 add("github update follows the tag", git, phases, { setup: [["lock", "--json"], { phase: 1 }], args: ["lock", "--json", "--update"] })
 add("github update human", git, phases, { setup: [["lock", "--json"], { phase: 1 }], args: ["lock", "--update"] })
 add("github lock human", git, phases, { args: ["lock"] })
-add("github update with the packs gone", git, phases, { setup: [["lock", "--json"], { rm: [".thermite/packs"], phase: 1 }], args: ["lock", "--json", "--update"] })
-add("github a pack somebody edited is fetched again", git, phases, { setup: [["lock", "--json"], { phase: 1 }], write: { "thermite.js": program(git), ".thermite/packs/x": "" } })
+add("github update with the packs gone", git, phases, { setup: [["lock", "--json"], { rm: [".cache/thermite/packs"], phase: 1 }], args: ["lock", "--json", "--update"] })
+add("github a pack somebody edited is fetched again", git, phases, { setup: [["lock", "--json"], { phase: 1 }], write: { "thermite.js": program(git), ".cache/thermite/packs/x": "" } })
 
 // ---- a private repository: the token of the environment, no subdir, no ref
 add("github private repository with a token", "github:acme/private", [{ "/acme/private/tar.gz/HEAD": pack(`private-${C1}/`, {}, C1) }], { env: { THERMITE_GITHUB_URL: "$SERVER", GITHUB_TOKEN: "ghp_test" } })
@@ -63,8 +63,8 @@ const release = { "/releases/dotenv-1.0.tgz": pack("dotenv-1.0/"), "/releases/al
 add("url release tarball", "$SERVER/releases/dotenv-1.0.tgz", [release])
 add("url folder of an archive", "$SERVER/releases/all.tar.gz//plugins/dotenv", [release])
 add("url archive that is the plugin itself", "$SERVER/releases/bare.tgz", [{ "/releases/bare.tgz": pack("") }])
-add("url pin stands, pack gone, content the same", "$SERVER/releases/dotenv-1.0.tgz", [release], { setup: [["lock", "--json"], { rm: [".thermite/packs"] }] })
-add("url pin stands, pack gone, content changed", "$SERVER/releases/dotenv-1.0.tgz", [release, { "/releases/dotenv-1.0.tgz": pack("dotenv-1.0/", {}, undefined, true) }], { setup: [["lock", "--json"], { rm: [".thermite/packs"], phase: 1 }] })
+add("url pin stands, pack gone, content the same", "$SERVER/releases/dotenv-1.0.tgz", [release], { setup: [["lock", "--json"], { rm: [".cache/thermite/packs"] }] })
+add("url pin stands, pack gone, content changed", "$SERVER/releases/dotenv-1.0.tgz", [release, { "/releases/dotenv-1.0.tgz": pack("dotenv-1.0/", {}, undefined, true) }], { setup: [["lock", "--json"], { rm: [".cache/thermite/packs"], phase: 1 }] })
 add("url update takes the new content", "$SERVER/releases/dotenv-1.0.tgz", [release, { "/releases/dotenv-1.0.tgz": pack("dotenv-1.0/", {}, undefined, true) }], { setup: [["lock", "--json"], { phase: 1 }], args: ["lock", "--json", "--update"] })
 add("url redirected", "$SERVER/moved.tgz", [{ "/moved.tgz": { redirect: "/releases/dotenv-1.0.tgz" }, ...release }])
 add("url redirected twice", "$SERVER/moved.tgz", [{ "/moved.tgz": { redirect: "/again.tgz" }, "/again.tgz": { redirect: "/releases/dotenv-1.0.tgz" }, ...release }])

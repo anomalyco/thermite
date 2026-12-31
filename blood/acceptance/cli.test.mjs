@@ -19,6 +19,7 @@ function project(t) {
   const cwd = join(home, "shop")
   mkdirSync(cwd)
   const path = name => join(cwd, name)
+  const cachePath = name => join(home, ".cache/thermite", name)
   const read = name => readFileSync(path(name), "utf8")
   const write = (name, text) => {
     mkdirSync(dirname(path(name)), { recursive: true })
@@ -56,7 +57,7 @@ function project(t) {
     assert.deepEqual(result.failed, [])
     return result
   }
-  return { path, read, write, run, output, outcome, json, refused, converge }
+  return { path, cachePath, read, write, run, output, outcome, json, refused, converge }
 }
 
 test("a project boundary isolates nested fixtures from the enclosing lock in both directions", t => {
@@ -188,7 +189,7 @@ file.File("note", { path: "note.txt", content: core.id })`)
 })
 
 test("rename changes physical names only for new rows; shipped plugins survive a missing cache", t => {
-  const { path, read, write, json, converge } = project(t)
+  const { cachePath, read, write, json, converge } = project(t)
   const program = `const random = thermite.plugin("thermite:random", {})
 random.Id("a", { byteLength: 2 })\n`
   write("thermite.js", program)
@@ -199,7 +200,7 @@ random.Id("a", { byteLength: 2 })\n`
   const first = physical("a")
   assert.match(first, /^shop-dev-a-/)
   assert.deepEqual(json("rename", "store").project, { id: original.id, name: "store" })
-  rmSync(path(".thermite/packs"), { recursive: true })
+  rmSync(cachePath("packs"), { recursive: true })
   assert.deepEqual(json("plan", ...dev).changes, [])
   write("thermite.js", program + `random.Id("b", { byteLength: 2 })\n`)
   converge("apply")
@@ -369,7 +370,7 @@ export function Site(id, args, shop) {
 
 test("source paths follow importing files, assets follow the stack, and only lock updates the shared pin", t => {
   const p = project(t)
-  const { path, write, read, json, refused } = p
+  const { cachePath, write, read, json, refused } = p
   shopPlugin(p)
   const app = ["--dir", "services/app"]
   write("services/app/site/index.html", "<p>hello</p>")
@@ -399,7 +400,7 @@ again.store.Service("other", { name: "other" })\n`
   const driver = "plugins/shop/driver.js"
   write(driver, read(driver).replace(".internal", ".local"))
   assert.equal(plan().plugins.shop.hash, hash)
-  rmSync(path(".thermite/packs"), { recursive: true })
+  rmSync(cachePath("packs"), { recursive: true })
   assert.equal(refused("E_PROVIDER_UNLOCKED", "plan", ...dev, ...app).fix, "run thermite lock")
   const updated = json("lock")
   assert.deepEqual(updated.added, [source])

@@ -11,8 +11,14 @@ namespace thermite;
 // .thermite/state/<stack>/<stage>.lock  the stack's lock, with an expiry
 // .thermite/state/<stack>/<stage>.consumers  the stacks that read this one's outputs, and which outputs (O30)
 // .thermite/plans/<stack>/<stage>/      saved plans, by ID
-// .thermite/packs/<hash>/               plugin packs, by hash
+// .thermite/journal/<generation>/       authoritative local state/plan journal objects
 // .thermite/secrets.json                the local secret store, sealed
+//
+// Reproducible caches live outside the repo under the shared Thermite cache root
+// ($XDG_CACHE_HOME/thermite, Windows cache dir, or $HOME/.cache/thermite):
+//   packs/<hash>/        plugin packs, by content hash
+//   catalogs/<hash>.json derived type-range indexes, by pack hash
+//   objects/<scope>/     bounded remote-backend blob cache, scoped by backend+project
 //
 // The types the store serializes, and their JSON, are store_json.blood.
 
@@ -117,17 +123,43 @@ fn thermite.Store.new(project_root: str) -> thermite.Store {
     thermite.Store { root: thermite.join(project_root, ".thermite"), project: "", vault_generation: "", remote: .None }
 }
 
-/// Packs are cached locally even when the project's durable records live remotely.
+/// Durable records live in the remote backend when configured; caches always live
+/// under the shared Thermite cache root so remote-backend repos have no `.thermite/`.
 fn thermite.project_store(p: thermite.Project) -> thermite.Store needs { std.sys.Host } fails { thermite.Diag } {
     let remote = thermite.backend_of(p.lock)?
     if remote is .Some(config) {
-        remote = .Some(try { remote_connect(config, p.root)? } catch { e => fail thermite.store_failed(e) })
+        remote = .Some(try { remote_connect(config)? } catch { e => fail thermite.store_failed(e) })
     }
     thermite.Store { root: thermite.join(p.root, ".thermite"), project: p.lock.id.clone(), vault_generation: "", remote }
 }
 
-fn thermite.Store.pack_dir(s: thermite.Store, hash: str) -> str {
-    thermite.join(thermite.join(s.root, "packs"), hash.replace(":", "-"))
+/// The shared Thermite cache directory (`$XDG_CACHE_HOME/thermite`, Windows user
+/// cache directory, or `$HOME/.cache/thermite`), or None when none is set.
+fn thermite.cache_root_opt() -> Option<str> needs { std.sys.Env } {
+    match tm.host.resolve_thermite_cache_root() {
+        .Ok(root) => .Some(root),
+        .Err(_) => .None,
+    }
+}
+
+/// The shared Thermite cache directory, failing when neither `XDG_CACHE_HOME` nor `HOME` is set.
+fn thermite.cache_root() -> str needs { std.sys.Env } fails { thermite.StoreError } {
+    match thermite.cache_root_opt() {
+        .Some(root) => root,
+        .None => fail thermite.StoreError { text: "cannot resolve thermite cache directory: set XDG_CACHE_HOME or HOME" },
+    }
+}
+
+fn thermite.Store.packs_dir(_s: thermite.Store) -> str needs { std.sys.Env } fails { thermite.StoreError } {
+    thermite.join(thermite.cache_root()?, "packs")
+}
+
+fn thermite.Store.pack_dir(s: thermite.Store, hash: str) -> str needs { std.sys.Env } fails { thermite.StoreError } {
+    thermite.join(thermite.Store.packs_dir(s)?, hash.replace(":", "-"))
+}
+
+fn thermite.Store.catalog_path(_s: thermite.Store, hash: str) -> str needs { std.sys.Env } fails { thermite.StoreError } {
+    thermite.join(thermite.cache_root()?, "catalogs/${hash.replace(":", "-")}.json")
 }
 
 priv fn thermite_store_at(s: thermite.Store, stack: str, file: str) -> str {

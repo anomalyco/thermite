@@ -26,7 +26,7 @@ test("Cloudflare R2: conditional creates, independent writers, saved plans and s
   async function run(cwd, args, input = "", env = {}) {
     const { error, stdout, stderr } = await new Promise(resolve => {
       const child = execFile(bin, [...args, "--json"], {
-        cwd, env: { ...process.env, THERMITE_S3_ENDPOINT: "invalid", ...env }, timeout: 120000, maxBuffer: 8 << 20,
+        cwd, env: { ...process.env, XDG_CACHE_HOME: join(root, "cache"), THERMITE_S3_ENDPOINT: "invalid", ...env }, timeout: 120000, maxBuffer: 8 << 20,
       }, (error, stdout, stderr) => resolve({ error, stdout, stderr }))
       child.stdin.end(input)
     })

@@ -2,10 +2,10 @@
 // upload. Use two different physical files to exercise digest reuse.
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
-import { fixture, dev } from "./backend-fake.mjs"
+import { backend, fixture, dev } from "./backend-fake.mjs"
 import { readLocal } from "../scripts/read-local.mjs"
 
 const script = "/*" + "0123456789abcdef".repeat(8192) + "*/export default {fetch(){return new Response('hi')}}"
@@ -50,11 +50,36 @@ test("large inline code is shared across S3 plans and rows and never resent for 
   const cold = fake.calls.length
   assert.deepEqual((await fresh.cmd("plan", ...dev)).changes, [])
   assert.ok(fake.calls.slice(cold).filter(c => c.responseBytes >= script.length).length <= 1)
+  assert.equal(existsSync(join(fresh.cwd, ".thermite")), false, "fresh remote checkout must not create .thermite/")
   // The local cache must not be sufficient authority for a committed object.
-  const cache = join(a.cwd, ".thermite/objects")
-  for (const file of readdirSync(cache)) writeFileSync(join(cache, file), "damaged")
+  const cache = join(a.cache, "objects")
+  const cached = readdirSync(cache, { recursive: true, withFileTypes: true })
+    .filter(f => f.isFile())
+    .map(f => join(f.parentPath, f.name))
+  assert.ok(cached.length > 0, "expected cached remote blob under ~/.cache/thermite/objects")
+  for (const file of cached) writeFileSync(file, "damaged")
   assert.deepEqual((await a.cmd("plan", ...dev)).changes, [])
   assert.equal((await a.cmd("status", ...dev)).outputs.revision, "2")
+})
+
+test("remote-backend repo creates no .thermite directory across lock, plan, apply and destroy", async t => {
+  const { checkout } = await fixture(t, false)
+  const a = checkout()
+  a.write("thermite.js", program(1))
+  await a.cmd("lock")
+  assert.equal(existsSync(join(a.cwd, ".thermite")), false)
+  await a.cmd("backend", "set", backend)
+  await a.cmd("stage", "new", "dev")
+  await a.cmd("schema")
+  const plan = await a.cmd("plan", ...dev)
+  await a.cmd("apply", ...dev, "--plan", plan.plan)
+  assert.equal((await a.cmd("status", ...dev)).outputs.revision, "1")
+  assert.equal(existsSync(join(a.cwd, ".thermite")), false)
+  assert.ok(existsSync(join(a.cache, "packs")), "expected packs in shared cache")
+  assert.ok(existsSync(join(a.cache, "objects")), "expected remote object cache in shared cache")
+  await a.cmd("destroy", ...dev)
+  await a.cmd("stage", "rm", "dev")
+  assert.equal(existsSync(join(a.cwd, ".thermite")), false)
 })
 
 test("local heads and backups share the same immutable code, detect damage, and recover", async t => {

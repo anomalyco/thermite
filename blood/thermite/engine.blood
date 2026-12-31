@@ -26,17 +26,24 @@ fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { 
     // A stage is made before anything runs for it (D41).
     thermite.pin_vault(mut store, stack, name)?
     let plugins: Vec<thermite.LoadedPlugin> = thermite.pinned_plugins(store, project.lock)?
-    // After upgrades the cache may contain many obsolete catalogs. Only
-    // load old packs still named by a stored row, replacement or recipe.
-    let packs = thermite.join(store.root, "packs")
+    // The shared cache holds packs from other projects and older upgrades. Only
+    // load unpinned packs still named by a stored row, replacement or recipe.
+    let packs = match thermite.cache_root_opt() {
+        .Some(cache) => thermite.join(cache, "packs"),
+        .None => "",
+    }
     let extra: Vec<str> = []
-    for entry in thermite.store_list_names(packs) {
-        let pinned = false
-        for p in plugins { if p.plugin.hash.replace(":", "-") == entry { pinned = true; break } }
-        if !pinned { extra.push(entry.clone()) }
+    if packs.len > 0 {
+        for entry in thermite.store_list_names(packs) {
+            let pinned = false
+            for p in plugins { if p.plugin.hash.replace(":", "-") == entry { pinned = true; break } }
+            if !pinned { extra.push(entry.clone()) }
+        }
     }
     if extra.len() > 0 {
-        let loaded = try { thermite.Store.load(store, stack, name)? } catch { e => fail thermite.store_failed(e) }
+        // Leave state-read errors to Opened.state / Opened.status so unrelated
+        // packs in the shared cache never change the diagnostic fix they report.
+        let loaded: Option<thermite.State> = thermite.Store.load(store, stack, name) ?? .None
         if loaded is .Some(state) {
             let needed: Vec<str> = []
             for row in state.rows {
@@ -45,8 +52,9 @@ fn thermite.open_stack(dir: str, stage: Option<str>) -> thermite.Opened needs { 
             }
             for recipe in state.recipes { thermite.set_insert(mut needed, recipe.recipe.plugin.hash) }
             for hash in needed {
-                if !thermite.has_str(extra, hash.replace(":", "-")) { continue }
-                let folder = thermite.Store.pack_dir(store, hash)
+                let entry = hash.replace(":", "-")
+                if !thermite.has_str(extra, entry) { continue }
+                let folder = thermite.join(packs, entry)
                 if (thermite.hash_folder(folder) ?? "") != hash { continue }
                 let plugin = thermite.plugin_load(folder, hash) ?? { continue }
                 plugins.push(thermite.LoadedPlugin { source: .None, plugin })

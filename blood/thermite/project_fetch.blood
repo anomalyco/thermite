@@ -25,7 +25,9 @@ priv fn project_install(store: thermite.Store, source: str, move files: Vec<ther
     }
     // Loading it is the check that it is a plugin: a manifest, full schemas, files that compile. What isn't one
     // doesn't stay in the store.
-    let pack: str = thermite.Store.pack_dir(store, hash)
+    let pack: str = try { thermite.Store.pack_dir(store, hash)? } catch {
+        thermite.StoreError { text } => fail thermite.diag("E_PLUGIN_LOAD", "what $source gives is not a plugin: $text", fix),
+    }
     try {
         let plugin = thermite.plugin_load_raw(pack, hash)?
         defer std.hot.box_drop<thermite.TypeData>(plugin.data)

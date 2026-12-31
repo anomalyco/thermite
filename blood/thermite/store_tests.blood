@@ -349,3 +349,26 @@ test "promoting a large legacy state preserves the exact standalone backup" {
         assert thermite.store_list_names(thermite.parent(path)).len() == 2
     }
 }
+
+test "store resolves pack and catalog paths under the shared cache root" {
+    let store = thermite.Store.new("/repo/shop")
+    let xdg = std.sys.EnvMap.from([("XDG_CACHE_HOME", "/var/cache/custom"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move xdg) } {
+        assert thermite.cache_root()? == "/var/cache/custom/thermite"
+        assert thermite.Store.pack_dir(store, "sha256:abc")? == "/var/cache/custom/thermite/packs/sha256-abc"
+        assert thermite.Store.catalog_path(store, "sha256:abc")? == "/var/cache/custom/thermite/catalogs/sha256-abc.json"
+    }
+    let home = std.sys.EnvMap.from([("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move home) } {
+        assert thermite.cache_root()? == "/home/u/.cache/thermite"
+        assert thermite.Store.pack_dir(store, "sha256:abc")? == "/home/u/.cache/thermite/packs/sha256-abc"
+    }
+    let empty = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move empty) } {
+        assert thermite.cache_root_opt().is_none()
+        let failed = try { let _ = thermite.Store.pack_dir(store, "sha256:abc")?; false } catch { thermite.StoreError { .. } => true }
+        assert failed
+    }
+    // Authoritative local backend state stays under <project>/.thermite.
+    assert thermite.Store.state_path(store, ".", "dev") == "/repo/shop/.thermite/state/_root/dev.json"
+}

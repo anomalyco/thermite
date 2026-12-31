@@ -92,7 +92,7 @@ priv fn thermite_hold(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipe
 priv fn thermite_read_again(mut ctx: thermite.EvalCtx, rows: Vec<thermite.Row>, recipes: Vec<thermite.RecipeEntry>, recipe: thermite.Recipe, depth: u64) needs { thermite.StoredCipher, thermite.RecipeRead, thermite.HandleStore } fails { thermite.Diag } {
     let pi: u64 = match thermite.ctx_plugin_by_hash(ctx, recipe.plugin.hash) {
         .Some(i) => i,
-        .None => fail thermite.diag("E_PLUGIN_MISSING", "the pack of plugin ${recipe.plugin.name} (${recipe.plugin.hash}) is not in the store", "restore .thermite/packs"),
+        .None => fail thermite.diag("E_PLUGIN_MISSING", "the pack of plugin ${recipe.plugin.name} (${recipe.plugin.hash}) is not in the store", "run thermite lock, or restore the pack to the thermite cache"),
     }
     let plugin: thermite.Plugin = thermite.ctx_plugin(ctx, pi)
     let config: jv.Json = thermite_config_again(mut ctx, rows, recipes, recipe.plugin, depth + 1)

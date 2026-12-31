@@ -393,10 +393,11 @@ function stageBloodCloudPlugin(destRoot, name) {
 }
 
 function assertCleanProjectDir(cwd) {
+  assert.equal(existsSync(join(cwd, ".thermite/packs")), false, "unexpected .thermite/packs in project dir")
+  assert.equal(existsSync(join(cwd, ".thermite/catalogs")), false, "unexpected .thermite/catalogs in project dir")
+  assert.equal(existsSync(join(cwd, ".thermite/objects")), false, "unexpected .thermite/objects in project dir")
   for (const rel of walkFiles(cwd)) {
     assert.ok(!rel.endsWith(".wasm"), `unexpected ${rel} in project dir`)
-    // `.thermite/packs/` stores verbatim copies of pinned plugin folders (which may contain their own package.blood).
-    if (rel.startsWith(".thermite/packs/")) continue
     assert.ok(!rel.endsWith("package.blood"), `unexpected ${rel} in project dir`)
     assert.ok(!rel.endsWith("package.lock"), `unexpected ${rel} in project dir`)
     assert.ok(!rel.endsWith("workspace.blood"), `unexpected ${rel} in project dir`)

@@ -125,7 +125,7 @@ fn thermite.pt_make(dir: str, ctx: thermite.PtCtx, program: str, like: Option<th
 
 /// Opens the project's stack for its stage (Rust: `Engine::open`, thermite.open_stack), with the plugins it pins loaded
 /// once for the whole of plugin test (thermite.PtPlugins).
-fn thermite.pt_open(p: thermite.PtProject) -> thermite.Opened needs { thermite.PtPlugins, std.sys.Host, std.tasks.Tasks } fails { thermite.Diag } {
+fn thermite.pt_open(p: thermite.PtProject) -> thermite.Opened needs { thermite.PtPlugins, std.sys.Host, std.tasks.Tasks, thermite.JournalCache } fails { thermite.Diag } {
     let project = thermite.usable_project(p.dir)?
     let name: str = thermite.checked_stage(.Some(p.stage.clone()))?
     let stack: str = thermite.stack_of(p.dir, project.root)
@@ -143,29 +143,44 @@ fn thermite.pt_open(p: thermite.PtProject) -> thermite.Opened needs { thermite.P
         plugins = thermite.pinned_plugins(store, project.lock)?
         for lp in plugins { if thermite.PtPlugins.find(lp.plugin.hash).is_none() { thermite.PtPlugins.keep(lp.plugin.clone()) } }
     }
-    // Packs of plugins the lock no longer names are still needed: rows record the hash they were written with.
-    let packs: str = thermite.join(store.root, "packs")
-    for entry in thermite.store_list_names(packs) {
-        let hash: str = entry.clone()
-        for i in 0..entry.len {
-            if entry.byte(i) == '-' {
-                hash = "${entry[0..i]}:${entry[(i + 1)..entry.len]}"
-                break
+    // The shared cache may hold unrelated projects' packs; only load unpinned
+    // packs still named by a stored row, replacement or recipe of this stage.
+    let packs: str = match thermite.cache_root_opt() {
+        .Some(cache) => thermite.join(cache, "packs"),
+        .None => "",
+    }
+    let extra: Vec<str> = []
+    if packs.len > 0 {
+        for entry in thermite.store_list_names(packs) {
+            let known: bool = false
+            for lp in plugins { if lp.plugin.hash.replace(":", "-") == entry { known = true; break } }
+            if !known { extra.push(entry.clone()) }
+        }
+    }
+    if extra.len() > 0 {
+        let saved: Option<thermite.State> = thermite.Store.load(store, stack, name) ?? .None
+        if saved is .Some(state) {
+            let needed: Vec<str> = []
+            for row in state.rows {
+                thermite.set_insert(mut needed, row.plugin.hash)
+                for old in row.replaced { thermite.set_insert(mut needed, old.plugin.hash) }
             }
-        }
-        let known: bool = false
-        for lp in plugins { if lp.plugin.hash == hash { known = true } }
-        if known { continue }
-        let loaded: Option<thermite.Plugin> = match thermite.PtPlugins.find(hash) {
-            .Some(found) => .Some(found),
-            .None => try { .Some(thermite.plugin_load(thermite.join(packs, entry), hash)?) } catch { thermite.Diag { .. } => .None },
-        }
-        match loaded {
-            .Some(plugin) => {
-                if thermite.PtPlugins.find(hash).is_none() { thermite.PtPlugins.keep(plugin.clone()) }
-                plugins.push(thermite.LoadedPlugin { source: .None, plugin: plugin.clone() })
-            },
-            .None => (),
+            for recipe in state.recipes { thermite.set_insert(mut needed, recipe.recipe.plugin.hash) }
+            for hash in needed {
+                let entry: str = hash.replace(":", "-")
+                if !thermite.has_str(extra, entry) { continue }
+                let loaded: Option<thermite.Plugin> = match thermite.PtPlugins.find(hash) {
+                    .Some(found) => .Some(found),
+                    .None => try { .Some(thermite.plugin_load(thermite.join(packs, entry), hash)?) } catch { thermite.Diag { .. } => .None },
+                }
+                match loaded {
+                    .Some(plugin) => {
+                        if thermite.PtPlugins.find(hash).is_none() { thermite.PtPlugins.keep(plugin.clone()) }
+                        plugins.push(thermite.LoadedPlugin { source: .None, plugin: plugin.clone() })
+                    },
+                    .None => (),
+                }
+            }
         }
     }
     let stack_dir: str = if stack == "." { project.root.clone() } else { thermite.join(project.root, stack) }

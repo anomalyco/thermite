@@ -150,10 +150,19 @@ pub fn compute_cache_key(kind: str, spec: CompileSpec) -> str {
     std.enc.hex_32(digest)
 }
 
-/// Resolve the base Thermite cache directory (`$XDG_CACHE_HOME/thermite` or `$HOME/.cache/thermite`).
+/// Resolve the base Thermite cache directory (`$XDG_CACHE_HOME/thermite`, the
+/// Windows user cache directory via `std.sys.cache_dir()`, or `$HOME/.cache/thermite`).
 pub fn resolve_thermite_cache_root() -> Result<str, CompileError> needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
         return .Ok(std.path.join(xdg, "thermite"))
+    }
+    if std.os.target() is .Windows {
+        if std.sys.cache_dir() is .Some(dir) {
+            let trimmed = dir.trim()
+            if !trimmed.is_empty() {
+                return .Ok(std.path.join(trimmed, "thermite"))
+            }
+        }
     }
     if std.sys.Env.var_non_empty("HOME") is .Some(home) {
         return .Ok(std.path.join(std.path.join(home, ".cache"), "thermite"))

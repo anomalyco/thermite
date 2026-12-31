@@ -13,11 +13,12 @@ const bin = process.env.THERMITE_BIN
 function project(t) {
   const cwd = mkdtempSync(join(tmpdir(), "thermite-stdin-"))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
-  execFileSync(bin, ["init"], { cwd, timeout: 10000 })
+  const env = { ...process.env, XDG_CACHE_HOME: join(cwd, ".cache") }
+  execFileSync(bin, ["init"], { cwd, env, timeout: 10000 })
 
   function set(options, status = 0) {
     const result = spawnSync(bin, ["secret", "set", "sample", "--json"], {
-      cwd, encoding: "utf8", timeout: 10000, ...options,
+      cwd, env, encoding: "utf8", timeout: 10000, ...options,
     })
     assert.ifError(result.error)
     assert.equal(result.status, status, result.stderr || result.stdout)

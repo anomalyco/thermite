@@ -36,7 +36,7 @@ async function project(t, interrupted) {
   write(".thermite/key", "1".padStart(64, "0"))
   write(".thermite/secrets.json", frozen("secrets.json"))
   const hash = plan.plugins.box.hash.replace(":", "-")
-  cpSync(join(fixture, "box"), join(cwd, ".thermite/packs", hash), { recursive: true })
+  cpSync(join(fixture, "box"), join(cwd, ".cache/thermite/packs", hash), { recursive: true })
   write(state, frozen(interrupted ? "interrupted.json" : "empty.json"))
   if (interrupted) write(".thermite/state/_root/dev.lock", frozen("expired.lock"))
   else write(".thermite/plans/_root/dev/" + plan.plan.replace(":", "-") + ".json", frozen("plan.json"))

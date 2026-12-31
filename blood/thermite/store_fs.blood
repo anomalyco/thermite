@@ -19,9 +19,13 @@ priv fn thermite_store_mkdir(dir: str, durable: bool) needs { std.sys.Host } fai
 priv fn thermite_store_open_guard(path: str, dir: str) -> std.os.Fd needs { std.sys.Host } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
         let base = if dir.len == 0 { "." } else { dir.clone() }
-        // Keep the user's project root free of lock files when guarding thermite.lock.
+        // Keep the user's project root (and remote-backend repos) free of lock files when guarding thermite.lock.
         let guard_dir = if thermite.file_name(path) == thermite.LOCK_FILE {
-            let dot = thermite.join(base, ".thermite")
+            let resolved = std.sys.Fs.resolve(base) ?? base.clone()
+            let dot = match thermite.cache_root_opt() {
+                .Some(cache) => thermite.join(cache, "locks/${thermite.sha256_hex(resolved)[0..32]}"),
+                .None => thermite.join(base, ".thermite"),
+            }
             thermite_store_mkdir(dot, false)?
             dot
         } else {

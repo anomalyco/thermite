@@ -19,8 +19,8 @@ struct thermite.TypeIndex {
     entries: Vec<thermite.TypeRange>
 }
 
-priv fn plugin_index_path(store: thermite.Store, hash: str) -> str {
-    thermite.join(store.root, "catalogs/${hash.replace(":", "-")}.json")
+priv fn plugin_index_path(store: thermite.Store, hash: str) -> str needs { std.sys.Env } fails { thermite.StoreError } {
+    thermite.Store.catalog_path(store, hash)?
 }
 
 priv fn plugin_code_files(folder: str) -> Vec<thermite.PackFile> needs { std.sys.Fs } fails { thermite.PluginError } {
@@ -101,7 +101,7 @@ priv fn plugin_index_split_document(folder: str, hash: str, rels: [str]) -> Opti
 }
 
 priv fn plugin_build_index(store: thermite.Store, hash: str) -> Option<str> needs { std.sys.Host } fails { thermite.Diag } {
-    let folder = thermite.Store.pack_dir(store, hash)
+    let folder = try { thermite.Store.pack_dir(store, hash)? } catch { e => fail thermite.store_failed(e) }
     let path = thermite.join(folder, "types.json")
     let doc: Option<jv.Json> = if (try std.sys.Fs.stat(path)) is .Ok(stat) {
         if stat.len < PLUGIN_INDEX_MIN { return .None }
@@ -124,7 +124,7 @@ priv fn plugin_build_index(store: thermite.Store, hash: str) -> Option<str> need
         return .None
     }
     let content = jv.Json.write(doc ?? { return .None })
-    let destination = plugin_index_path(store, hash)
+    let destination = try { plugin_index_path(store, hash)? } catch { e => fail thermite.store_failed(e) }
     if (std.sys.Fs.read_text(destination) ?? "") != content {
         try { thermite.store_write_whole(destination, content)? } catch { e => fail thermite.store_failed(e) }
     }
@@ -133,8 +133,8 @@ priv fn plugin_build_index(store: thermite.Store, hash: str) -> Option<str> need
 
 priv fn plugin_read_index(store: thermite.Store, pin: thermite.Pin) -> Option<thermite.TypeIndex> needs { std.sys.Host } fails { thermite.PluginError } {
     let expected = pin.catalog ?? { return .None }
-    let folder = thermite.Store.pack_dir(store, pin.hash)
-    let path = plugin_index_path(store, pin.hash)
+    let folder = try { thermite.Store.pack_dir(store, pin.hash)? } catch { e => fail thermite.plugin_read_error(pin.hash, e.text) }
+    let path = try { plugin_index_path(store, pin.hash)? } catch { e => fail thermite.plugin_read_error(pin.hash, e.text) }
     // A cache miss can use the fully hashed, eager path until the next lock.
     let content = plugin_read(path)? ?? { return .None }
     let bad = thermite.plugin_parse_error(path, "catalog does not match the locked plugin")

@@ -25,12 +25,18 @@ priv fn remote_namespace(cfg: thermite.Remote) -> str {
     }
 }
 
-priv fn remote_connect(cfg: thermite.Remote, root: str) -> thermite.Remote needs { std.sys.Host } fails { thermite.StoreError } {
+priv fn remote_connect(cfg: thermite.Remote) -> thermite.Remote needs { std.sys.Host } fails { thermite.StoreError } {
     match cfg {
         .Amazon(config) => {
             let s = config.clone()
             s.credentials = .Some(thermite.backend_credentials(s)?)
-            s.cache = thermite.join(root, ".thermite/objects")
+            s.cache = match thermite.cache_root_opt() {
+                .Some(cache) => {
+                    let scope = thermite.sha256_hex(remote_namespace(.Amazon(s.clone())))[0..32].clone()
+                    thermite.join(cache, "objects/$scope")
+                },
+                .None => "",
+            }
             .Amazon(s)
         },
         .Cloudflare(r) => .Cloudflare(r2_connect(r)?),

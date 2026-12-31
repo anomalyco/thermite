@@ -364,22 +364,22 @@ priv fn thermite_project_write_files(to: str, paths: Vec<str>, contents: Vec<Vec
 /// Puts a plugin's files into the pack store under its hash. The files are written beside the pack and moved into
 /// place, so a pack that exists is whole. A failure is the PluginError's text.
 fn thermite.store_pack(store: thermite.Store, hash: str, paths: Vec<str>, contents: Vec<Vec<u8>>) needs { std.sys.Host } fails { thermite.StoreError } {
-    let pack: str = thermite.Store.pack_dir(store, hash)
+    let pack: str = thermite.Store.pack_dir(store, hash)?
     if thermite.store_exists(pack) {
         // A pack is its hash. One that isn't any more is written again.
         let found: str = thermite.hash_folder(pack) ?? ""
         if found == hash { return }
-        thermite_project_remove_tree(pack)?
+        thermite.store_remove_dir_all(pack)?
     }
-    let temp: str = "$pack.tmp${thermite.store_pid()}"
-    // What an earlier run that stopped half-way left behind.
-    if thermite.store_exists(temp) { thermite_project_remove_tree(temp)? }
+    let temp: str = thermite_store_temp(pack)
+    if thermite.store_exists(temp) { thermite.store_remove_dir_all(temp)? }
+    errdefer { let _ = try std.sys.Fs.remove_tree(temp) }
     thermite_project_write_files(temp, paths, contents)?
     let moved: bool = try { std.sys.Fs.rename(temp, pack)?; true } catch { std.sys.IoError { .. } => false }
     if moved { return }
     // Another command stored the same pack in the meantime: the same hash is the same files.
     if thermite.store_exists(pack) {
-        thermite_project_remove_tree(temp)?
+        thermite.store_remove_dir_all(temp)?
         return
     }
     try { std.sys.Fs.rename(temp, pack)? } catch {
@@ -387,11 +387,6 @@ fn thermite.store_pack(store: thermite.Store, hash: str, paths: Vec<str>, conten
     }
 }
 
-priv fn thermite_project_remove_tree(path: str) needs { std.sys.Host } fails { thermite.StoreError } {
-    try { std.sys.Fs.remove_tree(path)? } catch {
-        std.sys.IoError { kind, path: p } => fail thermite.StoreError { text: "$path: ${thermite.store_io_text(std.sys.IoError { kind, path: p })}" },
-    }
-}
 
 /// The files of a plugin the binary ships, as bytes.
 priv fn thermite_project_embedded_files(p: thermite.EmbeddedPlugin, mut paths: Vec<str>, mut contents: Vec<Vec<u8>>) {
@@ -443,7 +438,9 @@ priv fn plugin_open_pins(store: thermite.Store, lock: thermite.Lock, complete: O
             }
         }
         // A plugin is loaded by its hash, so what is loaded has to have it.
-        let pack: str = thermite.Store.pack_dir(store, hash)
+        let pack: str = try { thermite.Store.pack_dir(store, hash)? } catch {
+            thermite.StoreError { text } => fail thermite_project_unlocked(source, text),
+        }
         let index: Option<thermite.TypeIndex> = .None
         if complete != .Some(e.pin.name.clone()) {
             index = try { plugin_read_index(store, e.pin)? } catch {
@@ -666,7 +663,8 @@ priv fn thermite_project_missing_folder(root: str, written: str, key: str, file:
 
 /// Whether the store holds a pin's pack, whole.
 priv fn thermite_project_held(store: thermite.Store, pin: thermite.Pin) -> bool needs { std.sys.Host } {
-    let found: str = thermite.hash_folder(thermite.Store.pack_dir(store, pin.hash)) ?? ""
+    let pack: str = thermite.Store.pack_dir(store, pin.hash) ?? { return false }
+    let found: str = thermite.hash_folder(pack) ?? ""
     found == pin.hash
 }
 

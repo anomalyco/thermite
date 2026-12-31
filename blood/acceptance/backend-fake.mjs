@@ -278,7 +278,7 @@ export class Backend {
 const binary = process.env.THERMITE_BIN
   ? resolve(process.env.THERMITE_BIN)
   : fileURLToPath(new URL("../out/thermite", import.meta.url))
-const backend = `s3://${bucket}/prefix?region=us-east-1&kms=alias/thermite`
+export const backend = `s3://${bucket}/prefix?region=us-east-1&kms=alias/thermite`
 export const source = `const random = thermite.plugin("thermite:random", {})
 return { id: random.Id("id", { byteLength: 12 }).hex, token: thermite.secret("token") }
 `
@@ -348,6 +348,7 @@ export async function fixture(t, local = false, url = backend) {
       assert.equal(error?.code ?? 0, expected, `${args.join(" ")}: ${error?.message ?? ""}\n${stdout}${stderr}`)
       assert.equal(stderr, "")
       const result = JSON.parse(stdout.slice(stdout.lastIndexOf("\n{") + 1))
+      if (!expected && args[0] === "lock" && result.project?.id) projects.add(result.project.id)
       if (expected) {
         assert.match(result.diagnostics[0].code, /^E_/)
         assert.match(result.diagnostics[0].fix, /\S/)
@@ -374,7 +375,7 @@ export async function fixture(t, local = false, url = backend) {
       assert.match(fingerprint, /^fp:/)
       return fingerprint
     }
-    return { cwd, write, cmd, run, init, set }
+    return { cwd, home, cache: join(home, ".cache/thermite"), write, cmd, run, init, set }
   }
   return { fake, checkout }
 }
