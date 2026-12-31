@@ -127,8 +127,13 @@ priv fn ws_collect_blood_dir(base: str, rel_prefix: str, mut out: Vec<thermite.E
 
 fn thermite.v4_sdk_files() -> Vec<thermite.EmbeddedFile> needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var_non_empty("THERMITE_V4_DIR") is .Some(v4dir) {
+        let raw: Vec<thermite.EmbeddedFile> = []
+        ws_collect_blood_dir(thermite.join(v4dir, "sdk"), "", mut raw)
         let out: Vec<thermite.EmbeddedFile> = []
-        ws_collect_blood_dir(thermite.join(v4dir, "sdk"), "", mut out)
+        for f in raw {
+            // fake.blood is unit-test-only (and the only v4 file importing std.sync).
+            if f.path != "fake.blood" { out.push(f.clone()) }
+        }
         if out.len() > 0 { return out }
     }
     thermite.embedded_v4_sdk()
@@ -700,15 +705,63 @@ fn thermite.compile_wasm_program(
     }
 }
 
+/// Compute the canonical SHA-256 hex digest of a built-in v4 plugin's sources
+/// (`sdk`, `sdk-wasm`, `kit`, and `plugins/<name>`), matching `builtin_src_digest`
+/// in `blood/release/pack-toolchain.sh`.
+fn thermite.builtin_wasm_source_digest(
+    name: str,
+    sdk: [thermite.EmbeddedFile],
+    sdk_wasm: [thermite.EmbeddedFile],
+    kit: [thermite.EmbeddedFile],
+    plugin_files: [thermite.EmbeddedFile],
+) -> str {
+    let all: Vec<tm.host.SourceFile> = []
+    ws_push_files(mut all, "sdk", sdk)
+    ws_push_files(mut all, "sdk-wasm", sdk_wasm)
+    ws_push_files(mut all, "kit", kit)
+    ws_push_files(mut all, "plugins/$name", plugin_files)
+    let paths: Vec<str> = Vec.with_capacity<str>(all.len())
+    for i in 0..all.len() { paths.push(all[i].rel_path.clone()) }
+    paths.sort()
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("thermite-builtin-src-v1\nabi:${tm.host.THERMITE_ABI_VERSION}\nprofile:dev\nname:$name\n"))
+    for i in 0..paths.len() {
+        let p = paths[i]
+        for j in 0..all.len() {
+            if all[j].rel_path == p {
+                let len = all[j].content.len()
+                h.update(std.bytes.of_str("$p\n$len\n"))
+                h.update(all[j].content)
+                h.update(std.bytes.of_str("\n"))
+                break
+            }
+        }
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Return a pre-compiled built-in plugin `.wasm` from `dir` when both `<name>.wasm` and
+/// `<name>.src.sha256` exist and the recorded digest matches `expected_digest`.
+fn thermite.lookup_prebuilt_builtin_wasm(dir: str, name: str, expected_digest: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let sha_path = thermite.join(dir, "$name.src.sha256")
+    let wasm_path = thermite.join(dir, "$name.wasm")
+    let recorded_opt: Option<str> = try { .Some(std.sys.Fs.read_text(sha_path)?) } catch { _ => .None }
+    let .Some(recorded) = recorded_opt else { return .None }
+    if recorded.trim() != expected_digest { return .None }
+    try { .Some(std.sys.Fs.read(wasm_path)?) } catch { _ => .None }
+}
+
 /// Stage and compile a Blood plugin driver (`plugin.blood` in `plugin.folder`, or an embedded v4
 /// built-in plugin) to `.wasm` via `CliWasmCompiler`.
 fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str> needs { std.sys.Host } {
     let guest_files: Vec<thermite.EmbeddedFile> = []
     let folder_has_blood: bool = plugin.folder.len > 0 && (std.sys.Fs.exists(thermite.join(plugin.folder, "plugin.blood")) ?? false)
+    let is_builtin: bool = false
     if folder_has_blood {
         ws_collect_blood_dir(plugin.folder, "", mut guest_files)
     } else if thermite.v4_builtin_plugin_files(plugin.name) is .Some(bfiles) {
         guest_files = bfiles
+        is_builtin = thermite.is_v4_builtin_name(plugin.name)
     } else {
         return .Err("plugin ${plugin.name} has no plugin.blood")
     }
@@ -716,9 +769,11 @@ fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str>
         return .Err("plugin ${plugin.name} has no .blood source files")
     }
 
+    let sdk_files = thermite.v4_sdk_files()
+    let sdk_wasm_files = thermite.v4_sdk_wasm_files()
     let ws_files: Vec<tm.host.SourceFile> = []
-    ws_push_files(mut ws_files, "sdk", thermite.v4_sdk_files())
-    ws_push_files(mut ws_files, "sdk-wasm", thermite.v4_sdk_wasm_files())
+    ws_push_files(mut ws_files, "sdk", sdk_files)
+    ws_push_files(mut ws_files, "sdk-wasm", sdk_wasm_files)
 
     let pkg_name: str = plugin.name.clone()
     let has_guest_pkg: bool = false
@@ -765,6 +820,15 @@ fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str>
     let tc = match thermite.resolve_wasm_toolchain() {
         .Ok(t) => t,
         .Err(d) => return .Err("${d.code}: ${d.message}"),
+    }
+    if is_builtin {
+        if tc.prebuilt_dir is .Some(dir) {
+            let kit_files = thermite.v4_kit_files()
+            let digest = thermite.builtin_wasm_source_digest(plugin.name, sdk_files, sdk_wasm_files, kit_files, guest_files)
+            if thermite.lookup_prebuilt_builtin_wasm(dir, plugin.name, digest) is .Some(bytes) {
+                return .Ok(bytes)
+            }
+        }
     }
     ws_apply_toolchain(mut spec, tc)
     let compiled = provide { tm.host.CliWasmCompiler } {

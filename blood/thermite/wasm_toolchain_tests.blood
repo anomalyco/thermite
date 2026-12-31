@@ -117,6 +117,24 @@ test "extract_toolchain_archive unpacks, materializes bb-cc if omitted, and buil
         assert wt_test_env_get(tc.env, "BLOOD_RELEASE_CC") == .Some("clang")
         assert wt_test_env_get(tc.env, "BLOOD_TEST_CC") == .Some("clang")
         assert tc.unset_env == ["BLOOD_CPU"]
+        assert tc.prebuilt_dir is .None
+
+        // When builtins/ exists, bundled_wasm_toolchain exposes prebuilt_dir and
+        // lookup_prebuilt_builtin_wasm enforces the .src.sha256 digest.
+        let builtins_dir = thermite.join(dest, "builtins")
+        std.sys.Fs.make_dir_all(builtins_dir)?
+        let tc_pb = match thermite.bundled_wasm_toolchain(dest) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; thermite.WasmToolchain { blood_bin: "", env: [], unset_env: [] } },
+        }
+        assert tc_pb.prebuilt_dir == .Some(builtins_dir.clone())
+        let fake_wasm = std.bytes.of_str("\x00asm-fake")
+        let good_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.write(thermite.join(builtins_dir, "random.wasm"), fake_wasm.clone())?
+        std.sys.Fs.write(thermite.join(builtins_dir, "random.src.sha256"), std.bytes.of_str("$good_digest\n"))?
+        assert thermite.lookup_prebuilt_builtin_wasm(builtins_dir, "random", good_digest) == .Some(fake_wasm)
+        assert thermite.lookup_prebuilt_builtin_wasm(builtins_dir, "random", "bbbb") is .None
+        assert thermite.lookup_prebuilt_builtin_wasm(builtins_dir, "file", good_digest) is .None
 
         // Re-extracting with .ready present skips unpacking even with bogus bytes.
         let again = thermite.extract_toolchain_archive(std.bytes.of_str("not-gzip"), sha, cache)

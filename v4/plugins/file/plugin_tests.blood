@@ -11,17 +11,19 @@ priv struct MemNode {
 priv struct MemFsState {
     nodes: Map<str, MemNode>
     deny_path: Option<str>
+    read_count: u64
 }
 
 priv service MemFsCtl {
     fn put_dir(path: str)
     fn deny(path: str)
     fn last_raw(path: str) -> Option<std.json.Value>
+    fn read_count() -> u64
 }
 
 priv layer MemFs: tm.Fs, MemFsCtl {
     let state: std.sync.Shared<std.sync.Mutex<MemFsState>> =
-        std.sync.Shared.new_mutex(MemFsState { nodes: Map.new(), deny_path: .None })
+        std.sync.Shared.new_mutex(MemFsState { nodes: Map.new(), deny_path: .None, read_count: 0 })
 
     fn put_dir(path: str) {
         state.with_mutex { mut st =>
@@ -45,6 +47,10 @@ priv layer MemFs: tm.Fs, MemFsCtl {
                 .None => .None
             }
         }
+    }
+
+    fn read_count() -> u64 {
+        state.with_mutex { mut st => st.read_count }
     }
 
     fn stat(path: str) -> tm.FsStat fails { tm.DriverError } {
@@ -71,6 +77,7 @@ priv layer MemFs: tm.Fs, MemFsCtl {
     }
     fn read_bytes(path: str) -> Vec<u8> fails { tm.DriverError } {
         let got: Option<Vec<u8>> = state.with_mutex { mut st =>
+            st.read_count += 1
             match st.nodes.get_view(path) {
                 .Some(n) => Option.Some(std.bytes.of_str(n.content))
                 .None => Option.None
@@ -84,6 +91,7 @@ priv layer MemFs: tm.Fs, MemFsCtl {
 
     fn read(path: str) -> str fails { tm.DriverError } {
         let got: Option<str> = state.with_mutex { mut st =>
+            st.read_count += 1
             match st.nodes.get_view(path) {
                 .Some(n) => Option.Some(n.content.clone())
                 .None => Option.None
@@ -205,5 +213,46 @@ test "file refuses directories and maps EACCES" {
         } else {
             assert false
         }
+    }
+}
+
+test "file read skips Fs.read on secret-bearing content" {
+    provide { MemFs } {
+        let _ = apply(j(r#"{"op":"create","props":{"path":"secret.txt","content":{"$secret":1},"mode":"0600"}}"#)?)?
+        let _ = apply(j(r#"{"op":"create","props":{"path":"joined.txt","content":{"$join":["tok=",{"$secret":2}]},"mode":"0640"}}"#)?)?
+        let _ = apply(j(r#"{"op":"create","props":{"path":"plain.txt","content":"hello","mode":"0644"}}"#)?)?
+        let before = MemFsCtl.read_count()
+
+        // Matching mode stays as declared; $secret marker is echoed without calling Fs.read.
+        let r1 = read(j(r#"{"physical":"secret.txt","row":{"inputs":{"path":"secret.txt","content":{"$secret":1},"mode":"600"}}}"#)?)?
+        assert MemFsCtl.read_count() == before
+        assert r1.get("props")?.get("content")?.encode() == r#"{"$secret":1}"#
+        assert (r1.get("props")?.get("mode")?.as_str() ?? "") == "600"
+
+        // Mode drift is still detected via Fs.stat without calling Fs.read.
+        let r2 = read(j(r#"{"physical":"secret.txt","row":{"inputs":{"path":"secret.txt","content":{"$secret":1},"mode":"0644"}}}"#)?)?
+        assert MemFsCtl.read_count() == before
+        assert (r2.get("props")?.get("mode")?.as_str() ?? "") == "0600"
+
+        // $join marker is also echoed without calling Fs.read.
+        let r3 = read(j(r#"{"physical":"joined.txt","row":{"inputs":{"path":"joined.txt","content":{"$join":["tok=",{"$secret":2}]}}}}"#)?)?
+        assert MemFsCtl.read_count() == before
+        assert r3.get("props")?.get("content")?.encode() == r#"{"$join":["tok=",{"$secret":2}]}"#
+
+        // Adopt path (no row, top-level props) with a secret marker also skips Fs.read.
+        let r4 = read(j(r#"{"physical":"secret.txt","props":{"path":"secret.txt","content":{"$secret":1}}}"#)?)?
+        assert MemFsCtl.read_count() == before
+        assert r4.get("props")?.get("content")?.encode() == r#"{"$secret":1}"#
+        assert (r4.get("props")?.get("mode")?.as_str() ?? "") == "0600"
+
+        // Missing secret-bearing file returns null without calling Fs.read.
+        let missing = read(j(r#"{"physical":"gone.txt","row":{"inputs":{"path":"gone.txt","content":{"$secret":1}}}}"#)?)?
+        assert missing.is_null()
+        assert MemFsCtl.read_count() == before
+
+        // Plaintext file still calls Fs.read.
+        let rp = read(j(r#"{"physical":"plain.txt","row":{"inputs":{"path":"plain.txt","content":"hello"}}}"#)?)?
+        assert MemFsCtl.read_count() == before + 1
+        assert (rp.get("props")?.get("content")?.as_str() ?? "") == "hello"
     }
 }

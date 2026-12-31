@@ -119,12 +119,17 @@ priv fn map_fs_err(e: tm.DriverError) -> tm.DriverError {
     }
 }
 
-priv fn observe(path: str) -> Option<Observed> needs { tm.Fs } fails { tm.DriverError } {
+priv fn observe_stat(path: str) -> Option<tm.FsStat> needs { tm.Fs } fails { tm.DriverError } {
     let stat = try { tm.Fs.stat(path)? } catch { e => fail map_fs_err(e) }
     if !stat.exists { return .None }
     if stat.kind != .File {
         fail tm.kit.typed("file.NotAFile", "$path is a ${stat.kind.label()}, not a file")
     }
+    .Some(stat)
+}
+
+priv fn observe(path: str) -> Option<Observed> needs { tm.Fs } fails { tm.DriverError } {
+    let .Some(stat) = observe_stat(path)? else { return .None }
     let content = try { tm.Fs.read(path)? } catch { e => fail map_fs_err(e) }
     .Some(Observed { stat, content })
 }
@@ -223,25 +228,47 @@ pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm
 
 pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
     let req = tm.kit.decode_read<FileProps, FileOutputs>(input)?
-    let .Some(live) = observe(req.physical)? else { return std.json.Value.Null }
+    let .Some(stat) = observe_stat(req.physical)? else { return std.json.Value.Null }
+    let secret_content: Option<std.json.Value> = .None
     let mode: Option<str> = match req.row {
-        .None => .Some(format_mode(live.stat.mode)),
-        .Some(row) => match row.inputs {
-            .Some(inputs) => match inputs.mode {
-                .Some(declared) => {
-                    let same = parse_octal(declared) == .Some(live.stat.mode & 0o7777)
-                    .Some(if same { declared } else { format_mode(live.stat.mode) })
+        .None => {
+            if req.props is .Some(props) {
+                if props.content is .Some(c) {
+                    if tm.kit.has_marker(c) { secret_content = .Some(c.clone()) }
                 }
-                .None => .None,
+            }
+            .Some(format_mode(stat.mode))
+        },
+        .Some(row) => match row.inputs {
+            .Some(inputs) => {
+                if inputs.content is .Some(c) {
+                    if tm.kit.has_marker(c) { secret_content = .Some(c.clone()) }
+                }
+                match inputs.mode {
+                    .Some(declared) => {
+                        let same = parse_octal(declared) == .Some(stat.mode & 0o7777)
+                        .Some(if same { declared } else { format_mode(stat.mode) })
+                    }
+                    .None => .None,
+                }
             },
             .None => .None,
+        },
+    }
+    // O3: when the declared content carries a secret marker, skip tm.Fs.read so
+    // plaintext secret bytes never enter Wasm memory; echo the marker back.
+    let content: std.json.Value = match secret_content {
+        .Some(marker) => marker,
+        .None => {
+            let text = try { tm.Fs.read(req.physical)? } catch { e => fail map_fs_err(e) }
+            tm.json_str(text)
         },
     }
     tm.kit.encode_read_out(.Some(tm.kit.ReadOut {
         physical: req.physical.clone(),
         props: FileProps {
             path: .Some(req.physical.clone()),
-            content: .Some(tm.json_str(live.content)),
+            content: .Some(content),
             mode,
         },
         outputs: FileOutputs { path: req.physical },

@@ -7,7 +7,7 @@
 #     --blood-dir <dir> --bb <path> --bbtool <path> --bld <path> \
 #     --target <linux-x64|linux-arm64|macos-arm64> --out <archive.tar.zst> \
 #     [--blood-commit <sha>] [--bb-commit <sha>] [--bld-commit <sha>] \
-#     [--no-wasm-proofs] [--gzip]
+#     [--no-wasm-proofs] [--no-builtins] [--gzip]
 #
 #   pack-toolchain.sh embed \
 #     --bin <thermite> --archive <archive.tar.zst> --out <thermite-standalone>
@@ -46,6 +46,42 @@ sha256_file() {
   fi
 }
 
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  else
+    die "need sha256sum or shasum"
+  fi
+}
+
+# Canonical SHA-256 of a built-in v4 plugin's sources (sdk, sdk-wasm, kit,
+# plugins/<name>), matching thermite.builtin_wasm_source_digest in
+# blood/thermite/wasm_stage.blood.
+builtin_src_digest() {
+  local v4_root="$1" name="$2"
+  {
+    printf 'thermite-builtin-src-v1\nabi:1\nprofile:dev\nname:%s\n' "$name"
+    local rel full size
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      full="$v4_root/$rel"
+      size="$(wc -c < "$full" | tr -d '[:space:]')"
+      printf '%s\n%s\n' "$rel" "$size"
+      cat "$full"
+      printf '\n'
+    done < <(
+      (
+        cd "$v4_root"
+        find sdk sdk-wasm kit "plugins/$name" \
+          \( -name '.*' -o -name target -o -name node_modules \) -prune \
+          -o -name '*.blood' ! -name '*_tests.blood' ! -path 'sdk/fake.blood' -type f -print
+      ) | LC_ALL=C sort
+    )
+  } | sha256_stdin
+}
+
 json_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
@@ -53,7 +89,7 @@ json_escape() {
 cmd_pack() {
   local blood_dir="" bb="" bbtool="" bld="" target="" out=""
   local blood_commit="" bb_commit="" bld_commit=""
-  local wasm_proofs=1 force_gzip=0
+  local wasm_proofs=1 pack_builtins=1 force_gzip=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -67,6 +103,7 @@ cmd_pack() {
       --bb-commit) [ "$#" -ge 2 ] || die "$1 needs a value"; bb_commit="$2"; shift 2 ;;
       --bld-commit) [ "$#" -ge 2 ] || die "$1 needs a value"; bld_commit="$2"; shift 2 ;;
       --no-wasm-proofs) wasm_proofs=0; shift ;;
+      --no-builtins) pack_builtins=0; shift ;;
       --gzip) force_gzip=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown pack flag: $1" ;;
@@ -243,6 +280,52 @@ EOF
     done
     [ "$proof_count" -gt 0 ] || die "wasm32 probe build produced no k2-std proofs/*/memo.pack"
     rm -rf "$probe" "$probe_cache" "$probe_home" "$probe_tmp" "$work/probe-db" "$work/probe.wasm"
+  fi
+
+  # 3c. Pre-compile the 5 built-in v4 Blood plugin drivers to builtins/<name>.wasm
+  #     alongside a canonical source digest so cold runs skip spawning `blood`.
+  if [ "$wasm_proofs" -eq 1 ] && [ "$pack_builtins" -eq 1 ]; then
+    local script_dir repo_root v4_root build_wasm
+    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    repo_root="$(cd "$script_dir/../.." && pwd)"
+    v4_root="$repo_root/v4"
+    build_wasm="$v4_root/scripts/build-wasm.sh"
+    [ -x "$build_wasm" ] || die "missing $build_wasm"
+
+    local bi_cache="$work/builtins-cache"
+    local bi_home="$work/builtins-home"
+    local bi_tmp="$work/builtins-tmp"
+    mkdir -p "$stage/builtins" "$bi_cache" "$bi_home" "$bi_tmp"
+
+    local bi_name bi_wasm bi_sha
+    for bi_name in build command file http random; do
+      bi_wasm="$stage/builtins/$bi_name.wasm"
+      env -i \
+        PATH="$PATH" \
+        HOME="$bi_home" \
+        XDG_CACHE_HOME="$bi_cache" \
+        TMPDIR="$bi_tmp" \
+        BLOOD="$stage/blood" \
+        BLOOD_TOOLCHAIN=local \
+        BLOOD_JOBS="${BLOOD_JOBS:-1}" \
+        BLOOD_THREADS="${BLOOD_THREADS:-2}" \
+        BLOOD_CC="$stage/bb-cc" \
+        BB_BIN="$stage/bb" \
+        BB_REAL_CC="$stage/no-clang-stub" \
+        BLOOD_WASM_LD="$stage/bld" \
+        BB_CC_OPT=O0 \
+        BLOOD_NO_LTO=1 \
+        BLOOD_NO_VERDICT_CACHE=1 \
+        BLOOD_DEV_CC=clang \
+        BLOOD_RELEASE_CC=clang \
+        BLOOD_TEST_CC=clang \
+        "$build_wasm" "$v4_root/plugins/$bi_name" --kind driver --dev -o "$bi_wasm" >/dev/null \
+        || die "failed to pre-compile built-in plugin '$bi_name' (pass --no-builtins to skip)"
+      bi_sha="$(builtin_src_digest "$v4_root" "$bi_name")"
+      printf '%s\n' "$bi_sha" > "$stage/builtins/$bi_name.src.sha256"
+      chmod 0644 "$bi_wasm" "$stage/builtins/$bi_name.src.sha256"
+    done
+    rm -rf "$bi_cache" "$bi_home" "$bi_tmp"
   fi
 
   # 4. License and notice files from the Blood toolchain directory.

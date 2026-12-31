@@ -38,6 +38,9 @@ struct thermite.WasmToolchain {
     blood_bin: str
     env: Vec<(str, str)>
     unset_env: Vec<str>
+    /// Optional directory containing pre-compiled built-in plugin `<name>.wasm` and
+    /// `<name>.src.sha256` files shipped inside an unpacked toolchain bundle.
+    prebuilt_dir: Option<str> = .None
 }
 
 /// Parsed 48-byte `TMTB0001` trailer from the end of a standalone `thermite` binary.
@@ -138,6 +141,12 @@ fn thermite.bundled_wasm_toolchain(dir: str) -> Result<thermite.WasmToolchain, t
             ))
         }
     }
+    let builtins = thermite.join(dir, "builtins")
+    let builtins_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(builtins)?) } catch { _ => .None }
+    let prebuilt_dir: Option<str> = match builtins_st {
+        .Some(st) => if st.kind is std.sys.FileKind.Dir { .Some(builtins) } else { .None },
+        .None => .None,
+    }
     .Ok(thermite.WasmToolchain {
         blood_bin: thermite.join(dir, "blood"),
         env: [
@@ -154,6 +163,7 @@ fn thermite.bundled_wasm_toolchain(dir: str) -> Result<thermite.WasmToolchain, t
             ("BLOOD_TEST_CC", "clang"),
         ],
         unset_env: ["BLOOD_CPU"],
+        prebuilt_dir,
     })
 }
 

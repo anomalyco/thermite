@@ -142,6 +142,8 @@ copy_blood_tree() {
 }
 
 copy_blood_tree "$V4_ROOT/sdk" "$STAGE/sdk"
+# fake.blood only provides unit-test layers (and is the only v4 file using std.sync).
+rm -f "$STAGE/sdk/fake.blood"
 copy_blood_tree "$V4_ROOT/sdk-wasm" "$STAGE/sdk-wasm"
 copy_blood_tree "$GUEST_DIR" "$STAGE/guest"
 
