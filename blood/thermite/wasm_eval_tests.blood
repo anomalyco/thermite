@@ -62,3 +62,25 @@ test "wasm_at_stack formats user frames for thermite.location and falls back cle
     assert thermite.at_of(jv.s(fb)) == .Some("thermite.blood:1")
     assert thermite.wasm_first_user_loc(internal_only, files) is .None
 }
+
+test "wasm_translate_options maps v4 flat retry/timeout keys to h_declare shape" {
+    let raw = jv.obj()
+    jv.Json.set(mut raw, "protect", jv.b(true))
+    jv.Json.set(mut raw, "retain", jv.b(true))
+    jv.Json.set(mut raw, "retryAttempts", jv.u(4u64))
+    jv.Json.set(mut raw, "timeoutCreate", jv.s("10s"))
+    jv.Json.set(mut raw, "timeoutUpdate", jv.s("20s"))
+    jv.Json.set(mut raw, "timeoutDelete", jv.s("30s"))
+
+    let got = thermite.wasm_translate_options(raw)
+    assert jv.Json.get(got, "protect").as_bool() == .Some(true)
+    assert jv.Json.get(got, "retain").as_bool() == .Some(true)
+    assert !jv.Json.has(got, "retryAttempts")
+    assert !jv.Json.has(got, "timeoutCreate")
+    assert !jv.Json.has(got, "timeoutUpdate")
+    assert !jv.Json.has(got, "timeoutDelete")
+    assert jv.Json.dig(got, ["retry", "attempts"]).as_u64() == .Some(4u64)
+    assert jv.Json.dig(got, ["timeouts", "create"]).as_str() == .Some("10s")
+    assert jv.Json.dig(got, ["timeouts", "update"]).as_str() == .Some("20s")
+    assert jv.Json.dig(got, ["timeouts", "delete"]).as_str() == .Some("30s")
+}

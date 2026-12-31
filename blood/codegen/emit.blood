@@ -791,30 +791,22 @@ priv fn emit_resource(
             o_tys.push("tm.Secret")
             o_inits.push("__d.output_secret($qk)")
         } else {
-            match o.spec.kind {
-                .Str | .Enum => {
-                    o_tys.push("tm.Ref<str>")
-                    o_inits.push("__d.output_ref<str>($qk)")
-                },
-                .Bool => {
-                    o_tys.push("tm.Ref<bool>")
-                    o_inits.push("__d.output_ref<bool>($qk)")
-                },
-                .Num => {
-                    o_tys.push("tm.Ref<f64>")
-                    o_inits.push("__d.output_ref<f64>($qk)")
-                },
+            let inner: str = match o.spec.kind {
+                .Str | .Enum => "str",
+                .Bool => "bool",
+                .Num => "f64",
                 .Any => {
                     record_fallback(mut ctx.stats, "$full_name.outputs.${o.name}", "any")
-                    o_tys.push("tm.Ref<std.json.Value>")
-                    o_inits.push("__d.output_ref<std.json.Value>($qk)")
+                    "std.json.Value"
                 },
                 _ => {
                     record_fallback(mut ctx.stats, "$full_name.outputs.${o.name}", "output_complex")
-                    o_tys.push("tm.Ref<std.json.Value>")
-                    o_inits.push("__d.output_ref<std.json.Value>($qk)")
+                    "std.json.Value"
                 },
             }
+            let out_ty: str = if o.nullable { "Option<$inner>" } else { inner }
+            o_tys.push("tm.Ref<$out_ty>")
+            o_inits.push("__d.output_ref<$out_ty>($qk)")
         }
     }
     let id_field = alloc_unique(mut o_used, "tm_id", true)

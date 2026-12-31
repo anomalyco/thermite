@@ -114,7 +114,10 @@ priv fn ws_collect_blood_dir(base: str, rel_prefix: str, mut out: Vec<thermite.E
             // Do not descend into nested plugin folders or nested stacks.
             let has_manifest = std.sys.Fs.exists(thermite.join(full, "manifest.json")) ?? false
             let has_lock = std.sys.Fs.exists(thermite.join(full, thermite.LOCK_FILE)) ?? false
-            if has_manifest || has_lock { continue }
+            let has_entry = (std.sys.Fs.exists(thermite.join(full, "thermite.blood")) ?? false)
+                || (std.sys.Fs.exists(thermite.join(full, "thermite.js")) ?? false)
+                || (std.sys.Fs.exists(thermite.join(full, "thermite.ts")) ?? false)
+            if has_manifest || has_lock || has_entry { continue }
             ws_collect_blood_dir(base, rel, mut out)
         } else if st.kind is std.sys.FileKind.File && name.ends_with(".blood") && !name.ends_with("_tests.blood") {
             let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }

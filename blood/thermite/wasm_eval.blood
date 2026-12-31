@@ -394,6 +394,48 @@ priv fn we_resolve_plugin_source(ctx: thermite.EvalCtx, directives: [thermite.Bl
     norm
 }
 
+/// Translate v4 `tm.Options.to_json` keys into the shape `h_declare` expects:
+/// `retryAttempts` -> `retry: { attempts }`, and
+/// `timeoutCreate` / `timeoutUpdate` / `timeoutDelete` -> `timeouts: { create, update, delete }`.
+fn thermite.wasm_translate_options(opts: jv.Json) -> jv.Json {
+    if !jv.Json.is_obj(opts) { return opts.clone() }
+    let out = jv.obj()
+    let timeouts = jv.obj()
+    let has_timeouts: bool = false
+    if jv.Json.field(opts, "timeouts") is .Some(existing) {
+        if jv.Json.is_obj(existing) {
+            timeouts = existing.clone()
+            has_timeouts = true
+        }
+    }
+    for i in 0..opts.keys.len() {
+        let k = opts.keys[i]
+        let v = opts.items[i]
+        if k == "retryAttempts" {
+            let r = jv.obj()
+            jv.Json.set(mut r, "attempts", v.clone())
+            jv.Json.set(mut out, "retry", r)
+        } else if k == "timeoutCreate" {
+            jv.Json.set(mut timeouts, "create", v.clone())
+            has_timeouts = true
+        } else if k == "timeoutUpdate" {
+            jv.Json.set(mut timeouts, "update", v.clone())
+            has_timeouts = true
+        } else if k == "timeoutDelete" {
+            jv.Json.set(mut timeouts, "delete", v.clone())
+            has_timeouts = true
+        } else if k == "timeouts" && jv.Json.is_obj(v) {
+            // Merged into `timeouts` above and written once below.
+        } else {
+            jv.Json.set(mut out, k, v.clone())
+        }
+    }
+    if has_timeouts {
+        jv.Json.set(mut out, "timeouts", timeouts)
+    }
+    out
+}
+
 priv fn we_abort_raise(mut w: thermite.World, move r: thermite.Raise) -> tm.host.DispatchOutcome {
     w.state.raised = .Some(move r)
     .Abort { code: "E_RAISED", message: "pass stopped" }
@@ -408,7 +450,7 @@ priv fn we_dispatch(
     at_loc: str,
 ) -> tm.host.DispatchOutcome needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     if op == tm.host.OP_DECLARE || op == tm.host.OP_READ || op == tm.host.OP_REF_GET
-        || op == tm.host.OP_INSTANCE || op == tm.host.OP_COMPONENT_ENTER {
+        || op == tm.host.OP_INSTANCE || op == tm.host.OP_COMPONENT_ENTER || op == tm.host.OP_STACK_OUTPUTS {
         if st.session.is_cut_active() {
             let comp = st.session.current_component_name()
             let label = if comp.len == 0 { "<root>" } else { comp.clone() }
@@ -470,7 +512,7 @@ priv fn we_dispatch(
             .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource props", .Some(at_loc.clone()))),
         }
         let opts_jv = match we_to_v3(st, opts_v4, mut from) {
-            .Ok(v) => v,
+            .Ok(v) => thermite.wasm_translate_options(v),
             .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource options", .Some(at_loc.clone()))),
         }
         thermite.set_extend(mut from, st.session.scope_deps_all())
@@ -795,7 +837,8 @@ priv fn we_dispatch(
                     let ans = w.input.assumptions[st.assumption_idx]
                     st.assumption_idx += 1u64
                     st.session.assumptions.push((rid, ans))
-                    w.state.assumed.push(thermite.Assumed { at: "thermite.blood#ref$rid", value: ans })
+                    let assumed_at = if at_loc != st.entry_name { at_loc.clone() } else { "${st.entry_name}#ref$rid" }
+                    w.state.assumed.push(thermite.Assumed { at: assumed_at, value: ans })
                 }
             }
         }
