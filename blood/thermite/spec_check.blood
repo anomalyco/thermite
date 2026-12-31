@@ -165,6 +165,11 @@ fn thermite.Checked.value(c: thermite.Checked, spec: thermite.Spec, value: jv.Js
         if joined && !text { out.push(thermite.Checked.wrong(c, path, spec, value)) }
         return
     }
+    if spec.kind is thermite.SpecKind.Asset {
+        let ok: bool = value.kind is jv.Kind.Obj && jv.Json.get(value, "$$asset").is_str() && thermite_only_keys(value, ["$$asset", "hash", "path"])
+        if !ok { out.push(thermite.Checked.wrong(c, path, spec, value)) }
+        return
+    }
     // An asset, or any other marker of the engine's: not a value a schema describes.
     if thermite.is_marker(value) { return }
     match spec.kind {
@@ -174,6 +179,7 @@ fn thermite.Checked.value(c: thermite.Checked, spec: thermite.Spec, value: jv.Js
         thermite.SpecKind.Str => { if !jv.Json.is_str(value) { out.push(thermite.Checked.wrong(c, path, spec, value)) } },
         thermite.SpecKind.Num => { if !jv.Json.is_num(value) { out.push(thermite.Checked.wrong(c, path, spec, value)) } },
         thermite.SpecKind.Bool => { if !jv.Json.is_bool(value) { out.push(thermite.Checked.wrong(c, path, spec, value)) } },
+        thermite.SpecKind.Asset => { out.push(thermite.Checked.wrong(c, path, spec, value)) },
         thermite.SpecKind.Enum => {
             let ok: bool = false
             if value.kind is jv.Kind.Str { for v in spec.values { if v == value.s { ok = true } } }

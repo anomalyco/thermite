@@ -166,10 +166,10 @@ pub struct Asset {
     pub hash: str
 }
 
-/// Encode an `Asset` as its wire JSON object `{"path", "hash"}`.
+/// Encode an `Asset` as its wire JSON marker `{"$asset": path, "hash": hash}`.
 pub fn Asset.to_wire(a: Asset) -> std.json.Value {
     json_obj([
-        ("path", json_str(a.path)),
+        ("$$asset", json_str(a.path)),
         ("hash", json_str(a.hash)),
     ])
 }

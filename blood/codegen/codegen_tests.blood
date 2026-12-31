@@ -167,3 +167,69 @@ test "lazy service filtering, options collision, by-union, secrets, and reads" {
     assert s.contains("pub fn find_secret(client: demo.Client, args: FindSecretArgs) -> Option<FindSecretResult> needs { tm.Plan } fails { tm.Wait, tm.PlanError }")
     assert s.contains("pub fn find_items(client: demo.Client) -> Vec<FindItemsResultItem> needs { tm.Plan } fails { tm.Wait, tm.PlanError }")
 }
+
+test "secret: allowed emits tm.Text for string/enum props, lists, maps, and nested objects" {
+    let manifest = r#"{ "name": "demo", "contract": 1, "config": {} }"#
+    let types = r#"{
+        "demo.app.Job": {
+            "props": {
+                "url": { "type": "string", "required": true, "secret": "allowed" },
+                "note": { "type": "string", "secret": "allowed" },
+                "plain": { "type": "string" },
+                "mode": { "type": { "enum": ["a", "b"] }, "secret": "allowed" },
+                "env": { "type": { "map": "string" }, "secret": "allowed" },
+                "passwords": { "type": { "list": "string" }, "secret": "allowed" },
+                "payload": { "type": "any", "secret": "allowed" },
+                "keyJwk": { "type": { "map": "any" }, "secret": "allowed" },
+                "count": { "type": "number", "secret": "allowed" },
+                "hook": {
+                    "type": {
+                        "object": {
+                            "target": { "type": "string", "required": true },
+                            "headers": { "map": "string" },
+                            "method": { "enum": ["POST", "DELETE"] },
+                            "label": { "type": "string", "secret": false },
+                            "token": { "type": "string", "secret": true },
+                            "timeout": "number"
+                        }
+                    },
+                    "secret": "allowed"
+                }
+            },
+            "outputs": {
+                "id": { "type": "string" }
+            }
+        },
+        "demo.app.getJob": {
+            "kind": "read",
+            "args": {
+                "filter": { "type": "string", "secret": "allowed" }
+            },
+            "result": { "object": { "id": "string" } }
+        }
+    }"#
+
+    let out = generate(manifest, types, Options { services: ["app"] })?
+    let s = out.files[1].content
+    assert s.contains("pub url: tm.Text\n")
+    assert s.contains("pub note: Option<tm.Text> = .None\n")
+    assert s.contains("pub plain: Option<tm.Ref<str>> = .None\n")
+    assert s.contains("pub mode: Option<tm.Text> = .None\n")
+    assert s.contains("pub env: Option<Vec<(str, tm.Text)>> = .None\n")
+    assert s.contains("pub passwords: Option<Vec<tm.Text>> = .None\n")
+    assert s.contains("pub payload: Option<std.json.Value> = .None\n")
+    assert s.contains("pub key_jwk: Option<Vec<(str, std.json.Value)>> = .None\n")
+    assert s.contains("pub count: Option<tm.Ref<f64>> = .None\n")
+    assert s.contains("pub target: tm.Text\n")
+    assert s.contains("pub headers: Option<Vec<(str, tm.Text)>> = .None\n")
+    assert s.contains("pub method: Option<tm.Text> = .None\n")
+    assert s.contains("pub label: Option<tm.Ref<str>> = .None\n")
+    assert s.contains("pub token: Option<tm.Secret> = .None\n")
+    assert s.contains("pub timeout: Option<tm.Ref<f64>> = .None\n")
+    assert s.contains("tm.Text.to_json(props.url)")
+    assert s.contains("tm.Text.to_json(__val)")
+    assert s.contains("tm.Text.to_json(__e)")
+    assert s.contains("tm.Text.to_json(__p.1)")
+    // Read args run at plan time and cannot take secret handles.
+    assert s.contains("pub filter: Option<str> = .None\n")
+}

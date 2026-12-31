@@ -3,7 +3,7 @@ namespace thermite;
 // The types a schema declares (D30): what a prop, an argument, an output or a read's result is made of. A spec is data
 // in a plugin's types.json:
 //
-// - "string", "number", "boolean" or "any";
+// - "string", "number", "boolean", "asset" or "any";
 // - { "enum": ["a", "b"] }: a string with one of these values;
 // - { "list": spec }: a list. "list" is a list of anything, and "string[]" a list of strings;
 // - { "map": spec }: values under names the program chooses. "object" is a map of anything;
@@ -27,7 +27,7 @@ enum thermite.SecretRule {
 
 /// What kind of type a spec is. A spec is a struct and not an enum so that a tree of them can be built in place.
 @derive(Copy)
-enum thermite.SpecKind { Any, Str, Num, Bool, Enum, List, Map, Object, Union }
+enum thermite.SpecKind { Any, Str, Num, Bool, Asset, Enum, List, Map, Object, Union }
 
 /// What says which form of a union a value has.
 @derive(Copy)
@@ -89,7 +89,7 @@ fn thermite.spec_map(move item: thermite.Spec) -> thermite.Spec {
     out
 }
 
-const thermite.SPEC_NAMES: str = "string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }"
+const thermite.SPEC_NAMES: str = "string, number, boolean, asset, any, { list }, { map }, { object }, { union } or { enum }"
 
 /// The rule as a schema writes it: true, false or "allowed" (Rust: `SecretRule::parse`).
 fn thermite.SecretRule.parse(raw: jv.Json) -> thermite.SecretRule fails { thermite.SpecError } {
@@ -166,6 +166,7 @@ fn thermite.Spec.parse(raw: jv.Json) -> thermite.Spec fails { thermite.SpecError
         if name == "string" { return thermite.spec_string() }
         if name == "number" { return thermite.spec_of(thermite.SpecKind.Num) }
         if name == "boolean" { return thermite.spec_of(thermite.SpecKind.Bool) }
+        if name == "asset" { return thermite.spec_of(thermite.SpecKind.Asset) }
         if name == "object" { return thermite.spec_map(thermite.spec_any()) }
         if name == "list" { return thermite.spec_list(thermite.spec_any()) }
         if name.ends_with("[]") {
@@ -296,6 +297,7 @@ fn thermite.Spec.json(s: thermite.Spec) -> jv.Json {
         thermite.SpecKind.Str => jv.s("string"),
         thermite.SpecKind.Num => jv.s("number"),
         thermite.SpecKind.Bool => jv.s("boolean"),
+        thermite.SpecKind.Asset => jv.s("asset"),
         thermite.SpecKind.Enum => {
             let out = jv.obj()
             jv.Json.set(mut out, "enum", jv.strs(s.values))
@@ -344,6 +346,7 @@ fn thermite.Spec.shape(s: thermite.Spec) -> jv.Json {
         thermite.SpecKind.Enum => jv.s("string"),
         thermite.SpecKind.Num => jv.s("number"),
         thermite.SpecKind.Bool => jv.s("boolean"),
+        thermite.SpecKind.Asset => jv.s("any"),
         thermite.SpecKind.List => {
             let out = jv.obj()
             jv.Json.set(mut out, "list", thermite.Spec.shape(s.item[0]))
@@ -371,6 +374,7 @@ fn thermite.Spec.described(s: thermite.Spec) -> str {
         thermite.SpecKind.Str => "a string",
         thermite.SpecKind.Num => "a number",
         thermite.SpecKind.Bool => "a boolean",
+        thermite.SpecKind.Asset => "an asset",
         thermite.SpecKind.Enum => "one of: ${std.text.join(s.values, ", ")}",
         thermite.SpecKind.List => {
             let item: thermite.Spec = s.item[0].clone()

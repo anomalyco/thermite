@@ -38,7 +38,7 @@ pub fn plan() needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanErro
         cf,
         "cache",
         name: .Some(tm.Ref"thorn-global-cache"),
-        code: .Some(tm.Plan.asset("./worker.mjs").to_wire()),
+        code: .Some(tm.Plan.asset("./worker.mjs")),
         compatibility_date: tm.Ref"2026-01-01",
         bindings: .Some([
             ("CACHE", .R2Bucket { bucket_name: bucket.name }),

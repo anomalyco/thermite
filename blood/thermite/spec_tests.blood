@@ -67,13 +67,13 @@ test "a spec reads back as it is written and the short names as what they mean" 
 
 test "a spec that doesn't parse says why as Rust does" {
     let cases: Vec<str> = [
-        "\"text\"", "\"\\\"text\\\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }\"",
+        "\"text\"", "\"\\\"text\\\" is not a type: a type is string, number, boolean, asset, any, { list }, { map }, { object }, { union } or { enum }\"",
         "{\"list\":\"string\",\"more\":1}", "\"a list type has no more\"",
         "{\"object\":{\"f\":{\"type\":\"string\",\"bogus\":1}}}", "\"f: a field says its type, required and secret, not bogus\"",
         "{\"union\":{\"x\":\"string\"},\"by\":\"k\"}", "\"x: the forms of a union with \\\"by\\\" are objects, so that each can hold the field k\"",
-        "{\"nothing\":1}", "\"{\\\"nothing\\\":1} is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }\"",
+        "{\"nothing\":1}", "\"{\\\"nothing\\\":1} is not a type: a type is string, number, boolean, asset, any, { list }, { map }, { object }, { union } or { enum }\"",
         "{\"object\":{\"f\":{\"type\":\"string\",\"secret\":\"no\"}}}", "\"f: secret is true, false or \\\"allowed\\\", not \\\"no\\\"\"",
-        "\"nope[]\"", "\"\\\"nope\\\" is not a type: a type is string, number, boolean, any, { list }, { map }, { object }, { union } or { enum }\"",
+        "\"nope[]\"", "\"\\\"nope\\\" is not a type: a type is string, number, boolean, asset, any, { list }, { map }, { object }, { union } or { enum }\"",
     ]
     let i: u64 = 0
     while i < cases.len() {
@@ -162,4 +162,20 @@ test "a handle goes where a field takes secrets and nowhere else" {
     assert spec_problems(environment, spec_j("{\"URL\":${url}}")?) == "E_SECRET_LEAK prop p.URL of x.T doesn't accept secrets, and it holds a handle"
     // A handle inside a value nothing describes is found too.
     assert spec_problems(thermite.spec_any(), spec_j("{\"deep\":[${handle}]}")?) == "E_SECRET_LEAK prop p of x.T doesn't accept secrets, and it holds a handle"
+}
+
+test "an asset spec parses, formats, and accepts only asset or pending markers" {
+    let a = spec_t("\"asset\"")?
+    assert jv.Json.write(thermite.Spec.json(a)) == "\"asset\""
+    assert jv.Json.write(thermite.Spec.shape(a)) == "\"any\""
+    assert thermite.Spec.described(a) == "an asset"
+    assert spec_problems(a, spec_j("{\"$$asset\":\"./fn\",\"hash\":\"sha256:0\"}")?) == ""
+    assert spec_problems(a, spec_j("{\"$$asset\":\"./fn\",\"hash\":\"sha256:0\",\"path\":\"./fn\"}")?) == ""
+    assert spec_problems(a, spec_j("{\"$$pending\":\"x.T:a.out\"}")?) == ""
+    assert spec_problems(a, spec_j("\"./fn\"")?) == "E_PROP_TYPE prop p of x.T takes an asset"
+    assert spec_problems(a, spec_j("{\"path\":\"./fn\",\"hash\":\"sha256:0\"}")?) == "E_PROP_TYPE prop p of x.T takes an asset"
+    assert spec_problems(a, spec_j("{\"$$asset\":\"./fn\",\"leak\":1}")?) == "E_PROP_TYPE prop p of x.T takes an asset"
+    assert spec_problems(a, spec_j("{\"$$sealed\":\"x\"}")?) == "E_PROP_TYPE prop p of x.T takes an asset"
+    assert spec_problems(a, spec_j("{\"$$join\":[\"a\",\"b\"]}")?) == "E_PROP_TYPE prop p of x.T takes an asset"
+    assert spec_problems(a, spec_j("{\"$$secret\":\"local:k\"}")?) == "E_SECRET_LEAK prop p of x.T doesn't accept secrets, and it holds a handle"
 }

@@ -11,6 +11,7 @@ priv enum InputMode {
 @derive(Copy, Eq)
 priv enum EncKind {
     Ref
+    Text
     Secret
     Asset
     Json
@@ -100,6 +101,7 @@ priv fn alloc_helper(mut ctx: EmitCtx, prefix: str) -> str {
 priv fn enc_expr(et: EncType, expr: str) -> str {
     match et.kind {
         .Ref => "tm.Ref.to_wire($expr)",
+        .Text => "tm.Text.to_json($expr)",
         .Secret => "tm.Secret.to_wire($expr)",
         .Asset => "tm.Asset.to_wire($expr)",
         .Json => "$expr.clone()",
@@ -171,7 +173,11 @@ priv fn resolve_input(
     }
     match spec.kind {
         .Str | .Enum => match mode {
-            .Prop => EncType { ty: "tm.Ref<str>", kind: .Ref, helper: "" },
+            .Prop => if secret is .Allowed {
+                EncType { ty: "tm.Text", kind: .Text, helper: "" }
+            } else {
+                EncType { ty: "tm.Ref<str>", kind: .Ref, helper: "" }
+            },
             .Arg => EncType { ty: "str", kind: .PlainStr, helper: "" },
         },
         .Bool => match mode {
