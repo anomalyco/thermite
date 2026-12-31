@@ -138,7 +138,7 @@ copy_blood_tree() {
     rel="${file#"$src_dir"/}"
     mkdir -p "$dst_dir/$(dirname "$rel")"
     cp "$file" "$dst_dir/$rel"
-  done < <(find "$src_dir" \( -name .blood -o -name .build -o -name target \) -prune -o -name '*.blood' ! -name '*_tests.blood' -type f -print)
+  done < <(find "$src_dir" \( -name .blood -o -name .build -o -name target -o -name tests \) -prune -o -name '*.blood' ! -name '*_tests.blood' -type f -print)
 }
 
 copy_blood_tree "$V4_ROOT/sdk" "$STAGE/sdk"

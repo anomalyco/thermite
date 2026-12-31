@@ -1,0 +1,1127 @@
+/// Pure-Blood Wasm fake of GitHub's API for `thermite plugin test`
+/// (port of `plugins/github/tests/fake.js`).
+namespace github.fake
+
+priv const USER: str = "thermite-fake"
+priv const ORG: str = "thermite-fake-org"
+priv const PUBLIC_KEY_ID: str = "3380204578043523366"
+priv const PUBLIC_KEY_B64: str = "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08="
+priv const SEALBYTES: u64 = 48u64
+
+priv const GENERATED_TYPES_JSON: str = r#"{
+  "github.actions.EnvironmentSecret": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/environments/{environment_name}/secrets/{secret_name}","read":"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets/public-key"},"listField":"secrets"},
+  "github.actions.EnvironmentVariable": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/environments/{environment_name}/variables","read":"GET /repos/{owner}/{repo}/environments/{environment_name}/variables/{name}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"name","idField":"name","named":true,"identity":null,"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"listField":"variables"},
+  "github.actions.HostedRunner": {"kind":"collection","ops":{"create":"POST /orgs/{org}/actions/hosted-runners","read":"GET /orgs/{org}/actions/hosted-runners/{hosted_runner_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"hosted_runner_id","idField":"id","named":false,"identity":["name"],"writeOnly":["image","size","enable_static_ip"],"secrets":[],"listField":"runners"},
+  "github.actions.OrganizationOidcSubjectClaimTemplate": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/actions/oidc/customization/sub","read":"GET /orgs/{org}/actions/oidc/customization/sub","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.OrganizationPermissions": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/actions/permissions","read":"GET /orgs/{org}/actions/permissions","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.OrganizationSecret": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/actions/secrets/{secret_name}","read":"GET /orgs/{org}/actions/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/actions/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids","encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /orgs/{org}/actions/secrets/public-key"},"listField":"secrets"},
+  "github.actions.OrganizationSecretRepositories": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/actions/secrets/{secret_name}/repositories","read":"GET /orgs/{org}/actions/secrets/{secret_name}/repositories","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids"],"secrets":[]},
+  "github.actions.OrganizationVariable": {"kind":"collection","ops":{"create":"POST /orgs/{org}/actions/variables","read":"GET /orgs/{org}/actions/variables/{name}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"name","idField":"name","named":true,"identity":null,"writeOnly":["selected_repository_ids"],"secrets":[],"stamps":["created_at","updated_at"],"listField":"variables"},
+  "github.actions.OrganizationVariableRepositories": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/actions/variables/{name}/repositories","read":"GET /orgs/{org}/actions/variables/{name}/repositories","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids"],"secrets":[]},
+  "github.actions.OrganizationWorkflowPermissions": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/actions/permissions/workflow","read":"GET /orgs/{org}/actions/permissions/workflow","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.RepositoryAccessLevel": {"kind":"setting","ops":{"create":"PUT /repos/{owner}/{repo}/actions/permissions/access","read":"GET /repos/{owner}/{repo}/actions/permissions/access","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.RepositoryOidcSubjectClaimTemplate": {"kind":"setting","ops":{"create":"PUT /repos/{owner}/{repo}/actions/oidc/customization/sub","read":"GET /repos/{owner}/{repo}/actions/oidc/customization/sub","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.RepositoryPermissions": {"kind":"setting","ops":{"create":"PUT /repos/{owner}/{repo}/actions/permissions","read":"GET /repos/{owner}/{repo}/actions/permissions","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.RepositoryWorkflowPermissions": {"kind":"setting","ops":{"create":"PUT /repos/{owner}/{repo}/actions/permissions/workflow","read":"GET /repos/{owner}/{repo}/actions/permissions/workflow","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.actions.RunnerGroup": {"kind":"collection","ops":{"create":"POST /orgs/{org}/actions/runner-groups","read":"GET /orgs/{org}/actions/runner-groups/{runner_group_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"runner_group_id","idField":"id","named":false,"identity":["name"],"writeOnly":["selected_repository_ids","runners"],"secrets":[],"listField":"runner_groups"},
+  "github.actions.Secret": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/actions/secrets/{secret_name}","read":"GET /repos/{owner}/{repo}/actions/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /repos/{owner}/{repo}/actions/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /repos/{owner}/{repo}/actions/secrets/public-key"},"listField":"secrets"},
+  "github.codespaces.OrganizationSecret": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/codespaces/secrets/{secret_name}","read":"GET /orgs/{org}/codespaces/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/codespaces/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids","encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /orgs/{org}/codespaces/secrets/public-key"},"listField":"secrets"},
+  "github.codespaces.OrganizationSecretRepositories": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/codespaces/secrets/{secret_name}/repositories","read":"GET /orgs/{org}/codespaces/secrets/{secret_name}/repositories","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids"],"secrets":[]},
+  "github.codespaces.Secret": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/codespaces/secrets/{secret_name}","read":"GET /repos/{owner}/{repo}/codespaces/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /repos/{owner}/{repo}/codespaces/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /repos/{owner}/{repo}/codespaces/secrets/public-key"},"listField":"secrets"},
+  "github.codespaces.UserSecret": {"kind":"upsert","ops":{"create":"PUT /user/codespaces/secrets/{secret_name}","read":"GET /user/codespaces/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /user/codespaces/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids","encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /user/codespaces/secrets/public-key"},"listField":"secrets"},
+  "github.dependabot.OrganizationSecret": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/dependabot/secrets/{secret_name}","read":"GET /orgs/{org}/dependabot/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/dependabot/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids","encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /orgs/{org}/dependabot/secrets/public-key"},"listField":"secrets"},
+  "github.dependabot.OrganizationSecretRepositories": {"kind":"setting","ops":{"create":"PUT /orgs/{org}/dependabot/secrets/{secret_name}/repositories","read":"GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["selected_repository_ids"],"secrets":[]},
+  "github.dependabot.Secret": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/dependabot/secrets/{secret_name}","read":"GET /repos/{owner}/{repo}/dependabot/secrets/{secret_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /repos/{owner}/{repo}/dependabot/secrets"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["encrypted_value","key_id"],"secrets":[],"stamps":["created_at","updated_at"],"sealed":{"field":"encrypted_value","key":"GET /repos/{owner}/{repo}/dependabot/secrets/public-key"},"listField":"secrets"},
+  "github.issues.Issue": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/issues","read":"GET /repos/{owner}/{repo}/issues/{issue_number}","update":"PATCH ~","delete":"PATCH ~","list":"GET ^"},"own":"issue_number","idField":"number","named":false,"identity":null,"writeOnly":["parent_issue_id"],"secrets":[],"stamps":["created_at","updated_at"],"fills":{"state":"open"},"deleteBody":{"state":"closed"}},
+  "github.issues.Milestone": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/milestones","read":"GET /repos/{owner}/{repo}/milestones/{milestone_number}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"milestone_number","idField":"number","named":false,"identity":["title"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"]},
+  "github.orgs.Block": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/blocks/{username}","read":"GET /orgs/{org}/blocks/{username}","delete":"DELETE ~","list":"GET /orgs/{org}/blocks"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.orgs.CustomProperty": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/properties/schema/{custom_property_name}","read":"GET /orgs/{org}/properties/schema/{custom_property_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/properties/schema"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.orgs.Membership": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/memberships/{username}","read":"GET /orgs/{org}/memberships/{username}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/members"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.orgs.Ruleset": {"kind":"collection","ops":{"create":"POST /orgs/{org}/rulesets","read":"GET /orgs/{org}/rulesets/{ruleset_id}","update":"PUT ~","delete":"DELETE ~","list":"GET ^"},"own":"ruleset_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"]},
+  "github.orgs.Settings": {"kind":"setting","ops":{"create":"PATCH /orgs/{org}","read":"GET /orgs/{org}","update":"PATCH ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"]},
+  "github.orgs.Webhook": {"kind":"collection","ops":{"create":"POST /orgs/{org}/hooks","read":"GET /orgs/{org}/hooks/{hook_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"hook_id","idField":"id","named":false,"identity":["config.url"],"writeOnly":[],"secrets":[],"stamps":["updated_at","created_at"]},
+  "github.pulls.PullRequest": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/pulls","read":"GET /repos/{owner}/{repo}/pulls/{pull_number}","update":"PATCH ~","delete":"PATCH ~","list":"GET ^"},"own":"pull_number","idField":"number","named":false,"identity":["title"],"writeOnly":["head_repo","issue"],"secrets":[],"stamps":["created_at","updated_at"],"fills":{"state":"open"},"deleteBody":{"state":"closed"}},
+  "github.repos.AutolinkReference": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/autolinks","read":"GET /repos/{owner}/{repo}/autolinks/{autolink_id}","delete":"DELETE ~","list":"GET ^"},"own":"autolink_id","idField":"id","named":false,"identity":["key_prefix"],"writeOnly":[],"secrets":[],"stamps":["updated_at"]},
+  "github.repos.BranchProtection": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/branches/{branch}/protection","read":"GET /repos/{owner}/{repo}/branches/{branch}/protection","update":"PUT ~","delete":"DELETE ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.Collaborator": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/collaborators/{username}","read":"GET /repos/{owner}/{repo}/collaborators/{username}","update":"PUT ~","delete":"DELETE ~","list":"GET /repos/{owner}/{repo}/collaborators"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.CustomProperty": {"kind":"setting","ops":{"create":"PATCH /repos/{owner}/{repo}/properties/values","read":"GET /repos/{owner}/{repo}/properties/values","update":"PATCH ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.DependabotSecurityUpdates": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/automated-security-fixes","read":"GET /repos/{owner}/{repo}/automated-security-fixes","delete":"DELETE ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.DeployKey": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/keys","read":"GET /repos/{owner}/{repo}/keys/{key_id}","delete":"DELETE ~","list":"GET ^"},"own":"key_id","idField":"id","named":false,"identity":["title"],"writeOnly":[],"secrets":[],"stamps":["created_at"]},
+  "github.repos.Environment": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/environments/{environment_name}","read":"GET /repos/{owner}/{repo}/environments/{environment_name}","update":"PUT ~","delete":"DELETE ~","list":"GET /repos/{owner}/{repo}/environments"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["wait_timer","prevent_self_review","reviewers"],"secrets":[],"stamps":["created_at","updated_at"],"fills":{"name":"{environment_name}"},"listField":"environments"},
+  "github.repos.EnvironmentDeploymentPolicy": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies","read":"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies/{branch_policy_id}","update":"PUT ~","delete":"DELETE ~","list":"GET ^"},"own":"branch_policy_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"listField":"branch_policies"},
+  "github.repos.Pages": {"kind":"upsert","ops":{"create":"POST /repos/{owner}/{repo}/pages","read":"GET /repos/{owner}/{repo}/pages","update":"PUT ~","delete":"DELETE ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.Release": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/releases","read":"GET /repos/{owner}/{repo}/releases/{release_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"release_id","idField":"id","named":false,"identity":["tag_name"],"writeOnly":["discussion_category_name","generate_release_notes","make_latest"],"secrets":[],"stamps":["created_at","updated_at"]},
+  "github.repos.Ruleset": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/rulesets","read":"GET /repos/{owner}/{repo}/rulesets/{ruleset_id}","update":"PUT ~","delete":"DELETE ~","list":"GET ^"},"own":"ruleset_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"]},
+  "github.repos.Topics": {"kind":"setting","ops":{"create":"PUT /repos/{owner}/{repo}/topics","read":"GET /repos/{owner}/{repo}/topics","update":"PUT ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.VulnerabilityAlerts": {"kind":"upsert","ops":{"create":"PUT /repos/{owner}/{repo}/vulnerability-alerts","read":"GET /repos/{owner}/{repo}/vulnerability-alerts","delete":"DELETE ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.repos.Webhook": {"kind":"collection","ops":{"create":"POST /repos/{owner}/{repo}/hooks","read":"GET /repos/{owner}/{repo}/hooks/{hook_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"hook_id","idField":"id","named":false,"identity":["config.url"],"writeOnly":[],"secrets":[],"stamps":["updated_at","created_at"]},
+  "github.teams.Membership": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/teams/{team_slug}/memberships/{username}","read":"GET /orgs/{org}/teams/{team_slug}/memberships/{username}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/teams/{team_slug}/members"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[]},
+  "github.teams.Repository": {"kind":"upsert","ops":{"create":"PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}","read":"GET /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}","update":"PUT ~","delete":"DELETE ~","list":"GET /orgs/{org}/teams/{team_slug}/repos"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["permission"],"secrets":[],"stamps":["created_at","updated_at"]},
+  "github.teams.Team": {"kind":"collection","ops":{"create":"POST /orgs/{org}/teams","read":"GET /orgs/{org}/teams/{team_slug}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"team_slug","idField":"slug","named":false,"identity":["name"],"writeOnly":["maintainers","repo_names","parent_team_id","parent_team_slug"],"secrets":[],"stamps":["created_at","updated_at"],"fills":{"slug":"{name}"}},
+  "github.users.GpgKey": {"kind":"collection","ops":{"create":"POST /user/gpg_keys","read":"GET /user/gpg_keys/{gpg_key_id}","delete":"DELETE ~","list":"GET ^"},"own":"gpg_key_id","idField":"id","named":false,"identity":["name"],"writeOnly":["armored_public_key"],"secrets":[],"stamps":["created_at"]},
+  "github.users.SshKey": {"kind":"collection","ops":{"create":"POST /user/keys","read":"GET /user/keys/{key_id}","delete":"DELETE ~","list":"GET ^"},"own":"key_id","idField":"id","named":false,"identity":["title"],"writeOnly":[],"secrets":[],"stamps":["created_at"]}
+}"#
+
+priv fn answer(status: u64, body: std.json.Value, state: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("status", tm.json_u64(status)),
+        ("body", body.clone()),
+        ("state", state.clone()),
+    ])
+}
+
+priv fn missing(state: std.json.Value) -> std.json.Value {
+    answer(404u64, tm.json_obj([("message", tm.json_str("Not Found"))]), state)
+}
+
+priv fn invalid(state: std.json.Value, resource: str, code: str, message: str) -> std.json.Value {
+    let err = tm.json_obj([
+        ("resource", tm.json_str(resource)),
+        ("code", tm.json_str(code)),
+        ("message", tm.json_str(message)),
+    ])
+    answer(422u64, tm.json_obj([
+        ("message", tm.json_str("Validation Failed")),
+        ("errors", tm.json_list([err])),
+    ]), state)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    let d = std.enc.HEX_VALUES[b.to_u64()]
+    if d < 16u8 { .Some(d) } else { .None }
+}
+
+priv fn decode_uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == '%' && i + 3u64 <= s.len {
+            match (hex_val(s.byte(i + 1u64)), hex_val(s.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                },
+                _ => (),
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.text.with_capacity(s.len)
+    for i in 0u64..s.len {
+        out.push_byte(std.text.ascii_upper(s.byte(i)))
+    }
+    out
+}
+
+priv fn obj_or_empty(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => if x.is_object() { x.clone() } else { tm.kit.empty_obj() },
+        .None => tm.kit.empty_obj(),
+    }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..t.len {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_u64_val(v: Option<std.json.Value>, fallback: u64) -> u64 {
+    match v {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n,
+            .None => match x.as_str() {
+                .Some(s) => parse_u64_str(s) ?? fallback,
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn owner_of(login: str) -> Option<(str, u64, str)> {
+    let low = tm.kit.ascii_lower(login)
+    if low == USER { return .Some((USER.clone(), 1u64, "User")) }
+    if low == ORG { return .Some((ORG.clone(), 2u64, "Organization")) }
+    .None
+}
+
+priv fn owner_json(o: (str, u64, str)) -> std.json.Value {
+    tm.json_obj([
+        ("login", tm.json_str(o.0)),
+        ("id", tm.json_u64(o.1)),
+        ("type", tm.json_str(o.2)),
+    ])
+}
+
+priv fn key_of(owner: str, name: str) -> str { "$owner/$name" }
+
+priv fn addresses(owner: str, name: str) -> std.json.Value {
+    tm.json_obj([
+        ("name", tm.json_str(name)),
+        ("full_name", tm.json_str("$owner/$name")),
+        ("html_url", tm.json_str("https://github.com/$owner/$name")),
+        ("clone_url", tm.json_str("https://github.com/$owner/$name.git")),
+        ("ssh_url", tm.json_str("git@github.com:$owner/$name.git")),
+    ])
+}
+
+priv fn repository(id: u64, owner: str, name: str, body: std.json.Value) -> std.json.Value {
+    let defaults = tm.json_obj([
+        ("allow_merge_commit", tm.json_bool(true)),
+        ("allow_squash_merge", tm.json_bool(true)),
+        ("allow_rebase_merge", tm.json_bool(true)),
+        ("allow_auto_merge", tm.json_bool(false)),
+        ("allow_update_branch", tm.json_bool(false)),
+        ("allow_forking", tm.json_bool(false)),
+        ("squash_merge_commit_title", tm.json_str("COMMIT_OR_PR_TITLE")),
+        ("squash_merge_commit_message", tm.json_str("COMMIT_MESSAGES")),
+        ("merge_commit_title", tm.json_str("MERGE_MESSAGE")),
+        ("merge_commit_message", tm.json_str("PR_TITLE")),
+        ("has_discussions", tm.json_bool(false)),
+        ("is_template", tm.json_bool(false)),
+        ("web_commit_signoff_required", tm.json_bool(false)),
+    ])
+    let owner_type = match owner_of(owner) { .Some(o) => o.2, .None => "User" }
+    let is_priv = tm.json_get_bool(body, "private") == .Some(true)
+    let base = tm.kit.merge(defaults, body)
+    let over = tm.json_obj([
+        ("id", tm.json_u64(id)),
+        ("node_id", tm.json_str("R_$id")),
+        ("owner", tm.json_obj([("login", tm.json_str(owner)), ("type", tm.json_str(owner_type))])),
+        ("private", tm.json_bool(is_priv)),
+        ("visibility", tm.json_str(if is_priv { "private" } else { "public" })),
+        ("description", tm.kit.get_nonnull(body, "description") ?? tm.json_null()),
+        ("homepage", tm.kit.get_nonnull(body, "homepage") ?? tm.json_null()),
+        ("has_issues", tm.kit.get_nonnull(body, "has_issues") ?? tm.json_bool(true)),
+        ("has_wiki", tm.kit.get_nonnull(body, "has_wiki") ?? tm.json_bool(true)),
+        ("has_projects", tm.kit.get_nonnull(body, "has_projects") ?? tm.json_bool(true)),
+        ("delete_branch_on_merge", tm.kit.get_nonnull(body, "delete_branch_on_merge") ?? tm.json_bool(false)),
+        ("archived", tm.json_bool(false)),
+        ("topics", tm.kit.empty_list()),
+        ("default_branch", tm.json_str("main")),
+        ("created_at", tm.json_str("2026-12-07T00:00:00Z")),
+    ])
+    tm.kit.merge(tm.kit.merge(base, addresses(owner, name)), over)
+}
+
+priv fn inside_of(state: std.json.Value, key: str) -> std.json.Value {
+    let all = obj_or_empty(tm.kit.get_nonnull(state, "inside"))
+    match tm.kit.get_nonnull(all, key) {
+        .Some(v) => if v.is_object() { v } else { empty_inside() },
+        .None => empty_inside(),
+    }
+}
+
+priv fn empty_inside() -> std.json.Value {
+    tm.json_obj([
+        ("labels", tm.kit.empty_obj()),
+        ("files", tm.kit.empty_obj()),
+        ("variables", tm.kit.empty_obj()),
+    ])
+}
+
+priv fn keep_inside(state: std.json.Value, key: str, held_val: std.json.Value) -> std.json.Value {
+    let all = obj_or_empty(tm.kit.get_nonnull(state, "inside"))
+    tm.kit.set(state, "inside", tm.kit.set(all, key, held_val))
+}
+
+priv fn generated_of(state: std.json.Value, key: str, rename: Option<str>) -> std.json.Value {
+    let gen = obj_or_empty(tm.kit.get_nonnull(state, "generated"))
+    let out = std.json.object()
+    let prefix = "$key/"
+    for pair in tm.kit.entries(gen) {
+        let bucket = std.json.object()
+        for item in tm.kit.entries(pair.1) {
+            let at = item.0
+            let its = at == key || at.starts_with(prefix)
+            if !its {
+                bucket.push(at, item.1)
+            } else if rename is .Some(to) {
+                let tail = at[key.len..at.len].clone()
+                bucket.push("$to$tail", item.1)
+            }
+        }
+        out.push(pair.0, bucket.finish())
+    }
+    out.finish()
+}
+
+priv fn shown_file(repo: std.json.Value, name: str, path: str, file: std.json.Value) -> std.json.Value {
+    let html_url = tm.json_get_str(repo, "html_url") ?? ""
+    tm.json_obj([
+        ("type", tm.json_str("file")),
+        ("encoding", tm.json_str("base64")),
+        ("name", tm.json_str(name)),
+        ("path", tm.json_str(path)),
+        ("sha", tm.kit.get(file, "sha") ?? tm.json_null()),
+        ("content", tm.kit.get(file, "content") ?? tm.json_null()),
+        ("html_url", tm.json_str("$html_url/blob/main/$path")),
+    ])
+}
+
+priv fn held_repo(request: std.json.Value, state: std.json.Value, repo: std.json.Value, rest: [str]) -> Option<std.json.Value> {
+    let method = tm.json_get_str(request, "method") ?? ""
+    let body = obj_or_empty(tm.kit.get_nonnull(request, "body"))
+    let owner_login = tm.kit.str_at(repo, "owner.login") ?? ""
+    let repo_name = tm.json_get_str(repo, "name") ?? ""
+    let full_name = tm.json_get_str(repo, "full_name") ?? "$owner_login/$repo_name"
+    let key = key_of(owner_login, repo_name)
+    let all = inside_of(state, key)
+    let next = (tm.json_get_u64(state, "next") ?? 0u64) + 1u64
+
+    if rest[0] == "topics" && rest.len() == 1u64 {
+        if method == "GET" {
+            let names = tm.kit.get_nonnull(repo, "topics") ?? tm.kit.empty_list()
+            return .Some(answer(200u64, tm.json_obj([("names", names)]), state))
+        }
+        if method == "PUT" {
+            let names = tm.kit.get_nonnull(body, "names") ?? tm.kit.empty_list()
+            let repos = obj_or_empty(tm.kit.get_nonnull(state, "repos"))
+            let updated_repo = tm.kit.set(repo, "topics", names.clone())
+            return .Some(answer(200u64, tm.json_obj([("names", names)]), tm.kit.set(state, "repos", tm.kit.set(repos, key, updated_repo))))
+        }
+    }
+
+    if rest[0] == "labels" {
+        let labels = obj_or_empty(tm.kit.get_nonnull(all, "labels"))
+        let name_opt: Option<str> = if rest.len() >= 2u64 { .Some(rest[1].clone()) } else { .None }
+        if method == "GET" && name_opt.is_none() {
+            let vals: Vec<std.json.Value> = []
+            for p in tm.kit.entries(labels) { vals.push(p.1.clone()) }
+            return .Some(answer(200u64, tm.json_list(vals), state))
+        }
+        if method == "POST" && name_opt.is_none() {
+            let bname = tm.json_get_str(body, "name") ?? ""
+            if tm.kit.has(labels, bname) {
+                return .Some(invalid(state, "Label", "already_exists", "name already exists"))
+            }
+            let made_lbl = tm.json_obj([
+                ("id", tm.json_u64(next)),
+                ("node_id", tm.json_str("L_$next")),
+                ("url", tm.json_str("https://api.github.com/repos/$full_name/labels/$bname")),
+                ("name", tm.json_str(bname)),
+                ("color", tm.kit.get(body, "color") ?? tm.json_null()),
+                ("description", tm.kit.get_nonnull(body, "description") ?? tm.json_null()),
+                ("default", tm.json_bool(false)),
+            ])
+            let next_all = tm.kit.set(all, "labels", tm.kit.set(labels, bname, made_lbl.clone()))
+            let next_state = tm.kit.set(keep_inside(state, key, next_all), "next", tm.json_u64(next))
+            return .Some(answer(201u64, made_lbl, next_state))
+        }
+        let .Some(name) = name_opt else { return .Some(missing(state)) }
+        let .Some(found) = tm.kit.get(labels, name) else { return .Some(missing(state)) }
+        if method == "GET" { return .Some(answer(200u64, found, state)) }
+        if method == "DELETE" {
+            let next_all = tm.kit.set(all, "labels", tm.kit.without(labels, name))
+            return .Some(answer(204u64, tm.json_null(), keep_inside(state, key, next_all)))
+        }
+        if method == "PATCH" {
+            let renamed = tm.json_get_str(body, "new_name") ?? name.clone()
+            let color = tm.kit.get_nonnull(body, "color") ?? (tm.kit.get(found, "color") ?? tm.json_null())
+            let desc = tm.kit.get_nonnull(body, "description") ?? (tm.kit.get(found, "description") ?? tm.json_null())
+            let made_lbl = tm.kit.merge(found, tm.json_obj([
+                ("name", tm.json_str(renamed)),
+                ("url", tm.json_str("https://api.github.com/repos/$full_name/labels/$renamed")),
+                ("color", color),
+                ("description", desc),
+            ]))
+            let next_labels = tm.kit.set(tm.kit.without(labels, name), renamed, made_lbl.clone())
+            return .Some(answer(200u64, made_lbl, keep_inside(state, key, tm.kit.set(all, "labels", next_labels))))
+        }
+    }
+
+    if rest[0] == "contents" && rest.len() > 1u64 {
+        let files = obj_or_empty(tm.kit.get_nonnull(all, "files"))
+        let tail: Vec<str> = []
+        for i in 1u64..rest.len() { tail.push(rest[i].clone()) }
+        let path = std.text.join(tail, "/")
+        let fname = rest[rest.len() - 1u64]
+        let found = tm.kit.get(files, path)
+        if method == "GET" {
+            return match found {
+                .Some(f) => .Some(answer(200u64, shown_file(repo, fname, path, f), state)),
+                .None => .Some(missing(state)),
+            }
+        }
+        if method == "PUT" {
+            let body_sha = tm.kit.get(body, "sha")
+            if found is .Some(f) {
+                let fsha = tm.kit.get(f, "sha")
+                if !tm.kit.opt_eq(body_sha, fsha) {
+                    let got = match tm.kit.get_nonnull(body, "sha") { .Some(v) => tm.kit.as_text(v), .None => "no sha" }
+                    return .Some(answer(409u64, tm.json_obj([("message", tm.json_str("$path does not match $got"))]), state))
+                }
+            } else if body_sha.is_some() {
+                return .Some(missing(state))
+            }
+            let made_f = tm.json_obj([
+                ("sha", tm.json_str("blob$next")),
+                ("content", tm.kit.get(body, "content") ?? tm.json_null()),
+            ])
+            let next_all = tm.kit.set(all, "files", tm.kit.set(files, path, made_f.clone()))
+            let after = tm.kit.set(keep_inside(state, key, next_all), "next", tm.json_u64(next))
+            let status = if found.is_none() { 201u64 } else { 200u64 }
+            let commit = tm.json_obj([
+                ("sha", tm.json_str("commit$next")),
+                ("message", tm.kit.get(body, "message") ?? tm.json_null()),
+            ])
+            return .Some(answer(status, tm.json_obj([("content", shown_file(repo, fname, path, made_f)), ("commit", commit)]), after))
+        }
+        if method == "DELETE" {
+            let .Some(f) = found else { return .Some(missing(state)) }
+            let body_sha = tm.kit.get(body, "sha")
+            if !tm.kit.opt_eq(body_sha, tm.kit.get(f, "sha")) {
+                let got = match body_sha { .Some(v) => tm.kit.as_text(v), .None => "undefined" }
+                return .Some(answer(409u64, tm.json_obj([("message", tm.json_str("$path does not match $got"))]), state))
+            }
+            let next_all = tm.kit.set(all, "files", tm.kit.without(files, path))
+            let after = tm.kit.set(keep_inside(state, key, next_all), "next", tm.json_u64(next))
+            return .Some(answer(200u64, tm.json_obj([
+                ("content", tm.json_null()),
+                ("commit", tm.json_obj([("sha", tm.json_str("commit$next"))])),
+            ]), after))
+        }
+    }
+
+    if rest[0] == "actions" && rest.len() >= 2u64 && rest[1] == "variables" && rest.len() <= 3u64 {
+        let vars = obj_or_empty(tm.kit.get_nonnull(all, "variables"))
+        let name_opt: Option<str> = if rest.len() == 3u64 { .Some(ascii_upper(rest[2])) } else { .None }
+        if method == "GET" && name_opt.is_none() {
+            let vals: Vec<std.json.Value> = []
+            for p in tm.kit.entries(vars) { vals.push(p.1.clone()) }
+            let count = vals.len()
+            return .Some(answer(200u64, tm.json_obj([("total_count", tm.json_u64(count)), ("variables", tm.json_list(vals))]), state))
+        }
+        if method == "POST" && name_opt.is_none() {
+            let vname = ascii_upper(match tm.kit.get(body, "name") { .Some(v) => tm.kit.as_text(v), .None => "" })
+            if tm.kit.has(vars, vname) {
+                return .Some(answer(409u64, tm.json_obj([("message", tm.json_str("Already exists - Variable already exists"))]), state))
+            }
+            let made_v = tm.json_obj([
+                ("name", tm.json_str(vname)),
+                ("value", tm.kit.get(body, "value") ?? tm.json_null()),
+                ("created_at", tm.json_str("2026-12-07T00:00:00Z")),
+                ("updated_at", tm.json_str("2026-12-07T00:00:00Z")),
+            ])
+            let next_all = tm.kit.set(all, "variables", tm.kit.set(vars, vname, made_v))
+            return .Some(answer(201u64, tm.kit.empty_obj(), keep_inside(state, key, next_all)))
+        }
+        let .Some(name) = name_opt else { return .Some(missing(state)) }
+        let .Some(found) = tm.kit.get(vars, name) else { return .Some(missing(state)) }
+        if method == "GET" { return .Some(answer(200u64, found, state)) }
+        if method == "DELETE" {
+            return .Some(answer(204u64, tm.json_null(), keep_inside(state, key, tm.kit.set(all, "variables", tm.kit.without(vars, name)))))
+        }
+        if method == "PATCH" {
+            let val = tm.kit.get_nonnull(body, "value") ?? (tm.kit.get(found, "value") ?? tm.json_null())
+            let made_v = tm.kit.merge(found, tm.json_obj([
+                ("value", val),
+                ("updated_at", tm.json_str("2026-12-07T00:00:01Z")),
+            ]))
+            return .Some(answer(204u64, tm.json_null(), keep_inside(state, key, tm.kit.set(all, "variables", tm.kit.set(vars, name, made_v)))))
+        }
+    }
+    .None
+}
+
+priv fn repository_at(request: std.json.Value, state: std.json.Value, repo: std.json.Value, rest: [str]) -> std.json.Value {
+    let owner_login = tm.kit.str_at(repo, "owner.login") ?? ""
+    let repo_name = tm.json_get_str(repo, "name") ?? ""
+    if rest.len() > 0u64 {
+        if held_repo(request, state, repo, rest) is .Some(r) { return r }
+        let full_parts: Vec<str> = ["repos", owner_login, repo_name]
+        for i in 0u64..rest.len() { full_parts.push(rest[i].clone()) }
+        if generated(request, state, full_parts) is .Some(r) { return r }
+        return missing(state)
+    }
+    let method = tm.json_get_str(request, "method") ?? ""
+    let body = obj_or_empty(tm.kit.get_nonnull(request, "body"))
+    let repos = obj_or_empty(tm.kit.get_nonnull(state, "repos"))
+    let was = obj_or_empty(tm.kit.get_nonnull(state, "was"))
+    let key = key_of(owner_login, repo_name)
+    let repo_id = tm.kit.get(repo, "id") ?? tm.json_null()
+    if method == "GET" { return answer(200u64, repo, state) }
+    if method == "DELETE" {
+        let names = std.json.object()
+        for p in tm.kit.entries(was) {
+            if !tm.kit.eq(p.1, repo_id) { names.push(p.0, p.1) }
+        }
+        let inside_all = obj_or_empty(tm.kit.get_nonnull(state, "inside"))
+        let next_state = tm.kit.set(state, "repos", tm.kit.without(repos, key))
+        next_state = tm.kit.set(next_state, "inside", tm.kit.without(inside_all, key))
+        next_state = tm.kit.set(next_state, "was", names.finish())
+        next_state = tm.kit.set(next_state, "generated", generated_of(state, key, .None))
+        return answer(204u64, tm.json_null(), next_state)
+    }
+    if method == "PATCH" {
+        let is_archived = tm.json_get_bool(repo, "archived") == .Some(true)
+        if is_archived && tm.json_get_bool(body, "archived") != .Some(false) {
+            return answer(403u64, tm.json_obj([("message", tm.json_str("Repository was archived so is read-only."))]), state)
+        }
+        let name = tm.json_get_str(body, "name") ?? repo_name.clone()
+        let renamed = key_of(owner_login, name)
+        if name != repo_name && tm.kit.has(repos, renamed) {
+            return invalid(state, "Repository", "custom", "name already exists on this account")
+        }
+        let owner_val = tm.kit.get(repo, "owner") ?? tm.kit.empty_obj()
+        let made_r = tm.kit.merge(tm.kit.merge(repo, body), addresses(owner_login, name))
+        made_r = tm.kit.set(made_r, "owner", owner_val)
+        let all = obj_or_empty(tm.kit.get_nonnull(state, "inside"))
+        let moved = tm.kit.without(all, key)
+        if tm.kit.get(all, key) is .Some(prev) {
+            moved = tm.kit.set(moved, renamed, prev)
+        }
+        let names = if name == repo_name {
+            was
+        } else {
+            tm.kit.set(tm.kit.without(was, renamed), key, repo_id)
+        }
+        let next_state = tm.kit.set(state, "repos", tm.kit.set(tm.kit.without(repos, key), renamed, made_r.clone()))
+        next_state = tm.kit.set(next_state, "inside", moved)
+        next_state = tm.kit.set(next_state, "was", names)
+        if name != repo_name {
+            next_state = tm.kit.set(next_state, "generated", generated_of(state, key, .Some(renamed)))
+        }
+        return answer(200u64, made_r, next_state)
+    }
+    missing(state)
+}
+
+priv fn sent_on(request: std.json.Value, state: std.json.Value, id: std.json.Value, rest: [str]) -> std.json.Value {
+    let query_obj = obj_or_empty(tm.kit.get_nonnull(request, "query"))
+    let qparts: Vec<str> = []
+    for p in tm.kit.entries(query_obj) {
+        qparts.push("${tm.kit.encode_uri_component(p.0)}=${tm.kit.encode_uri_component(tm.kit.as_text(p.1))}")
+    }
+    let query = std.text.join(qparts, "&")
+    let headers = obj_or_empty(tm.kit.get_nonnull(request, "headers"))
+    let host = tm.json_get_str(headers, "host") ?? ""
+    let location = "http://$host/repositories/${tm.kit.as_text(id)}"
+    for i in 0u64..rest.len() {
+        location.push("/${tm.kit.encode_uri_component(rest[i])}")
+    }
+    if query.len > 0u64 { location.push("?$query") }
+    let method = tm.json_get_str(request, "method") ?? ""
+    let status = if method == "GET" { 301u64 } else { 307u64 }
+    tm.json_obj([
+        ("status", tm.json_u64(status)),
+        ("headers", tm.json_obj([("location", tm.json_str(location))])),
+        ("body", tm.json_obj([
+            ("message", tm.json_str("Moved Permanently")),
+            ("url", tm.json_str(location)),
+        ])),
+        ("state", state.clone()),
+    ])
+}
+
+priv fn made_repo(state: std.json.Value, owner: str, body: std.json.Value) -> std.json.Value {
+    let repos = obj_or_empty(tm.kit.get_nonnull(state, "repos"))
+    let bname = tm.json_get_str(body, "name") ?? ""
+    let key = key_of(owner, bname)
+    if tm.kit.has(repos, key) {
+        return invalid(state, "Repository", "custom", "name already exists on this account")
+    }
+    let next = (tm.json_get_u64(state, "next") ?? 0u64) + 1u64
+    let repo = repository(next, owner, bname, body)
+    let was = obj_or_empty(tm.kit.get_nonnull(state, "was"))
+    let next_state = tm.kit.set(state, "next", tm.json_u64(next))
+    next_state = tm.kit.set(next_state, "repos", tm.kit.set(repos, key, repo.clone()))
+    next_state = tm.kit.set(next_state, "was", tm.kit.without(was, key))
+    answer(201u64, repo, next_state)
+}
+
+pub fn handle(request: std.json.Value, held_state: std.json.Value) -> std.json.Value {
+    let state = if held_state.is_object() { held_state.clone() } else { tm.kit.empty_obj() }
+    let headers = obj_or_empty(tm.kit.get_nonnull(request, "headers"))
+    let auth = match tm.kit.get_nonnull(headers, "authorization") {
+        .Some(v) => tm.kit.as_text(v),
+        .None => "",
+    }
+    if !auth.starts_with("Bearer ") {
+        return answer(401u64, tm.json_obj([("message", tm.json_str("Requires authentication"))]), state)
+    }
+    let method = tm.json_get_str(request, "method") ?? ""
+    let path = tm.json_get_str(request, "path") ?? ""
+    let parts: Vec<str> = []
+    for p in std.text.split(path, "/") {
+        if p.len > 0u64 { parts.push(decode_uri_component(p)) }
+    }
+    let body = obj_or_empty(tm.kit.get_nonnull(request, "body"))
+    let repos = obj_or_empty(tm.kit.get_nonnull(state, "repos"))
+
+    if method == "GET" && path == "/user" {
+        return answer(200u64, tm.json_obj([
+            ("login", tm.json_str(USER)),
+            ("id", tm.json_u64(1u64)),
+            ("name", tm.json_str("Thermite's fake")),
+            ("type", tm.json_str("User")),
+            ("html_url", tm.json_str("https://github.com/$USER")),
+        ]), state)
+    }
+    if method == "GET" && parts.len() == 2u64 && parts[0] == "users" {
+        return match owner_of(parts[1]) {
+            .Some(o) => answer(200u64, owner_json(o), state),
+            .None => missing(state),
+        }
+    }
+    if method == "GET" && parts.len() == 4u64 && parts[0] == "user" && parts[1] == "memberships" && parts[2] == "orgs" {
+        let is_org = match owner_of(parts[3]) { .Some(o) => o.2 == "Organization", .None => false }
+        if !is_org { return missing(state) }
+        return answer(200u64, tm.json_obj([
+            ("state", tm.json_str("active")),
+            ("role", tm.json_str("admin")),
+            ("organization", tm.json_obj([("login", tm.json_str(ORG)), ("id", tm.json_u64(2u64))])),
+            ("user", tm.json_obj([("login", tm.json_str(USER)), ("id", tm.json_u64(1u64))])),
+        ]), state)
+    }
+    if method == "POST" && path == "/user/repos" { return made_repo(state, USER, body) }
+    if method == "POST" && parts.len() == 3u64 && parts[0] == "orgs" && parts[2] == "repos" {
+        let is_org = match owner_of(parts[1]) { .Some(o) => o.2 == "Organization", .None => false }
+        return if is_org { made_repo(state, ORG, body) } else { missing(state) }
+    }
+    if parts.len() >= 3u64 && parts[0] == "repos" {
+        if owner_of(parts[1]) is .Some(o) {
+            let owner = o.0
+            let rest: Vec<str> = []
+            for i in 3u64..parts.len() { rest.push(parts[i].clone()) }
+            let key = key_of(owner, parts[2])
+            if tm.kit.get(repos, key) is .Some(repo) {
+                return repository_at(request, state, repo, rest)
+            }
+            let was = obj_or_empty(tm.kit.get_nonnull(state, "was"))
+            return match tm.kit.get(was, key) {
+                .Some(id) => sent_on(request, state, id, rest),
+                .None => missing(state),
+            }
+        }
+    }
+    if parts.len() >= 2u64 && parts[0] == "repositories" {
+        let rest: Vec<str> = []
+        for i in 2u64..parts.len() { rest.push(parts[i].clone()) }
+        for p in tm.kit.entries(repos) {
+            if tm.kit.get(p.1, "id") is .Some(cid) {
+                if tm.kit.as_text(cid) == parts[1] {
+                    return repository_at(request, state, p.1, rest)
+                }
+            }
+        }
+        return missing(state)
+    }
+    if parts.len() >= 1u64 && parts[0] == "orgs" {
+        let is_org = if parts.len() >= 2u64 {
+            match owner_of(parts[1]) { .Some(o) => o.2 == "Organization", .None => false }
+        } else { false }
+        if !is_org { return missing(state) }
+    }
+    generated(request, state, parts) ?? missing(state)
+}
+
+// ---- factory-generated types --------------------------------------------------------------------------------------
+
+priv fn op_parts(text: str) -> (str, str) {
+    let sp = std.text.find_byte_in(text, 0u64, text.len, ' ')
+    if sp >= text.len { return (text.clone(), "") }
+    (text[0u64..sp].clone(), text[(sp + 1u64)..text.len].clone())
+}
+
+priv fn generated_types() -> Vec<(str, std.json.Value)> {
+    let parsed: std.json.Value = try { std.json.Value.parse(GENERATED_TYPES_JSON)? } catch { _ => return [] }
+    let out: Vec<(str, std.json.Value)> = []
+    for pair in tm.kit.entries(parsed) {
+        let entry = pair.1
+        let ops = obj_or_empty(tm.kit.get(entry, "ops"))
+        let read_path = op_parts(tm.json_get_str(ops, "read") ?? "").1
+        let create_path = op_parts(tm.json_get_str(ops, "create") ?? "").1
+        let new_ops = std.json.object()
+        for op in tm.kit.entries(ops) {
+            let text = op.1.as_str() ?? ""
+            let expanded = if text.ends_with(" ~") {
+                "${text[0u64..(text.len - 1u64)].clone()}$read_path"
+            } else if text.ends_with(" ^") {
+                "${text[0u64..(text.len - 1u64)].clone()}$create_path"
+            } else {
+                text
+            }
+            new_ops.push(op.0, tm.json_str(expanded))
+        }
+        out.push((pair.0.clone(), tm.kit.set(entry, "ops", new_ops.finish())))
+    }
+    out
+}
+
+priv fn matched(template: str, parts: [str]) -> Option<Vec<(str, str)>> {
+    let pattern: Vec<str> = []
+    for p in std.text.split(template, "/") {
+        if p.len > 0u64 { pattern.push(p.clone()) }
+    }
+    if pattern.len() != parts.len() { return .None }
+    let values: Vec<(str, str)> = []
+    for i in 0u64..pattern.len() {
+        let seg = pattern[i]
+        if seg.len >= 3u64 && seg.byte(0u64) == '{' && seg.byte(seg.len - 1u64) == '}' {
+            let param = seg[1u64..(seg.len - 1u64)].clone()
+            let val = if param == "owner" || param == "org" {
+                match owner_of(parts[i]) { .Some(o) => o.0, .None => parts[i].clone() }
+            } else {
+                parts[i].clone()
+            }
+            values.push((param, val))
+        } else if seg != parts[i] {
+            return .None
+        }
+    }
+    .Some(values)
+}
+
+priv fn params_get(values: [(str, str)], key: str) -> str {
+    for i in 0u64..values.len() {
+        if values[i].0 == key { return values[i].1.clone() }
+    }
+    ""
+}
+
+priv fn params_obj(values: [(str, str)]) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..values.len() {
+        o.push(values[i].0.clone(), tm.json_str(values[i].1))
+    }
+    o.finish()
+}
+
+priv fn params_prefix(values: [(str, str)]) -> str {
+    let vs: Vec<str> = []
+    for i in 0u64..values.len() { vs.push(values[i].1.clone()) }
+    "${std.text.join(vs, "/")}/"
+}
+
+priv fn shown(entry: std.json.Value, item: std.json.Value) -> std.json.Value {
+    let write_only = tm.kit.get(entry, "writeOnly") ?? tm.kit.empty_list()
+    let out = std.json.object()
+    for pair in tm.kit.entries(item) {
+        let field = pair.0
+        if field.len > 0u64 && field.byte(0u64) == '$' { continue }
+        if tm.kit.list_contains_str(write_only, field) { continue }
+        out.push(field, pair.1)
+    }
+    out.finish()
+}
+
+priv fn value_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    let cur = value.clone()
+    for step in std.text.split(path, ".") {
+        if !cur.is_object() { return .None }
+        match tm.kit.get(cur, step) {
+            .Some(next) => cur = next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn is_placeholder(s: str) -> bool {
+    if s.len < 3u64 || s.byte(0u64) != '{' || s.byte(s.len - 1u64) != '}' { return false }
+    for i in 1u64..(s.len - 1u64) {
+        if s.byte(i) == '}' { return false }
+    }
+    true
+}
+
+priv fn templated(fill: std.json.Value, body: std.json.Value) -> std.json.Value {
+    if fill.as_str() is .Some(s) {
+        if is_placeholder(s) {
+            return value_at(body, s[1u64..(s.len - 1u64)].clone()) ?? tm.json_null()
+        }
+        return fill.clone()
+    }
+    if fill.is_array() {
+        let out: Vec<std.json.Value> = []
+        for each in tm.kit.items(fill) { out.push(templated(each, body)) }
+        return tm.json_list(out)
+    }
+    if fill.is_object() {
+        let o = std.json.object()
+        for pair in tm.kit.entries(fill) { o.push(pair.0, templated(pair.1, body)) }
+        return o.finish()
+    }
+    fill.clone()
+}
+
+priv fn filled(entry: std.json.Value, body: std.json.Value, id: str, values: [(str, str)]) -> std.json.Value {
+    let out = tm.kit.empty_obj()
+    if tm.kit.get(entry, "stamps") is .Some(stamps) {
+        for f in tm.kit.items(stamps) {
+            if f.as_str() is .Some(name) { out = tm.kit.set(out, name, tm.json_str("2026-12-10T00:00:00Z")) }
+        }
+    }
+    if tm.kit.get(entry, "numbered") is .Some(nums) {
+        for f in tm.kit.items(nums) {
+            if f.as_str() is .Some(name) { out = tm.kit.set(out, name, tm.json_u64(1765324800u64)) }
+        }
+    }
+    if tm.kit.get(entry, "secrets") is .Some(secs) {
+        for f in tm.kit.items(secs) {
+            if f.as_str() is .Some(name) { out = tm.kit.set(out, name, tm.json_str("fake-secret-$id")) }
+        }
+    }
+    if tm.kit.get(entry, "status") is .Some(st) {
+        out = tm.kit.set(out, "status", st)
+    }
+    let fills = obj_or_empty(tm.kit.get(entry, "fills"))
+    let ctx = tm.kit.merge(params_obj(values), body)
+    tm.kit.merge(tm.kit.merge(out, templated(fills, ctx)), body)
+}
+
+priv fn is_b64_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+}
+
+priv fn is_valid_b64(s: str) -> bool {
+    if s.len % 4u64 != 0u64 { return false }
+    let pad: u64 = 0u64
+    if s.len >= 2u64 && s.byte(s.len - 1u64) == '=' {
+        pad = 1u64
+        if s.byte(s.len - 2u64) == '=' { pad = 2u64 }
+    }
+    for i in 0u64..(s.len - pad) {
+        if !is_b64_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn unsealed(sealed: std.json.Value, body: std.json.Value) -> Option<str> {
+    let field = tm.json_get_str(sealed, "field") ?? ""
+    if tm.json_get_str(body, "key_id") != .Some(PUBLIC_KEY_ID.clone()) {
+        return .Some("key_id is not the ID of the public key this was to be sealed to")
+    }
+    let .Some(box_str) = tm.json_get_str(body, field) else {
+        return .Some("$field is not base64")
+    }
+    if !is_valid_b64(box_str) {
+        return .Some("$field is not base64")
+    }
+    let pad: u64 = if box_str.ends_with("==") { 2u64 } else if box_str.ends_with("=") { 1u64 } else { 0u64 }
+    let raw_len = (box_str.len / 4u64) * 3u64
+    let bytes = if raw_len >= pad { raw_len - pad } else { 0u64 }
+    if bytes < SEALBYTES { .Some("$field is shorter than a sealed box") } else { .None }
+}
+
+priv fn looseness(template: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..template.len {
+        if template.byte(i) == '{' { n += 1u64 }
+    }
+    n
+}
+
+priv struct Route {
+    type_name: str
+    entry: std.json.Value
+    at: Option<Vec<(str, str)>>
+    within: Option<Vec<(str, str)>>
+    act_name: str
+    act_values: Option<Vec<(str, str)>>
+    rank: u64
+}
+
+priv fn routed(all: [(str, std.json.Value)], method: str, parts: [str]) -> Option<Route> {
+    let best: Option<Route> = .None
+    for ti in 0u64..all.len() {
+        let type_name = all[ti].0
+        let entry = all[ti].1
+        let kind = tm.json_get_str(entry, "kind") ?? ""
+        let ops = obj_or_empty(tm.kit.get(entry, "ops"))
+        let read_path = op_parts(tm.json_get_str(ops, "read") ?? "").1
+        let create = op_parts(tm.json_get_str(ops, "create") ?? "")
+        let has_read_method = false
+        for op in tm.kit.entries(ops) {
+            let p = op_parts(op.1.as_str() ?? "")
+            if p.1 == read_path && p.0 == method { has_read_method = true }
+        }
+        let at: Option<Vec<(str, str)>> = if has_read_method || (kind != "collection" && create.0 == method) {
+            matched(read_path, parts)
+        } else { .None }
+        let within: Option<Vec<(str, str)>> = if kind == "collection" && (method == "GET" || method == create.0) {
+            matched(create.1, parts)
+        } else { .None }
+        let list_opt: Option<str> = match tm.json_get_str(ops, "list") {
+            .Some(t) => .Some(op_parts(t).1),
+            .None => .None,
+        }
+        let listing: Option<Vec<(str, str)>> = match list_opt {
+            .Some(lp) => if method == "GET" && lp != create.1 && lp != read_path { matched(lp, parts) } else { .None },
+            .None => .None,
+        }
+        let cands: Vec<(Vec<(str, str)>, str, str)> = []
+        if at is .Some(v) { cands.push((v.clone(), read_path.clone(), "at")) }
+        if within is .Some(v) {
+            cands.push((v.clone(), create.1.clone(), "within"))
+        } else if listing is .Some(v) {
+            cands.push((v.clone(), list_opt ?? "", "within"))
+        }
+        for name in ["create", "update", "delete"] {
+            if name == "create" && kind == "collection" { continue }
+            if tm.json_get_str(ops, name) is .Some(t) {
+                let op = op_parts(t)
+                if op.1 == read_path || op.0 != method { continue }
+                if matched(op.1, parts) is .Some(v) {
+                    cands.push((v, op.1, name.clone()))
+                }
+            }
+        }
+        for c in cands {
+            let how = c.2
+            let rank = looseness(c.1) * 2u64 + (if how == "at" { 0u64 } else { 1u64 })
+            let better = match best {
+                .Some(b) => rank < b.rank,
+                .None => true,
+            }
+            if better {
+                let is_act = how == "create" || how == "update" || how == "delete"
+                best = .Some(Route {
+                    type_name: type_name.clone(),
+                    entry: entry.clone(),
+                    at: if how == "at" { .Some(c.0.clone()) } else { .None },
+                    within: if how == "within" { .Some(c.0.clone()) } else { .None },
+                    act_name: if is_act { how.clone() } else { "" },
+                    act_values: if is_act { .Some(c.0.clone()) } else { .None },
+                    rank,
+                })
+            }
+        }
+    }
+    best
+}
+
+priv fn keyed(entry: std.json.Value, values: [(str, str)]) -> str {
+    let own = tm.json_get_str(entry, "own")
+    let scope_parts: Vec<str> = []
+    for i in 0u64..values.len() {
+        let is_own = match own { .Some(o) => values[i].0 == o, .None => false }
+        if !is_own { scope_parts.push(values[i].1.clone()) }
+    }
+    let scope = std.text.join(scope_parts, "/")
+    if (tm.json_get_str(entry, "kind") ?? "") == "collection" {
+        let own_val = match own { .Some(o) => params_get(values, o), .None => "" }
+        "$scope/$own_val"
+    } else {
+        scope
+    }
+}
+
+priv fn paged(state: std.json.Value, request: std.json.Value, entry: std.json.Value, items: Vec<std.json.Value>) -> std.json.Value {
+    let query = obj_or_empty(tm.kit.get_nonnull(request, "query"))
+    let size = parse_u64_val(tm.kit.get(query, "per_page"), 30u64)
+    let page = parse_u64_val(tm.kit.get(query, "page"), 1u64)
+    let start = if page > 0u64 { (page - 1u64) * size } else { 0u64 }
+    let end = page * size
+    let slice: Vec<std.json.Value> = []
+    let i = start
+    while i < end && i < items.len() {
+        slice.push(items[i].clone())
+        i += 1u64
+    }
+    let total = items.len()
+    let body = match tm.json_get_str(entry, "listField") {
+        .Some(lf) => tm.json_obj([("total_count", tm.json_u64(total)), (lf, tm.json_list(slice))]),
+        .None => tm.json_list(slice),
+    }
+    answer(200u64, body, state)
+}
+
+priv fn keep_gen(state: std.json.Value, items: std.json.Value, type_name: str, next_map: std.json.Value) -> std.json.Value {
+    tm.kit.set(state, "generated", tm.kit.set(items, type_name, next_map))
+}
+
+priv fn answered_body(entry: std.json.Value, item: std.json.Value) -> std.json.Value {
+    match tm.json_get_str(entry, "answerRoot") {
+        .Some(ar) => tm.kit.get_nonnull(item, ar) ?? tm.json_null(),
+        .None => shown(entry, item),
+    }
+}
+
+priv fn generated(request: std.json.Value, state: std.json.Value, parts: [str]) -> Option<std.json.Value> {
+    let method = tm.json_get_str(request, "method") ?? ""
+    let all = generated_types()
+    if method == "GET" {
+        for i in 0u64..all.len() {
+            if tm.kit.get_nonnull(all[i].1, "sealed") is .Some(sealed) {
+                if tm.json_get_str(sealed, "key") is .Some(key_op) {
+                    if matched(op_parts(key_op).1, parts).is_some() {
+                        return .Some(answer(200u64, tm.json_obj([
+                            ("key_id", tm.json_str(PUBLIC_KEY_ID)),
+                            ("key", tm.json_str(PUBLIC_KEY_B64)),
+                        ]), state))
+                    }
+                }
+            }
+        }
+    }
+    let .Some(route) = routed(all, method, parts) else { return .None }
+    let type_name = route.type_name
+    let entry = route.entry
+    let kind = tm.json_get_str(entry, "kind") ?? ""
+    let ops = obj_or_empty(tm.kit.get(entry, "ops"))
+    let raw_body = tm.kit.get(request, "body") ?? tm.json_null()
+    let body = if raw_body.is_object() { raw_body.clone() } else { tm.kit.empty_obj() }
+    if tm.kit.get_nonnull(entry, "sealed") is .Some(sealed) {
+        if method != "GET" && method != "DELETE" {
+            let sf = tm.json_get_str(sealed, "field") ?? ""
+            if tm.kit.has(body, sf) || tm.kit.has(body, "key_id") {
+                if unsealed(sealed, body) is .Some(wrong) {
+                    return .Some(invalid(state, type_name, "invalid", wrong))
+                }
+            }
+        }
+    }
+    let items = obj_or_empty(tm.kit.get_nonnull(state, "generated"))
+    let kept_map = obj_or_empty(tm.kit.get_nonnull(items, type_name))
+    let create = op_parts(tm.json_get_str(ops, "create") ?? "")
+    let given = if method != "GET" && method != "DELETE" {
+        match tm.json_get_str(entry, "root") {
+            .Some(root) => tm.json_obj([(root, raw_body)]),
+            .None => body.clone(),
+        }
+    } else {
+        body.clone()
+    }
+
+    if route.act_values is .Some(act_vals) {
+        let key = keyed(entry, act_vals)
+        let found = tm.kit.get(kept_map, key)
+        if route.act_name == "delete" {
+            if found.is_none() { return .Some(missing(state)) }
+            return .Some(answer(204u64, tm.json_null(), keep_gen(state, items, type_name, tm.kit.without(kept_map, key))))
+        }
+        let before = match found {
+            .Some(f) => f.clone(),
+            .None => filled(entry, tm.kit.empty_obj(), key, act_vals),
+        }
+        let made = tm.kit.merge(before, given)
+        let status = if found.is_none() { 201u64 } else { 200u64 }
+        return .Some(answer(status, answered_body(entry, made), keep_gen(state, items, type_name, tm.kit.set(kept_map, key, made))))
+    }
+
+    if route.at is .Some(at_vals) {
+        let key = keyed(entry, at_vals)
+        let found = tm.kit.get(kept_map, key)
+        if method == "GET" {
+            let item_opt: Option<std.json.Value> = match found {
+                .Some(f) => .Some(f.clone()),
+                .None => if kind == "setting" { .Some(filled(entry, tm.kit.empty_obj(), key, at_vals)) } else { .None },
+            }
+            let .Some(item) = item_opt else { return .Some(missing(state)) }
+            return .Some(answer(200u64, answered_body(entry, item), state))
+        }
+        if method == "DELETE" {
+            if tm.json_get_str(ops, "delete") is .Some(del_op) {
+                if op_parts(del_op).0 == "DELETE" {
+                    if found.is_none() { return .Some(missing(state)) }
+                    return .Some(answer(204u64, tm.json_null(), keep_gen(state, items, type_name, tm.kit.without(kept_map, key))))
+                }
+            }
+        }
+        let upd_match = match tm.json_get_str(ops, "update") { .Some(u) => op_parts(u).0 == method, .None => false }
+        let del_match = match tm.json_get_str(ops, "delete") { .Some(d) => op_parts(d).0 == method, .None => false }
+        let changes = upd_match || (kind != "collection" && create.0 == method) || del_match
+        if changes {
+            if found.is_none() && kind == "collection" { return .Some(missing(state)) }
+            let before = match found {
+                .Some(f) => f.clone(),
+                .None => filled(entry, tm.kit.empty_obj(), key, at_vals),
+            }
+            let made = tm.kit.merge(before, given)
+            let status = if found.is_none() { 201u64 } else { 200u64 }
+            return .Some(answer(status, answered_body(entry, made), keep_gen(state, items, type_name, tm.kit.set(kept_map, key, made))))
+        }
+        return .None
+    }
+
+    if route.within is .Some(within_vals) {
+        let prefix = params_prefix(within_vals)
+        if method == "GET" {
+            let query = obj_or_empty(tm.kit.get_nonnull(request, "query"))
+            let listed: Vec<std.json.Value> = []
+            for pair in tm.kit.entries(kept_map) {
+                if !pair.0.starts_with(prefix) { continue }
+                let s = shown(entry, pair.1)
+                let ok = true
+                for qp in tm.kit.entries(query) {
+                    let qn = qp.0
+                    if qn == "page" || qn == "per_page" || qn == "state" || qn == "direction" || qn == "sort" { continue }
+                    if tm.kit.get(s, qn) is .Some(iv) {
+                        if tm.kit.as_text(iv) != tm.kit.as_text(qp.1) {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if ok { listed.push(s) }
+            }
+            return .Some(paged(state, request, entry, listed))
+        }
+        if method == create.0 {
+            let told: Vec<str> = []
+            if tm.kit.get_nonnull(entry, "identity") is .Some(ident) {
+                for f in tm.kit.items(ident) {
+                    if f.as_str() is .Some(s) { told.push(s) }
+                    else if tm.json_get_str(f, "body") is .Some(s) { told.push(s) }
+                }
+            }
+            if told.len() > 0u64 {
+                for pair in tm.kit.entries(kept_map) {
+                    if !pair.0.starts_with(prefix) { continue }
+                    let same = true
+                    for field in told {
+                        if !tm.kit.opt_eq(value_at(pair.1, field), value_at(body, field)) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return .Some(invalid(state, type_name, "already_exists", "${std.text.join(told, ", ")} already exists"))
+                    }
+                }
+            }
+            let next = (tm.json_get_u64(state, "next") ?? 0u64) + 1u64
+            let id_field = tm.json_get_str(entry, "idField") ?? "id"
+            let is_named = tm.json_get_bool(entry, "named") == .Some(true)
+            let fills = obj_or_empty(tm.kit.get(entry, "fills"))
+            let id_opt: Option<std.json.Value> = if is_named {
+                tm.kit.get_nonnull(body, id_field)
+            } else if tm.kit.get(fills, id_field) is .Some(ff) {
+                let tv = templated(ff, body)
+                if tv.is_null() { .None } else { .Some(tv) }
+            } else {
+                .Some(tm.json_u64(next))
+            }
+            let .Some(id_val) = id_opt else {
+                return .Some(invalid(state, type_name, "missing_field", "$id_field is missing"))
+            }
+            let id_str = tm.kit.as_text(id_val)
+            let full_key = "$prefix$id_str"
+            if tm.kit.has(kept_map, full_key) {
+                return .Some(invalid(state, type_name, "already_exists", "$id_str already exists"))
+            }
+            let made = tm.kit.set(filled(entry, body, id_str, within_vals), id_field, id_val)
+            let next_state = tm.kit.set(keep_gen(state, items, type_name, tm.kit.set(kept_map, full_key, made.clone())), "next", tm.json_u64(next))
+            return .Some(answer(201u64, answered_body(entry, made), next_state))
+        }
+    }
+    .None
+}

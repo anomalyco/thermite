@@ -1,0 +1,77 @@
+/// Pure-Blood Wasm fake of a small webhooks API for `thermite plugin test`
+/// (port of `plugins/http/tests/fake.js`).
+namespace http.fake
+
+priv fn answer(status: u64, body: std.json.Value, state: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("status", tm.json_u64(status)),
+        ("body", body.clone()),
+        ("state", state.clone()),
+    ])
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    let d = std.enc.HEX_VALUES[b.to_u64()]
+    if d < 16u8 { .Some(d) } else { .None }
+}
+
+priv fn decode_uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == '%' && i + 3u64 <= s.len {
+            match (hex_val(s.byte(i + 1u64)), hex_val(s.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                },
+                _ => (),
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn handle(request: std.json.Value, state: std.json.Value) -> std.json.Value {
+    let st = if state.is_object() { state.clone() } else { tm.kit.empty_obj() }
+    let hooks = match tm.kit.get_nonnull(st, "hooks") {
+        .Some(h) => if h.is_object() { h } else { tm.kit.empty_obj() },
+        .None => tm.kit.empty_obj(),
+    }
+    let method = tm.json_get_str(request, "method") ?? ""
+    let path = tm.json_get_str(request, "path") ?? ""
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") {
+        if part.len > 0u64 { parts.push(part.clone()) }
+    }
+    if method == "GET" && path == "/ping" {
+        return answer(200u64, tm.json_obj([("pong", tm.json_bool(true))]), st)
+    }
+    if parts.len() != 2u64 || parts[0] != "hooks" {
+        return answer(404u64, tm.json_obj([("message", tm.json_str("not found"))]), st)
+    }
+    let name = decode_uri_component(parts[1])
+    if method == "PUT" {
+        let body = match tm.kit.get_nonnull(request, "body") {
+            .Some(b) => if b.is_object() { b } else { tm.kit.empty_obj() },
+            .None => tm.kit.empty_obj(),
+        }
+        let hook = tm.kit.merge(tm.json_obj([("name", tm.json_str(name))]), body)
+        let next_hooks = tm.kit.set(hooks, name, hook.clone())
+        return answer(200u64, hook, tm.kit.set(st, "hooks", next_hooks))
+    }
+    if method == "GET" {
+        return match tm.kit.get(hooks, name) {
+            .Some(hook) => answer(200u64, hook, st),
+            .None => answer(404u64, tm.json_obj([("message", tm.json_str("no hook $name"))]), st),
+        }
+    }
+    if method == "DELETE" {
+        return answer(204u64, tm.json_null(), tm.kit.set(st, "hooks", tm.kit.without(hooks, name)))
+    }
+    answer(405u64, tm.json_obj([("message", tm.json_str("$method is not allowed here"))]), st)
+}

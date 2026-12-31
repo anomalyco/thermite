@@ -1,0 +1,715 @@
+/// Pure-Blood Wasm fake of Latitude.sh's API for `thermite plugin test`
+/// (port of `plugins/latitude/tests/fake.js`).
+namespace latitude.fake
+
+priv const REJECTED: str = "a-key-that-is-rejected"
+
+priv const SEEDS_JSON: str = r#"{
+  "/inference/models": [{"id":"llama-3.3-70b-instruct","type":"inference_models","attributes":{"display_name":"Llama 3.3 70B Instruct","description":"Meta's Llama 3.3 70B instruction-tuned model.","provider":"meta","modality":"text","context_length":131072,"input_price_per_million_tokens":"0.00","cached_input_price_per_million_tokens":"0.00","output_price_per_million_tokens":"0.00","capabilities":["chat"],"regions":["dallas"],"created_at":"2026-01-14T15:56:29+00:00","updated_at":"2026-01-14T15:56:29+00:00"}}],
+  "/ips": [{"id":"ip_5AEmq7wXqBkWX","type":"ip_addresses","attributes":{"address":"110.190.5.254","cidr":null,"family":"IPv4","gateway":null,"netmask":"255.255.255.255","type":"Public","public":true,"management":true,"additional":false,"project":{"id":"proj_lkg1DeVgOvZE5","name":"Incredible Silk Keyboard"},"region":{},"available":true,"assignment":{},"created_at":"2026-11-27T16:43:23+00:00","elastic":{}}},{"id":"ip_Gr47qleMDAg0m","type":"ip_addresses","attributes":{"address":"180.228.210.136","cidr":null,"family":"IPv4","gateway":null,"netmask":"255.255.255.255","type":"Public","public":true,"management":true,"additional":false,"project":{"id":"proj_lkg1DeVgOvZE5","name":"Incredible Silk Keyboard"},"region":{},"available":true,"assignment":{},"created_at":"2026-11-27T16:43:23+00:00","elastic":{}}}],
+  "/lks/available_versions": [{"id":"1.36.3","type":"lks_kubernetes_versions","attributes":{"version":"1.36.3","default":true,"available_for_creation":true,"available_for_upgrade":true}},{"id":"1.37.2","type":"lks_kubernetes_versions","attributes":{"version":"1.37.2","default":false,"available_for_creation":false,"available_for_upgrade":true}}],
+  "/lks/sites": [{"id":"DAL2","type":"lks_sites","attributes":{"name":"Dallas","slug":"DAL2","facility":"DAL2","country":{"name":"United States","slug":"US"}}},{"id":"SAO2","type":"lks_sites","attributes":{"name":"Sao Paulo","slug":"SAO2","facility":"SAO2","country":{"name":"Brazil","slug":"BR"}}}],
+  "/marketplace_apps": [{"id":"mkapp_x1kg1DegdvZE5","type":"marketplace_apps","attributes":{"name":"OpenClaw","slug":"openclaw","description":"Personal AI agent gateway with messaging integrations","short_description":"Personal AI agent gateway","category":"ai_agents","version":"2026.7.20","system_requirements":{"vcpus":1,"memory_in_gb":2,"storage_in_gb":10,"gpu":false},"deployment_strategy":"user_data","default_operating_system":"ubuntu_24_04_x64_lts","compatible_plans":["vm.small","vm.medium"],"access_instructions":"Connect with: ssh -L 18789:localhost:18789 ubuntu@{{PUBLIC_IPV4}}","upstream_url":"https://github.com/openclaw/openclaw","documentation_url":null,"logo_url":null,"created_at":"2026-07-20T12:00:00+00:00"}}],
+  "/plans": [{"id":"plan_g1mbDw8BOLv5B","type":"plans","attributes":{"slug":"m4-metal-small-42","name":"m4.metal.small-42","features":[],"specs":{"cpu":{"type":"E-2276G","clock":3.8,"cores":6,"count":1},"memory":{"total":32},"drives":[{"count":1,"size":"3.8TB","type":"SSD"}],"nics":[{"count":1,"type":"10 Gbps"}],"gpu":{"count":4,"type":"NVIDIA H100","vram_per_gpu":null,"interconnect":null}},"regions":[{"name":"Brazil","deploys_instantly":[],"locations":{"available":["SAO"],"in_stock":["SAO"],"in_stock_count":{"SAO":5}},"stock_level":"medium","pricing":{"USD":{"hour":10,"month":50,"year":100},"BRL":{"hour":53,"month":108.5,"year":205}}}],"available_operating_systems":[]}}],
+  "/plans/bandwidth": [{"id":"chile-54","type":"bandwidth_plan","attributes":{"region":"Chile 54","locations":["ASH","SAO"],"pricing":{"usd":{"monthly":5000,"yearly":6000},"brl":{"monthly":8000,"yearly":null}}}}],
+  "/plans/lks": [{"id":"plan_059EqY7kOQj8p","type":"lks_plans","attributes":{"name":"m4.metal.small-42","slug":"m4-metal-small-42","specs":{"cpu":{"type":"E-2276G","clock":3.8,"cores":6,"count":1},"memory":{"total":32},"drives":[{"count":1,"size":"3.8TB","type":"SSD"}],"nics":[{"count":1,"type":"10 Gbps"}],"gpu":{"count":4,"type":"NVIDIA H100","vram_per_gpu":null,"interconnect":null}},"regions":[{"name":"United States","locations":{"available":["DAL2"],"in_stock":["DAL2"],"in_stock_count":{"DAL2":5}},"stock_level":"medium","pricing":{"USD":{"hour":10,"month":50,"year":100},"BRL":{"hour":53,"month":108.5,"year":205}}}]}}],
+  "/plans/managed_databases": [{"id":"plan_a1b2c3d4","type":"managed_database_plans","attributes":{"name":"db.clickhouse.dev","slug":"db-clickhouse-dev","engine":"clickhouse","specs":{"cpu":"1","memory":"2Gi","storage":"5Gi","shards":1,"replicas":1,"iops":null},"regions":[{"region":"ASH","city":"Ashburn","country":"United States","site":{"id":"loc_ashburn","name":"Ashburn","slug":"ASH","facility":"DC1"},"pricing":{"USD":{"month":10,"year":100},"BRL":{"month":57,"year":570}}}]}}],
+  "/plans/operating_systems": [{"id":"os_mw49QDB5qagKb","type":"operating_system","attributes":{"name":"windows_server_2012_r2_std_v281 11.77","distro":"CentOS 1","slug":"debian_121","version":"11.77","user":"Rosalinda","features":{},"provisionable_on":["g3.a100.medium-39","c2.medium.x86-40"]}}],
+  "/plans/storage": [{"id":"plan_059EqY7kOQj8p","type":"storage_plans","attributes":{"name":"Filesystem","storage_type":"filesystem","storage_class":null,"regions":[{"name":"United States","locations":["DAL"],"pricing":{"USD":{"month":0.12,"year":null},"BRL":{"month":0.68,"year":null}}}]}}],
+  "/plans/virtual_machines": [{"id":"plan_aNmodj4eDbE8W","type":"virtual_machine_plans","attributes":{"name":"vm.l40s.tiny","specs":{"memory":16,"gpu":"NVIDIA H100 Tensor Core GPU","vram_per_gpu":80,"vcpus":14,"vcpu":{"count":14,"clock":3.8,"type":"Intel Xeon"},"nics":[{"type":"1 Gbps","count":1}],"disk":{"type":"local NVMe","size":{"amount":150,"unit":"gib"}}},"regions":[{"name":"United States","locations":{"available":["DAL"],"in_stock":["DAL"]},"stock_level":"low","pricing":{"USD":{"hour":1,"month":720,"year":8640},"BRL":{"hour":1,"month":720,"year":8640}}}],"stock_level":"low","available_operating_systems":["ubuntu_24_04_x64_lts","debian_13","rocky_10","almalinux_10"],"slug":"vm-l40s-tiny"}}],
+  "/regions": [{"id":"loc_k0RyqvNvqW36X","type":"regions","attributes":{"name":"Luettgen Group","slug":"luettgen-group","facility":"Luettgen Group","country":{"name":"Grant and Sons","slug":"grant-and-sons"},"type":"core","features":["public_network"],"network_group":"TYO"}}],
+  "/roles": [{"id":"role_0L6WO1vEdPlXy","type":"roles","attributes":{"name":"collaborator"}}],
+  "/user/teams": [{"id":"team_NYGwel1RnbC44GX83lamhRe8Jjw","type":"teams","attributes":{"name":"687 Team","slug":"687-team","address":"595 Schmitt Mountains, West Frances, NJ 39049-3937","currency":"BRL","created_at":"2026-01-09T15:57:13+00:00","updated_at":"2026-01-14T15:57:13+00:00","status":"verified","enforce_mfa":false,"users":[{"id":"user_Mzw8rQR7yyS9p5pyWrzBfyxrMV4","first_name":"Jaime","last_name":"Ziemann","email":"codi_hand@miller.test","created_at":"2026-01-08T00:00:00.000Z","updated_at":"2025-01-27T00:00:00.000Z","role":{"id":"role_V1aYWNZmvlhrk9eoK58JSrY0MX4","name":"owner","created_at":"2025-05-01T00:00:00.000Z","updated_at":"2026-11-05T00:00:00.000Z"}}],"projects":[],"owner":{"id":"user_Mzw8rQR7yyS9p5pyWrzBfyxrMV4","first_name":"Jaime","last_name":"Ziemann","email":"codi_hand@miller.test","created_at":"2026-01-08T00:00:00.000Z","updated_at":"2025-01-27T00:00:00.000Z","role":{"id":"role_V1aYWNZmvlhrk9eoK58JSrY0MX4","name":"owner","created_at":"2025-05-01T00:00:00.000Z","updated_at":"2026-11-05T00:00:00.000Z"}},"billing":{"id":"bill_mw49QDB5qagKb","customer_billing_id":"cus_dluxyhyhjii4qk"},"feature_flags":[],"limits":{"bare_metal":5,"bare_metal_gpu":1,"virtual_machine":5,"virtual_machine_gpu":3,"elastic_ip":5,"virtual_network":5,"database":null,"filesystem":null,"block_storage":null}}}]
+}"#
+
+priv const GENERATED_TYPES_JSON: str = r#"{
+  "latitude.baselines.Baseline": {"kind":"collection","ops":{"create":"POST /baselines","delete":"DELETE ~","list":"GET ^","read":"GET /baselines/{baseline_id}"},"own":"baseline_id","idField":"id","named":false,"identity":["name"],"writeOnly":["ssh_key_ids","user_data_id"],"secrets":[],"stamps":["created_at"],"resourceType":"baselines"},
+  "latitude.clusters.NodeGroup": {"kind":"collection","ops":{"create":"POST /projects/{project_id}/cluster/node_groups","read":"GET /projects/{project_id}/cluster/node_groups/{id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"resourceType":"cluster_node_groups","fromList":true},
+  "latitude.clusters.Requirements": {"kind":"setting","ops":{"create":"PATCH /projects/{project_id}/cluster/requirements","read":"GET /projects/{project_id}/cluster/requirements","update":"PATCH ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":["add","add_checks","remove","remove_checks","set","expected","note","node_group_id"],"secrets":[],"resourceType":"cluster_requirements"},
+  "latitude.inference.Endpoint": {"kind":"collection","ops":{"create":"POST /inference/endpoints","delete":"DELETE ~","list":"GET ^","read":"GET /inference/endpoints/{id}","update":"PATCH ~"},"own":"id","idField":"id","named":false,"identity":null,"writeOnly":["project_id","label"],"secrets":[],"stamps":["created_at"],"resourceType":"inference_endpoints"},
+  "latitude.kubernetes.Cluster": {"kind":"collection","ops":{"create":"POST /lks/clusters","delete":"DELETE ~","list":"GET ^","read":"GET /lks/clusters/{id}","update":"PATCH ~"},"own":"id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"resourceType":"lks_clusters"},
+  "latitude.kubernetes.NodePool": {"kind":"collection","ops":{"create":"POST /lks/clusters/{cluster_id}/nodepools","delete":"DELETE ~","list":"GET ^","read":"GET /lks/clusters/{cluster_id}/nodepools/{id}","update":"PATCH ~"},"own":"id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"resourceType":"lks_node_pools"},
+  "latitude.networks.BgpSession": {"kind":"collection","ops":{"create":"POST /elastic_ips/{elastic_ip_id}/bgp_sessions","delete":"DELETE ~","list":"GET ^","read":"GET /elastic_ips/{elastic_ip_id}/bgp_sessions/{id}"},"own":"id","idField":"id","named":false,"identity":null,"writeOnly":["server_id","requestor_id"],"secrets":[],"stamps":["created_at"],"resourceType":"bgp_sessions"},
+  "latitude.networks.ElasticIp": {"kind":"collection","ops":{"create":"POST /elastic_ips","delete":"DELETE ~","list":"GET ^","read":"GET /elastic_ips/{elastic_ip_id}","update":"PATCH ~"},"own":"elastic_ip_id","idField":"id","named":false,"identity":null,"writeOnly":["server_id","project_id","server_ids","site"],"secrets":[],"stamps":["created_at"],"resourceType":"elastic_ips"},
+  "latitude.networks.Firewall": {"kind":"collection","ops":{"create":"POST /firewalls","delete":"DELETE ~","list":"GET ^","read":"GET /firewalls/{firewall_id}","update":"PATCH ~"},"own":"firewall_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"resourceType":"firewalls"},
+  "latitude.networks.FirewallAssignment": {"kind":"collection","ops":{"create":"POST /firewalls/{firewall_id}/assignments","read":"GET /firewalls/{firewall_id}/assignments/{assignment_id}","delete":"DELETE ~","list":"GET ^"},"own":"assignment_id","idField":"id","named":false,"identity":null,"writeOnly":["server_id","virtual_machine_id"],"secrets":[],"resourceType":"firewall_assignments","fromList":true},
+  "latitude.networks.PublicNetwork": {"kind":"collection","ops":{"create":"POST /public_networks","delete":"DELETE ~","list":"GET ^","read":"GET /public_networks/{id}"},"own":"id","idField":"id","named":false,"identity":null,"writeOnly":["project_id","site"],"secrets":[],"stamps":["created_at"],"resourceType":"public_networks"},
+  "latitude.networks.VirtualNetwork": {"kind":"collection","ops":{"create":"POST /virtual_networks","delete":"DELETE ~","list":"GET ^","read":"GET /virtual_networks/{vlan_id}","update":"PATCH ~"},"own":"vlan_id","idField":"id","named":false,"identity":null,"writeOnly":[],"secrets":[],"stamps":["created_at"],"resourceType":"virtual_network"},
+  "latitude.networks.VirtualNetworkAssignment": {"kind":"collection","ops":{"create":"POST /virtual_networks/assignments","read":"GET /virtual_networks/assignments/{assignment_id}","delete":"DELETE ~","list":"GET ^"},"own":"assignment_id","idField":"id","named":false,"identity":null,"writeOnly":[],"secrets":[],"resourceType":"virtual_network_assignment","fromList":true},
+  "latitude.projects.Project": {"kind":"collection","ops":{"create":"POST /projects","delete":"DELETE ~","list":"GET ^","read":"GET /projects/{project_id}","update":"PATCH ~"},"own":"project_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"resourceType":"projects"},
+  "latitude.sandboxes.Sandbox": {"kind":"collection","ops":{"create":"POST /sandboxes","delete":"DELETE ~","list":"GET ^","read":"GET /sandboxes/{sandbox_id}"},"own":"sandbox_id","idField":"id","named":false,"identity":["name"],"writeOnly":["project_id","environment"],"secrets":[],"stamps":["created_at"],"resourceType":"sandboxes"},
+  "latitude.servers.DeployConfig": {"kind":"setting","ops":{"create":"PATCH /servers/{server_id}/deploy_config","read":"GET /servers/{server_id}/deploy_config","update":"PATCH ~"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[],"resourceType":"deploy_config"},
+  "latitude.servers.Server": {"kind":"collection","ops":{"create":"POST /servers","delete":"DELETE ~","list":"GET ^","read":"GET /servers/{server_id}","update":"PATCH ~"},"own":"server_id","idField":"id","named":false,"identity":null,"writeOnly":["ssh_keys","user_data","raid","disk_layout","ipxe","public_network_id","persistent_netboot","bgp_ready","billing"],"secrets":[],"stamps":["created_at"],"fills":{"primary_ipv4":"192.0.2.10","primary_ipv6":"2001:db8::10","status":"on"},"resourceType":"servers"},
+  "latitude.storage.Bucket": {"kind":"collection","ops":{"create":"POST /storage/buckets","delete":"DELETE ~","list":"GET ^","read":"GET /storage/buckets/{id}","update":"PATCH ~"},"own":"id","idField":"id","named":false,"identity":["name"],"writeOnly":["scoped","customer"],"secrets":[],"stamps":["created_at"],"resourceType":"objects"},
+  "latitude.storage.Filesystem": {"kind":"collection","ops":{"create":"POST /storage/filesystems","read":"GET /storage/filesystems/{filesystem_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"filesystem_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at"],"resourceType":"filesystems","fromList":true},
+  "latitude.storage.FilesystemAttachment": {"kind":"upsert","ops":{"create":"POST /storage/filesystems/{filesystem_id}/attach","read":"GET /storage/filesystems/{filesystem_id}/attach","delete":"POST /storage/filesystems/{filesystem_id}/detach"},"own":null,"idField":null,"named":false,"identity":null,"writeOnly":[],"secrets":[],"resourceType":"filesystems"},
+  "latitude.storage.LifecycleRule": {"kind":"collection","ops":{"create":"POST /storage/buckets/{bucket_id}/lifecycle_rules","delete":"DELETE ~","list":"GET ^","read":"GET /storage/buckets/{bucket_id}/lifecycle_rules/{id}","update":"PATCH ~"},"own":"id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"resourceType":"lifecycle_rules"},
+  "latitude.storage.Volume": {"kind":"collection","ops":{"create":"POST /storage/volumes","delete":"DELETE ~","list":"GET ^","read":"GET /storage/volumes/{id}","update":"PATCH ~"},"own":"id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at"],"resourceType":"volumes"},
+  "latitude.team.Member": {"kind":"collection","ops":{"create":"POST /team/members","read":"GET /team/members/{user_id}","delete":"DELETE ~","list":"GET ^"},"own":"user_id","idField":"id","named":false,"identity":null,"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"resourceType":"memberships","fromList":true},
+  "latitude.team.SshKey": {"kind":"collection","ops":{"create":"POST /ssh_keys","delete":"DELETE ~","list":"GET ^","read":"GET /ssh_keys/{ssh_key_id}","update":"PATCH ~"},"own":"ssh_key_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"resourceType":"ssh_keys"},
+  "latitude.team.Tag": {"kind":"collection","ops":{"create":"POST /tags","read":"GET /tags/{tag_id}","update":"PATCH ~","delete":"DELETE ~","list":"GET ^"},"own":"tag_id","idField":"id","named":false,"identity":["name"],"writeOnly":[],"secrets":[],"resourceType":"tags","fromList":true},
+  "latitude.team.UserData": {"kind":"collection","ops":{"create":"POST /user_data","delete":"DELETE ~","list":"GET ^","read":"GET /user_data/{user_data_id}","update":"PATCH ~"},"own":"user_data_id","idField":"id","named":false,"identity":null,"writeOnly":[],"secrets":[],"stamps":["created_at","updated_at"],"resourceType":"user_data"},
+  "latitude.vms.Backup": {"kind":"collection","ops":{"create":"POST /virtual_machine_backups","delete":"DELETE ~","list":"GET ^","read":"GET /virtual_machine_backups/{id}"},"own":"id","idField":"id","named":false,"identity":null,"writeOnly":[],"secrets":[],"stamps":["created_at"],"resourceType":"virtual_machine_backups"},
+  "latitude.vms.NetworkAttachment": {"kind":"collection","ops":{"create":"POST /virtual_machines/{virtual_machine_id}/network_attachments","read":"GET /virtual_machines/{virtual_machine_id}/network_attachments/{id}","delete":"DELETE ~","list":"GET ^"},"own":"id","idField":"id","named":false,"identity":null,"writeOnly":[],"secrets":[],"resourceType":"virtual_machine_network_attachments","fromList":true},
+  "latitude.vms.VirtualMachine": {"kind":"collection","ops":{"create":"POST /virtual_machines","delete":"DELETE ~","list":"GET ^","read":"GET /virtual_machines/{virtual_machine_id}","update":"PATCH ~"},"own":"virtual_machine_id","idField":"id","named":false,"identity":["name"],"writeOnly":["ssh_keys"],"secrets":[],"stamps":["created_at"],"resourceType":"virtual_machines"}
+}"#
+
+priv fn team_obj() -> std.json.Value {
+    tm.json_obj([
+        ("id", tm.json_str("team_0thermitefake")),
+        ("type", tm.json_str("teams")),
+        ("attributes", tm.json_obj([
+            ("name", tm.json_str("Thermite's fake")),
+            ("slug", tm.json_str("thermite-fake")),
+        ])),
+    ])
+}
+
+priv fn user_obj() -> std.json.Value {
+    tm.json_obj([
+        ("id", tm.json_str("user_0thermitefake")),
+        ("type", tm.json_str("users")),
+        ("attributes", tm.json_obj([
+            ("email", tm.json_str("fake@thermite.test")),
+        ])),
+    ])
+}
+
+priv fn resp(status: u64, body: std.json.Value, state: std.json.Value) -> std.json.Value {
+    tm.json_obj([
+        ("status", tm.json_u64(status)),
+        ("body", body.clone()),
+        ("state", state.clone()),
+    ])
+}
+
+priv fn refused(state: std.json.Value, status: u64, code: str, title: str, detail: str) -> std.json.Value {
+    let err = tm.json_obj([
+        ("code", tm.json_str(code)),
+        ("status", tm.json_str("$status")),
+        ("title", tm.json_str(title)),
+        ("detail", tm.json_str(detail)),
+    ])
+    resp(status, tm.json_obj([("errors", tm.json_list([err]))]), state)
+}
+
+priv fn missing(state: std.json.Value) -> std.json.Value {
+    refused(state, 404u64, "not_found", "Not Found", "Specified Record Not Found")
+}
+
+priv fn invalid(state: std.json.Value, detail: str) -> std.json.Value {
+    refused(state, 422u64, "UNPROCESSABLE_ENTITY", "Unprocessable Entity", detail)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    let d = std.enc.HEX_VALUES[b.to_u64()]
+    if d < 16u8 { .Some(d) } else { .None }
+}
+
+priv fn decode_uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == '%' && i + 3u64 <= s.len {
+            match (hex_val(s.byte(i + 1u64)), hex_val(s.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                },
+                _ => (),
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn obj_or_empty(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => if x.is_object() { x.clone() } else { tm.kit.empty_obj() },
+        .None => tm.kit.empty_obj(),
+    }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..t.len {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_u64_val(v: Option<std.json.Value>, fallback: u64) -> u64 {
+    match v {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n,
+            .None => match x.as_str() {
+                .Some(s) => parse_u64_str(s) ?? fallback,
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+
+pub fn handle(request: std.json.Value, held: std.json.Value) -> std.json.Value {
+    let state = if held.is_object() { held.clone() } else { tm.kit.empty_obj() }
+    let method = tm.json_get_str(request, "method") ?? ""
+    let path = tm.json_get_str(request, "path") ?? ""
+    if path == "/__state" {
+        if method == "POST" {
+            let body = obj_or_empty(tm.kit.get_nonnull(request, "body"))
+            return resp(200u64, tm.kit.empty_obj(), tm.kit.merge(state, body))
+        }
+        return resp(200u64, state.clone(), state)
+    }
+    let answered = answer(request, state)
+    let ans_status = tm.json_get_u64(answered, "status") ?? 200u64
+    let ans_state = obj_or_empty(tm.kit.get_nonnull(answered, "state"))
+    let calls = match tm.kit.get_nonnull(ans_state, "calls") {
+        .Some(c) => tm.kit.items(c),
+        .None => [],
+    }
+    calls.push(tm.json_str("$method $path $ans_status"))
+    tm.kit.set(answered, "state", tm.kit.set(ans_state, "calls", tm.json_list(calls)))
+}
+
+priv fn answer(request: std.json.Value, state: std.json.Value) -> std.json.Value {
+    let headers = obj_or_empty(tm.kit.get_nonnull(request, "headers"))
+    let auth = match tm.kit.get_nonnull(headers, "authorization") {
+        .Some(v) => tm.kit.as_text(v),
+        .None => "",
+    }
+    if !auth.starts_with("Bearer ") || auth == "Bearer $REJECTED" {
+        return refused(state, 401u64, "UNAUTHORIZED", "Unauthorized", "The API key is not valid")
+    }
+    let method = tm.json_get_str(request, "method") ?? ""
+    let path = tm.json_get_str(request, "path") ?? ""
+    let parts: Vec<str> = []
+    for part in std.text.split(path, "/") {
+        if part.len > 0u64 { parts.push(decode_uri_component(part)) }
+    }
+    if method == "GET" && path == "/team" {
+        return resp(200u64, tm.json_obj([("data", tm.json_list([team_obj()])), ("meta", tm.kit.empty_obj())]), state)
+    }
+    if method == "GET" && path == "/user/profile" {
+        return resp(200u64, tm.json_obj([("data", user_obj()), ("meta", tm.kit.empty_obj())]), state)
+    }
+    if generated(request, state, parts) is .Some(r) { return r }
+    if seeded(request, state, parts) is .Some(r) { return r }
+    missing(state)
+}
+
+priv fn seeded(request: std.json.Value, state: std.json.Value, parts: [str]) -> Option<std.json.Value> {
+    let method = tm.json_get_str(request, "method") ?? ""
+    if method != "GET" { return .None }
+    let seeds: std.json.Value = try { std.json.Value.parse(SEEDS_JSON)? } catch { _ => return .None }
+    let all_parts: Vec<str> = []
+    for i in 0u64..parts.len() { all_parts.push(parts[i].clone()) }
+    let path = "/${std.text.join(all_parts, "/")}"
+    if tm.kit.get(seeds, path) is .Some(list) {
+        return .Some(paged(state, request, tm.kit.items(list)))
+    }
+    if parts.len() == 0u64 { return .None }
+    let parent_parts: Vec<str> = []
+    for i in 0u64..(parts.len() - 1u64) { parent_parts.push(parts[i].clone()) }
+    let above = "/${std.text.join(parent_parts, "/")}"
+    let want = parts[parts.len() - 1u64]
+    if tm.kit.get(seeds, above) is .Some(list) {
+        for item in tm.kit.items(list) {
+            if tm.json_get_str(item, "id") == .Some(want.clone()) {
+                return .Some(resp(200u64, tm.json_obj([("data", item.clone()), ("meta", tm.kit.empty_obj())]), state))
+            }
+        }
+    }
+    .None
+}
+
+priv fn op_parts(text: str) -> (str, str) {
+    let sp = std.text.find_byte_in(text, 0u64, text.len, ' ')
+    if sp >= text.len { return (text.clone(), "") }
+    (text[0u64..sp].clone(), text[(sp + 1u64)..text.len].clone())
+}
+
+priv fn generated_types() -> Vec<(str, std.json.Value)> {
+    let parsed: std.json.Value = try { std.json.Value.parse(GENERATED_TYPES_JSON)? } catch { _ => return [] }
+    let out: Vec<(str, std.json.Value)> = []
+    for pair in tm.kit.entries(parsed) {
+        let entry = pair.1
+        let ops = obj_or_empty(tm.kit.get(entry, "ops"))
+        let read_path = op_parts(tm.json_get_str(ops, "read") ?? "").1
+        let create_path = op_parts(tm.json_get_str(ops, "create") ?? "").1
+        let new_ops = std.json.object()
+        for op in tm.kit.entries(ops) {
+            let text = op.1.as_str() ?? ""
+            let expanded = if text.ends_with(" ~") {
+                "${text[0u64..(text.len - 1u64)].clone()}$read_path"
+            } else if text.ends_with(" ^") {
+                "${text[0u64..(text.len - 1u64)].clone()}$create_path"
+            } else {
+                text
+            }
+            new_ops.push(op.0, tm.json_str(expanded))
+        }
+        out.push((pair.0.clone(), tm.kit.set(entry, "ops", new_ops.finish())))
+    }
+    out
+}
+
+priv fn matched(template: str, parts: [str]) -> Option<Vec<(str, str)>> {
+    let pattern: Vec<str> = []
+    for p in std.text.split(template, "/") {
+        if p.len > 0u64 { pattern.push(p.clone()) }
+    }
+    if pattern.len() != parts.len() { return .None }
+    let values: Vec<(str, str)> = []
+    for i in 0u64..pattern.len() {
+        let seg = pattern[i]
+        if seg.len >= 3u64 && seg.byte(0u64) == '{' && seg.byte(seg.len - 1u64) == '}' {
+            let param = seg[1u64..(seg.len - 1u64)].clone()
+            values.push((param, parts[i].clone()))
+        } else if seg != parts[i] {
+            return .None
+        }
+    }
+    .Some(values)
+}
+
+priv fn params_get(values: [(str, str)], key: str) -> str {
+    for i in 0u64..values.len() {
+        if values[i].0 == key { return values[i].1.clone() }
+    }
+    ""
+}
+
+priv fn params_obj(values: [(str, str)]) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..values.len() {
+        o.push(values[i].0.clone(), tm.json_str(values[i].1))
+    }
+    o.finish()
+}
+
+priv fn params_prefix(values: [(str, str)]) -> str {
+    let vs: Vec<str> = []
+    for i in 0u64..values.len() { vs.push(values[i].1.clone()) }
+    "${std.text.join(vs, "/")}/"
+}
+
+priv fn shown(entry: std.json.Value, item: std.json.Value) -> std.json.Value {
+    let write_only = tm.kit.get(entry, "writeOnly") ?? tm.kit.empty_list()
+    let attrs = std.json.object()
+    for pair in tm.kit.entries(item) {
+        let field = pair.0
+        if field == "id" { continue }
+        if field.len > 0u64 && field.byte(0u64) == '$' { continue }
+        if tm.kit.list_contains_str(write_only, field) { continue }
+        attrs.push(field, pair.1)
+    }
+    let id = tm.kit.get_nonnull(item, "id") ?? tm.json_null()
+    let rtype = tm.json_get_str(entry, "resourceType") ?? "resources"
+    tm.json_obj([
+        ("id", id),
+        ("type", tm.json_str(rtype)),
+        ("attributes", attrs.finish()),
+    ])
+}
+
+priv fn value_at(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    let cur = value.clone()
+    for step in std.text.split(path, ".") {
+        if !cur.is_object() { return .None }
+        match tm.kit.get(cur, step) {
+            .Some(next) => cur = next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn is_placeholder(s: str) -> bool {
+    if s.len < 3u64 || s.byte(0u64) != '{' || s.byte(s.len - 1u64) != '}' { return false }
+    for i in 1u64..(s.len - 1u64) {
+        if s.byte(i) == '}' { return false }
+    }
+    true
+}
+
+priv fn templated(fill: std.json.Value, body: std.json.Value) -> std.json.Value {
+    if fill.as_str() is .Some(s) {
+        if is_placeholder(s) {
+            return value_at(body, s[1u64..(s.len - 1u64)].clone()) ?? tm.json_null()
+        }
+        return fill.clone()
+    }
+    if fill.is_array() {
+        let out: Vec<std.json.Value> = []
+        for each in tm.kit.items(fill) { out.push(templated(each, body)) }
+        return tm.json_list(out)
+    }
+    if fill.is_object() {
+        let o = std.json.object()
+        for pair in tm.kit.entries(fill) { o.push(pair.0, templated(pair.1, body)) }
+        return o.finish()
+    }
+    fill.clone()
+}
+
+priv fn filled(entry: std.json.Value, body: std.json.Value, id: str, values: [(str, str)]) -> std.json.Value {
+    let out = tm.kit.empty_obj()
+    if tm.kit.get(entry, "stamps") is .Some(stamps) {
+        for f in tm.kit.items(stamps) {
+            if f.as_str() is .Some(name) { out = tm.kit.set(out, name, tm.json_str("2026-12-10T00:00:00Z")) }
+        }
+    }
+    if tm.kit.get(entry, "numbered") is .Some(nums) {
+        for f in tm.kit.items(nums) {
+            if f.as_str() is .Some(name) { out = tm.kit.set(out, name, tm.json_u64(1765324800u64)) }
+        }
+    }
+    if tm.kit.get(entry, "secrets") is .Some(secs) {
+        for f in tm.kit.items(secs) {
+            if f.as_str() is .Some(name) { out = tm.kit.set(out, name, tm.json_str("fake-secret-$id")) }
+        }
+    }
+    if tm.kit.get(entry, "status") is .Some(st) {
+        out = tm.kit.set(out, "status", st)
+    }
+    let fills = obj_or_empty(tm.kit.get(entry, "fills"))
+    let ctx = tm.kit.merge(params_obj(values), body)
+    tm.kit.merge(tm.kit.merge(out, templated(fills, ctx)), body)
+}
+
+priv fn looseness(template: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..template.len {
+        if template.byte(i) == '{' { n += 1u64 }
+    }
+    n
+}
+
+priv struct Route {
+    type_name: str
+    entry: std.json.Value
+    at: Option<Vec<(str, str)>>
+    within: Option<Vec<(str, str)>>
+    act_name: str
+    act_values: Option<Vec<(str, str)>>
+    rank: u64
+}
+
+priv fn routed(all: [(str, std.json.Value)], method: str, parts: [str]) -> Option<Route> {
+    let best: Option<Route> = .None
+    for ti in 0u64..all.len() {
+        let type_name = all[ti].0
+        let entry = all[ti].1
+        let kind = tm.json_get_str(entry, "kind") ?? ""
+        let ops = obj_or_empty(tm.kit.get(entry, "ops"))
+        let read_path = op_parts(tm.json_get_str(ops, "read") ?? "").1
+        let create = op_parts(tm.json_get_str(ops, "create") ?? "")
+        let has_read_method = false
+        for op in tm.kit.entries(ops) {
+            let p = op_parts(op.1.as_str() ?? "")
+            if p.1 == read_path && p.0 == method { has_read_method = true }
+        }
+        let at: Option<Vec<(str, str)>> = if has_read_method || (kind != "collection" && create.0 == method) {
+            matched(read_path, parts)
+        } else { .None }
+        let within: Option<Vec<(str, str)>> = if kind == "collection" && (method == "GET" || method == create.0) {
+            matched(create.1, parts)
+        } else { .None }
+        let list_opt: Option<str> = match tm.json_get_str(ops, "list") {
+            .Some(t) => .Some(op_parts(t).1),
+            .None => .None,
+        }
+        let listing: Option<Vec<(str, str)>> = match list_opt {
+            .Some(lp) => if method == "GET" && lp != create.1 && lp != read_path { matched(lp, parts) } else { .None },
+            .None => .None,
+        }
+        let cands: Vec<(Vec<(str, str)>, str, str)> = []
+        if at is .Some(v) { cands.push((v.clone(), read_path.clone(), "at")) }
+        if within is .Some(v) {
+            cands.push((v.clone(), create.1.clone(), "within"))
+        } else if listing is .Some(v) {
+            cands.push((v.clone(), list_opt ?? "", "within"))
+        }
+        for name in ["create", "update", "delete"] {
+            if name == "create" && kind == "collection" { continue }
+            if tm.json_get_str(ops, name) is .Some(t) {
+                let op = op_parts(t)
+                if op.1 == read_path || op.0 != method { continue }
+                if matched(op.1, parts) is .Some(v) {
+                    cands.push((v, op.1, name.clone()))
+                }
+            }
+        }
+        for c in cands {
+            let how = c.2
+            let rank = looseness(c.1) * 2u64 + (if how == "at" { 0u64 } else { 1u64 })
+            let better = match best {
+                .Some(b) => rank < b.rank,
+                .None => true,
+            }
+            if better {
+                let is_act = how == "create" || how == "update" || how == "delete"
+                best = .Some(Route {
+                    type_name: type_name.clone(),
+                    entry: entry.clone(),
+                    at: if how == "at" { .Some(c.0.clone()) } else { .None },
+                    within: if how == "within" { .Some(c.0.clone()) } else { .None },
+                    act_name: if is_act { how.clone() } else { "" },
+                    act_values: if is_act { .Some(c.0.clone()) } else { .None },
+                    rank,
+                })
+            }
+        }
+    }
+    best
+}
+
+priv fn keyed(entry: std.json.Value, values: [(str, str)]) -> str {
+    let own = tm.json_get_str(entry, "own")
+    let scope_parts: Vec<str> = []
+    for i in 0u64..values.len() {
+        let is_own = match own { .Some(o) => values[i].0 == o, .None => false }
+        if !is_own { scope_parts.push(values[i].1.clone()) }
+    }
+    let scope = std.text.join(scope_parts, "/")
+    if (tm.json_get_str(entry, "kind") ?? "") == "collection" {
+        let own_val = match own { .Some(o) => params_get(values, o), .None => "" }
+        "$scope/$own_val"
+    } else {
+        scope
+    }
+}
+
+priv fn paged(state: std.json.Value, request: std.json.Value, items: Vec<std.json.Value>) -> std.json.Value {
+    let query = obj_or_empty(tm.kit.get_nonnull(request, "query"))
+    let size = parse_u64_val(tm.kit.get(query, "page[size]"), 20u64)
+    let page = parse_u64_val(tm.kit.get(query, "page[number]"), 1u64)
+    let start = if page > 0u64 { (page - 1u64) * size } else { 0u64 }
+    let end = page * size
+    let slice: Vec<std.json.Value> = []
+    let i = start
+    while i < end && i < items.len() {
+        slice.push(items[i].clone())
+        i += 1u64
+    }
+    resp(200u64, tm.json_obj([("data", tm.json_list(slice)), ("meta", tm.kit.empty_obj())]), state)
+}
+
+priv fn filter_field(name: str) -> Option<str> {
+    if !name.starts_with("filter[") || !name.ends_with("]") || name.len <= 8u64 { return .None }
+    let inner = name[7u64..(name.len - 1u64)].clone()
+    for i in 0u64..inner.len {
+        let b = inner.byte(i)
+        if !((b >= 'a' && b <= 'z') || b == '_') { return .None }
+    }
+    .Some(inner)
+}
+
+priv fn kept_filter(request: std.json.Value, item: std.json.Value) -> bool {
+    let query = obj_or_empty(tm.kit.get_nonnull(request, "query"))
+    let attrs = obj_or_empty(tm.kit.get(item, "attributes"))
+    for pair in tm.kit.entries(query) {
+        let .Some(field) = filter_field(pair.0) else { continue }
+        let .Some(there) = tm.kit.get_nonnull(attrs, field) else { continue }
+        let want = tm.kit.as_text(pair.1)
+        if there.is_object() {
+            let id_ok = match tm.kit.get(there, "id") { .Some(v) => tm.kit.as_text(v) == want, .None => "undefined" == want }
+            let slug_ok = match tm.kit.get(there, "slug") { .Some(v) => tm.kit.as_text(v) == want, .None => "undefined" == want }
+            if !id_ok && !slug_ok { return false }
+        } else if tm.kit.as_text(there) != want {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fresh(entry: std.json.Value, next: u64) -> str {
+    let rtype = tm.json_get_str(entry, "resourceType") ?? "item"
+    let prefix = std.text.with_capacity(4u64)
+    for i in 0u64..rtype.len {
+        if prefix.len >= 4u64 { break }
+        let b = rtype.byte(i)
+        if b >= 'a' && b <= 'z' { prefix.push_byte(b) }
+    }
+    let digits = "$next"
+    let padded = std.text.with_capacity(12u64)
+    let pad: u64 = if digits.len < 12u64 { 12u64 - digits.len } else { 0u64 }
+    for _ in 0u64..pad { padded.push_byte('0') }
+    padded.push(digits)
+    "${prefix}_$padded"
+}
+
+priv fn keep_gen(state: std.json.Value, items: std.json.Value, type_name: str, next_map: std.json.Value) -> std.json.Value {
+    tm.kit.set(state, "generated", tm.kit.set(items, type_name, next_map))
+}
+
+priv fn answered_item(entry: std.json.Value, status: u64, item: std.json.Value, next_state: std.json.Value) -> std.json.Value {
+    resp(status, tm.json_obj([("data", shown(entry, item)), ("meta", tm.kit.empty_obj())]), next_state)
+}
+
+priv fn generated(request: std.json.Value, state: std.json.Value, parts: [str]) -> Option<std.json.Value> {
+    let method = tm.json_get_str(request, "method") ?? ""
+    let all = generated_types()
+    let .Some(route) = routed(all, method, parts) else { return .None }
+    let type_name = route.type_name
+    let entry = route.entry
+    let kind = tm.json_get_str(entry, "kind") ?? ""
+    let ops = obj_or_empty(tm.kit.get(entry, "ops"))
+    let document = obj_or_empty(tm.kit.get_nonnull(request, "body"))
+    let doc_data_opt = tm.kit.get_nonnull(document, "data")
+    let body = match doc_data_opt {
+        .Some(d) => if d.is_object() { obj_or_empty(tm.kit.get_nonnull(d, "attributes")) } else { tm.kit.empty_obj() },
+        .None => tm.kit.empty_obj(),
+    }
+    let items = obj_or_empty(tm.kit.get_nonnull(state, "generated"))
+    let kept_map = obj_or_empty(tm.kit.get_nonnull(items, type_name))
+    let create = op_parts(tm.json_get_str(ops, "create") ?? "")
+
+    if route.act_values is .Some(act_vals) {
+        let key = keyed(entry, act_vals)
+        let found = tm.kit.get(kept_map, key)
+        if route.act_name == "delete" {
+            if found.is_none() { return .Some(missing(state)) }
+            return .Some(resp(204u64, tm.json_null(), keep_gen(state, items, type_name, tm.kit.without(kept_map, key))))
+        }
+        let before = match found {
+            .Some(f) => f.clone(),
+            .None => filled(entry, tm.kit.empty_obj(), key, act_vals),
+        }
+        let made = tm.kit.merge(before, body)
+        let status = if found.is_none() { 201u64 } else { 200u64 }
+        return .Some(answered_item(entry, status, made.clone(), keep_gen(state, items, type_name, tm.kit.set(kept_map, key, made))))
+    }
+
+    if route.at is .Some(at_vals) {
+        let key = keyed(entry, at_vals)
+        let found = tm.kit.get(kept_map, key)
+        if method == "GET" {
+            if tm.json_get_bool(entry, "fromList") == .Some(true) { return .Some(missing(state)) }
+            let item_opt: Option<std.json.Value> = match found {
+                .Some(f) => .Some(f.clone()),
+                .None => if kind == "setting" { .Some(filled(entry, tm.kit.empty_obj(), key, at_vals)) } else { .None },
+            }
+            let .Some(item) = item_opt else { return .Some(missing(state)) }
+            return .Some(answered_item(entry, 200u64, item, state))
+        }
+        if method == "DELETE" {
+            if tm.json_get_str(ops, "delete") is .Some(del_op) {
+                if op_parts(del_op).0 == "DELETE" {
+                    if found.is_none() { return .Some(missing(state)) }
+                    return .Some(resp(204u64, tm.json_null(), keep_gen(state, items, type_name, tm.kit.without(kept_map, key))))
+                }
+            }
+        }
+        let upd_match = match tm.json_get_str(ops, "update") { .Some(u) => op_parts(u).0 == method, .None => false }
+        let changes = upd_match || (kind != "collection" && create.0 == method)
+        if changes {
+            if found.is_none() && kind == "collection" { return .Some(missing(state)) }
+            if kind == "collection" {
+                if doc_data_opt is .Some(d) {
+                    if d.is_object() {
+                        if tm.kit.get(d, "id") is .Some(did) {
+                            let own = tm.json_get_str(entry, "own") ?? ""
+                            if tm.kit.as_text(did) != params_get(at_vals, own) {
+                                return .Some(invalid(state, "the body's data.id is not the path's"))
+                            }
+                        }
+                    }
+                }
+            }
+            let before = match found {
+                .Some(f) => f.clone(),
+                .None => filled(entry, tm.kit.empty_obj(), key, at_vals),
+            }
+            let made = tm.kit.merge(before, body)
+            let status = if found.is_none() { 201u64 } else { 200u64 }
+            return .Some(answered_item(entry, status, made.clone(), keep_gen(state, items, type_name, tm.kit.set(kept_map, key, made))))
+        }
+        return .None
+    }
+
+    if route.within is .Some(within_vals) {
+        let prefix = params_prefix(within_vals)
+        if method == "GET" {
+            let listed: Vec<std.json.Value> = []
+            for pair in tm.kit.entries(kept_map) {
+                if !pair.0.starts_with(prefix) { continue }
+                let s = shown(entry, pair.1)
+                if kept_filter(request, s) { listed.push(s) }
+            }
+            return .Some(paged(state, request, listed))
+        }
+        if method == create.0 {
+            if tm.json_get_str(entry, "resourceType") is .Some(rtype) {
+                if doc_data_opt is .Some(d) {
+                    if d.is_object() {
+                        let dt = tm.kit.get(d, "type")
+                        let matches = match dt { .Some(v) => v.as_str() == .Some(rtype.clone()), .None => false }
+                        if !matches {
+                            let got = (dt ?? tm.json_null()).encode()
+                            return .Some(invalid(state, "data.type is $got, and this collection takes $rtype"))
+                        }
+                    }
+                }
+            }
+            let told: Vec<str> = []
+            if tm.kit.get_nonnull(entry, "identity") is .Some(ident) {
+                for f in tm.kit.items(ident) {
+                    if f.as_str() is .Some(s) { told.push(s) }
+                    else if tm.json_get_str(f, "body") is .Some(s) { told.push(s) }
+                }
+            }
+            if told.len() > 0u64 {
+                for pair in tm.kit.entries(kept_map) {
+                    if !pair.0.starts_with(prefix) { continue }
+                    let same = true
+                    for field in told {
+                        if !tm.kit.opt_eq(value_at(pair.1, field), value_at(body, field)) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return .Some(invalid(state, "${std.text.join(told, ", ")} has already been taken"))
+                    }
+                }
+            }
+            let next = (tm.json_get_u64(state, "next") ?? 0u64) + 1u64
+            let id_field = tm.json_get_str(entry, "idField") ?? "id"
+            let is_named = tm.json_get_bool(entry, "named") == .Some(true)
+            let fills = obj_or_empty(tm.kit.get(entry, "fills"))
+            let id_opt: Option<std.json.Value> = if is_named {
+                tm.kit.get_nonnull(body, id_field)
+            } else if tm.kit.get(fills, id_field) is .Some(ff) {
+                let tv = templated(ff, body)
+                if tv.is_null() { .None } else { .Some(tv) }
+            } else {
+                .Some(tm.json_str(fresh(entry, next)))
+            }
+            let .Some(id_val) = id_opt else {
+                return .Some(invalid(state, "$id_field can't be blank"))
+            }
+            let id_str = tm.kit.as_text(id_val)
+            let full_key = "$prefix$id_str"
+            if tm.kit.has(kept_map, full_key) {
+                return .Some(invalid(state, "$id_str has already been taken"))
+            }
+            let made = tm.kit.set(filled(entry, body, id_str, within_vals), id_field, id_val)
+            let next_state = tm.kit.set(keep_gen(state, items, type_name, tm.kit.set(kept_map, full_key, made.clone())), "next", tm.json_u64(next))
+            return .Some(answered_item(entry, 201u64, made, next_state))
+        }
+    }
+    .None
+}

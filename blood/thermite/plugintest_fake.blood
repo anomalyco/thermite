@@ -21,9 +21,10 @@ const thermite.FAKE_TIMEOUT_MS: u64 = 5000
 /// Where the harness answers for itself.
 const thermite.FAKE_OWN: str = "/__thermite/"
 
-/// A fake ready to serve: the program each request runs.
+/// A fake ready to serve: the JS program or compiled Wasm module each request runs.
 pub struct thermite.FakeCode {
     program: str
+    wasm: Option<Vec<u8>> = .None
 }
 
 /// What the harness keeps between requests.
@@ -71,8 +72,15 @@ layer thermite.NoSecrets: rt.Secrets {
     fn seal(bytes: Vec<u8>) -> str { "" }
 }
 
-/// Reads tests/fake.js and makes it one program with the call (Rust: `Fake::start` before it serves).
+/// Reads tests/fake.js (or compiles tests/fake.blood to Wasm) and makes it ready to serve (Rust: `Fake::start` before it serves).
 fn thermite.fake_code(file: str, plugin: str) -> thermite.FakeCode needs { std.sys.Host, std.tasks.Tasks } fails { thermite.Diag } {
+    if file.ends_with(".blood") {
+        let blood_fix: str = "a Blood fake is one file with a namespace and pub fn handle(request: std.json.Value, state: std.json.Value) -> std.json.Value returning { status, body, state }"
+        match thermite.compile_wasm_fake(file, plugin) {
+            .Ok(wasm) => return thermite.FakeCode { program: "", wasm: .Some(wasm) },
+            .Err(msg) => fail thermite.diag("E_PLUGIN_TEST", "$file: $msg", blood_fix),
+        }
+    }
     let fix: str = "a fake is one file that exports function handle(request, state) and returns { status, body, state }"
     let source: str = try { std.sys.Fs.read_text(file)? } catch {
         std.sys.IoError { kind, .. } => fail thermite.diag("E_PLUGIN_TEST", "$file: ${thermite.io_text(std.sys.io(kind, ""))}", fix),
@@ -152,16 +160,24 @@ fn thermite.fake_spec(request: jv.Json, state: jv.Json) -> rt.RunSpec {
 fn thermite.fake_handle(code: thermite.FakeCode, mut held: thermite.FakeHeld, request: jv.Json) -> thermite.FakeAnswer needs { rt.Backend, std.sys.Host, std.tasks.Tasks } {
     let method: str = jv.Json.get(request, "method").text()
     let path: str = jv.Json.get(request, "path").text()
-    let spec: rt.RunSpec = thermite.fake_spec(request, held.state)
-    let script = rt.Script { name: "<program>", code: code.program.clone() }
-    let outcome: rt.Outcome = provide { thermite.FakeHost, thermite.NoSecrets } { rt.run_pure(spec, script) }
+    let call_res: Result<jv.Json, str> = match code.wasm {
+        .Some(wasm) => thermite.run_wasm_fake(wasm, request, held.state),
+        .None => {
+            let spec: rt.RunSpec = thermite.fake_spec(request, held.state)
+            let script = rt.Script { name: "<program>", code: code.program.clone() }
+            let outcome: rt.Outcome = provide { thermite.FakeHost, thermite.NoSecrets } { rt.run_pure(spec, script) }
+            match outcome.result {
+                rt.RunResult.Done { value } => .Ok(thermite.vm_data(value)),
+                rt.RunResult.Failed { error } => .Err(error.message.clone()),
+            }
+        },
+    }
     let status: u64 = 500
     let headers: Option<jv.Json> = .None
     let body: jv.Json = jv.null()
     let write: Option<bool> = .None
-    match outcome.result {
-        rt.RunResult.Done { value } => {
-            let answer: jv.Json = thermite.vm_data(value)
+    match call_res {
+        .Ok(answer) => {
             match jv.Json.field(answer, "state") {
                 .Some(next) => if next.is_obj() { held.state = next.clone() },
                 .None => (),
@@ -172,9 +188,9 @@ fn thermite.fake_handle(code: thermite.FakeCode, mut held: thermite.FakeHeld, re
             body = jv.Json.field(answer, "body") ?? jv.null()
             write = jv.Json.get(answer, "write").as_bool()
         },
-        rt.RunResult.Failed { error } => {
+        .Err(message) => {
             let out = jv.obj()
-            jv.Json.set(mut out, "message", jv.s("the fake failed: ${error.message}"))
+            jv.Json.set(mut out, "message", jv.s("the fake failed: $message"))
             body = out
         },
     }

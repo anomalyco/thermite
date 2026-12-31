@@ -75,7 +75,7 @@ builtin_src_digest() {
       (
         cd "$v4_root"
         find sdk sdk-wasm kit "plugins/$name" \
-          \( -name '.*' -o -name target -o -name node_modules \) -prune \
+          \( -name '.*' -o -name target -o -name node_modules -o -name tests \) -prune \
           -o -name '*.blood' ! -name '*_tests.blood' ! -path 'sdk/fake.blood' -type f -print
       ) | LC_ALL=C sort
     )

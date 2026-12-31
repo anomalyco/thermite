@@ -165,8 +165,10 @@ pub fn thermite.Stack.listen_fake(target: thermite.Stack, path: str) -> (std.os.
     }
     let tests: str = thermite.join(folder, "tests")
     let settings: thermite.TestSettings = pt_settings_lenient(tests)
-    let fake_file: str = thermite.join(tests, "fake.js")
-    if !thermite.store_is_file(fake_file) { fail thermite.diag("E_PLUGIN_TEST", "$tests has no fake.js", fix) }
+    let fake_file: str = match thermite.pt_fake_file(tests) {
+        .Some(f) => f,
+        .None => fail thermite.diag("E_PLUGIN_TEST", "$tests has no fake.js", fix),
+    }
     let code: thermite.FakeCode = thermite.fake_code(fake_file, name)?
     let listening: (std.os.Fd, str) = match (try thermite.fake_listen()) {
         .Ok(l) => l,
@@ -211,12 +213,32 @@ fn thermite.file_stem(path: str) -> str {
 }
 
 /// The cases of a plugin's tests/: its programs, in the order of their paths.
+/// When both `<case>.js` and `<case>.blood` exist, `<case>.blood` is chosen when
+/// `THERMITE_WASM_DRIVERS=1` (unless `THERMITE_JS_DRIVERS` is set), else `<case>.js`.
 fn thermite.pt_programs(tests: str) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tests)? } catch { _ => [] }
-    let names: Vec<str> = []
+    let js_names: Vec<str> = []
+    let blood_names: Vec<str> = []
     for e in entries {
         let name: str = e.name.clone()
-        if name.ends_with(".js") && name != "fake.js" && !name.ends_with(".update.js") { names.push(name) }
+        if name.ends_with(".js") && name != "fake.js" && !name.ends_with(".update.js") {
+            js_names.push(name)
+        } else if name.ends_with(".blood") && name != "fake.blood" && !name.ends_with(".update.blood")
+            && !name.ends_with("_tests.blood") && name != "package.blood" && name != "workspace.blood" {
+            blood_names.push(name)
+        }
+    }
+    let prefer_wasm: bool = thermite.pt_prefer_wasm()
+    let names: Vec<str> = []
+    for n in js_names {
+        let twin = "${thermite.file_stem(n)}.blood"
+        if prefer_wasm && thermite.has_str(blood_names, twin) { continue }
+        names.push(n.clone())
+    }
+    for n in blood_names {
+        let twin = "${thermite.file_stem(n)}.js"
+        if !prefer_wasm && thermite.has_str(js_names, twin) { continue }
+        names.push(n.clone())
     }
     names.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
     let out: Vec<str> = []
@@ -353,7 +375,7 @@ pub fn thermite.Stack.test_plugin(target: thermite.Stack, path: str, options: th
     }
     // Against the fake, the driver is pointed at it and given a credential to carry. Against the API itself, and on
     // this machine for a plugin with no API, the machine's environment is what it is.
-    let fake_file: str = thermite.join(tests, "fake.js")
+    let fake_file_opt: Option<str> = thermite.pt_fake_file(tests)
     let env = jv.obj()
     let planted: bool = false
     let fake: Option<str> = .None
@@ -361,7 +383,8 @@ pub fn thermite.Stack.test_plugin(target: thermite.Stack, path: str, options: th
     let mode: str = "none"
     if settings.local { mode = "local" }
     else if live { mode = "live" }
-    else if thermite.store_is_file(fake_file) && programs.len() > 0 {
+    else if fake_file_opt.is_some() && programs.len() > 0 {
+        let fake_file: str = fake_file_opt ?? ""
         let base: str = match settings.base {
             .Some(b) => b,
             .None => fail thermite.diag(

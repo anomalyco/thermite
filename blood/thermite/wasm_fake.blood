@@ -1,0 +1,179 @@
+namespace thermite;
+
+// Staging, compilation, and isolated execution of pure-Blood Wasm API fakes (`tests/fake.blood`)
+// for `thermite plugin test` and `thermite plugin fake`.
+//
+// Contract (`thermite_abi = 1`, `caps: []`, zero host calls):
+//   - `tests/fake.blood` declares a `namespace <ns>` and exports:
+//       `pub fn handle(request: std.json.Value, state: std.json.Value) -> std.json.Value`
+//   - It may use `std.*`, `tm`, and `tm.kit`. No `needs` and no `fails`.
+//   - The host passes `{"request": <req>, "state": <state>}` to `tm_run`, where `<req>` is
+//     `{ method, path, query, headers, body }` (identical to `fake.js`) and `<state>` is the
+//     JSON object held by the harness between requests (initially `{}`).
+//   - `handle` returns `{ status?, headers?, body?, state?, write? }` (identical to `fake.js`).
+//   - Each request runs in a fresh `bwasm.Store` with `tm.host.Dispatcher.Reject`; the harness
+//     keeps `state` in memory so `PUT /__thermite/state`, resets, and crash snapshots work
+//     identically to `fake.js`.
+
+/// Whether `THERMITE_WASM_DRIVERS=1` is active (and not overridden by `THERMITE_JS_DRIVERS`).
+fn thermite.pt_prefer_wasm() -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("THERMITE_WASM_DRIVERS") ?? "") != "1" {
+        return false
+    }
+    let force_js = std.sys.Env.var("THERMITE_JS_DRIVERS") ?? ""
+    force_js.len == 0 || force_js == "0"
+}
+
+/// Choose the fake file inside a plugin's `tests/` directory:
+/// - `fake.blood` when `fake.js` is absent, or when both exist and `THERMITE_WASM_DRIVERS=1`
+///   (unless `THERMITE_JS_DRIVERS` is set).
+/// - `fake.js` otherwise (preserving parity when both exist and `THERMITE_WASM_DRIVERS` is unset).
+fn thermite.pt_fake_file(tests: str) -> Option<str> needs { std.sys.Host, std.tasks.Tasks } {
+    let blood_file = thermite.join(tests, "fake.blood")
+    let js_file = thermite.join(tests, "fake.js")
+    let has_blood = thermite.store_is_file(blood_file)
+    let has_js = thermite.store_is_file(js_file)
+    if has_blood && !has_js { return .Some(blood_file) }
+    if has_blood && has_js && thermite.pt_prefer_wasm() { return .Some(blood_file) }
+    if has_js { return .Some(js_file) }
+    .None
+}
+
+priv fn wf_is_ident_part(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn wf_read_namespace(text: str) -> Option<str> {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("namespace ") {
+            let rest = t[10..t.len].trim()
+            let end: u64 = 0
+            while end < rest.len {
+                let b = rest.byte(end)
+                if wf_is_ident_part(b) || b == '.' { end += 1 } else { break }
+            }
+            if end > 0 { return .Some(rest[0..end].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn wf_has_handle(text: str) -> bool {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("pub fn handle(") { return true }
+    }
+    false
+}
+
+priv fn wf_push_files(mut dst: Vec<tm.host.SourceFile>, prefix: str, files: [thermite.EmbeddedFile]) {
+    for i in 0..files.len() {
+        let rel = if prefix.len == 0 { files[i].path.clone() } else { "$prefix/${files[i].path}" }
+        dst.push(tm.host.SourceFile { rel_path: rel, content: std.bytes.of_str(files[i].content) })
+    }
+}
+
+priv fn wf_push_text(mut dst: Vec<tm.host.SourceFile>, rel: str, content: str) {
+    dst.push(tm.host.SourceFile { rel_path: rel.clone(), content: std.bytes.of_str(content) })
+}
+
+priv fn wf_format_compile_error(e: tm.host.CompileError) -> str {
+    match e {
+        .InvalidSpec(m) => m.clone(),
+        .Io { path, message } => "$path: $message",
+        .BuildFailed { code, stdout, stderr } => {
+            let detail = if stderr.trim().len > 0 { stderr.trim().clone() } else { stdout.trim().clone() }
+            if detail.len > 0 { "blood build exited with $code:\n$detail" } else { "blood build exited with $code" }
+        },
+    }
+}
+
+/// Stage and compile a single-file `tests/fake.blood` to `.wasm` via `CliWasmCompiler` (cached).
+fn thermite.compile_wasm_fake(file: str, plugin: str) -> Result<Vec<u8>, str> needs { std.sys.Host } {
+    let source: str = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => return .Err(thermite.io_text(std.sys.io(kind, ""))),
+        _ => return .Err("stream did not contain valid UTF-8"),
+    }
+    let .Some(ns) = wf_read_namespace(source) else {
+        return .Err("could not find a namespace declaration")
+    }
+    if !wf_has_handle(source) {
+        return .Err("it exports no pub fn handle(request, state)")
+    }
+
+    let ws_files: Vec<tm.host.SourceFile> = []
+    wf_push_files(mut ws_files, "sdk", thermite.v4_sdk_files())
+    wf_push_files(mut ws_files, "sdk-wasm", thermite.v4_sdk_wasm_files())
+    wf_push_files(mut ws_files, "kit", thermite.v4_kit_files())
+
+    let guest_pkg = "Package {\n    name: \"guest_fake\"\n    caps: []\n    deps: [\n        Dep { name: \"tm\" }\n        Dep { name: \"tm.kit\" }\n    ]\n}\n"
+    wf_push_text(mut ws_files, "guest/package.blood", guest_pkg)
+    wf_push_text(mut ws_files, "guest/fake.blood", source)
+
+    let entry_pkg = "Package {\n    name: \"tm-wasm-entry\"\n    caps: []\n    deps: [\n        Dep { name: \"tm\" }\n        Dep { name: \"tm.wasm\", allow_ffi: true }\n        Dep { name: \"guest_fake\" }\n    ]\n    ffi: .Some { value: Ffi {\n        symbols: [\"tm_*\"]\n        common: Link {\n            ld_flags: [\"--allow-undefined\", \"--export-memory\"]\n        }\n    } }\n}\n"
+    let entry_src = "/// Generated Thermite ABI v1 WebAssembly entry shim for `$ns.handle` (fake for $plugin).\nnamespace tm_wasm_entry\n\n@export(\"tm_abi_version\")\npub fn tm_abi_version() -> u32 {\n    tm.ABI_VERSION\n}\n\n@export(\"tm_run\")\npub fn tm_run(input_len: u32) -> u32 needs { tm.wasm.HostAbi } {\n    let input = match tm.wasm.read_input(input_len) {\n        .Ok(v) => v,\n        .Err(e) => return tm.wasm.write_plan_error(e),\n    }\n    let req = tm.json_get_opt(input, \"request\") ?? tm.json_obj([])\n    let state = tm.json_get_opt(input, \"state\") ?? tm.json_obj([])\n    let out = $ns.handle(req, state)\n    tm.wasm.write_ok(out)\n}\n"
+    wf_push_text(mut ws_files, "entry/package.blood", entry_pkg)
+    wf_push_text(mut ws_files, "entry/entry.blood", entry_src)
+    wf_push_text(mut ws_files, "workspace.blood", "Workspace {\n    members: [\"sdk\", \"sdk-wasm\", \"kit\", \"guest\", \"entry\"]\n}\n")
+
+    let spec = tm.host.CompileSpec {
+        name: "guest_fake",
+        files: [],
+        workspace_files: move ws_files,
+        target_pkg: "tm-wasm-entry",
+        release: false,
+    }
+    if tm.host.lookup_cached_wasm("plugin", spec) is .Some(hit) {
+        return .Ok(hit.wasm)
+    }
+    let tc = match thermite.resolve_wasm_toolchain() {
+        .Ok(t) => t,
+        .Err(d) => return .Err("${d.code}: ${d.message}"),
+    }
+    spec.blood_bin = tc.blood_bin.clone()
+    spec.env = tc.env.clone()
+    spec.unset_env = tc.unset_env.clone()
+    let compiled = provide { tm.host.CliWasmCompiler } {
+        tm.host.WasmCompiler.compile_plugin(spec)
+    }
+    match compiled {
+        .Ok(c) => .Ok(c.wasm),
+        .Err(e) => .Err("failed to compile fake.blood to Wasm: ${wf_format_compile_error(e)}"),
+    }
+}
+
+/// Run one pure `handle(request, state)` call of a compiled `fake.blood` module in `bwasm`.
+fn thermite.run_wasm_fake(wasm: [u8], request: jv.Json, state: jv.Json) -> Result<jv.Json, str> {
+    let envelope = jv.obj()
+    jv.Json.set(mut envelope, "request", request.clone())
+    jv.Json.set(mut envelope, "state", state.clone())
+    let input_bytes = std.bytes.of_str(jv.Json.write(envelope))
+    let limits = tm.host.Limits {
+        fuel: 500_000_000u64,
+        max_memory_pages: 2048u32,
+        max_payload_bytes: 16_777_216u64,
+    }
+    let run_res = provide { tm.host.Dispatcher.Reject } {
+        tm.host.run(wasm, input_bytes, limits)
+    }
+    let out = match run_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err("${e.code()}: $e"),
+    }
+    match out.status {
+        .Ok => {
+            if out.output.is_empty() { return .Ok(jv.null()) }
+            let text = std.text.from_utf8_lossy(out.output)
+            try { .Ok(jv.parse(text)?) } catch {
+                jv.Bad { message, .. } => .Err("fake.blood returned invalid JSON: $message"),
+            }
+        },
+        .Error => {
+            let parsed: std.json.Value = try { std.json.Value.parse_bytes(out.output)? } catch { _ => .Null }
+            let msg = tm.host.json_field_str(parsed, "message") ?? std.text.from_utf8_lossy(out.output)
+            .Err(msg)
+        },
+        _ => .Err("fake.blood returned unexpected status ${out.status}"),
+    }
+}

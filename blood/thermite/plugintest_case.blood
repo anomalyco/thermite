@@ -79,9 +79,15 @@ fn thermite.pt_converged(result: Result<jv.Json, str>) -> Result<jv.Json, str> {
 /// The project a case runs in: scratch/<what>/thermite-test.
 fn thermite.pt_dir_of(scratch: str, what: str) -> str { thermite.join(thermite.join(scratch, what), thermite.PT_PROJECT) }
 
-/// The update of a case's program: tests/<case>.update.js, when there is one.
+/// The entry file name a case's program is copied to inside its project.
+fn thermite.pt_entry_name(program: str) -> str {
+    if program.ends_with(".blood") { "thermite.blood" } else { "thermite.js" }
+}
+
+/// The update of a case's program: tests/<case>.update.{js,blood}, when there is one.
 fn thermite.pt_update_of(program: str) -> Option<str> needs { std.sys.Host, std.tasks.Tasks } {
-    let update: str = thermite.join(thermite.parent(program), "${thermite.file_stem(program)}.update.js")
+    let ext: str = if program.ends_with(".blood") { "blood" } else { "js" }
+    let update: str = thermite.join(thermite.parent(program), "${thermite.file_stem(program)}.update.$ext")
     if thermite.store_is_file(update) { .Some(update) } else { .None }
 }
 
@@ -103,7 +109,7 @@ fn thermite.pt_make(dir: str, ctx: thermite.PtCtx, program: str, like: Option<th
         thermite.PluginError { kind, path, name, message } => .Some(thermite.PluginError.text(thermite.PluginError { kind, path, name, message })),
     }
     match copied { .Some(why) => return .Err(why), .None => () }
-    match pt_copy_file(program, thermite.join(dir, "thermite.js")) { .Err(why) => return .Err(why), .Ok(_) => () }
+    match pt_copy_file(program, thermite.join(dir, thermite.pt_entry_name(program))) { .Err(why) => return .Err(why), .Ok(_) => () }
     match like {
         .Some(l) => match pt_copy_file(thermite.join(l.dir, thermite.LOCK_FILE), thermite.join(dir, thermite.LOCK_FILE)) {
             .Err(why) => return .Err(why),
@@ -225,7 +231,7 @@ fn thermite.pt_put_state(p: thermite.PtProject, move state: thermite.State) -> R
 
 /// Makes "program" the project's entry file.
 fn thermite.pt_program(p: thermite.PtProject, program: str) -> Result<(), str> needs { std.sys.Host, std.tasks.Tasks } {
-    pt_copy_file(program, thermite.join(p.dir, "thermite.js"))
+    pt_copy_file(program, thermite.join(p.dir, thermite.pt_entry_name(program)))
 }
 
 /// A plan, which has to be without diagnostics: the plan's JSON (with its kept reads).

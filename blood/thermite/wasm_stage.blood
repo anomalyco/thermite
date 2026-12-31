@@ -106,6 +106,7 @@ priv fn ws_collect_blood_dir(base: str, rel_prefix: str, mut out: Vec<thermite.E
     names.sort()
     for name in names {
         if name.starts_with(".") || name == "target" || name == "node_modules" { continue }
+        if rel_prefix.len == 0 && name == "tests" { continue }
         let rel = if rel_prefix.len == 0 { name.clone() } else { "$rel_prefix/$name" }
         let full = thermite.join(base, rel)
         let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { _ => .None }
