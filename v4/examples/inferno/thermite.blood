@@ -1,0 +1,1077 @@
+/// inferno: sanitized port of the Inferno bare-metal fleet stack (`infra/thermite.ts`).
+///
+/// All account IDs, zone IDs, KMS key ARNs, IPs, ASNs, tailnet/DNS domains, SSH keys,
+/// CA certificates, and host helper script bodies are replaced with obvious placeholders.
+/// Every resource type, logical ID, component path, and resource key matches the real stack.
+///
+///   thermite plan --stage dev
+///   thermite plan --stage production
+///
+/// Plugins used (pinned in `thermite.lock`): `aws`, `cloudflare`, `thermite:build`,
+/// `thermite:file`, and custom plugins `inferno`, `pki`, `ssh`, `vultr`.
+///
+/// Note: on stock Blood 0.0.26 (before optional implicit `T -> Ref<T>` coercion),
+/// `tm.Ref"..."` (`@interpolator`) and `tm.Ref.lit(...)` lift literal values into `tm.Ref<T>`.
+namespace stack
+
+priv const SSH_PUBLIC_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEPLACEHOLDERKEY operator@example"
+priv const DEV_CA_CERT_PEM: str = "-----BEGIN CERTIFICATE-----\nEXAMPLE-DEV-CA-CERT\n-----END CERTIFICATE-----\n"
+priv const PROD_CA_CERT_PEM: str = "-----BEGIN CERTIFICATE-----\nEXAMPLE-PROD-CA-CERT\n-----END CERTIFICATE-----\n"
+priv const TAILNET_DOMAIN: str = "example-tailnet.ts.net"
+priv const ROLES_ANYWHERE_REGION: str = "us-east-1"
+priv const VULTR_DEBIAN_13: f64 = 2625.0
+
+priv const FIREWALL_SCRIPT_PATH: str = "/usr/local/bin/inferno-firewall"
+priv const FIREWALL_CONFIG_PATH: str = "/etc/inferno/firewall.json"
+priv const BUILDER_EGRESS_NFT_PATH: str = "/etc/inferno/thorn-builder-egress.nft"
+priv const BUILDER_EGRESS_UNIT_PATH: str = "/etc/systemd/system/thorn-builder-egress.service"
+priv const HOST_HELPER_PATH: str = "/usr/local/bin/inferno-host"
+priv const CPU_PERF_UNIT_PATH: str = "/etc/systemd/system/inferno-cpu-performance.service"
+priv const VPC_HELPER_PATH: str = "/usr/local/bin/inferno-vpc"
+priv const VPC_CONFIG_PATH: str = "/etc/inferno/vpc.json"
+priv const WG_HELPER_PATH: str = "/usr/local/bin/inferno-wg"
+priv const WG_DNSMASQ_CONF_PATH: str = "/etc/dnsmasq.d/inferno-peers.conf"
+priv const WG_ENABLED_PATH: str = "/etc/inferno/wg/enabled"
+priv const BGP_HELPER_PATH: str = "/usr/local/bin/inferno-bgp"
+priv const BGP_CONFIG_PATH: str = "/etc/inferno/bgp.json"
+priv const BGP_PASSWORD_PATH: str = "/etc/inferno/bgp-password"
+priv const PKI_CERT_PATH: str = "/etc/inferno/pki/client.crt"
+priv const PKI_KEY_PATH: str = "/etc/inferno/pki/client.key"
+priv const ROLES_ANYWHERE_CONFIG_PATH: str = "/etc/inferno/roles-anywhere.json"
+priv const INFERNOD_HELPER_PATH: str = "/usr/local/bin/inferno-infernod"
+priv const INFERNOD_UNIT_PATH: str = "/etc/systemd/system/infernod.service"
+
+priv struct InboundRule {
+    port: u64
+    proto: str
+    from: Option<str> = .None
+}
+
+priv struct Pool {
+    name: str
+    plan: str
+    count: u64
+    ingress: bool
+    labels: Vec<str>
+    inbound: Vec<InboundRule>
+}
+
+priv struct RegionSpec {
+    id: str
+    provider: str
+    location: str
+    vpc_net: str
+    vpc_mask: f64
+    vpc_subnet: str
+    vip_pending: bool = false
+    pools: Vec<Pool>
+}
+
+priv struct VultrBgp {
+    local_asn: u64
+    peer: str
+    peer_asn: u64
+    multihop: u64
+}
+
+priv struct DeployApp {
+    name: str
+    repo: str
+    repo_id: u64
+    state_prefix: str
+}
+
+priv struct Coords {
+    latitude: f64
+    longitude: f64
+}
+
+priv struct DevDnsRecord {
+    id: str
+    name: str
+    content: str
+    comment: str
+}
+
+priv struct InfernodRelease {
+    fleet: str
+    artifact_url: tm.Ref<str>
+    artifact_sha256: tm.Ref<str>
+    unit: str
+}
+
+priv fn default_inbound() -> Vec<InboundRule> {
+    [
+        InboundRule { port: 80u64, proto: "tcp" },
+        InboundRule { port: 443u64, proto: "tcp" },
+    ]
+}
+
+priv fn general_pool(plan: str, count: u64) -> Pool {
+    Pool {
+        name: "general",
+        plan: plan.clone(),
+        count,
+        ingress: true,
+        labels: ["x86"],
+        inbound: default_inbound(),
+    }
+}
+
+priv fn builder_pool(plan: str, count: u64) -> Pool {
+    Pool {
+        name: "builder",
+        plan: plan.clone(),
+        count,
+        ingress: false,
+        labels: ["x86", "builder"],
+        inbound: [],
+    }
+}
+
+priv fn regions_for(stage: str) -> Vec<RegionSpec> {
+    if stage == "dev" {
+        [
+            RegionSpec {
+                id: "ewr", provider: "vultr", location: "ewr",
+                vpc_net: "10.11.1.0", vpc_mask: 24.0, vpc_subnet: "10.11.1.0/24",
+                pools: [general_pool("vbm-6c-32gb", 1u64), builder_pool("vbm-6c-32gb", 1u64)],
+            },
+            RegionSpec {
+                id: "lhr", provider: "vultr", location: "lhr",
+                vpc_net: "10.11.2.0", vpc_mask: 24.0, vpc_subnet: "10.11.2.0/24",
+                pools: [general_pool("vbm-8c-64gb-amd", 1u64)],
+            },
+        ]
+    } else {
+        [
+            RegionSpec {
+                id: "ewr", provider: "vultr", location: "ewr",
+                vpc_net: "10.10.1.0", vpc_mask: 24.0, vpc_subnet: "10.10.1.0/24",
+                pools: [general_pool("vbm-6c-32gb-amd", 2u64), builder_pool("vbm-6c-32gb", 1u64)],
+            },
+            RegionSpec { id: "ord", provider: "vultr", location: "ord", vpc_net: "10.10.2.0", vpc_mask: 24.0, vpc_subnet: "10.10.2.0/24", pools: [general_pool("vbm-8c-64gb-amd", 2u64)] },
+            RegionSpec { id: "sea", provider: "vultr", location: "sea", vpc_net: "10.10.3.0", vpc_mask: 24.0, vpc_subnet: "10.10.3.0/24", pools: [general_pool("vbm-8c-64gb-amd", 2u64)] },
+            RegionSpec { id: "sao", provider: "vultr", location: "sao", vpc_net: "10.10.4.0", vpc_mask: 24.0, vpc_subnet: "10.10.4.0/24", pools: [general_pool("vbm-8c-64gb-amd", 2u64)] },
+            RegionSpec { id: "lhr", provider: "vultr", location: "lhr", vpc_net: "10.10.5.0", vpc_mask: 24.0, vpc_subnet: "10.10.5.0/24", pools: [general_pool("vbm-8c-64gb-amd", 2u64)] },
+            RegionSpec { id: "fra", provider: "vultr", location: "fra", vpc_net: "10.10.6.0", vpc_mask: 24.0, vpc_subnet: "10.10.6.0/24", pools: [general_pool("vbm-6c-32gb", 2u64)] },
+            RegionSpec { id: "sgp", provider: "vultr", location: "sgp", vpc_net: "10.10.7.0", vpc_mask: 24.0, vpc_subnet: "10.10.7.0/24", pools: [general_pool("vbm-8c-64gb-amd", 2u64)] },
+            RegionSpec { id: "itm", provider: "vultr", location: "itm", vpc_net: "10.10.8.0", vpc_mask: 24.0, vpc_subnet: "10.10.8.0/24", pools: [general_pool("vbm-8c-64gb-amd", 2u64)] },
+            RegionSpec { id: "syd", provider: "vultr", location: "syd", vpc_net: "10.10.9.0", vpc_mask: 24.0, vpc_subnet: "10.10.9.0/24", pools: [general_pool("vbm-6c-32gb-amd", 2u64)] },
+        ]
+    }
+}
+
+priv fn region_coords(id: str) -> Option<Coords> {
+    if id == "ewr" { .Some(Coords { latitude: 40.7357, longitude: -74.1724 }) }
+    else if id == "lhr" { .Some(Coords { latitude: 51.5074, longitude: -0.1278 }) }
+    else if id == "ord" { .Some(Coords { latitude: 41.8781, longitude: -87.6298 }) }
+    else if id == "sea" { .Some(Coords { latitude: 47.6062, longitude: -122.3321 }) }
+    else if id == "sao" { .Some(Coords { latitude: -23.5505, longitude: -46.6333 }) }
+    else if id == "fra" { .Some(Coords { latitude: 50.1109, longitude: 8.6821 }) }
+    else if id == "sgp" { .Some(Coords { latitude: 1.3521, longitude: 103.8198 }) }
+    else if id == "itm" { .Some(Coords { latitude: 34.6937, longitude: 135.5023 }) }
+    else if id == "syd" { .Some(Coords { latitude: -33.8688, longitude: 151.2093 }) }
+    else { .None }
+}
+
+priv fn deploy_apps() -> Vec<DeployApp> {
+    [
+        DeployApp { name: "hello", repo: "example-hello", repo_id: 1000001u64, state_prefix: "inferno-hello" },
+        DeployApp { name: "p2p-relay", repo: "example-mesh", repo_id: 1000002u64, state_prefix: "p2p-relay" },
+        DeployApp { name: "opentunnel", repo: "example-tunnel", repo_id: 1000003u64, state_prefix: "opentunnel" },
+    ]
+}
+
+priv fn machine_name(provider: str, reg_id: str, stage: str, pool: str, index: u64) -> str {
+    let digit: u64 = if stage == "production" { 1u64 } else { 2u64 }
+    let num: u64 = digit * 1000u64 + index
+    if pool == "general" {
+        "$provider-$reg_id-$num"
+    } else {
+        "$provider-$reg_id-$pool-$num"
+    }
+}
+
+priv fn is_legacy_sshkey_host(hostname: str) -> bool {
+    hostname == "vultr-ewr-2001"
+}
+
+priv fn firewall_json(inbound: [InboundRule], wireguard: bool) -> str {
+    let rules: Vec<std.json.Value> = []
+    for rule in inbound {
+        let o = std.json.object()
+        o.push("port", tm.json_u64(rule.port))
+        o.push("proto", tm.json_str(rule.proto))
+        if rule.from is .Some(src) {
+            o.push("from", tm.json_str(src))
+        }
+        rules.push(o.finish())
+    }
+    tm.json_obj([
+        ("inbound", tm.json_list(rules)),
+        ("wireguard", tm.json_bool(wireguard)),
+    ]).encode()
+}
+
+priv fn node_assume_role_policy(trust_anchor_arn: tm.Ref<str>) -> tm.Ref<str> needs { tm.Plan } {
+    tm.Ref"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"RolesAnywhere\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"rolesanywhere.amazonaws.com\"},\"Action\":[\"sts:AssumeRole\",\"sts:TagSession\",\"sts:SetSourceIdentity\"],\"Condition\":{\"ArnEquals\":{\"aws:SourceArn\":\"$trust_anchor_arn\"}}}]}"
+}
+
+priv fn node_role_policy(bucket: str, stage: str, account_id: str) -> str {
+    tm.json_obj([
+        ("Version", tm.json_str("2012-10-17")),
+        ("Statement", tm.json_list([
+            tm.json_obj([
+                ("Sid", tm.json_str("ReadFleetScoped")),
+                ("Effect", tm.json_str("Allow")),
+                ("Action", tm.json_list([tm.json_str("s3:GetObject")])),
+                ("Resource", tm.json_list([
+                    tm.json_str("arn:aws:s3:::$bucket/apps/*"),
+                    tm.json_str("arn:aws:s3:::$bucket/members/*"),
+                    tm.json_str("arn:aws:s3:::$bucket/platform/infernod/*"),
+                ])),
+            ]),
+            tm.json_obj([
+                ("Sid", tm.json_str("ReadAppSecrets")),
+                ("Effect", tm.json_str("Allow")),
+                ("Action", tm.json_list([tm.json_str("secretsmanager:GetSecretValue")])),
+                ("Resource", tm.json_str("arn:aws:secretsmanager:$ROLES_ANYWHERE_REGION:$account_id:secret:inferno/$stage/apps/*")),
+            ]),
+        ])),
+    ]).encode()
+}
+
+priv fn fleet_bucket_policy(bucket: str) -> str {
+    tm.json_obj([
+        ("Version", tm.json_str("2012-10-17")),
+        ("Statement", tm.json_list([
+            tm.json_obj([
+                ("Sid", tm.json_str("DenyInsecureTransport")),
+                ("Effect", tm.json_str("Deny")),
+                ("Principal", tm.json_str("*")),
+                ("Action", tm.json_str("s3:*")),
+                ("Resource", tm.json_list([
+                    tm.json_str("arn:aws:s3:::$bucket"),
+                    tm.json_str("arn:aws:s3:::$bucket/*"),
+                ])),
+                ("Condition", tm.json_obj([
+                    ("Bool", tm.json_obj([("aws:SecureTransport", tm.json_str("false"))])),
+                ])),
+            ]),
+        ])),
+    ]).encode()
+}
+
+priv fn oidc_assume_role_policy(repo: str, repo_id: u64, stage: str, account_id: str, oidc_arn: str) -> str {
+    tm.json_obj([
+        ("Version", tm.json_str("2012-10-17")),
+        ("Statement", tm.json_list([
+            tm.json_obj([
+                ("Sid", tm.json_str("GitHubOidc")),
+                ("Effect", tm.json_str("Allow")),
+                ("Principal", tm.json_obj([("Federated", tm.json_str(oidc_arn))])),
+                ("Action", tm.json_str("sts:AssumeRoleWithWebIdentity")),
+                ("Condition", tm.json_obj([
+                    ("StringEquals", tm.json_obj([
+                        ("token.actions.githubusercontent.com:aud", tm.json_str("sts.amazonaws.com")),
+                        ("token.actions.githubusercontent.com:sub", tm.json_list([
+                            tm.json_str("repo:example-org/$repo:environment:$stage"),
+                            tm.json_str("repo:example-org@1000000/$repo@$repo_id:environment:$stage"),
+                        ])),
+                    ])),
+                ])),
+            ]),
+            tm.json_obj([
+                ("Sid", tm.json_str("OperatorSso")),
+                ("Effect", tm.json_str("Allow")),
+                ("Principal", tm.json_obj([("AWS", tm.json_str("arn:aws:iam::$account_id:root"))])),
+                ("Action", tm.json_str("sts:AssumeRole")),
+            ]),
+        ])),
+    ]).encode()
+}
+
+priv fn app_deploy_role_policy(app: DeployApp, fleet_bucket: str, state_bucket: str, kms_key_arn: str) -> str {
+    tm.json_obj([
+        ("Version", tm.json_str("2012-10-17")),
+        ("Statement", tm.json_list([
+            tm.json_obj([
+                ("Sid", tm.json_str("OwnFleetObjects")),
+                ("Effect", tm.json_str("Allow")),
+                ("Action", tm.json_list([tm.json_str("s3:GetObject"), tm.json_str("s3:PutObject"), tm.json_str("s3:DeleteObject")])),
+                ("Resource", tm.json_str("arn:aws:s3:::$fleet_bucket/apps/${app.name}/*")),
+            ]),
+            tm.json_obj([
+                ("Sid", tm.json_str("OwnStateObjects")),
+                ("Effect", tm.json_str("Allow")),
+                ("Action", tm.json_list([tm.json_str("s3:GetObject"), tm.json_str("s3:PutObject")])),
+                ("Resource", tm.json_str("arn:aws:s3:::$state_bucket/${app.state_prefix}/*")),
+            ]),
+            tm.json_obj([
+                ("Sid", tm.json_str("StateKms")),
+                ("Effect", tm.json_str("Allow")),
+                ("Action", tm.json_list([tm.json_str("kms:Decrypt"), tm.json_str("kms:GenerateDataKey")])),
+                ("Resource", tm.json_str(kms_key_arn)),
+            ]),
+        ])),
+    ]).encode()
+}
+
+priv fn edge_reconciler_role_policy(fleet_bucket: str) -> str {
+    tm.json_obj([
+        ("Version", tm.json_str("2012-10-17")),
+        ("Statement", tm.json_list([
+            tm.json_obj([
+                ("Sid", tm.json_str("ReadAppsAndPublishPlugin")),
+                ("Effect", tm.json_str("Allow")),
+                ("Action", tm.json_list([tm.json_str("s3:GetObject"), tm.json_str("s3:PutObject")])),
+                ("Resource", tm.json_list([
+                    tm.json_str("arn:aws:s3:::$fleet_bucket/apps/*"),
+                    tm.json_str("arn:aws:s3:::$fleet_bucket/platform/thermite-plugin/*"),
+                ])),
+            ]),
+        ])),
+    ]).encode()
+}
+
+priv fn render_cloud_init(
+    hostname: str,
+    pool: str,
+    fw_json: str,
+    tailscale_auth_key: tm.Secret,
+) -> tm.SecretText {
+    tm.SecretText"#cloud-config\nhostname: $hostname\n# pool: $pool\n# firewall: $fw_json\nwrite_files:\n  - path: /run/ts-authkey\n    permissions: \"0600\"\n    owner: root:root\n    content: |\n      $tailscale_auth_key?ephemeral=false&preauthorized=true\n"
+}
+
+priv fn server_firewall(ssh_c: ssh.Client, hostname: str, server_id: str, inbound: [InboundRule], wireguard: bool) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let script = ssh.file(
+        ssh_c,
+        "$hostname-inferno-firewall",
+        host: tm.Ref"$host",
+        path: tm.Ref"$FIREWALL_SCRIPT_PATH",
+        content: .Plain("#!/usr/bin/env bash\n# sanitized placeholder\n"),
+        mode: .Some(tm.Ref"0755"),
+        on_change: .Some([tm.Ref"inferno-firewall", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-firewall",
+        host: tm.Ref"$host",
+        path: tm.Ref"$FIREWALL_CONFIG_PATH",
+        content: .Plain(firewall_json(inbound, wireguard)),
+        mode: .Some(tm.Ref"0644"),
+        on_change: .Some([tm.Ref"inferno-firewall", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone(), script.tm_id.clone()] },
+    )
+}
+
+priv fn server_builder_egress(ssh_c: ssh.Client, hostname: str, server_id: str) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let nft = ssh.file(
+        ssh_c,
+        "$hostname-builder-egress-nft",
+        host: tm.Ref"$host",
+        path: tm.Ref"$BUILDER_EGRESS_NFT_PATH",
+        content: .Plain("# sanitized nftables placeholder\n"),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"/usr/sbin/nft", tm.Ref"-f", tm.Ref"$BUILDER_EGRESS_NFT_PATH"]),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-builder-egress-unit",
+        host: tm.Ref"$host",
+        path: tm.Ref"$BUILDER_EGRESS_UNIT_PATH",
+        content: .Plain("[Unit]\nDescription=Builder egress placeholder\n"),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([
+            tm.Ref"sh",
+            tm.Ref"-c",
+            tm.Ref"systemctl daemon-reload && systemctl enable --now thorn-builder-egress.service",
+        ]),
+        options: .{ depends_on: [server_id.clone(), nft.tm_id.clone()] },
+    )
+}
+
+priv fn server_host(ssh_c: ssh.Client, hostname: str, server_id: str) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let helper = ssh.file(
+        ssh_c,
+        "$hostname-inferno-host",
+        host: tm.Ref"$host",
+        path: tm.Ref"$HOST_HELPER_PATH",
+        content: .Plain("#!/usr/bin/env bash\n# sanitized placeholder\n"),
+        mode: .Some(tm.Ref"0755"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"$HOST_HELPER_PATH", tm.Ref"setup"]),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-cpu-performance-unit",
+        host: tm.Ref"$host",
+        path: tm.Ref"$CPU_PERF_UNIT_PATH",
+        content: .Plain("[Unit]\nDescription=CPU performance placeholder\n"),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([
+            tm.Ref"sh",
+            tm.Ref"-c",
+            tm.Ref"systemctl daemon-reload && systemctl enable --now inferno-cpu-performance.service",
+        ]),
+        options: .{ depends_on: [server_id.clone(), helper.tm_id.clone()] },
+    )
+}
+
+priv fn server_vpc(ssh_c: ssh.Client, hostname: str, server_id: str, vpc_id: tm.Ref<str>, subnet: str) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let helper = ssh.file(
+        ssh_c,
+        "$hostname-inferno-vpc",
+        host: tm.Ref"$host",
+        path: tm.Ref"$VPC_HELPER_PATH",
+        content: .Plain("#!/usr/bin/env bash\n# sanitized placeholder\n"),
+        mode: .Some(tm.Ref"0755"),
+        on_change: .Some([tm.Ref"$VPC_HELPER_PATH", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-vpc",
+        host: tm.Ref"$host",
+        path: tm.Ref"$VPC_CONFIG_PATH",
+        content: .Ref(tm.Ref"{\"id\":\"$vpc_id\",\"subnet\":\"$subnet\"}\n"),
+        mode: .Some(tm.Ref"0644"),
+        on_change: .Some([tm.Ref"$VPC_HELPER_PATH", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone(), helper.tm_id.clone()] },
+    )
+}
+
+priv fn server_wireguard(ssh_c: ssh.Client, hostname: str, server_id: str, enabled: bool) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let helper = ssh.file(
+        ssh_c,
+        "$hostname-inferno-wg",
+        host: tm.Ref"$host",
+        path: tm.Ref"$WG_HELPER_PATH",
+        content: .Plain("#!/usr/bin/env bash\n# sanitized placeholder\n"),
+        mode: .Some(tm.Ref"0755"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"$WG_HELPER_PATH", tm.Ref"setup"]),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let dnsmasq = ssh.file(
+        ssh_c,
+        "$hostname-dnsmasq-peers",
+        host: tm.Ref"$host",
+        path: tm.Ref"$WG_DNSMASQ_CONF_PATH",
+        content: .Plain("# sanitized dnsmasq placeholder\n"),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"systemctl", tm.Ref"restart", tm.Ref"dnsmasq"]),
+        options: .{ depends_on: [server_id.clone(), helper.tm_id.clone()] },
+    )
+    if enabled {
+        let _ = ssh.file(
+            ssh_c,
+            "$hostname-wg-enabled",
+            host: tm.Ref"$host",
+            path: tm.Ref"$WG_ENABLED_PATH",
+            content: .Plain("1\n"),
+            mode: .Some(tm.Ref"0644"),
+            owner: .Some(tm.Ref"root"),
+            group: .Some(tm.Ref"root"),
+            options: .{ depends_on: [server_id.clone(), helper.tm_id.clone(), dnsmasq.tm_id.clone()] },
+        )
+    }
+}
+
+priv fn server_bgp(
+    ssh_c: ssh.Client,
+    hostname: str,
+    server_id: str,
+    bgp: VultrBgp,
+    bgp_password: tm.Secret,
+    vip_subnet: tm.Ref<str>,
+) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let helper = ssh.file(
+        ssh_c,
+        "$hostname-inferno-bgp",
+        host: tm.Ref"$host",
+        path: tm.Ref"$BGP_HELPER_PATH",
+        content: .Plain("#!/usr/bin/env bash\n# sanitized placeholder\n"),
+        mode: .Some(tm.Ref"0755"),
+        on_change: .Some([tm.Ref"$BGP_HELPER_PATH", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let password = ssh.file(
+        ssh_c,
+        "$hostname-bgp-password",
+        host: tm.Ref"$host",
+        path: tm.Ref"$BGP_PASSWORD_PATH",
+        content: .Secret(bgp_password),
+        mode: .Some(tm.Ref"0600"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"$BGP_HELPER_PATH", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone(), helper.tm_id.clone()] },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-bgp",
+        host: tm.Ref"$host",
+        path: tm.Ref"$BGP_CONFIG_PATH",
+        content: .Ref(tm.Ref"{\"localAsn\":${bgp.local_asn},\"peer\":\"${bgp.peer}\",\"peerAsn\":${bgp.peer_asn},\"multihop\":${bgp.multihop},\"vip\":\"$vip_subnet\"}\n"),
+        mode: .Some(tm.Ref"0644"),
+        on_change: .Some([tm.Ref"$BGP_HELPER_PATH", tm.Ref"apply"]),
+        options: .{ depends_on: [server_id.clone(), helper.tm_id.clone(), password.tm_id.clone()] },
+    )
+}
+
+priv fn infernod_release(stage: str) -> InfernodRelease needs { tm.Plan } fails { tm.Wait, tm.PlanError } {
+    let fleet = "s3://example-inferno-$stage"
+    let b = build.new()
+    let f = file.new()
+    let inf = inferno.new(.{})
+
+    let sources = inferno.platform.get_sources(
+        inf,
+        paths: ["../workspace.blood", "../infernod/package.blood", "../infernod/src", "../infernod/vendor"],
+    )?
+    let binary = build.build(b, "infernod", build.BuildArgs {
+        command: ["sh", "infra/build-infernod.sh", "infernod/target/thermite/infernod"],
+        cwd: .Some(".."),
+        inherit: ["HOME", "BLOOD"],
+        inputs: .Some(tm.json_list([
+            tm.json_str(sources.hash),
+            tm.Plan.asset("./build-infernod.sh").to_wire(),
+        ])),
+        output: "infernod/target/thermite/infernod",
+        timeout_ms: .Some(600000u64),
+    })
+    let artifact = inferno.platform.artifact(
+        inf,
+        "platform-infernod",
+        fleet: tm.Ref"$fleet",
+        name: tm.Ref"infernod",
+        path: binary.path,
+        hash: .Some(binary.hash),
+    )
+    let _ = inferno.platform.release(
+        inf,
+        "platform-infernod-release",
+        fleet: tm.Ref"$fleet",
+        name: tm.Ref"infernod",
+        sha256: artifact.sha256,
+        url: artifact.url,
+        canary: .Some([]),
+        soak_seconds: .Some(tm.Ref.lit<f64>(300.0)),
+    )
+    let unit_file = file.get_file(f, "../infernod/infernod.service")?
+    InfernodRelease {
+        fleet,
+        artifact_url: artifact.url,
+        artifact_sha256: artifact.sha256,
+        unit: unit_file.content,
+    }
+}
+
+priv fn server_infernod(
+    pki_c: pki.Client,
+    ssh_c: ssh.Client,
+    hostname: str,
+    server_id: str,
+    release: InfernodRelease,
+    reg_id: str,
+    pool_name: str,
+    ca_cert: str,
+    ca_key: tm.Secret,
+    node_role_arn: tm.Ref<str>,
+    trust_anchor_arn: tm.Ref<str>,
+    profile_arn: tm.Ref<str>,
+) needs { tm.Plan } {
+    let host = "$hostname.$TAILNET_DOMAIN"
+    let cert = pki.client_cert(
+        pki_c,
+        "$hostname-client-cert",
+        common_name: tm.Ref"$hostname",
+        organizational_unit: tm.Ref"$pool_name",
+        locality: tm.Ref"$reg_id",
+        ca_cert: tm.Ref"$ca_cert",
+        ca_key: .Secret(ca_key),
+        days: .Some(tm.Ref.lit<f64>(90.0)),
+        options: .{ depends_on: [server_id.clone()] },
+    )
+    let cert_file = ssh.file(
+        ssh_c,
+        "$hostname-pki-cert",
+        host: tm.Ref"$host",
+        path: tm.Ref"$PKI_CERT_PATH",
+        content: .Ref(cert.cert),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        options: .{ depends_on: [server_id.clone(), cert.tm_id.clone()] },
+    )
+    let key_file = ssh.file(
+        ssh_c,
+        "$hostname-pki-key",
+        host: tm.Ref"$host",
+        path: tm.Ref"$PKI_KEY_PATH",
+        content: .Secret(cert.key),
+        mode: .Some(tm.Ref"0600"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        options: .{ depends_on: [server_id.clone(), cert.tm_id.clone(), cert_file.tm_id.clone()] },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-roles-anywhere",
+        host: tm.Ref"$host",
+        path: tm.Ref"$ROLES_ANYWHERE_CONFIG_PATH",
+        content: .Ref(tm.Ref"{\"region\":\"$ROLES_ANYWHERE_REGION\",\"fleet\":{\"roleArn\":\"$node_role_arn\",\"trustAnchorArn\":\"$trust_anchor_arn\",\"profileArn\":\"$profile_arn\"}}\n"),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"$INFERNOD_HELPER_PATH", tm.Ref"bootstrap"]),
+        options: .{ depends_on: [server_id.clone(), cert_file.tm_id.clone(), key_file.tm_id.clone()] },
+    )
+    let legacy = is_legacy_sshkey_host(hostname)
+    let helper_adopt: Option<str> = if legacy { .Some("$host:$INFERNOD_HELPER_PATH") } else { .None }
+    let unit_adopt: Option<str> = if legacy { .Some("$host:$INFERNOD_UNIT_PATH") } else { .None }
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-infernod-helper",
+        host: tm.Ref"$host",
+        path: tm.Ref"$INFERNOD_HELPER_PATH",
+        content: .Plain("#!/usr/bin/env bash\n# sanitized placeholder\n"),
+        mode: .Some(tm.Ref"0755"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        options: .{ depends_on: [server_id.clone()], adopt: helper_adopt },
+    )
+    let _ = ssh.file(
+        ssh_c,
+        "$hostname-infernod-unit",
+        host: tm.Ref"$host",
+        path: tm.Ref"$INFERNOD_UNIT_PATH",
+        content: .Plain(release.unit.clone()),
+        mode: .Some(tm.Ref"0644"),
+        owner: .Some(tm.Ref"root"),
+        group: .Some(tm.Ref"root"),
+        on_change: .Some([tm.Ref"systemctl", tm.Ref"daemon-reload"]),
+        options: .{ depends_on: [server_id.clone()], adopt: unit_adopt },
+    )
+}
+
+pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanError } {
+    let stage = tm.Plan.stage()
+    if stage != "dev" && stage != "production" {
+        tm.Plan.fail_with(
+            "E_STAGE_UNSUPPORTED",
+            "Unknown stage \"$stage\": expected \"dev\" or \"production\"",
+            "pass --stage dev or --stage production",
+        )?
+        return tm.json_obj([])
+    }
+    let protect = stage == "production"
+    let wireguard_enabled = true
+    let vultr_bgp = VultrBgp { local_asn: 4200000001u64, peer: "169.254.1.1", peer_asn: 64512u64, multihop: 2u64 }
+
+    let stage_account_id = if stage == "dev" { "222222222222" } else { "333333333333" }
+    let state_kms_key_arn = if stage == "dev" {
+        "arn:aws:kms:us-east-1:222222222222:key/00000000-0000-0000-0000-000000000001"
+    } else {
+        "arn:aws:kms:us-east-1:333333333333:key/00000000-0000-0000-0000-000000000002"
+    }
+    let ca_cert = if stage == "dev" { DEV_CA_CERT_PEM } else { PROD_CA_CERT_PEM }
+    let fleet_bucket_name = "example-inferno-$stage"
+    let state_bucket_name = "example-thermite-$stage"
+
+    // Two distinct AWS plugin instances: operator secrets account and stage account.
+    let secrets_aws = aws.new(r#region: .Some("us-east-1"), account: .Some("111111111111"))
+    let ca_key = aws.secretsmanager.get_secret_version(secrets_aws, secret_id: "inferno/$stage/CA_KEY")?.secret_string
+
+    let stage_aws = aws.new(r#region: .Some("us-east-1"), account: .Some(stage_account_id.clone()))
+    let fleet_trust_anchor = aws.rolesanywhere.trust_anchor(
+        stage_aws,
+        "inferno-$stage-trust-anchor",
+        name: .Some(tm.Ref"inferno-$stage"),
+        enabled: .Some(tm.Ref.lit<bool>(true)),
+        source: .{
+            source_type: tm.Ref"CERTIFICATE_BUNDLE",
+            source_data: .{ x509_certificate_data: .Some(tm.Ref"$ca_cert") },
+        },
+    )
+    let node_role = aws.iam.role(
+        stage_aws,
+        "inferno-$stage-node",
+        name: .Some(tm.Ref"inferno-$stage-node"),
+        description: .Some(tm.Ref"Inferno $stage boxes (IAM Roles Anywhere)"),
+        assume_role_policy: node_assume_role_policy(fleet_trust_anchor.arn),
+    )
+    let _ = aws.iam.role_policy(
+        stage_aws,
+        "inferno-$stage-node-fleet",
+        name: .Some(tm.Ref"fleet"),
+        role: node_role.name,
+        policy: tm.Ref.lit<str>(node_role_policy(fleet_bucket_name, stage, stage_account_id)),
+    )
+    let bucket_adopt: Option<str> = if stage == "dev" { .Some(fleet_bucket_name.clone()) } else { .None }
+    let fleet_bucket = aws.s3.bucket(
+        stage_aws,
+        "inferno-bucket",
+        bucket: .Some(tm.Ref"$fleet_bucket_name"),
+        options: .{ adopt: bucket_adopt, protect: true },
+    )
+    let _ = aws.s3.bucket_policy(
+        stage_aws,
+        "inferno-bucket-policy",
+        bucket: tm.Ref"$fleet_bucket_name",
+        policy: tm.Ref.lit<str>(fleet_bucket_policy(fleet_bucket_name)),
+        options: .{ depends_on: [fleet_bucket.tm_id.clone()] },
+    )
+    let fleet_profile = aws.rolesanywhere.profile(
+        stage_aws,
+        "inferno-$stage-profile",
+        name: .Some(tm.Ref"inferno-$stage"),
+        enabled: .Some(tm.Ref.lit<bool>(true)),
+        duration_seconds: .Some(tm.Ref.lit<f64>(3600.0)),
+        role_arns: .Some([node_role.arn]),
+    )
+
+    // Per-app assumable deploy roles (GitHub OIDC + operator SSO).
+    let oidc_arn = "arn:aws:iam::$stage_account_id:oidc-provider/token.actions.githubusercontent.com"
+    let app_deploy_roles: Vec<(str, std.json.Value)> = []
+    for app in deploy_apps() {
+        let role_name = "inferno-$stage-deploy-${app.name}"
+        let role = aws.iam.role(
+            stage_aws,
+            role_name,
+            name: .Some(tm.Ref"$role_name"),
+            description: .Some(tm.Ref"Inferno $stage deploy role for ${app.name}"),
+            assume_role_policy: tm.Ref.lit<str>(oidc_assume_role_policy(app.repo, app.repo_id, stage, stage_account_id, oidc_arn)),
+        )
+        let _ = aws.iam.role_policy(
+            stage_aws,
+            "$role_name-policy",
+            name: .Some(tm.Ref"deploy"),
+            role: role.name,
+            policy: tm.Ref.lit<str>(app_deploy_role_policy(app, fleet_bucket_name, state_bucket_name, state_kms_key_arn)),
+        )
+        app_deploy_roles.push((app.name.clone(), role.arn.to_wire()))
+    }
+
+    // Off-box edge reconciler role.
+    let edge_name = "inferno-$stage-edge-reconciler"
+    let edge_role = aws.iam.role(
+        stage_aws,
+        edge_name,
+        name: .Some(tm.Ref"$edge_name"),
+        description: .Some(tm.Ref"Inferno $stage off-box DNS/TLS reconciler"),
+        assume_role_policy: tm.Ref.lit<str>(oidc_assume_role_policy("example-inferno", 1000000u64, stage, stage_account_id, oidc_arn)),
+    )
+    let _ = aws.iam.role_policy(
+        stage_aws,
+        "$edge_name-policy",
+        name: .Some(tm.Ref"reconcile-edge"),
+        role: edge_role.name,
+        policy: tm.Ref.lit<str>(edge_reconciler_role_policy(fleet_bucket_name)),
+    )
+
+    let pki_c = pki.new(.{})
+    let vultr_c = vultr.new(token: .Some(tm.secret("vultr")))
+    let ssh_c = ssh.new(.{})
+
+    let cf_account_id = if stage == "dev" { "00000000000000000000000000000001" } else { "00000000000000000000000000000002" }
+    let cf_zone_id = if stage == "dev" { "00000000000000000000000000000011" } else { "00000000000000000000000000000012" }
+    let cf = cloudflare.new(
+        account_id: .Some(cf_account_id),
+        api_token: .Some(tm.secret("cloudflare")),
+    )
+
+    if stage == "dev" {
+        let dev_dns = [
+            DevDnsRecord {
+                id: "inferno-dev-box",
+                name: "vultr-ewr-2001.inferno.dev.example.com",
+                content: "203.0.113.10",
+                comment: "inferno dev box vultr-ewr-2001",
+            },
+            DevDnsRecord {
+                id: "inferno-dev-box-vultr-lhr-2001",
+                name: "vultr-lhr-2001.inferno.dev.example.com",
+                content: "203.0.113.11",
+                comment: "inferno dev box vultr-lhr-2001",
+            },
+        ]
+        for rec in dev_dns {
+            let _ = cloudflare.dns.record(
+                cf,
+                rec.id,
+                zone_id: tm.Ref"$cf_zone_id",
+                name: tm.Ref"${rec.name}",
+                type: tm.Ref"A",
+                content: .Some(tm.Ref"${rec.content}"),
+                ttl: .Some(tm.Ref.lit<f64>(60.0)),
+                proxied: .Some(tm.Ref.lit<bool>(false)),
+                comment: .Some(tm.Ref"${rec.comment}"),
+            )
+        }
+    }
+
+    let lb_monitor = cloudflare.load_balancers.monitor(
+        cf,
+        "inferno-$stage-tcp-443",
+        type: .Some(tm.Ref"tcp"),
+        port: .Some(tm.Ref.lit<f64>(443.0)),
+        interval: .Some(tm.Ref.lit<f64>(60.0)),
+        retries: .Some(tm.Ref.lit<f64>(2.0)),
+        timeout: .Some(tm.Ref.lit<f64>(5.0)),
+        description: .Some(tm.Ref"inferno $stage ingress VIP TCP 443 health check"),
+    )
+
+    let bgp_password = aws.secretsmanager.get_secret_version(
+        secrets_aws,
+        secret_id: "inferno/$stage/VULTR_BGP_PASSWORD",
+    )?.secret_string
+    let tailscale_auth_key = aws.secretsmanager.get_secret_version(
+        secrets_aws,
+        secret_id: "inferno/$stage/TAILSCALE_AUTHKEY",
+    )?.secret_string
+
+    let release = infernod_release(stage)?
+
+    let vultr_ssh_key = vultr.ssh_key(
+        vultr_c,
+        "ssh",
+        name: tm.Ref"inferno-$stage",
+        ssh_key: tm.Ref"$SSH_PUBLIC_KEY",
+    )
+
+    let region_outputs: Vec<(str, std.json.Value)> = []
+    let lb_pool_ids: Vec<tm.Ref<str>> = []
+
+    for reg in regions_for(stage) {
+        let servers_out: Vec<std.json.Value> = []
+        let vip_opt: Option<vultr.ReservedIp> = if reg.vip_pending {
+            .None
+        } else {
+            .Some(vultr.reserved_ip(
+                vultr_c,
+                "vip-${reg.id}",
+                r#region: tm.Ref"${reg.location}",
+                ip_type: tm.Ref"v4",
+                label: .Some(tm.Ref"inferno-$stage-${reg.id}"),
+                options: .{ protect },
+            ))
+        }
+        let vpc = vultr.vpc(
+            vultr_c,
+            "private-${reg.id}",
+            r#region: tm.Ref"${reg.location}",
+            description: .Some(tm.Ref"inferno-$stage-${reg.id}"),
+            v4_subnet: .Some(tm.Ref"${reg.vpc_net}"),
+            v4_subnet_mask: .Some(tm.Ref.lit<f64>(reg.vpc_mask)),
+            options: .{ protect },
+        )
+
+        let has_ingress = false
+        for pool in reg.pools {
+            if pool.ingress && pool.count > 0u64 {
+                has_ingress = true
+            }
+            for i in 0u64..pool.count {
+                let index = i + 1u64
+                let hostname = machine_name(reg.provider, reg.id, stage, pool.name, index)
+                let is_builder = pool.name == "builder"
+                let inbound: Vec<InboundRule> = []
+                for rule in pool.inbound { inbound.push(rule.clone()) }
+                if !is_builder {
+                    inbound.push(InboundRule { port: 8080u64, proto: "tcp", from: .Some(reg.vpc_subnet.clone()) })
+                    inbound.push(InboundRule { port: 8443u64, proto: "tcp", from: .Some(reg.vpc_subnet.clone()) })
+                    inbound.push(InboundRule { port: 41820u64, proto: "udp" })
+                }
+                if pool.ingress {
+                    inbound.push(InboundRule { port: 179u64, proto: "tcp", from: .Some(vultr_bgp.peer.clone()) })
+                }
+                let sshkey_id: Option<Vec<tm.Ref<str>>> = if is_legacy_sshkey_host(hostname) {
+                    .Some([vultr_ssh_key.id])
+                } else {
+                    .None
+                }
+                let attach_vpc: Vec<tm.Ref<str>> = if is_builder { [] } else { [vpc.id] }
+                let fw = firewall_json(inbound, !is_builder)
+                let server = vultr.bare_metal(
+                    vultr_c,
+                    hostname,
+                    r#region: tm.Ref"${reg.location}",
+                    plan: tm.Ref"${pool.plan}",
+                    os_id: .Some(tm.Ref.lit<f64>(VULTR_DEBIAN_13)),
+                    hostname: .Some(tm.Ref"$hostname"),
+                    label: .Some(tm.Ref"$hostname"),
+                    sshkey_id: sshkey_id,
+                    enable_ipv6: .Some(tm.Ref.lit<bool>(true)),
+                    attach_vpc: .Some(attach_vpc),
+                    activation_email: .Some(tm.Ref.lit<bool>(false)),
+                    tags: .Some([tm.Ref"inferno-$stage", tm.Ref"pool-${pool.name}"]),
+                    user_data: .Some(.SecretText(render_cloud_init(hostname, pool.name, fw, tailscale_auth_key))),
+                    options: .{ protect },
+                )
+                server_firewall(ssh_c, hostname, server.tm_id, inbound, !is_builder)
+                if is_builder {
+                    server_builder_egress(ssh_c, hostname, server.tm_id)
+                } else {
+                    server_host(ssh_c, hostname, server.tm_id)
+                    server_vpc(ssh_c, hostname, server.tm_id, vpc.id, reg.vpc_subnet)
+                    server_wireguard(ssh_c, hostname, server.tm_id, wireguard_enabled)
+                }
+                if pool.ingress {
+                    if vip_opt is .Some(vip) {
+                        server_bgp(ssh_c, hostname, server.tm_id, vultr_bgp, bgp_password, vip.subnet)
+                    }
+                }
+                if !is_builder {
+                    server_infernod(
+                        pki_c,
+                        ssh_c,
+                        hostname,
+                        server.tm_id,
+                        release,
+                        reg.id,
+                        pool.name,
+                        ca_cert,
+                        ca_key,
+                        node_role.arn,
+                        fleet_trust_anchor.arn,
+                        fleet_profile.arn,
+                    )
+                }
+                if stage == "production" && !is_builder {
+                    // Read live main_ip from Vultr once the server ID is known (cuts on initial create).
+                    let live_id = server.id.get()?
+                    let live_server = vultr.get_bare_metal(vultr_c, baremetal_id: live_id)?
+                    let _ = cloudflare.dns.record(
+                        cf,
+                        "inferno-production-box-$hostname",
+                        zone_id: tm.Ref"$cf_zone_id",
+                        name: tm.Ref"$hostname.inferno.example.com",
+                        type: tm.Ref"A",
+                        content: .Some(tm.Ref"${live_server.bare_metal.main_ip}"),
+                        ttl: .Some(tm.Ref.lit<f64>(60.0)),
+                        proxied: .Some(tm.Ref.lit<bool>(false)),
+                        comment: .Some(tm.Ref"inferno production box $hostname"),
+                        options: .{ depends_on: [server.tm_id.clone()] },
+                    )
+                }
+                servers_out.push(tm.json_obj([
+                    ("id", server.id.to_wire()),
+                    ("hostname", tm.json_str(hostname)),
+                    ("pool", tm.json_str(pool.name)),
+                    ("index", tm.json_u64(index)),
+                    ("publicIp", server.main_ip.to_wire()),
+                    ("publicIpv6", server.v6_main_ip.to_wire()),
+                ]))
+            }
+        }
+
+        if has_ingress {
+            if vip_opt is .Some(vip) {
+                let .Some(coords) = region_coords(reg.id) else {
+                    tm.Plan.fail_with("E_REGION_COORDS", "Missing coordinates for region \"${reg.id}\"", "add region to region_coords")?
+                    return tm.json_obj([])
+                }
+                let lb_pool = cloudflare.load_balancers.pool(
+                    cf,
+                    "inferno-$stage-pool-${reg.id}",
+                    name: .Some(tm.Ref"inferno-$stage-${reg.id}"),
+                    description: .Some(tm.Ref"inferno $stage ${reg.id} regional BGP VIP"),
+                    enabled: .Some(tm.Ref.lit<bool>(true)),
+                    monitor: .Some(lb_monitor.id),
+                    latitude: .Some(tm.Ref.lit<f64>(coords.latitude)),
+                    longitude: .Some(tm.Ref.lit<f64>(coords.longitude)),
+                    minimum_origins: .Some(tm.Ref.lit<f64>(1.0)),
+                    origins: [
+                        .{
+                            name: .Some(tm.Ref"vip-${reg.id}"),
+                            address: .Some(vip.subnet),
+                            enabled: .Some(tm.Ref.lit<bool>(true)),
+                            weight: .Some(tm.Ref.lit<f64>(1.0)),
+                        },
+                    ],
+                )
+                lb_pool_ids.push(lb_pool.id)
+            }
+        }
+
+        let vip_json = match vip_opt {
+            .Some(vip) => vip.subnet.to_wire(),
+            .None => tm.json_null(),
+        }
+        region_outputs.push((reg.id.clone(), tm.json_obj([
+            ("provider", tm.json_str(reg.provider)),
+            ("location", tm.json_str(reg.location)),
+            ("vip", vip_json),
+            ("vpc", vpc.id.to_wire()),
+            ("vpcSubnet", tm.json_str(reg.vpc_subnet)),
+            ("servers", tm.json_list(servers_out)),
+        ])))
+    }
+
+    let lb_hostname = if stage == "dev" { "inferno.dev.example.com" } else { "inferno.example.com" }
+    let wildcard_name = if stage == "dev" { "*.inferno.dev.example.com" } else { "*.inferno.example.com" }
+    if !lb_pool_ids.is_empty() {
+        let fallback = lb_pool_ids[0]
+        let lb = cloudflare.load_balancers.load_balancer(
+            cf,
+            "inferno-$stage-lb",
+            zone_id: tm.Ref"$cf_zone_id",
+            name: .Some(tm.Ref"$lb_hostname"),
+            description: .Some(tm.Ref"inferno $stage proximity-steered regional VIPs (DNS-only)"),
+            enabled: .Some(tm.Ref.lit<bool>(true)),
+            proxied: .Some(tm.Ref.lit<bool>(false)),
+            ttl: .Some(tm.Ref.lit<f64>(60.0)),
+            steering_policy: .Some(tm.Ref"proximity"),
+            default_pools: lb_pool_ids,
+            fallback_pool: fallback,
+        )
+        let _ = cloudflare.dns.record(
+            cf,
+            "inferno-$stage-wildcard",
+            zone_id: tm.Ref"$cf_zone_id",
+            name: tm.Ref"$wildcard_name",
+            type: tm.Ref"CNAME",
+            content: .Some(tm.Ref"$lb_hostname"),
+            ttl: .Some(tm.Ref.lit<f64>(60.0)),
+            proxied: .Some(tm.Ref.lit<bool>(false)),
+            comment: .Some(tm.Ref"inferno $stage fleet (Cloudflare LB proximity steering, DNS-only)"),
+            options: .{ depends_on: [lb.tm_id.clone()] },
+        )
+    }
+
+    tm.json_obj([
+        ("stack", tm.json_str(stage)),
+        ("fleet", tm.json_obj(region_outputs)),
+        ("deployRoles", tm.json_obj(app_deploy_roles)),
+        ("infernodBuild", tm.json_obj([
+            ("url", release.artifact_url.to_wire()),
+            ("sha256", release.artifact_sha256.to_wire()),
+            ("rollout", tm.json_obj([
+                ("canary", tm.json_list([])),
+                ("soakSeconds", tm.json_u64(300u64)),
+            ])),
+        ])),
+    ])
+}

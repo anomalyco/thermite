@@ -107,7 +107,7 @@ priv fn enc_expr(et: EncType, expr: str) -> str {
         .Json => "$expr.clone()",
         .PlainStr => "std.json.Value.Str { value: $expr.clone() }",
         .PlainBool => "std.json.Value.Bool { value: $expr }",
-        .PlainNum => "std.json.Value.from_f64($expr)",
+        .PlainNum => "tm.json_f64($expr)",
         .Fn => "${et.helper}($expr)",
     }
 }

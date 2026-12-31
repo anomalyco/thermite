@@ -1,0 +1,57 @@
+{
+  "ssh.File": {
+    "props": {
+      "host": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "path": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "content": {
+        "type": "string",
+        "required": true,
+        "secret": "allowed"
+      },
+      "mode": {
+        "type": "string"
+      },
+      "owner": {
+        "type": "string"
+      },
+      "group": {
+        "type": "string"
+      },
+      "onChange": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "user": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "sha256": {
+        "type": "string",
+        "restore": true
+      }
+    },
+    "replace": "create-first",
+    "errors": [
+      "ssh.Unreachable",
+      "ssh.NotAFile",
+      "ssh.OnChangeFailed",
+      "ssh.Failed"
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "read-by-identity",
+    "plan": true,
+    "stateful": true
+  }
+}

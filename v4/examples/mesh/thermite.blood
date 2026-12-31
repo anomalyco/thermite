@@ -1,0 +1,89 @@
+/// p2p-relay (anomalyco/mesh): STUN/TURN + WebSocket signaling relay deployed to Inferno.
+///
+///   thermite plan --stage dev
+///   thermite apply --stage dev
+///
+/// Note: on stock Blood 0.0.26 (before optional implicit `T -> Ref<T>` coercion),
+/// `tm.Ref"..."` (`@interpolator`) and `tm.Ref.lit(...)` lift literal values into `tm.Ref<T>`.
+namespace stack
+
+priv fn hex_secret_args() -> random.StringArgs {
+    random.StringArgs {
+        length: 64u64,
+        upper: false,
+        lower: false,
+        numeric: false,
+        special: true,
+        override_special: .Some("0123456789abcdef"),
+    }
+}
+
+pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanError } {
+    let stage = tm.Plan.stage()
+    let fleet_stage = if stage == "production" { "production" } else { "dev" }
+    let host = if stage == "production" { "p2p.anoma.ly" } else { "p2p.dev.anoma.ly" }
+
+    // Plugin sources and pinned commits live in `thermite.lock` (updated via `thermite lock`).
+    let b = build.new()
+    let r = random.new()
+    let inf = inferno.new(.{})
+
+    let binary = build.build(b, "p2p-relay", build.BuildArgs {
+        cwd: .Some("."),
+        command: ["bash", "scripts/build-relay.sh", "./out/p2p-relay"],
+        inherit: ["HOME"],
+        // Watch only source directories and workspace.blood (never .blood/ or .build/ caches).
+        inputs: .Some(tm.json_list([
+            tm.Plan.asset("./workspace.blood").to_wire(),
+            tm.Plan.asset("./package.lock").to_wire(),
+            tm.Plan.asset("./scripts/blood-rev").to_wire(),
+            tm.Plan.asset("./scripts/build-relay.sh").to_wire(),
+            tm.Plan.asset("./pkg/p2p_core").to_wire(),
+            tm.Plan.asset("./pkg/p2p_stun").to_wire(),
+            tm.Plan.asset("./pkg/p2p_ice").to_wire(),
+            tm.Plan.asset("./pkg/p2p_relay").to_wire(),
+            tm.Plan.asset("./pkg/p2p_relay_srv").to_wire(),
+        ])),
+        output: "./out/p2p-relay",
+        timeout_ms: .Some(600000u64),
+    })
+
+    let turn_auth_secret = random.password(r, "turn-auth-secret", hex_secret_args())
+    let turn_nonce_secret = random.password(r, "turn-nonce-secret", hex_secret_args())
+    let cluster_secret = random.password(r, "cluster-secret", hex_secret_args())
+
+    // Mirrors `inferno.App("p2p-relay", ...)` from `components.js`: component `"p2p-relay"`, logical ID `"app"`.
+    let .Some(relay) = tm.component_val<inferno.fleet.App>("p2p-relay") {
+        .Ok(inferno.fleet.app(
+            inf,
+            "app",
+            stage: tm.Ref"$fleet_stage",
+            name: tm.Ref"p2p-relay",
+            artifact: .{
+                path: binary.path,
+                hash: .Some(binary.hash),
+            },
+            routes: [
+                .{ host: .Some(tm.Ref"$host") },
+            ],
+            udp: .Some([
+                .{ port: .Some(tm.Ref.lit<f64>(3478.0)) },
+                .{ ports: .Some(tm.Ref"49152-65535") },
+            ]),
+            env: .Some([
+                ("TURN_REALM", .Plain(host.clone())),
+                ("TURN_AUTH_SECRET", .Secret(turn_auth_secret.result)),
+                ("TURN_NONCE_SECRET", .Secret(turn_nonce_secret.result)),
+                ("CLUSTER_SECRET", .Secret(cluster_secret.result)),
+            ]),
+        ))
+    } else {
+        return tm.json_obj([])
+    }
+
+    tm.json_obj([
+        ("fleet", relay.fleet.to_wire()),
+        ("version", relay.version.to_wire()),
+        ("sha256", relay.sha256.to_wire()),
+    ])
+}

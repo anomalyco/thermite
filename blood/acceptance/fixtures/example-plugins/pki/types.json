@@ -1,0 +1,65 @@
+{
+  "$defaults": {
+    "errors": [
+      "pki.Failed"
+    ],
+    "delete": {
+      "kind": "none"
+    },
+    "recovery": "upsert",
+    "plan": true
+  },
+  "pki.ClientCert": {
+    "props": {
+      "commonName": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "organizationalUnit": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "locality": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "caCert": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "caKey": {
+        "type": "string",
+        "required": true,
+        "replace": true,
+        "secret": "allowed"
+      },
+      "days": {
+        "type": "number",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "cert": {
+        "type": "string",
+        "stable": true
+      },
+      "key": {
+        "type": "string",
+        "stable": true,
+        "secret": true
+      },
+      "serial": {
+        "type": "string",
+        "stable": true
+      },
+      "subject": {
+        "type": "string",
+        "stable": true
+      }
+    }
+  }
+}

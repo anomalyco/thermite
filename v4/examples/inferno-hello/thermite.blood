@@ -1,0 +1,61 @@
+/// inferno-hello: sanitized port of the Inferno smoke-test app stack.
+///
+///   thermite plan --stage dev
+///   thermite apply --stage dev
+///
+/// `build.Build` compiles `app/` with the Blood compiler; `inferno.fleet.App`
+/// (inside the `"hello"` component scope, matching `inferno.App` in the v3
+/// plugin's `components.js` so the resource key stays `inferno.fleet.App:hello/app`)
+/// registers the binary in the stage's Inferno fleet bucket.
+///
+/// Note: on stock Blood 0.0.26 (before optional implicit `T -> Ref<T>` coercion),
+/// `tm.Ref"..."` (`@interpolator`) and `tm.Ref.lit(...)` lift literal values into `tm.Ref<T>`.
+namespace stack
+
+pub fn plan() -> std.json.Value needs { tm.Plan, tm.Secrets } fails { tm.Cut, tm.Wait, tm.PlanError } {
+    let stage = tm.Plan.stage()
+    let fleet_stage = if stage == "production" { "production" } else { "dev" }
+    let host = if stage == "production" { "inferno.example.com" } else { "inferno.dev.example.com" }
+
+    // Plugin sources and pinned commits live in `thermite.lock` (updated via `thermite lock`).
+    let b = build.new()
+    let inf = inferno.new(.{})
+
+    let binary = build.build(b, "hello", build.BuildArgs {
+        cwd: .Some("./app"),
+        command: ["blood", "build", "hello.main", "-o", "../out/hello"],
+        inherit: ["HOME"],
+        // Watch app/src and app/package.blood, not app/ itself (which holds app/.blood/ cache).
+        inputs: .Some(tm.json_list([
+            tm.Plan.asset("./app/src").to_wire(),
+            tm.Plan.asset("./app/package.blood").to_wire(),
+        ])),
+        output: "../out/hello",
+        timeout_ms: .Some(600000u64),
+    })
+
+    // Mirrors `inferno.App("hello", ...)` from `components.js`: component `"hello"`, logical ID `"app"`.
+    let .Some(hello) = tm.component_val<inferno.fleet.App>("hello") {
+        .Ok(inferno.fleet.app(
+            inf,
+            "app",
+            stage: tm.Ref"$fleet_stage",
+            name: tm.Ref"hello",
+            artifact: .{
+                path: binary.path,
+                hash: .Some(binary.hash),
+            },
+            routes: [
+                .{ host: .Some(tm.Ref"$host") },
+            ],
+        ))
+    } else {
+        return tm.json_obj([])
+    }
+
+    tm.json_obj([
+        ("fleet", hello.fleet.to_wire()),
+        ("version", hello.version.to_wire()),
+        ("sha256", hello.sha256.to_wire()),
+    ])
+}

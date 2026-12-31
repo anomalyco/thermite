@@ -111,13 +111,16 @@ priv fn ws_collect_blood_dir(base: str, rel_prefix: str, mut out: Vec<thermite.E
         let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full)?) } catch { _ => .None }
         let .Some(st) = st_opt else { continue }
         if st.kind is std.sys.FileKind.Dir {
-            // Do not descend into nested plugin folders or nested stacks.
+            // Do not descend into nested plugin folders, nested stacks, or separate Blood packages/workspaces
+            // (e.g. a Blood app living under app/ or pkg/* beside a root thermite.blood).
             let has_manifest = std.sys.Fs.exists(thermite.join(full, "manifest.json")) ?? false
             let has_lock = std.sys.Fs.exists(thermite.join(full, thermite.LOCK_FILE)) ?? false
             let has_entry = (std.sys.Fs.exists(thermite.join(full, "thermite.blood")) ?? false)
                 || (std.sys.Fs.exists(thermite.join(full, "thermite.js")) ?? false)
                 || (std.sys.Fs.exists(thermite.join(full, "thermite.ts")) ?? false)
-            if has_manifest || has_lock || has_entry { continue }
+            let has_pkg = std.sys.Fs.exists(thermite.join(full, "package.blood")) ?? false
+            let has_ws = std.sys.Fs.exists(thermite.join(full, "workspace.blood")) ?? false
+            if has_manifest || has_lock || has_entry || has_pkg || has_ws { continue }
             ws_collect_blood_dir(base, rel, mut out)
         } else if st.kind is std.sys.FileKind.File && name.ends_with(".blood") && !name.ends_with("_tests.blood") {
             let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { _ => .None }
@@ -443,11 +446,18 @@ priv fn ws_used_services(all_services: [str], stack_files: [thermite.EmbeddedFil
             used.push("")
             continue
         }
+        let snake = codegen.to_snake_raw(svc)
+        let esc = codegen.escape_ident(snake)
         let pat1 = "$alias.$svc."
         let pat2 = "$plugin_name.$svc."
+        let pat3 = "$alias.$snake."
+        let pat4 = "$plugin_name.$snake."
+        let pat5 = "$alias.$esc."
+        let pat6 = "$plugin_name.$esc."
         let hit: bool = false
         for fi in 0..stack_files.len() {
-            if stack_files[fi].content.contains(pat1) || stack_files[fi].content.contains(pat2) {
+            let c = stack_files[fi].content
+            if c.contains(pat1) || c.contains(pat2) || c.contains(pat3) || c.contains(pat4) || c.contains(pat5) || c.contains(pat6) {
                 hit = true
                 break
             }

@@ -73,8 +73,19 @@ pub fn json_i64(v: i64) -> std.json.Value {
     std.json.Value.from_i64(v)
 }
 
-/// Construct a JSON floating-point number.
+/// Construct a JSON number from an `f64`.
+///
+/// Exact safe integers (`|v| <= 2^53 - 1`) are encoded without a trailing `.0`
+/// (e.g. `60.0` -> `60`, `-0.0` -> `0`), matching JS `JSON.stringify` so
+/// integer-valued `"type": "number"` props pass whole-number checks and avoid
+/// spurious `60` -> `60.0` diffs when migrating from `thermite.js`.
 pub fn json_f64(v: f64) -> std.json.Value {
+    if v == v && v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+        let n = v.to_i64()
+        if n.to_f64() == v {
+            return std.json.Value.from_i64(n)
+        }
+    }
     std.json.Value.from_f64(v)
 }
 

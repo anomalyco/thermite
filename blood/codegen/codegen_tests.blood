@@ -252,3 +252,22 @@ test "split schema filenames and generate_parts" {
     assert out.stats.resources == 1
     assert out.stats.reads == 1
 }
+
+test "plain numeric read args and config encode via tm.json_f64" {
+    let manifest = std.bytes.of_str("{\"name\":\"num\",\"config\":{\"retries\":{\"type\":\"number\",\"class\":\"access\"}}}")
+    let types = std.bytes.of_str("{\"num.getItem\":{\"kind\":\"read\",\"args\":{\"limit\":{\"type\":\"number\",\"required\":true}},\"result\":\"string\"}}")
+    let out = generate(manifest, types, Options { emit_client: true })?
+    let saw_client = false
+    let saw_read = false
+    for f in out.files {
+        if f.path == "num/client.blood" {
+            assert f.content.contains("tm.json_f64(__val)")
+            saw_client = true
+        }
+        if f.path == "num/resources.blood" {
+            assert f.content.contains("tm.json_f64(args.limit)")
+            saw_read = true
+        }
+    }
+    assert saw_client && saw_read
+}

@@ -1,0 +1,1038 @@
+{
+  "$defaults": {
+    "errors": [
+      "vultr.Failed",
+      "vultr.Unauthorized",
+      {
+        "tag": "vultr.Unavailable",
+        "transient": true
+      }
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "read-by-query"
+  },
+  "vultr.BareMetal": {
+    "props": {
+      "region": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "plan": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "script_id": {
+        "type": "string",
+        "replace": true
+      },
+      "enable_ipv6": {
+        "type": "boolean"
+      },
+      "sshkey_id": {
+        "type": {
+          "list": "string"
+        },
+        "replace": true
+      },
+      "user_data": {
+        "type": "string",
+        "secret": "allowed"
+      },
+      "label": {
+        "type": "string"
+      },
+      "activation_email": {
+        "type": "boolean",
+        "replace": true
+      },
+      "hostname": {
+        "type": "string",
+        "replace": true
+      },
+      "tag": {
+        "type": "string"
+      },
+      "reserved_ipv4": {
+        "type": "string",
+        "replace": true
+      },
+      "os_id": {
+        "type": "number"
+      },
+      "snapshot_id": {
+        "type": "string",
+        "replace": true
+      },
+      "app_id": {
+        "type": "number"
+      },
+      "image_id": {
+        "type": "string"
+      },
+      "persistent_pxe": {
+        "type": "boolean",
+        "replace": true
+      },
+      "attach_vpc": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "tags": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "user_scheme": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "id": {
+        "type": "string",
+        "stable": true
+      },
+      "main_ip": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string"
+      },
+      "v6_main_ip": {
+        "type": "string"
+      },
+      "region": {
+        "type": "string"
+      },
+      "plan": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "os": {
+        "type": "string"
+      },
+      "netmask_v4": {
+        "type": "string"
+      },
+      "gateway_v4": {
+        "type": "string"
+      },
+      "default_password": {
+        "type": "string",
+        "secret": true
+      }
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/bare-metals"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/bare-metals/{baremetal-id}"
+      },
+      "update": {
+        "method": "PATCH",
+        "path": "/bare-metals/{baremetal-id}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/bare-metals/{baremetal-id}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/bare-metals"
+      },
+      "params": [],
+      "id": {
+        "param": "baremetal-id",
+        "field": "id"
+      },
+      "upsert": false,
+      "envelope": "bare_metal",
+      "vpcs": {
+        "prop": "attach_vpc",
+        "attach": {
+          "method": "POST",
+          "path": "/bare-metals/{baremetal-id}/vpcs/attach"
+        },
+        "detach": {
+          "method": "POST",
+          "path": "/bare-metals/{baremetal-id}/vpcs/detach"
+        }
+      }
+    }
+  },
+  "vultr.getBareMetal": {
+    "kind": "read",
+    "args": {
+      "baremetal-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "bare_metal": {
+          "object": {
+            "id": "string",
+            "os": "string",
+            "ram": "string",
+            "disk": "string",
+            "main_ip": "string",
+            "cpu_count": "number",
+            "region": "string",
+            "default_password": "string",
+            "date_created": "string",
+            "status": "string",
+            "netmask_v4": "string",
+            "gateway_v4": "string",
+            "plan": "string",
+            "label": "string",
+            "tag": "string",
+            "os_id": "number",
+            "app_id": "number",
+            "image_id": "string",
+            "v6_network": "string",
+            "v6_main_ip": "string",
+            "v6_network_size": "number",
+            "mac_address": "number",
+            "tags": {
+              "list": "string"
+            },
+            "user_scheme": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/bare-metals/{baremetal-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findBareMetal": {
+    "kind": "read",
+    "args": {
+      "baremetal-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "bare_metal": {
+          "object": {
+            "id": "string",
+            "os": "string",
+            "ram": "string",
+            "disk": "string",
+            "main_ip": "string",
+            "cpu_count": "number",
+            "region": "string",
+            "default_password": "string",
+            "date_created": "string",
+            "status": "string",
+            "netmask_v4": "string",
+            "gateway_v4": "string",
+            "plan": "string",
+            "label": "string",
+            "tag": "string",
+            "os_id": "number",
+            "app_id": "number",
+            "image_id": "string",
+            "v6_network": "string",
+            "v6_main_ip": "string",
+            "v6_network_size": "number",
+            "mac_address": "number",
+            "tags": {
+              "list": "string"
+            },
+            "user_scheme": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/bare-metals/{baremetal-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.Firewall": {
+    "props": {
+      "description": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "firewall_group": {
+        "type": {
+          "object": {
+            "id": "string",
+            "description": "string",
+            "date_created": "string",
+            "date_modified": "string",
+            "instance_count": "number",
+            "rule_count": "number",
+            "max_rule_count": "number"
+          }
+        }
+      },
+      "firewall-group-id": {
+        "type": "string",
+        "stable": true
+      }
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/firewalls"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}"
+      },
+      "update": {
+        "method": "PUT",
+        "path": "/firewalls/{firewall-group-id}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/firewalls/{firewall-group-id}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/firewalls"
+      },
+      "params": [],
+      "id": {
+        "param": "firewall-group-id",
+        "field": "firewall-group-id"
+      },
+      "upsert": false
+    }
+  },
+  "vultr.getFirewall": {
+    "kind": "read",
+    "args": {
+      "firewall-group-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "firewall_group": {
+          "object": {
+            "id": "string",
+            "description": "string",
+            "date_created": "string",
+            "date_modified": "string",
+            "instance_count": "number",
+            "rule_count": "number",
+            "max_rule_count": "number"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findFirewall": {
+    "kind": "read",
+    "args": {
+      "firewall-group-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "firewall_group": {
+          "object": {
+            "id": "string",
+            "description": "string",
+            "date_created": "string",
+            "date_modified": "string",
+            "instance_count": "number",
+            "rule_count": "number",
+            "max_rule_count": "number"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.ReservedIp": {
+    "props": {
+      "region": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "ip_type": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "label": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "id": {
+        "type": "string",
+        "stable": true
+      },
+      "subnet": {
+        "type": "string"
+      },
+      "subnet_size": {
+        "type": "number"
+      },
+      "region": {
+        "type": "string"
+      },
+      "ip_type": {
+        "type": "string"
+      },
+      "instance_id": {
+        "type": "string"
+      }
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/reserved-ips"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/reserved-ips/{reserved-ip}"
+      },
+      "update": {
+        "method": "PATCH",
+        "path": "/reserved-ips/{reserved-ip}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/reserved-ips/{reserved-ip}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/reserved-ips"
+      },
+      "params": [],
+      "id": {
+        "param": "reserved-ip",
+        "field": "id"
+      },
+      "upsert": false,
+      "envelope": "reserved_ip"
+    }
+  },
+  "vultr.getReservedIp": {
+    "kind": "read",
+    "args": {
+      "reserved-ip": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "reserved_ip": {
+          "object": {
+            "id": "string",
+            "region": "string",
+            "ip_type": "string",
+            "subnet": "string",
+            "subnet_size": "number",
+            "label": "string",
+            "instance_id": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/reserved-ips/{reserved-ip}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findReservedIp": {
+    "kind": "read",
+    "args": {
+      "reserved-ip": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "reserved_ip": {
+          "object": {
+            "id": "string",
+            "region": "string",
+            "ip_type": "string",
+            "subnet": "string",
+            "subnet_size": "number",
+            "label": "string",
+            "instance_id": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/reserved-ips/{reserved-ip}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.Rule": {
+    "props": {
+      "firewall-group-id": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "ip_type": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "protocol": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "subnet": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "subnet_size": {
+        "type": "number",
+        "required": true,
+        "replace": true
+      },
+      "port": {
+        "type": "string",
+        "replace": true
+      },
+      "source": {
+        "type": "string",
+        "replace": true
+      },
+      "notes": {
+        "type": "string",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "firewall_rule": {
+        "type": {
+          "object": {
+            "id": "number",
+            "type": "string",
+            "ip_type": "string",
+            "action": "string",
+            "protocol": "string",
+            "port": "string",
+            "subnet": "string",
+            "subnet_size": "number",
+            "source": "string",
+            "notes": "string"
+          }
+        }
+      },
+      "firewall-rule-id": {
+        "type": "string",
+        "stable": true
+      }
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/firewalls/{firewall-group-id}/rules"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}/rules/{firewall-rule-id}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/firewalls/{firewall-group-id}/rules/{firewall-rule-id}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}/rules"
+      },
+      "params": [
+        "firewall-group-id"
+      ],
+      "id": {
+        "param": "firewall-rule-id",
+        "field": "firewall-rule-id"
+      },
+      "upsert": false
+    }
+  },
+  "vultr.getRule": {
+    "kind": "read",
+    "args": {
+      "firewall-group-id": {
+        "type": "string",
+        "required": true
+      },
+      "firewall-rule-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "firewall_rule": {
+          "object": {
+            "id": "number",
+            "type": "string",
+            "ip_type": "string",
+            "action": "string",
+            "protocol": "string",
+            "port": "string",
+            "subnet": "string",
+            "subnet_size": "number",
+            "source": "string",
+            "notes": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}/rules/{firewall-rule-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findRule": {
+    "kind": "read",
+    "args": {
+      "firewall-group-id": {
+        "type": "string",
+        "required": true
+      },
+      "firewall-rule-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "firewall_rule": {
+          "object": {
+            "id": "number",
+            "type": "string",
+            "ip_type": "string",
+            "action": "string",
+            "protocol": "string",
+            "port": "string",
+            "subnet": "string",
+            "subnet_size": "number",
+            "source": "string",
+            "notes": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/firewalls/{firewall-group-id}/rules/{firewall-rule-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.SshKey": {
+    "props": {
+      "name": {
+        "type": "string",
+        "required": true
+      },
+      "ssh_key": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "outputs": {
+      "id": {
+        "type": "string",
+        "stable": true
+      },
+      "name": {
+        "type": "string"
+      },
+      "date_created": {
+        "type": "string"
+      }
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/ssh-keys"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/ssh-keys/{ssh-key-id}"
+      },
+      "update": {
+        "method": "PATCH",
+        "path": "/ssh-keys/{ssh-key-id}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/ssh-keys/{ssh-key-id}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/ssh-keys"
+      },
+      "params": [],
+      "id": {
+        "param": "ssh-key-id",
+        "field": "id"
+      },
+      "upsert": false,
+      "envelope": "ssh_key"
+    }
+  },
+  "vultr.getSshKey": {
+    "kind": "read",
+    "args": {
+      "ssh-key-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "ssh_key": {
+          "object": {
+            "id": "string",
+            "date_created": "string",
+            "name": "string",
+            "ssh_key": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/ssh-keys/{ssh-key-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findSshKey": {
+    "kind": "read",
+    "args": {
+      "ssh-key-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "ssh_key": {
+          "object": {
+            "id": "string",
+            "date_created": "string",
+            "name": "string",
+            "ssh_key": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/ssh-keys/{ssh-key-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.StartupScript": {
+    "props": {
+      "name": {
+        "type": "string",
+        "required": true
+      },
+      "type": {
+        "type": "string"
+      },
+      "script": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "outputs": {
+      "startup_script": {
+        "type": {
+          "object": {
+            "id": "string",
+            "date_created": "string",
+            "date_modified": "string",
+            "name": "string",
+            "script": "string",
+            "type": "string"
+          }
+        }
+      },
+      "startup-id": {
+        "type": "string",
+        "stable": true
+      }
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/startup-scripts"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/startup-scripts/{startup-id}"
+      },
+      "update": {
+        "method": "PATCH",
+        "path": "/startup-scripts/{startup-id}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/startup-scripts/{startup-id}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/startup-scripts"
+      },
+      "params": [],
+      "id": {
+        "param": "startup-id",
+        "field": "startup-id"
+      },
+      "upsert": false
+    }
+  },
+  "vultr.getStartupScript": {
+    "kind": "read",
+    "args": {
+      "startup-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "startup_script": {
+          "object": {
+            "id": "string",
+            "date_created": "string",
+            "date_modified": "string",
+            "name": "string",
+            "script": "string",
+            "type": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/startup-scripts/{startup-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findStartupScript": {
+    "kind": "read",
+    "args": {
+      "startup-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "startup_script": {
+          "object": {
+            "id": "string",
+            "date_created": "string",
+            "date_modified": "string",
+            "name": "string",
+            "script": "string",
+            "type": "string"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/startup-scripts/{startup-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.Vpc": {
+    "props": {
+      "region": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "description": {
+        "type": "string"
+      },
+      "v4_subnet": {
+        "type": "string",
+        "replace": true
+      },
+      "v4_subnet_mask": {
+        "type": "number",
+        "replace": true
+      }
+    },
+    "outputs": {
+      "id": {
+        "type": "string",
+        "stable": true
+      },
+      "region": "string",
+      "date_created": "string",
+      "description": "string",
+      "v4_subnet": "string",
+      "v4_subnet_mask": "number"
+    },
+    "driver": {
+      "create": {
+        "method": "POST",
+        "path": "/vpcs"
+      },
+      "read": {
+        "method": "GET",
+        "path": "/vpcs/{vpc-id}"
+      },
+      "update": {
+        "method": "PUT",
+        "path": "/vpcs/{vpc-id}"
+      },
+      "delete": {
+        "method": "DELETE",
+        "path": "/vpcs/{vpc-id}"
+      },
+      "list": {
+        "method": "GET",
+        "path": "/vpcs"
+      },
+      "params": [],
+      "id": {
+        "param": "vpc-id",
+        "field": "id"
+      },
+      "upsert": false,
+      "envelope": "vpc"
+    }
+  },
+  "vultr.getVpc": {
+    "kind": "read",
+    "args": {
+      "vpc-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "vpc": {
+          "object": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "region": "string",
+            "date_created": "string",
+            "description": "string",
+            "v4_subnet": "string",
+            "v4_subnet_mask": "number"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/vpcs/{vpc-id}"
+      },
+      "envelope": null
+    }
+  },
+  "vultr.findVpc": {
+    "kind": "read",
+    "args": {
+      "vpc-id": {
+        "type": "string",
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "vpc": {
+          "object": {
+            "id": {
+              "type": "string",
+              "required": true
+            },
+            "region": "string",
+            "date_created": "string",
+            "description": "string",
+            "v4_subnet": "string",
+            "v4_subnet_mask": "number"
+          }
+        }
+      }
+    },
+    "driver": {
+      "read": {
+        "method": "GET",
+        "path": "/vpcs/{vpc-id}"
+      },
+      "envelope": null
+    }
+  }
+}

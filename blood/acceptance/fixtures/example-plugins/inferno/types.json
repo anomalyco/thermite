@@ -1,0 +1,227 @@
+{
+  "inferno.fleet.App": {
+    "props": {
+      "stage": {
+        "type": {
+          "enum": [
+            "dev",
+            "production"
+          ]
+        },
+        "required": true,
+        "replace": true
+      },
+      "pools": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "regions": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "name": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "artifact": {
+        "type": {
+          "object": {
+            "path": {
+              "type": "string",
+              "required": true
+            },
+            "hash": "string"
+          }
+        },
+        "required": true
+      },
+      "routes": {
+        "type": {
+          "list": {
+            "object": {
+              "host": "string",
+              "path": "string",
+              "tls": {
+                "type": {
+                  "enum": [
+                    "passthrough"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "required": true
+      },
+      "env": {
+        "type": {
+          "map": "string"
+        },
+        "secret": "allowed"
+      },
+      "udp": {
+        "type": {
+          "list": {
+            "object": {
+              "port": "number",
+              "ports": "string"
+            }
+          }
+        }
+      },
+      "memory": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "fleet": {
+        "type": "string"
+      },
+      "version": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
+      "sha256": {
+        "type": "string"
+      },
+      "appEtag": {
+        "type": "string"
+      }
+    },
+    "driver": {
+      "kind": "app"
+    },
+    "errors": [
+      "inferno.Invalid",
+      "inferno.VersionTaken",
+      "inferno.Failed"
+    ],
+    "delete": {
+      "kind": "delete"
+    },
+    "recovery": "upsert",
+    "plan": true,
+    "timeouts": {
+      "create": "10m",
+      "update": "10m",
+      "delete": "5m"
+    }
+  },
+  "inferno.platform.Artifact": {
+    "props": {
+      "fleet": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "name": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "path": {
+        "type": "string",
+        "required": true
+      },
+      "hash": {
+        "type": "string"
+      }
+    },
+    "outputs": {
+      "url": {
+        "type": "string"
+      },
+      "sha256": {
+        "type": "string"
+      }
+    },
+    "driver": {
+      "kind": "artifact"
+    },
+    "errors": [
+      "inferno.Invalid",
+      "inferno.Failed"
+    ],
+    "delete": {
+      "kind": "none"
+    },
+    "recovery": "upsert",
+    "plan": true,
+    "timeouts": {
+      "create": "10m",
+      "update": "10m"
+    }
+  },
+  "inferno.platform.Release": {
+    "props": {
+      "fleet": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "name": {
+        "type": "string",
+        "required": true,
+        "replace": true
+      },
+      "sha256": {
+        "type": "string",
+        "required": true
+      },
+      "url": {
+        "type": "string",
+        "required": true
+      },
+      "canary": {
+        "type": {
+          "list": "string"
+        }
+      },
+      "soakSeconds": {
+        "type": "number"
+      }
+    },
+    "outputs": {
+      "url": {
+        "type": "string"
+      }
+    },
+    "driver": {
+      "kind": "release"
+    },
+    "errors": [
+      "inferno.Invalid",
+      "inferno.Failed"
+    ],
+    "delete": {
+      "kind": "none"
+    },
+    "recovery": "upsert",
+    "plan": true
+  },
+  "inferno.platform.getSources": {
+    "kind": "read",
+    "args": {
+      "paths": {
+        "type": {
+          "list": "string"
+        },
+        "required": true
+      }
+    },
+    "result": {
+      "object": {
+        "hash": "string",
+        "files": "number"
+      }
+    },
+    "driver": {
+      "kind": "sources"
+    }
+  }
+}

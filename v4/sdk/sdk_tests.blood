@@ -300,3 +300,15 @@ test "DriverTest fake layers" {
         assert json_get_opt(zr, "entries") is .Some(_)
     }
 }
+
+test "json_f64 encodes exact safe integers without trailing .0" {
+    assert json_f64(60.0).encode() == "60"
+    assert json_f64(0.0).encode() == "0"
+    assert json_f64(-0.0).encode() == "0"
+    assert json_f64(-42.0).encode() == "-42"
+    assert json_f64(9007199254740991.0).encode() == "9007199254740991"
+    assert json_f64(-9007199254740991.0).encode() == "-9007199254740991"
+    assert json_f64(40.7357).encode() == "40.7357"
+    assert json_f64(-74.1724).encode() == "-74.1724"
+    assert ToJson.to_json(3600.0f64).as_i64() == .Some(3600i64)
+}
