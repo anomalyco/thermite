@@ -2,7 +2,7 @@
 // running through the real `blood/out/thermite` binary.
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import { dirname, join, resolve } from "node:path"
 import test from "node:test"
@@ -373,7 +373,13 @@ function stageBloodCloudPlugin(destRoot, name) {
   const dst = join(destRoot, name)
   mkdirSync(dst, { recursive: true })
   copyFileSync(join(repoRoot, "plugins", name, "manifest.json"), join(dst, "manifest.json"))
-  copyFileSync(join(repoRoot, "plugins", name, "types.json"), join(dst, "types.json"))
+  const typesFile = join(repoRoot, "plugins", name, "types.json")
+  const typesDir = join(repoRoot, "plugins", name, "types")
+  if (existsSync(typesFile)) {
+    copyFileSync(typesFile, join(dst, "types.json"))
+  } else if (existsSync(typesDir)) {
+    cpSync(typesDir, join(dst, "types"), { recursive: true })
+  }
   const v4Dir = join(repoRoot, "v4", "plugins", name)
   for (const entry of readdirSync(v4Dir)) {
     if (entry.endsWith(".blood") && !entry.endsWith("_tests.blood")) {

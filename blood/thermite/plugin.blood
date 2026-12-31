@@ -306,6 +306,39 @@ priv fn plugin_is_file(path: str) -> bool needs { std.sys.Fs } {
     ok
 }
 
+priv fn plugin_is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = false
+    try {
+        let target: str = std.sys.Fs.resolve(path)?
+        let st: std.sys.Stat = std.sys.Fs.stat(target)?
+        ok = st.kind is std.sys.FileKind.Dir
+    } catch { std.sys.IoError { .. } => () }
+    ok
+}
+
+/// Lists split schema files under `<folder>/types/` as sorted relative paths (`types/<name>.json`).
+priv fn plugin_type_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { thermite.PluginError } {
+    let dir: str = thermite.join(folder, "types")
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, path } => fail thermite.plugin_read_error(dir, thermite.io_text(std.sys.IoError { kind, path })),
+    }
+    let out: Vec<str> = []
+    for entry in entries {
+        let path: str = thermite.join(dir, entry.name)
+        if plugin_is_dir(path, entry.kind) || !entry.name.ends_with(".json") || entry.name.len <= 5 {
+            fail thermite.plugin_parse_error(path, "types/ may only contain <service>.json, _root.json and _defaults.json files")
+        }
+        out.push("types/${entry.name}")
+    }
+    out.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+    out
+}
+
+priv fn plugin_type_service(name: str) -> str {
+    let parts: Vec<str> = name.split(".")
+    if parts.len() >= 3 { parts[1].clone() } else { "" }
+}
+
 /// Takes a key out of an object the way serde_json's `Map::remove` does with `preserve_order`: the last member
 /// takes its place (`swap_remove`).
 fn thermite.swap_remove(mut v: jv.Json, key: str) -> Option<jv.Json> {
@@ -325,8 +358,7 @@ fn thermite.swap_remove(mut v: jv.Json, key: str) -> Option<jv.Json> {
     }
 }
 
-/// The type data as the engine keeps it: every type's data, by name in file order, with `$defaults` taken out.
-priv fn plugin_load_types(path: str, text: str, mut plugin: thermite.Plugin) -> thermite.TypeData fails { thermite.PluginError } {
+priv fn plugin_parse_types_obj(path: str, text: str) -> jv.Json fails { thermite.PluginError } {
     let doc: jv.Json = try { jv.parse(text)? } catch {
         jv.Bad { message, line, column } => fail thermite.plugin_parse_error(path, thermite.SerdeError.text(thermite.SerdeError { message, line, column })),
     }
@@ -338,7 +370,12 @@ priv fn plugin_load_types(path: str, text: str, mut plugin: thermite.Plugin) -> 
         let lc: (u64, u64) = thermite.line_column(text, at)
         fail thermite.plugin_parse_error(path, thermite.SerdeError.text(thermite.SerdeError { message, line: lc.0, column: lc.1 }))
     }
-    let raw: jv.Json = doc
+    doc
+}
+
+/// The type data as the engine keeps it: every type's data, by name in file order, with `$defaults` taken out.
+priv fn plugin_load_types(path: str, text: str, mut plugin: thermite.Plugin) -> thermite.TypeData fails { thermite.PluginError } {
+    let raw: jv.Json = plugin_parse_types_obj(path, text)?
     let defaults: thermite.ResourceRaw = thermite.resource_raw_empty()
     plugin.raw_defaults = jv.null()
     match thermite.swap_remove(mut raw, "$$defaults") {
@@ -356,6 +393,69 @@ priv fn plugin_load_types(path: str, text: str, mut plugin: thermite.Plugin) -> 
         let value: jv.Json = raw.items[n]
         let def = plugin_decode_type(path, name, value, defaults)?
         entries.push(thermite.TypeEntry { name: name.clone(), def })
+    }
+    entries.sort_by(|a: thermite.TypeEntry, b: thermite.TypeEntry| -> Ordering { thermite.cmp_str(a.name, b.name) })
+    thermite.TypeData { types: move entries, raw_types: move raw, catalog: [] }
+}
+
+/// Loads split schema files from `<folder>/types/*.json`: optional `_defaults.json` (`{ "$defaults": ... }`),
+/// optional `_root.json` (flat 2-segment entries), and `<service>.json` (entries for `<plugin>.<service>.*`).
+priv fn plugin_load_types_dir(folder: str, mut plugin: thermite.Plugin) -> thermite.TypeData needs { std.sys.Fs } fails { thermite.PluginError } {
+    let rels: Vec<str> = plugin_type_files(folder)?
+    let defaults: thermite.ResourceRaw = thermite.resource_raw_empty()
+    plugin.raw_defaults = jv.null()
+    let defaults_path: str = thermite.join(folder, "types/_defaults.json")
+    match plugin_read(defaults_path)? {
+        .Some(text) => {
+            let doc: jv.Json = plugin_parse_types_obj(defaults_path, text)?
+            match thermite.swap_remove(mut doc, "$$defaults") {
+                .Some(value) => {
+                    plugin.raw_defaults = value.clone()
+                    defaults = try { thermite.resource_raw(value)? } catch {
+                        thermite.SerdeError { message, .. } => fail thermite.plugin_parse_error(defaults_path, "$$defaults: $message"),
+                    }
+                },
+                .None => (),
+            }
+            if doc.keys.len() > 0 {
+                fail thermite.plugin_parse_error(defaults_path, "types/_defaults.json may only contain $$defaults")
+            }
+        },
+        .None => (),
+    }
+    let raw: jv.Json = jv.obj()
+    let seen: Map<str, bool> = Map.new()
+    let entries: Vec<thermite.TypeEntry> = []
+    for rel in rels {
+        if rel == "types/_defaults.json" { continue }
+        let path: str = thermite.join(folder, rel)
+        let text: str = match plugin_read(path)? {
+            .Some(t) => t,
+            .None => fail thermite.plugin_read_error(path, "file disappeared while loading plugin"),
+        }
+        let stem: str = rel[6..(rel.len - 5)].clone()
+        let expected_svc: str = if stem == "_root" { "" } else { stem }
+        let doc: jv.Json = plugin_parse_types_obj(path, text)?
+        for n in 0..doc.keys.len() {
+            let name: str = doc.keys[n]
+            if name == "$$defaults" {
+                fail thermite.plugin_parse_error(path, "$$defaults belongs in types/_defaults.json")
+            }
+            let svc: str = plugin_type_service(name)
+            if svc != expected_svc {
+                let want: str = if svc.len == 0 { "types/_root.json" } else { "types/$svc.json" }
+                fail thermite.plugin_schema_error(path, name, "belongs in $want")
+            }
+            if seen.lookup_str(name).is_some() {
+                fail thermite.plugin_schema_error(path, name, "is declared more than once")
+            }
+            let _ = seen.put(name.clone(), true)
+            let value: jv.Json = doc.items[n]
+            let def = plugin_decode_type(path, name, value, defaults)?
+            entries.push(thermite.TypeEntry { name: name.clone(), def })
+            raw.keys.push(name.clone())
+            raw.items.push(value.clone())
+        }
     }
     entries.sort_by(|a: thermite.TypeEntry, b: thermite.TypeEntry| -> Ordering { thermite.cmp_str(a.name, b.name) })
     thermite.TypeData { types: move entries, raw_types: move raw, catalog: [] }
@@ -475,14 +575,27 @@ priv fn plugin_load_indexed(folder: str, hash: str, move index: Option<thermite.
         raw_defaults: jv.null(), modules: [], components: .None, component_names: [], source: "", folder: folder.clone(), data: 0,
     }
     let types_path: str = thermite.join(folder, "types.json")
+    let types_dir: str = thermite.join(folder, "types")
     let data = match move index {
         .Some(dir) => {
             plugin.raw_defaults = dir.defaults
             thermite.TypeData { types: [], raw_types: jv.obj(), catalog: dir.entries }
         },
-        .None => match plugin_read(types_path)? {
-            .Some(text) => plugin_load_types(types_path, text, mut plugin)?,
-            .None => thermite.TypeData { types: [], raw_types: jv.obj(), catalog: [] },
+        .None => {
+            let has_dir: bool = plugin_is_dir_path(types_dir)
+            match plugin_read(types_path)? {
+                .Some(text) => {
+                    if has_dir {
+                        fail thermite.plugin_parse_error(types_dir, "a plugin folder cannot have both types.json and types/")
+                    }
+                    plugin_load_types(types_path, text, mut plugin)?
+                },
+                .None => if has_dir {
+                    plugin_load_types_dir(folder, mut plugin)?
+                } else {
+                    thermite.TypeData { types: [], raw_types: jv.obj(), catalog: [] }
+                },
+            }
         },
     }
     thermite.plugin_load_modules(folder, plugin.name)?

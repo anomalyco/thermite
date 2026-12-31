@@ -25,12 +25,16 @@ Every plugin here carries its tests in `tests/`, and `thermite plugin test plugi
 
 ## Writing a plugin
 
-Keep all services in one plugin. For large catalogs, `thermite lock` validates
-the whole package and indexes `types.json`. Ordinary runs read and verify only
-the definitions they use. Run `thermite lock` once on an existing project to
-enable this. Commit the updated lockfile, not the local index. Use
-`thermite schema aws.s3.Bucket` for a single definition or `thermite schema aws`
-for the complete catalog.
+Keep all services in one plugin. A plugin stores its schemas either in a single
+`types.json` or split across `types/<service>.json` (not both), with optional
+`types/_defaults.json` holding `{ "$defaults": ... }` and `types/_root.json`
+for flat `<plugin>.<Name>` entries (as `plugins/aws` does). For large catalogs,
+`thermite lock` validates the whole package and indexes `types.json` or
+`types/*.json`. Ordinary runs read and verify only the definitions they use, and
+Blood codegen reads only the service files a stack references. Run
+`thermite lock` once on an existing project to enable this. Commit the updated
+lockfile, not the local index. Use `thermite schema aws.s3.Bucket` for a single
+definition or `thermite schema aws` for the complete catalog.
 
 `thermite plugin new <name> --from <openapi.json or its URL>` writes `plugins/<name>` from an API's OpenAPI 3 description: the schemas of every resource the description has, a driver that handles every type from the operations its data names, a fake of the API and a test per type. `--only /widgets` keeps the paths that hold a text. The folder loads and passes its tests as it is, and its `README.md` says what the description couldn't: what really replaces a resource, what is secret, which failures deserve a tag.
 

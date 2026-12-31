@@ -1,13 +1,40 @@
 namespace codegen_cli
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: codegen_cli (--plugin-dir DIR | --manifest FILE --types FILE) --out DIR [--service SVC]... [--services A,B,...] [--no-client] [--list-services] [--show-fallbacks]")
+    std.sys.Stdio.eprintln("usage: codegen_cli (--plugin-dir DIR | --manifest FILE --types FILE_OR_DIR) --out DIR [--service SVC]... [--services A,B,...] [--no-client] [--list-services] [--show-fallbacks]")
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        if st.kind is std.sys.FileKind.Dir { return true }
+        if st.kind is std.sys.FileKind.Symlink {
+            if (try std.sys.Fs.resolve(path)) is .Ok(target) {
+                if (try std.sys.Fs.stat(target)) is .Ok(tst) {
+                    return tst.kind is std.sys.FileKind.Dir
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn list_split_services(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let out: Vec<(str, str)> = []
+    for e in entries {
+        if codegen.service_from_filename(e.name) is .Some(svc) {
+            out.push((svc, e.name.clone()))
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
 }
 
 priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, codegen.Error } {
     let args = std.os.args()
     let manifest_path: str = ""
     let types_path: str = ""
+    let plugin_dir: str = ""
     let out_dir: str = ""
     let services: Vec<str> = []
     let emit_client = true
@@ -22,8 +49,9 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
             return 0
         } else if a == "--plugin-dir" && i + 1 < args.len() {
             let d = args[i + 1]
+            plugin_dir = d.clone()
             manifest_path = std.path.join(d, "manifest.json")
-            types_path = std.path.join(d, "types.json")
+            types_path = ""
             i += 2
         } else if a == "--manifest" && i + 1 < args.len() {
             manifest_path = args[i + 1].clone()
@@ -59,13 +87,31 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
         }
     }
 
+    if types_path.is_empty() && !plugin_dir.is_empty() {
+        let file_p = std.path.join(plugin_dir, "types.json")
+        let dir_p = std.path.join(plugin_dir, "types")
+        let has_file = std.sys.Fs.exists(file_p) ?? false
+        let has_dir = is_dir(dir_p)
+        if has_file && has_dir {
+            fail codegen.err("$plugin_dir: cannot have both types.json and types/")
+        }
+        types_path = if has_dir { dir_p } else { file_p }
+    }
+
     if list_only {
         if types_path.is_empty() {
             usage()
             return 2
         }
-        let types_bytes = std.sys.Fs.read(types_path)?
-        let svcs = codegen.list_services(types_bytes)?
+        let svcs: Vec<str> = if is_dir(types_path) {
+            let pairs = list_split_services(types_path)?
+            let names: Vec<str> = []
+            for p in pairs { names.push(p.0.clone()) }
+            names
+        } else {
+            let types_bytes = std.sys.Fs.read(types_path)?
+            codegen.list_services(types_bytes)?
+        }
         for s in svcs {
             let label = if s.is_empty() { "resources" } else { s }
             std.sys.Stdio.write_out("$label\n")?
@@ -80,10 +126,27 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
 
     let t0 = std.perf.now_ns()
     let manifest_bytes = std.sys.Fs.read(manifest_path)?
-    let types_bytes = std.sys.Fs.read(types_path)?
+    let split = is_dir(types_path)
+    let types_bytes: Vec<u8> = []
+    let types_parts: Vec<Vec<u8>> = []
+    if split {
+        let pairs = list_split_services(types_path)?
+        for p in pairs {
+            if codegen.service_selected(p.0, services) {
+                types_parts.push(std.sys.Fs.read(std.path.join(types_path, p.1))?)
+            }
+        }
+    } else {
+        types_bytes = std.sys.Fs.read(types_path)?
+    }
     let t_read = std.perf.now_ns()
 
-    let out = codegen.generate(manifest_bytes, types_bytes, codegen.Options { services, emit_client })?
+    let opts = codegen.Options { services, emit_client }
+    let out = if split {
+        codegen.generate_parts(manifest_bytes, types_parts, opts)?
+    } else {
+        codegen.generate(manifest_bytes, types_bytes, opts)?
+    }
     let t_gen = std.perf.now_ns()
 
     let made_dirs: Set<str> = Set.new()

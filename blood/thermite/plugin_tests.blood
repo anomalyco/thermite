@@ -211,3 +211,52 @@ test "a type without its full schema does not load" {
         }
     }
 }
+
+priv fn pt_loads_split(files: Vec<(str, str)>) -> str needs { std.sys.Host } {
+    let dir: str = thermite.join(std.sys.temp_dir(), "thermite-blood-plugin-split-test")
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    let out: str = ""
+    try {
+        std.sys.Fs.make_dir_all("$dir/types")?
+        std.sys.Fs.write("$dir/manifest.json", std.bytes.of_str("{\"name\":\"probe\"}"))?
+        for f in files {
+            std.sys.Fs.write("$dir/${f.0}", std.bytes.of_str(f.1))?
+        }
+        let p = thermite.plugin_load_raw(dir, "sha256:test")?
+        out = "ok ${thermite.Plugin.type_count(p)}"
+    } catch {
+        thermite.PluginError { kind, path, name, message } => out = thermite.PluginError.text(thermite.PluginError { kind, path, name, message }).replace(dir, "<dir>"),
+        std.sys.IoError { .. } => out = "io",
+    }
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    out
+}
+
+test "split types/ schemas load and enforce layout rules" {
+    provide { std.sys.Host } {
+        assert pt_loads_split([
+            ("types/_defaults.json", "{\"$$defaults\":{\"outputs\":{\"id\":\"string\"}}}"),
+            ("types/_root.json", "{\"probe.getRegion\":{\"kind\":\"read\",\"args\":{},\"result\":\"string\"}}"),
+            ("types/s3.json", "{\"probe.s3.Bucket\":{\"props\":{\"name\":\"string\"}}}"),
+        ]) == "ok 2"
+        assert pt_loads_split([
+            ("types.json", "{}"),
+            ("types/s3.json", "{}"),
+        ]) == "<dir>/types: a plugin folder cannot have both types.json and types/"
+        assert pt_loads_split([
+            ("types/s3.json", "{\"probe.ec2.Vpc\":{\"props\":{},\"outputs\":{}}}"),
+        ]) == "<dir>/types/s3.json: probe.ec2.Vpc belongs in types/ec2.json"
+        assert pt_loads_split([
+            ("types/s3.json", "{\"probe.getRegion\":{\"kind\":\"read\",\"args\":{},\"result\":\"string\"}}"),
+        ]) == "<dir>/types/s3.json: probe.getRegion belongs in types/_root.json"
+        assert pt_loads_split([
+            ("types/s3.json", "{\"$$defaults\":{}}"),
+        ]) == "<dir>/types/s3.json: $$defaults belongs in types/_defaults.json"
+        assert pt_loads_split([
+            ("types/_defaults.json", "{\"$$defaults\":{},\"probe.Thing\":{\"props\":{},\"outputs\":{}}}"),
+        ]) == "<dir>/types/_defaults.json: types/_defaults.json may only contain $$defaults"
+        assert pt_loads_split([
+            ("types/notes.txt", "nope"),
+        ]) == "<dir>/types/notes.txt: types/ may only contain <service>.json, _root.json and _defaults.json files"
+    }
+}

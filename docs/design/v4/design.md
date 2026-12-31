@@ -334,7 +334,7 @@ Built-in plugin `DriverCaps`:
 
 Generating and compiling all of AWS or Cloudflare as one monolithic Blood package would blow up compile times and binary sizes. Instead:
 
-1. **Lazy `types.json`:** the plugin repo ships its compact `manifest.json` + `types.json` (and optional per-service indexes).
+1. **Lazy schemas (`types.json` or `types/<service>.json`):** the plugin repo ships `manifest.json` plus either a single `types.json` or per-service `types/<service>.json` files (with optional `types/_defaults.json` for `{ "$defaults": ... }` and `types/_root.json` for flat `<plugin>.<Name>` entries; having both `types.json` and `types/` is rejected). Split plugins let codegen list services from filenames and read only the services a stack references.
 2. **Per-service generated Blood bindings:** when staging a stack's workspace, `thermite` runs `v4/codegen` to emit typed Blood bindings **only for the services the stack actually references** (e.g. `aws.secretsmanager`, `cloudflare.workers`, `cloudflare.r2`, `cloudflare.zones`), cached by `(plugin_hash, service, codegen_version)`.
 3. **One small generic schema-driven Blood driver:** a single driver Wasm module per cloud plugin handles signing (e.g. SigV4 via `tm.Crypto`), request shaping, XML/JSON encoding, pagination, and error mapping from `types.json` specs — identical in spirit to v3's `plugins/aws/lib/generic.js` and `plugins/cloudflare/lib/generic.js`.
 

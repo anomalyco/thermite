@@ -942,6 +942,25 @@ priv fn emit_read(
 pub fn generate(manifest_json: [u8], types_json: [u8], opts: Options) -> Output fails { Error } {
     let manifest = parse_manifest(manifest_json)?
     let entries = parse_types(types_json, opts.services)?
+    emit_from_entries(manifest, move entries, opts)
+}
+
+/// Generates Blood bindings for a plugin from raw `manifest.json` and one or more split
+/// `types/*.json` fragments (only the selected service files need to be passed).
+pub fn generate_parts(manifest_json: [u8], types_parts: [Vec<u8>], opts: Options) -> Output fails { Error } {
+    let manifest = parse_manifest(manifest_json)?
+    let entries: Vec<TypeEntry> = []
+    for part in types_parts {
+        let parsed = parse_types(part, opts.services)?
+        for e in move parsed {
+            entries.push(move e)
+        }
+    }
+    entries.sort_by { a, b => std.text.cmp(a.full_name, b.full_name) }
+    emit_from_entries(manifest, move entries, opts)
+}
+
+priv fn emit_from_entries(manifest: Manifest, move entries: Vec<TypeEntry>, opts: Options) -> Output {
     let plugin_dir = to_snake_raw(manifest.name)
     let plugin_ns = escape_ident(plugin_dir)
 

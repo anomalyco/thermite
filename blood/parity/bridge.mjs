@@ -2,14 +2,14 @@
 // programs and early errors. Compute the lock independently from the input bytes.
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { readFileSync, readdirSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join, relative } from "node:path"
 
 function folderHash(dir, skipTypes = false) {
   const hash = createHash("sha256")
   const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile())
   for (const path of files.map(f => relative(dir, join(f.parentPath, f.name))).sort()) {
-    if (skipTypes && path === "types.json") continue
+    if (skipTypes && (path === "types.json" || path.startsWith("types/"))) continue
     const data = readFileSync(join(dir, path))
     const size = Buffer.alloc(8)
     size.writeBigUInt64BE(BigInt(data.length))
@@ -21,18 +21,54 @@ function folderHash(dir, skipTypes = false) {
 // Check every indexed range against the original JSON, independently of the
 // host's offset scanner. A digest of the index alone wouldn't catch omissions.
 function verifyCatalog(dir, catalogDir, pin) {
-  const data = readFileSync(join(dir, "types.json"))
-  if (data.length < 1 << 20) return
+  const single = join(dir, "types.json")
+  const split = !existsSync(single)
+  let data
+  let rels = []
+  let bufs = []
+  let expectedDefaults
+  const types = {}
+  const expectedOrder = []
+  if (!split) {
+    data = readFileSync(single)
+    if (data.length < 1 << 20) return
+    const parsed = JSON.parse(data)
+    expectedDefaults = parsed.$defaults
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k === "$defaults") continue
+      types[k] = v
+      expectedOrder.push(k)
+    }
+  } else {
+    rels = readdirSync(join(dir, "types")).sort().map(name => "types/" + name)
+    bufs = rels.map(rel => readFileSync(join(dir, rel)))
+    const total = bufs.reduce((n, b) => n + b.length, 0)
+    if (total < 1 << 20) return
+    for (const buf of bufs) {
+      const parsed = JSON.parse(buf)
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k === "$defaults") { expectedDefaults = v; continue }
+        types[k] = v
+        expectedOrder.push(k)
+      }
+    }
+  }
   const file = readFileSync(join(catalogDir, pin.hash.replace(":", "-") + ".json"))
   const index = JSON.parse(file)
   assert.equal(index.pack, pin.hash)
   assert.equal(index.code, folderHash(dir, true))
-  assert.equal(index.size, data.length)
-  const { $defaults, ...types } = JSON.parse(data)
-  assert.deepEqual(index.defaults, $defaults)
-  assert.deepEqual(index.entries.map(row => row[0]), Object.keys(types))
-  for (const [name, read, start, size, hash] of index.entries) {
-    const bytes = data.subarray(start, start + size)
+  if (!split) {
+    assert.equal(index.size, data.length)
+  } else {
+    assert.deepEqual(index.files, rels.map((rel, i) => [rel, bufs[i].length]))
+  }
+  assert.deepEqual(index.defaults, expectedDefaults)
+  assert.deepEqual(index.entries.map(row => row[0]), expectedOrder)
+  for (const row of index.entries) {
+    assert.equal(row.length, split ? 6 : 5)
+    const [name, read, start, size, hash, fileIdx] = row
+    const src = split ? bufs[fileIdx] : data
+    const bytes = src.subarray(start, start + size)
     assert.equal(createHash("sha256").update(bytes).digest("hex"), hash)
     assert.equal(read, types[name].kind === "read")
     assert.deepEqual(JSON.parse(bytes), types[name])

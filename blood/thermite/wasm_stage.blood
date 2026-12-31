@@ -534,22 +534,59 @@ priv fn ws_build_program_spec(
         // Schema-based plugin: generate typed Blood bindings via `blood/codegen`.
         let manifest_path = thermite.join(plugin.folder, "manifest.json")
         let types_path = thermite.join(plugin.folder, "types.json")
-        let has_types = std.sys.Fs.exists(types_path) ?? false
-        if has_types {
+        let types_dir = thermite.join(plugin.folder, "types")
+        let has_types_file = std.sys.Fs.exists(types_path) ?? false
+        let has_types_dir = plugin_is_dir_path(types_dir)
+        if has_types_file || has_types_dir {
+            if has_types_file && has_types_dir {
+                return .Err(thermite.diag("E_PLUGIN_LOAD", "$types_dir: a plugin folder cannot have both types.json and types/", "fix the plugin folder"))
+            }
             let manifest_bytes: Vec<u8> = try { std.sys.Fs.read(manifest_path)? } catch {
                 e => return .Err(thermite.diag("E_PLUGIN_LOAD", "cannot read $manifest_path: ${thermite.io_text(e)}", "run thermite lock")),
             }
-            let types_bytes: Vec<u8> = try { std.sys.Fs.read(types_path)? } catch {
-                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "cannot read $types_path: ${thermite.io_text(e)}", "run thermite lock")),
-            }
-            let all_svcs: Vec<str> = try { codegen.list_services(types_bytes)? } catch {
-                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed to list services for ${plugin.name}: ${e.message}", "check types.json")),
-            }
-            let services = ws_used_services(all_svcs, stack_files, alias, plugin.name)
-            let gen: codegen.Output = try {
-                codegen.generate(manifest_bytes, types_bytes, codegen.Options { services, emit_client: true })?
-            } catch {
-                e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed for ${plugin.name}: ${e.message}", "check manifest.json and types.json")),
+            let gen: codegen.Output = if has_types_file {
+                let types_bytes: Vec<u8> = try { std.sys.Fs.read(types_path)? } catch {
+                    e => return .Err(thermite.diag("E_PLUGIN_LOAD", "cannot read $types_path: ${thermite.io_text(e)}", "run thermite lock")),
+                }
+                let all_svcs: Vec<str> = try { codegen.list_services(types_bytes)? } catch {
+                    e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed to list services for ${plugin.name}: ${e.message}", "check types.json")),
+                }
+                let services = ws_used_services(all_svcs, stack_files, alias, plugin.name)
+                try {
+                    codegen.generate(manifest_bytes, types_bytes, codegen.Options { services, emit_client: true })?
+                } catch {
+                    e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed for ${plugin.name}: ${e.message}", "check manifest.json and types.json")),
+                }
+            } else {
+                let rels: Vec<str> = try { plugin_type_files(plugin.folder)? } catch {
+                    e => return .Err(thermite.PluginError.diag(e)),
+                }
+                let svc_files: Vec<(str, str)> = []
+                let all_svcs: Vec<str> = []
+                for rel in rels {
+                    let fname = rel[6..rel.len].clone()
+                    if codegen.service_from_filename(fname) is .Some(svc) {
+                        all_svcs.push(svc.clone())
+                        svc_files.push((svc, rel.clone()))
+                    }
+                }
+                all_svcs.sort_by(|a: str, b: str| -> Ordering { thermite.cmp_str(a, b) })
+                let services = ws_used_services(all_svcs, stack_files, alias, plugin.name)
+                let parts: Vec<Vec<u8>> = []
+                for sf in svc_files {
+                    if codegen.service_selected(sf.0, services) {
+                        let p = thermite.join(plugin.folder, sf.1)
+                        let bytes: Vec<u8> = try { std.sys.Fs.read(p)? } catch {
+                            e => return .Err(thermite.diag("E_PLUGIN_LOAD", "cannot read $p: ${thermite.io_text(e)}", "run thermite lock")),
+                        }
+                        parts.push(move bytes)
+                    }
+                }
+                try {
+                    codegen.generate_parts(manifest_bytes, parts, codegen.Options { services, emit_client: true })?
+                } catch {
+                    e => return .Err(thermite.diag("E_PLUGIN_LOAD", "codegen failed for ${plugin.name}: ${e.message}", "check manifest.json and types/")),
+                }
             }
             let strip_pre = "${plugin.name}/"
             let has_dep_pkg: bool = false

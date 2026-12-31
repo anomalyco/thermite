@@ -294,3 +294,16 @@ pub fn service_selected(raw_service: str, requested: [str]) -> bool {
     }
     false
 }
+
+/// Maps a split-schema filename inside `types/` to its raw service segment.
+/// Returns `.None` for `_defaults.json` and non-`.json` names, `.Some("")` for `_root.json`,
+/// and `.Some("<service>")` for `<service>.json`.
+pub fn service_from_filename(filename: str) -> Option<str> {
+    if !filename.ends_with(".json") || filename.len <= 5 {
+        return .None
+    }
+    let stem = filename[0..(filename.len - 5)]
+    if stem == "_defaults" { return .None }
+    if stem == "_root" { return .Some("") }
+    .Some(stem.clone())
+}

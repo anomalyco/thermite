@@ -233,3 +233,22 @@ test "secret: allowed emits tm.Text for string/enum props, lists, maps, and nest
     // Read args run at plan time and cannot take secret handles.
     assert s.contains("pub filter: Option<str> = .None\n")
 }
+
+test "split schema filenames and generate_parts" {
+    assert service_from_filename("_defaults.json").is_none()
+    assert service_from_filename("notes.txt").is_none()
+    assert service_from_filename(".json").is_none()
+    assert service_from_filename("_root.json") == .Some("")
+    assert service_from_filename("s3.json") == .Some("s3")
+    assert service_from_filename("aiGateway.json") == .Some("aiGateway")
+
+    let manifest = std.bytes.of_str("{\"name\":\"demo\",\"config\":{}}")
+    let root_part = std.bytes.of_str("{\"demo.getRegion\":{\"kind\":\"read\",\"args\":{},\"result\":\"string\"}}")
+    let s3_part = std.bytes.of_str("{\"demo.s3.Bucket\":{\"props\":{\"name\":\"string\"},\"outputs\":{\"id\":\"string\"}}}")
+    let out = generate_parts(manifest, [s3_part, root_part], Options { services: ["", "s3"], emit_client: true })?
+    assert out.stats.plugin == "demo"
+    assert out.stats.has_flat
+    assert out.stats.services_emitted == 1
+    assert out.stats.resources == 1
+    assert out.stats.reads == 1
+}

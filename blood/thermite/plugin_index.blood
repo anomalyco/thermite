@@ -8,6 +8,7 @@ priv const PLUGIN_INDEX_MIN: u64 = 1048576
 struct thermite.TypeRange {
     name: str
     read: bool
+    file: str
     start: u64
     size: u64
     digest: str
@@ -28,13 +29,36 @@ priv fn plugin_code_files(folder: str) -> Vec<thermite.PackFile> needs { std.sys
     files
 }
 
-priv fn plugin_index_document(folder: str, hash: str, text: str) -> Option<jv.Json> needs { std.sys.Fs } fails { thermite.PluginError } {
+priv fn plugin_index_scan(text: str, file_idx: Option<u64>, mut seen: Map<str, bool>, mut directory: jv.Json, mut entries: jv.Json) -> bool {
     // The manifest scanner needs valid JSON. An unusual document (including
     // duplicate top-level keys) simply uses the original eager reader.
     let at: u64 = 0
     let valid = try { std.json.skip_value(text, mut at)?; true } catch { _ => false }
     let start = man_ws(text, 0)
-    if !valid || man_ws(text, at) != text.len || start >= text.len || text.byte(start) != '{' { return .None }
+    if !valid || man_ws(text, at) != text.len || start >= text.len || text.byte(start) != '{' { return false }
+    for m in thermite.members(text, start) {
+        if seen.lookup_str(m.key).is_some() { return false }
+        let _ = seen.put(m.key.clone(), true)
+        if m.key == "$$defaults" {
+            let defaults = jv.parse(text[m.vstart..m.vend]) ?? { return false }
+            jv.Json.set(mut directory, "defaults", defaults)
+            continue
+        }
+        if text.byte(m.vstart) != '{' { return false }
+        let read = false
+        for field in thermite.members(text, m.vstart) {
+            if field.key == "kind" { read = man_value(text, field).text() == "read" }
+        }
+        let digest = thermite.sha256_hex(text[m.vstart..m.vend])
+        match file_idx {
+            .Some(idx) => entries.items.push(jv.list([jv.s(m.key), jv.b(read), jv.u(m.vstart), jv.u(m.vend - m.vstart), jv.s(digest), jv.u(idx)])),
+            .None => entries.items.push(jv.list([jv.s(m.key), jv.b(read), jv.u(m.vstart), jv.u(m.vend - m.vstart), jv.s(digest)])),
+        }
+    }
+    true
+}
+
+priv fn plugin_index_document(folder: str, hash: str, text: str) -> Option<jv.Json> needs { std.sys.Fs } fails { thermite.PluginError } {
     let directory = jv.obj()
     jv.Json.set(mut directory, "pack", jv.s(hash))
     let files = plugin_code_files(folder)?
@@ -48,22 +72,30 @@ priv fn plugin_index_document(folder: str, hash: str, text: str) -> Option<jv.Js
     jv.Json.set(mut directory, "size", jv.u(text.len))
     let seen: Map<str, bool> = Map.new()
     let entries = jv.arr()
-    for m in thermite.members(text, start) {
-        if seen.lookup_str(m.key).is_some() { return .None }
-        let _ = seen.put(m.key.clone(), true)
-        if m.key == "$$defaults" {
-            let defaults = jv.parse(text[m.vstart..m.vend]) ?? { return .None }
-            jv.Json.set(mut directory, "defaults", defaults)
-            continue
-        }
-        if text.byte(m.vstart) != '{' { return .None }
-        let read = false
-        for field in thermite.members(text, m.vstart) {
-            if field.key == "kind" { read = man_value(text, field).text() == "read" }
-        }
-        let digest = thermite.sha256_hex(text[m.vstart..m.vend])
-        entries.items.push(jv.list([jv.s(m.key), jv.b(read), jv.u(m.vstart), jv.u(m.vend - m.vstart), jv.s(digest)]))
+    if !plugin_index_scan(text, .None, mut seen, mut directory, mut entries) { return .None }
+    jv.Json.set(mut directory, "entries", entries)
+    .Some(directory)
+}
+
+priv fn plugin_index_split_document(folder: str, hash: str, rels: [str]) -> Option<jv.Json> needs { std.sys.Fs } fails { thermite.PluginError } {
+    let directory = jv.obj()
+    jv.Json.set(mut directory, "pack", jv.s(hash))
+    let files = plugin_code_files(folder)?
+    jv.Json.set(mut directory, "code", jv.s(thermite.hash_files(files)))
+    let file_list = jv.arr()
+    let seen: Map<str, bool> = Map.new()
+    let entries = jv.arr()
+    for i in 0..rels.len() {
+        let rel = rels[i]
+        let text = plugin_read(thermite.join(folder, rel))? ?? { return .None }
+        if !plugin_index_scan(text, .Some(i), mut seen, mut directory, mut entries) { return .None }
+        file_list.items.push(jv.list([jv.s(rel), jv.u(text.len)]))
+        files.push(thermite.PackFile { path: rel.clone(), content: std.bytes.of_str(text) })
     }
+    if thermite.hash_files(files) != hash {
+        fail thermite.plugin_read_error(folder, "plugin changed while indexing; run thermite lock again")
+    }
+    jv.Json.set(mut directory, "files", file_list)
     jv.Json.set(mut directory, "entries", entries)
     .Some(directory)
 }
@@ -71,12 +103,26 @@ priv fn plugin_index_document(folder: str, hash: str, text: str) -> Option<jv.Js
 priv fn plugin_build_index(store: thermite.Store, hash: str) -> Option<str> needs { std.sys.Host } fails { thermite.Diag } {
     let folder = thermite.Store.pack_dir(store, hash)
     let path = thermite.join(folder, "types.json")
-    let stat = std.sys.Fs.stat(path) ?? { return .None }
-    if stat.len < PLUGIN_INDEX_MIN { return .None }
-    let doc = try {
-        let text = plugin_read(path)? ?? { return .None }
-        plugin_index_document(folder, hash, text)?
-    } catch { e => fail thermite.PluginError.diag(e) }
+    let doc: Option<jv.Json> = if (try std.sys.Fs.stat(path)) is .Ok(stat) {
+        if stat.len < PLUGIN_INDEX_MIN { return .None }
+        try {
+            let text = plugin_read(path)? ?? { return .None }
+            plugin_index_document(folder, hash, text)?
+        } catch { e => fail thermite.PluginError.diag(e) }
+    } else if plugin_is_dir_path(thermite.join(folder, "types")) {
+        let rels = try { plugin_type_files(folder)? } catch { e => fail thermite.PluginError.diag(e) }
+        let total: u64 = 0
+        for rel in rels {
+            let stat = std.sys.Fs.stat(thermite.join(folder, rel)) ?? { return .None }
+            total += stat.len
+        }
+        if total < PLUGIN_INDEX_MIN { return .None }
+        try {
+            plugin_index_split_document(folder, hash, rels)?
+        } catch { e => fail thermite.PluginError.diag(e) }
+    } else {
+        return .None
+    }
     let content = jv.Json.write(doc ?? { return .None })
     let destination = plugin_index_path(store, hash)
     if (std.sys.Fs.read_text(destination) ?? "") != content {
@@ -97,22 +143,60 @@ priv fn plugin_read_index(store: thermite.Store, pin: thermite.Pin) -> Option<th
     if jv.Json.get(doc, "pack").text() != pin.hash || jv.Json.get(doc, "code").text() != thermite.hash_files(plugin_code_files(folder)?) {
         fail bad.clone()
     }
-    let length = jv.Json.get(doc, "size").as_u64() ?? { fail bad.clone() }
-    let stat = std.sys.Fs.stat(thermite.join(folder, "types.json")) ?? { fail bad.clone() }
-    if stat.len != length { fail bad.clone() }
     let entries: Vec<thermite.TypeRange> = []
     let list = jv.Json.get(doc, "entries")
     if !jv.Json.is_arr(list) { fail bad.clone() }
-    for row in list.items {
-        if !jv.Json.is_arr(row) || row.items.len() != 5 { fail bad.clone() }
-        let start = row.items[2].as_u64() ?? { fail bad.clone() }
-        let size = row.items[3].as_u64() ?? { fail bad.clone() }
-        if start > length || size == 0 || size > length - start { fail bad.clone() }
-        entries.push(thermite.TypeRange {
-            name: row.items[0].as_str() ?? { fail bad.clone() },
-            read: row.items[1].as_bool() ?? { fail bad.clone() },
-            start, size, digest: row.items[4].as_str() ?? { fail bad.clone() },
-        })
+    if jv.Json.has(doc, "files") {
+        if std.sys.Fs.exists(thermite.join(folder, "types.json")) ?? false { fail bad.clone() }
+        let file_list = jv.Json.get(doc, "files")
+        if !jv.Json.is_arr(file_list) { fail bad.clone() }
+        let actual = try { plugin_type_files(folder)? } catch { _ => fail bad.clone() }
+        if actual.len() != file_list.items.len() { fail bad.clone() }
+        let file_paths: Vec<str> = []
+        let file_sizes: Vec<u64> = []
+        for i in 0..file_list.items.len() {
+            let frow = file_list.items[i]
+            if !jv.Json.is_arr(frow) || frow.items.len() != 2 { fail bad.clone() }
+            let rel = frow.items[0].as_str() ?? { fail bad.clone() }
+            let flen = frow.items[1].as_u64() ?? { fail bad.clone() }
+            if rel != actual[i] { fail bad.clone() }
+            let stat = std.sys.Fs.stat(thermite.join(folder, rel)) ?? { fail bad.clone() }
+            if stat.len != flen { fail bad.clone() }
+            file_paths.push(rel)
+            file_sizes.push(flen)
+        }
+        for row in list.items {
+            if !jv.Json.is_arr(row) || row.items.len() != 6 { fail bad.clone() }
+            let start = row.items[2].as_u64() ?? { fail bad.clone() }
+            let size = row.items[3].as_u64() ?? { fail bad.clone() }
+            let fidx = row.items[5].as_u64() ?? { fail bad.clone() }
+            if fidx >= file_paths.len() { fail bad.clone() }
+            let length = file_sizes[fidx]
+            if start > length || size == 0 || size > length - start { fail bad.clone() }
+            entries.push(thermite.TypeRange {
+                name: row.items[0].as_str() ?? { fail bad.clone() },
+                read: row.items[1].as_bool() ?? { fail bad.clone() },
+                file: file_paths[fidx].clone(),
+                start, size, digest: row.items[4].as_str() ?? { fail bad.clone() },
+            })
+        }
+    } else {
+        if plugin_is_dir_path(thermite.join(folder, "types")) { fail bad.clone() }
+        let length = jv.Json.get(doc, "size").as_u64() ?? { fail bad.clone() }
+        let stat = std.sys.Fs.stat(thermite.join(folder, "types.json")) ?? { fail bad.clone() }
+        if stat.len != length { fail bad.clone() }
+        for row in list.items {
+            if !jv.Json.is_arr(row) || row.items.len() != 5 { fail bad.clone() }
+            let start = row.items[2].as_u64() ?? { fail bad.clone() }
+            let size = row.items[3].as_u64() ?? { fail bad.clone() }
+            if start > length || size == 0 || size > length - start { fail bad.clone() }
+            entries.push(thermite.TypeRange {
+                name: row.items[0].as_str() ?? { fail bad.clone() },
+                read: row.items[1].as_bool() ?? { fail bad.clone() },
+                file: "types.json",
+                start, size, digest: row.items[4].as_str() ?? { fail bad.clone() },
+            })
+        }
     }
     entries.sort_by(|a: thermite.TypeRange, b: thermite.TypeRange| -> Ordering { thermite.cmp_str(a.name, b.name) })
     .Some(thermite.TypeIndex { defaults: jv.Json.get(doc, "defaults"), entries })
@@ -155,7 +239,7 @@ fn thermite.Plugin.names(p: thermite.Plugin, reads: Option<bool>) -> Vec<str> {
 }
 
 priv fn plugin_read_range(p: thermite.Plugin, r: thermite.TypeRange) -> jv.Json needs { std.sys.Fs } fails { thermite.PluginError } {
-    let path = thermite.join(p.folder, "types.json")
+    let path = thermite.join(p.folder, r.file)
     let bytes = std.bytes.Bytes.new()
     let got = try {
         let fd = std.sys.Fs.open(path, .Read)?
@@ -191,7 +275,7 @@ fn thermite.Plugin.ensure(p: thermite.Plugin, name: str) needs { std.sys.Fs } fa
     let defaults = if jv.Json.is_null(p.raw_defaults) { thermite.resource_raw_empty() } else {
         try { thermite.resource_raw(p.raw_defaults)? } catch { e => fail thermite_project_unlocked(p.source, e.message) }
     }
-    let def = try { plugin_decode_type(thermite.join(p.folder, "types.json"), name, value, defaults)? } catch {
+    let def = try { plugin_decode_type(thermite.join(p.folder, r.file), name, value, defaults)? } catch {
         e => fail thermite_project_unlocked(p.source, thermite.PluginError.text(e)),
     }
     if thermite.TypeDef.is_read(def) != r.read { fail thermite_project_unlocked(p.source, "wrong catalog kind for $name") }
