@@ -219,6 +219,8 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
         declared_funcs: [],
         code: [],
         funcs: [],
+        code_section_offset: 0u64,
+        pc_map: [],
         max_frame_words: 0u32,
         uses_simd: false,
     }
@@ -502,6 +504,7 @@ fn decode_module(data: [u8], cfg: Config) -> DecodedModule fails { WasmError } {
                 m.data_count = .Some(dc)
             } else if sec_id == 10u8 {
                 saw_code = true
+                m.code_section_offset = sr.pos
                 let count = read_u32_leb(data, mut sr)?
                 if count.to_u64() != m.func_type_idxs.len() {
                     fail .Malformed("function and code section have inconsistent lengths")

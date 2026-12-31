@@ -1,0 +1,64 @@
+namespace thermite;
+
+priv fn wet_frame(file: str, line: u32, col: u32) -> tm.host.ResolvedFrame {
+    tm.host.ResolvedFrame {
+        func_idx: 0u32,
+        func_name: .None,
+        code_offset: .Some(10u32),
+        loc: .Some(tm.host.SourceLoc { file: file.clone(), line, col }),
+    }
+}
+
+test "wasm_user_file strips staged prefixes and skips internal frames" {
+    let files: Vec<str> = ["thermite.blood", "net/vpc.blood", "sdk/helper.blood"]
+
+    assert thermite.wasm_user_file("guest/thermite.blood", files) == .Some("thermite.blood")
+    assert thermite.wasm_user_file("/cache/thermite/stage/abc123/guest/thermite.blood", files) == .Some("thermite.blood")
+    assert thermite.wasm_user_file("/cache/thermite/stage/abc123/guest/net/vpc.blood", files) == .Some("net/vpc.blood")
+    // User file under guest/sdk/ is preserved, while staged sdk/ is skipped.
+    assert thermite.wasm_user_file("/cache/thermite/stage/abc123/guest/sdk/helper.blood", files) == .Some("sdk/helper.blood")
+    assert thermite.wasm_user_file("/work/stack/thermite.blood", files) == .Some("thermite.blood")
+    assert thermite.wasm_user_file("./thermite.blood", files) == .Some("thermite.blood")
+
+    // Internal SDK, stdlib, plugin bindings, and entry shim frames are skipped.
+    assert thermite.wasm_user_file("sdk/tm.blood", files) is .None
+    assert thermite.wasm_user_file("/cache/stage/abc/sdk-wasm/abi.blood", files) is .None
+    assert thermite.wasm_user_file("v4/sdk/plan.blood", files) is .None
+    assert thermite.wasm_user_file("v4/sdk-wasm/live.blood", files) is .None
+    assert thermite.wasm_user_file("v4/kit/rest.blood", files) is .None
+    assert thermite.wasm_user_file("kit/rest.blood", files) is .None
+    assert thermite.wasm_user_file("std/json/value.blood", files) is .None
+    assert thermite.wasm_user_file("/toolchain/std/text.blood", files) is .None
+    assert thermite.wasm_user_file("dep0/random.blood", files) is .None
+    assert thermite.wasm_user_file("/cache/stage/abc/dep12/aws.blood", files) is .None
+    assert thermite.wasm_user_file("entry/entry.blood", files) is .None
+    assert thermite.wasm_user_file("/cache/stage/abc/tm-wasm-entry/entry.blood", files) is .None
+    assert thermite.wasm_user_file("<unknown>", files) is .None
+}
+
+test "wasm_at_stack formats user frames for thermite.location and falls back cleanly" {
+    let files: Vec<str> = ["thermite.blood", "net/vpc.blood"]
+    let frames: Vec<tm.host.ResolvedFrame> = [
+        wet_frame("sdk-wasm/live.blood", 44u32, 9u32),
+        wet_frame("sdk/plan.blood", 18u32, 5u32),
+        wet_frame("dep0/random.blood", 9u32, 1u32),
+        wet_frame("/cache/stage/deadbeef/guest/net/vpc.blood", 27u32, 0u32),
+        wet_frame("/cache/stage/deadbeef/guest/thermite.blood", 12u32, 7u32),
+        wet_frame("entry/entry.blood", 11u32, 5u32),
+    ]
+
+    let stack = thermite.wasm_at_stack(frames, files, "thermite.blood")
+    assert stack == "Error: at\n    at net/vpc.blood:27:1\n    at thermite.blood:12:7"
+    assert thermite.at_of(jv.s(stack)) == .Some("net/vpc.blood:27")
+    assert thermite.wasm_first_user_loc(frames, files) == .Some("net/vpc.blood:27")
+
+    // Only internal frames -> graceful fallback to entry:1:1.
+    let internal_only: Vec<tm.host.ResolvedFrame> = [
+        wet_frame("sdk-wasm/live.blood", 44u32, 9u32),
+        wet_frame("std/vec.blood", 10u32, 1u32),
+    ]
+    let fb = thermite.wasm_at_stack(internal_only, files, "thermite.blood")
+    assert fb == "Error: at\n    at thermite.blood:1:1"
+    assert thermite.at_of(jv.s(fb)) == .Some("thermite.blood:1")
+    assert thermite.wasm_first_user_loc(internal_only, files) is .None
+}

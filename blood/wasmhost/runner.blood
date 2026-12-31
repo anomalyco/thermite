@@ -119,6 +119,7 @@ pub struct Invocation {
     priv input: Vec<u8>
     priv output: Vec<u8>
     priv last_reply: Vec<u8>
+    priv debug: DebugInfo
     priv active: bool
     priv awaiting_reply: bool
     priv closed: bool
@@ -130,6 +131,7 @@ priv fn make_engine_config(limits: Limits) -> bwasm.Config {
     // Threaded dispatch requires --release sibling-call lowering; keep false so --dev and
     // --release builds behave identically without risking host stack overflow.
     cfg.enable_threaded_dispatch = false
+    cfg.track_code_offsets = true
     cfg.max_memory_pages = limits.max_memory_pages
     cfg.max_call_depth = limits.max_call_depth
     cfg.max_table_elements = limits.max_table_elements
@@ -156,6 +158,32 @@ priv fn trap_code_name(t: bwasm.TrapCode) -> str {
         .OutOfFuel => "out_of_fuel",
         .UninitializedElement => "uninitialized_element",
         .HostTrap => "host_trap",
+    }
+}
+
+priv fn format_trap_message(base: str, debug: DebugInfo, raw_frames: [bwasm.StackFrame]) -> str {
+    if raw_frames.is_empty() { return base.clone() }
+    let resolved = debug.resolve_frames(raw_frames)
+    let trace = format_backtrace(resolved)
+    if trace.is_empty() { base.clone() } else { "$base\n$trace" }
+}
+
+priv fn map_wasm_error_with_trace(
+    err: bwasm.WasmError,
+    fuel_limit: u64,
+    debug: DebugInfo,
+    raw_frames: [bwasm.StackFrame],
+) -> RunError {
+    match err {
+        .Trap(t) => match t {
+            .OutOfFuel => .OutOfFuel { fuel_limit: fuel_limit },
+            .MemoryOutOfBounds => .MemoryOutOfBounds(format_trap_message(bwasm.trap_code_message(t), debug, raw_frames)),
+            _ => .Trap {
+                code: trap_code_name(t),
+                message: format_trap_message(bwasm.trap_code_message(t), debug, raw_frames),
+            },
+        },
+        _ => map_wasm_error(err, fuel_limit),
     }
 }
 
@@ -233,6 +261,7 @@ priv fn run_no_host(
     func_addr: u32,
     fuel_limit: u64,
     phase: str,
+    debug: DebugInfo,
 ) -> Result<Vec<bwasm.Val>, RunError> {
     let empty: Vec<bwasm.Val> = []
     let ses: bwasm.ExecSession = try { store.call_func_addr_begin(func_addr, empty)? } catch {
@@ -241,8 +270,9 @@ priv fn run_no_host(
     while true {
         let step: bwasm.StepResult = try { store.call_step(mut ses)? } catch {
             err => {
+                let trace = store.last_trap_backtrace()
                 store.call_cancel()
-                return .Err(map_wasm_error(err, fuel_limit))
+                return .Err(map_wasm_error_with_trace(err, fuel_limit, debug, trace))
             },
         }
         match step {
@@ -362,23 +392,25 @@ pub fn Invocation.start(wasm_bytes: [u8], input: [u8], limits: Limits) -> Result
         .None
     }
 
+    let debug = DebugInfo.from_wasm(wasm_bytes)
+
     // One shared fuel budget covers start, __wasm_call_ctors, tm_abi_version, and tm_run.
     store.set_fuel(limits.fuel)
 
     if start_addr is .Some(fa_start) {
-        if run_no_host(mut store, fa_start, limits.fuel, "start") is .Err(e) {
+        if run_no_host(mut store, fa_start, limits.fuel, "start", debug) is .Err(e) {
             zero_store_memories(mut store)
             return .Err(move e)
         }
     }
     if fa_ctors is .Some(ctor_addr) {
-        if run_no_host(mut store, ctor_addr, limits.fuel, "__wasm_call_ctors") is .Err(e) {
+        if run_no_host(mut store, ctor_addr, limits.fuel, "__wasm_call_ctors", debug) is .Err(e) {
             zero_store_memories(mut store)
             return .Err(move e)
         }
     }
 
-    let ver_vals = match run_no_host(mut store, fa_version, limits.fuel, "tm_abi_version") {
+    let ver_vals = match run_no_host(mut store, fa_version, limits.fuel, "tm_abi_version", debug) {
         .Ok(vs) => vs,
         .Err(e) => {
             zero_store_memories(mut store)
@@ -407,6 +439,7 @@ pub fn Invocation.start(wasm_bytes: [u8], input: [u8], limits: Limits) -> Result
         input: copy_slice(input),
         output: [],
         last_reply: [],
+        debug: move debug,
         active: true,
         awaiting_reply: false,
         closed: false,
@@ -443,9 +476,10 @@ pub fn Invocation.next(mut inv: Invocation) -> Result<RunEvent, RunError> {
     loop {
         let step: bwasm.StepResult = try { inv.store.call_step(mut inv.session)? } catch {
             err => {
+                let trace = inv.store.last_trap_backtrace()
                 inv.store.call_cancel()
                 inv.active = false
-                return .Err(map_wasm_error(err, inv.limits.fuel))
+                return .Err(map_wasm_error_with_trace(err, inv.limits.fuel, inv.debug, trace))
             },
         }
         match step {
@@ -625,6 +659,22 @@ pub fn Invocation.apply_outcome(mut inv: Invocation, move outcome: DispatchOutco
             .Err(inv.abort(.HostAbort { code: move code, message: move message }))
         },
     }
+}
+
+/// Whether the loaded Wasm module contained a non-empty DWARF `.debug_line` section.
+pub fn Invocation.has_debug_lines(inv: Invocation) -> bool {
+    inv.debug.has_lines()
+}
+
+/// Resolve the current Wasm call stack (innermost frame first) while paused at a host call,
+/// or the most recent trap's call stack after a failing `Invocation.next`.
+pub fn Invocation.backtrace(inv: Invocation) -> Vec<ResolvedFrame> {
+    let raw = if inv.active {
+        inv.store.backtrace(inv.session)
+    } else {
+        inv.store.last_trap_backtrace()
+    }
+    inv.debug.resolve_frames(raw)
 }
 
 /// Copy the entire guest linear memory (all memories in the store) for inspection/testing.

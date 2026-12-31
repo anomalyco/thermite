@@ -147,6 +147,17 @@ pub enum StepResult {
     HostCall(u32),
 }
 
+/// One Wasm call-stack frame (innermost first in `Store.backtrace` / `Store.last_trap_backtrace`).
+@derive(Copy, Eq, Show)
+pub struct StackFrame {
+    pub inst_id: u32,
+    /// Module-level function index (including imported functions).
+    pub func_idx: u32,
+    /// Byte offset relative to the start of the Wasm `CODE` section payload (matches DWARF
+    /// `.debug_line` / `R_WASM_FUNCTION_OFFSET_I32`), when `Config.track_code_offsets` is enabled.
+    pub code_offset: Option<u32>,
+}
+
 /// Runtime store owning all compiled modules, instances, memories, tables, globals,
 /// and reusable flat execution stacks (zero allocations per call after init).
 pub struct Store {
@@ -174,6 +185,7 @@ pub struct Store {
     active_call_id: u64,
     next_call_id: u64,
     suspended: Vec<SuspendedCall>,
+    last_trap_trace: Vec<StackFrame>,
     tc_cache: Vec<TcCodeBuf>,
     htc_cache: Vec<HtcRegsBuf>,
 }
@@ -207,6 +219,7 @@ pub fn Store.new(cfg: Config) -> Store {
         active_call_id: 0u64,
         next_call_id: 1u64,
         suspended: [],
+        last_trap_trace: [],
         tc_cache: if cfg.enable_threaded_dispatch && !cfg.fuel_metering && cfg.max_stack_regs >= 8448u32 { tc_cache_alloc() } else { [] },
         htc_cache: [],
     }
@@ -1357,6 +1370,64 @@ pub fn Store.call_cancel_session(mut s: Store, mut ses: ExecSession) {
     abort_active_call(mut s, mut ses)
 }
 
+fn resolve_stack_frame(s: Store, inst_id: u32, pc: u32) -> Option<StackFrame> {
+    let ii = inst_id.to_u64()
+    if ii >= s.instances.len() { return .None }
+    let mid = s.instances[ii].module_id.to_u64()
+    if mid >= s.modules.len() { return .None }
+    let m = s.modules[mid]
+    let .Some(func_idx) = m.func_idx_at(pc) else { return .None }
+    let code_offset = m.code_offset_at(pc)
+    .Some(StackFrame { inst_id: inst_id, func_idx: func_idx, code_offset: code_offset })
+}
+
+fn capture_backtrace(s: Store, ses: ExecSession, top_exact: bool) -> Vec<StackFrame> {
+    if ses.is_root_host { return [] }
+    let out: Vec<StackFrame> = []
+    let cur_inst = ses.cur_inst
+    let top_pc: u32 = if top_exact || ses.st.pc == 0u64 {
+        ses.st.pc.to_u32()
+    } else {
+        (ses.st.pc - 1u64).to_u32()
+    }
+    if resolve_stack_frame(s, cur_inst, top_pc) is .Some(f) {
+        out.push(f)
+    }
+    let d: u64 = if ses.st.depth <= s.frames.len() { ses.st.depth } else { s.frames.len() }
+    let cross_rem: u64 = s.cross_frames.len()
+    while d > 0u64 {
+        d = d - 1u64
+        let fr = s.frames[d]
+        let ret_pc: u32 = if (fr & FRAME_CROSS_BIT) != 0u64 {
+            if cross_rem == 0u64 { break }
+            cross_rem = cross_rem - 1u64
+            let cf = s.cross_frames[cross_rem]
+            cur_inst = cf.prev_inst
+            cf.ret_pc
+        } else {
+            (fr >> 32u64).to_u32()
+        }
+        let call_pc: u32 = if ret_pc > 0u32 { ret_pc - 1u32 } else { 0u32 }
+        if resolve_stack_frame(s, cur_inst, call_pc) is .Some(f) {
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// Capture the active Wasm call stack (innermost frame first) for `ses`, e.g. while paused at
+/// `StepResult.HostCall`.
+pub fn Store.backtrace(s: Store, ses: ExecSession) -> Vec<StackFrame> {
+    if ses.done || !s.in_call || ses.call_id != s.active_call_id { return [] }
+    capture_backtrace(s, ses, false)
+}
+
+/// Return the Wasm call stack (innermost frame first) captured by the most recent failing
+/// `Store.call_step` before the call was aborted.
+pub fn Store.last_trap_backtrace(s: Store) -> Vec<StackFrame> {
+    s.last_trap_trace.clone()
+}
+
 /// Advance execution until completion (`.Done`), a host call (`.HostCall(id)`), or a trap/error.
 pub fn Store.call_step(mut s: Store, mut ses: ExecSession) -> StepResult fails { WasmError } {
     if ses.done { return .Done }
@@ -1366,7 +1437,14 @@ pub fn Store.call_step(mut s: Store, mut ses: ExecSession) -> StepResult fails {
     if s.at_host_call {
         fail .HostError("session is paused at a host call")
     }
-    let r = try { s.call_step_inner(mut ses)? } catch { e => { abort_active_call(mut s, mut ses); fail e } }
+    s.last_trap_trace.clear()
+    let r = try { s.call_step_inner(mut ses)? } catch {
+        e => {
+            s.last_trap_trace = capture_backtrace(s, ses, e is .Trap(.OutOfFuel))
+            abort_active_call(mut s, mut ses)
+            fail e
+        }
+    }
     if r is .Done {
         finish_active_call(mut s, mut ses)
     } else {
@@ -1640,14 +1718,8 @@ fn Store.call_step_inner(mut s: Store, mut ses: ExecSession) -> StepResult fails
                 ses.done = true
                 return .Done
             },
-            .Trap(tc) => {
-                s.cross_frames.clear()
-                fail .Trap(tc)
-            },
-            .OutOfFuel => {
-                s.cross_frames.clear()
-                fail .Trap(.OutOfFuel)
-            },
+            .Trap(tc) => fail .Trap(tc),
+            .OutOfFuel => fail .Trap(.OutOfFuel),
             .GrowStack(need) => ensure_regs_cap(mut s, need)?,
             .GlobalGet128(d, gidx) => {
                 let ga = s.instances[ci].global_addrs[gidx.to_u64()].to_u64()
@@ -1679,13 +1751,12 @@ fn Store.call_step_inner(mut s: Store, mut ses: ExecSession) -> StepResult fails
                 let ma = s.instances[ci].mem_addrs[0u64].to_u64()
                 let mlen = s.memories[ma].data.len()
                 if exec_mem_wide(sub, d.to_u64(), a.to_u64(), off, ses.st.fp, mut s.regs[..], mut s.memories[ma].data.slice_mut(0u64, mlen)) is .Some(tc) {
-                    s.cross_frames.clear()
                     fail .Trap(tc)
                 }
             },
             .FloatCold(sub, d, a, b) => {
                 let res = exec_float_cold_trap(sub, s.regs[ses.st.fp + a.to_u64()], s.regs[ses.st.fp + b.to_u64()]) catch {
-                    tc => { s.cross_frames.clear(); fail .Trap(tc) },
+                    tc => fail .Trap(tc),
                 }
                 s.regs[ses.st.fp + d.to_u64()] = res
             },
@@ -1698,11 +1769,11 @@ fn Store.call_step_inner(mut s: Store, mut ses: ExecSession) -> StepResult fails
                     let ma = s.instances[ci].mem_addrs[0u64].to_u64()
                     let mlen = s.memories[ma].data.len()
                     exec_simd_op(sub, imm, d.to_u64(), a.to_u64(), b.to_u64(), s.modules[cur_mid].code, mut ses.st.pc, ses.st.fp, mut s.regs[..], mut s.memories[ma].data.slice_mut(0u64, mlen)) catch {
-                        tc => { s.cross_frames.clear(); fail .Trap(tc) },
+                        tc => fail .Trap(tc),
                     }
                 } else {
                     exec_simd_op(sub, imm, d.to_u64(), a.to_u64(), b.to_u64(), s.modules[cur_mid].code, mut ses.st.pc, ses.st.fp, mut s.regs[..], mut s.empty_mem.slice_mut(0u64, 0u64)) catch {
-                        tc => { s.cross_frames.clear(); fail .Trap(tc) },
+                        tc => fail .Trap(tc),
                     }
                 }
                 ses.st.pc = npc

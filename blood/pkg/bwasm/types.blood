@@ -215,6 +215,10 @@ pub struct Config {
     /// lowers mutual tail calls to sibling jumps; set to `false` for unoptimized debug builds or
     /// targets without guaranteed sibling-call lowering such as `wasm32-unknown-unknown`).
     pub enable_threaded_dispatch: bool,
+    /// Record a compact IR-PC to Wasm `CODE`-section-payload byte-offset map during compilation
+    /// so `Store.backtrace` and `Store.last_trap_backtrace` report `code_offset` (for DWARF
+    /// `.debug_line` lookup). Zero execution-time overhead; disabled by default.
+    pub track_code_offsets: bool,
 }
 
 pub fn Config.default() -> Config {
@@ -227,6 +231,7 @@ pub fn Config.default() -> Config {
         enable_simd: true,
         enable_tail_call: true,
         enable_threaded_dispatch: false,
+        track_code_offsets: false,
     }
 }
 

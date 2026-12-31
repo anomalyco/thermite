@@ -1,0 +1,690 @@
+/// Clean-room 32-bit DWARF v2/v3/v4 `.debug_line` and WebAssembly `name` custom-section parser.
+///
+/// Reads custom sections directly from raw `.wasm` bytes with strict bounds checking. Line-table
+/// addresses are byte offsets relative to the start of the Wasm `CODE` section payload (matching
+/// `R_WASM_FUNCTION_OFFSET_I32` and `bwasm.StackFrame.code_offset`).
+namespace tm.host
+
+priv const DW_LNS_COPY: u8 = 1u8
+priv const DW_LNS_ADVANCE_PC: u8 = 2u8
+priv const DW_LNS_ADVANCE_LINE: u8 = 3u8
+priv const DW_LNS_SET_FILE: u8 = 4u8
+priv const DW_LNS_SET_COLUMN: u8 = 5u8
+priv const DW_LNS_NEGATE_STMT: u8 = 6u8
+priv const DW_LNS_SET_BASIC_BLOCK: u8 = 7u8
+priv const DW_LNS_CONST_ADD_PC: u8 = 8u8
+priv const DW_LNS_FIXED_ADVANCE_PC: u8 = 9u8
+priv const DW_LNS_SET_PROLOGUE_END: u8 = 10u8
+priv const DW_LNS_SET_EPILOGUE_BEGIN: u8 = 11u8
+priv const DW_LNS_SET_ISA: u8 = 12u8
+
+priv const DW_LNE_END_SEQUENCE: u8 = 1u8
+priv const DW_LNE_SET_ADDRESS: u8 = 2u8
+priv const DW_LNE_DEFINE_FILE: u8 = 3u8
+priv const DW_LNE_SET_DISCRIMINATOR: u8 = 4u8
+
+priv const DW_TOMBSTONE_U32: u64 = 0xFFFF_FFFEu64
+priv const DW_MAX_U32: u64 = 0xFFFF_FFFFu64
+priv const DW_UNIT_LEN_LIMIT: u64 = 0xFFFF_FFF0u64
+
+/// Resolved source location from a DWARF `.debug_line` row (`line` is 1-based; `col` is 0 when absent).
+@derive(Eq, Show)
+pub struct SourceLoc {
+    pub file: str
+    pub line: u32
+    pub col: u32
+}
+
+/// Format as `file:line:col` when `col > 0`, otherwise `file:line`.
+pub fn SourceLoc.format(loc: SourceLoc) -> str {
+    if loc.col > 0u32 {
+        "${loc.file}:${loc.line}:${loc.col}"
+    } else {
+        "${loc.file}:${loc.line}"
+    }
+}
+
+/// One Wasm call-stack frame enriched with optional `name`-section symbol and DWARF source location.
+@derive(Eq, Show)
+pub struct ResolvedFrame {
+    pub func_idx: u32
+    pub func_name: Option<str>
+    pub code_offset: Option<u32>
+    pub loc: Option<SourceLoc>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineRow {
+    pub addr: u32
+    /// 0-based index into `LineTable.files`.
+    pub file_idx: u32
+    pub line: u32
+    pub col: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineSeq {
+    pub start_addr: u32
+    /// Exclusive end address (from `DW_LNE_end_sequence`).
+    pub end_addr: u32
+    pub row_start: u32
+    pub row_end: u32
+}
+
+/// Parsed DWARF `.debug_line` table covering one or more compilation units.
+@derive(Eq, Show)
+pub struct LineTable {
+    pub files: Vec<str>
+    pub rows: Vec<LineRow>
+    pub seqs: Vec<LineSeq>
+}
+
+pub fn LineTable.empty() -> LineTable {
+    LineTable { files: [], rows: [], seqs: [] }
+}
+
+pub fn LineTable.is_empty(t: LineTable) -> bool {
+    t.seqs.is_empty()
+}
+
+/// Look up the source location for a `CODE`-section-payload-relative byte offset.
+/// Returns `.None` when no sequence covers `code_offset` or when the matching row has `line == 0`.
+pub fn LineTable.lookup(t: LineTable, code_offset: u32) -> Option<SourceLoc> {
+    for si in 0..t.seqs.len() {
+        let seq = t.seqs[si]
+        if code_offset < seq.start_addr || code_offset >= seq.end_addr {
+            continue
+        }
+        let lo: u64 = seq.row_start.to_u64()
+        let hi: u64 = seq.row_end.to_u64()
+        if lo >= hi || code_offset < t.rows[lo].addr {
+            continue
+        }
+        // Binary search for the last row in [lo, hi) with row.addr <= code_offset.
+        while lo + 1u64 < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if t.rows[mid].addr <= code_offset {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let row = t.rows[lo]
+        if row.line == 0u32 {
+            return .None
+        }
+        let fi = row.file_idx.to_u64()
+        if fi >= t.files.len() {
+            return .None
+        }
+        return .Some(SourceLoc {
+            file: t.files[fi].clone(),
+            line: row.line,
+            col: row.col,
+        })
+    }
+    .None
+}
+
+/// Optional debug metadata extracted from a Wasm module's `.debug_line` and `name` custom sections.
+pub struct DebugInfo {
+    pub lines: LineTable
+    pub func_names: Map<u32, str>
+}
+
+pub fn DebugInfo.empty() -> DebugInfo {
+    DebugInfo { lines: LineTable.empty(), func_names: Map.new<u32, str>() }
+}
+
+/// Extract `.debug_line` and `name` custom sections from raw `.wasm` bytes.
+/// Missing or malformed debug sections are ignored so execution never fails on debug info.
+pub fn DebugInfo.from_wasm(wasm_bytes: [u8]) -> DebugInfo {
+    let lines = match find_custom_section(wasm_bytes, ".debug_line") {
+        .Some((start, end)) => match parse_debug_line(wasm_bytes[start..end]) {
+            .Ok(t) => t,
+            .Err(_) => LineTable.empty(),
+        },
+        .None => LineTable.empty(),
+    }
+    let func_names = match find_custom_section(wasm_bytes, "name") {
+        .Some((start, end)) => parse_name_section(wasm_bytes[start..end]),
+        .None => Map.new<u32, str>(),
+    }
+    DebugInfo { lines: move lines, func_names: move func_names }
+}
+
+pub fn DebugInfo.has_lines(d: DebugInfo) -> bool {
+    !d.lines.is_empty()
+}
+
+pub fn DebugInfo.lookup_line(d: DebugInfo, code_offset: u32) -> Option<SourceLoc> {
+    d.lines.lookup(code_offset)
+}
+
+pub fn DebugInfo.func_name(d: DebugInfo, func_idx: u32) -> Option<str> {
+    d.func_names.lookup(func_idx)
+}
+
+/// Resolve raw `bwasm.StackFrame` entries (innermost first) against `.debug_line` and `name`.
+pub fn DebugInfo.resolve_frames(d: DebugInfo, frames: [bwasm.StackFrame]) -> Vec<ResolvedFrame> {
+    let out: Vec<ResolvedFrame> = Vec.with_capacity<ResolvedFrame>(frames.len())
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let loc: Option<SourceLoc> = match f.code_offset {
+            .Some(off) => d.lines.lookup(off),
+            .None => .None,
+        }
+        let fname = d.func_names.lookup(f.func_idx)
+        out.push(ResolvedFrame {
+            func_idx: f.func_idx,
+            func_name: fname,
+            code_offset: f.code_offset,
+            loc: loc,
+        })
+    }
+    out
+}
+
+priv fn dw_hex_u32(v: u32) -> str {
+    if v == 0u32 { return "0" }
+    let digits = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let x = v
+    while x > 0u32 {
+        rev.push(digits.byte((x & 0xFu32).to_u64()))
+        x = x >> 4u32
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        buf.push(rev[i])
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Format resolved frames as indented `    at ...` lines (without a leading newline).
+pub fn format_backtrace(frames: [ResolvedFrame]) -> str {
+    let out: str = ""
+    for i in 0..frames.len() {
+        if i > 0u64 { out.push("\n") }
+        let f = frames[i]
+        match (f.func_name, f.loc) {
+            (.Some(name), .Some(loc)) => out.push("    at $name (${loc.format()})"),
+            (.None, .Some(loc)) => out.push("    at ${loc.format()}"),
+            (.Some(name), .None) => match f.code_offset {
+                .Some(off) => out.push("    at $name (wasm+0x${dw_hex_u32(off)})"),
+                .None => out.push("    at $name"),
+            },
+            (.None, .None) => match f.code_offset {
+                .Some(off) => out.push("    at func[${f.func_idx}] (wasm+0x${dw_hex_u32(off)})"),
+                .None => out.push("    at func[${f.func_idx}]"),
+            },
+        }
+    }
+    out
+}
+
+priv fn dw_read_u16_le(data: [u8], mut pos: u64, end: u64) -> Result<u16, str> {
+    if end - pos < 2u64 { return .Err("unexpected end reading u16") }
+    let v = data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+    pos += 2u64
+    .Ok(v)
+}
+
+priv fn dw_read_u32_le(data: [u8], mut pos: u64, end: u64) -> Result<u32, str> {
+    if end - pos < 4u64 { return .Err("unexpected end reading u32") }
+    let v = data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn dw_read_u64_le(data: [u8], mut pos: u64, end: u64) -> Result<u64, str> {
+    if end - pos < 8u64 { return .Err("unexpected end reading u64") }
+    let lo = dw_read_u32_le(data, mut pos, end)?.to_u64()
+    let hi = dw_read_u32_le(data, mut pos, end)?.to_u64()
+    .Ok(lo | (hi << 32u64))
+}
+
+priv fn dw_read_uleb(data: [u8], mut pos: u64, end: u64) -> Result<u64, str> {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        if pos >= end { return .Err("truncated ULEB128") }
+        let b = data[pos]
+        pos += 1u64
+        if shift == 63u64 && b > 1u8 {
+            return .Err("ULEB128 overflow")
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(result)
+        }
+        shift += 7u64
+        if shift >= 64u64 {
+            return .Err("ULEB128 overflow")
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dw_read_sleb(data: [u8], mut pos: u64, end: u64) -> Result<i64, str> {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        if pos >= end { return .Err("truncated SLEB128") }
+        let b = data[pos]
+        pos += 1u64
+        if shift == 63u64 {
+            if (b & 0x80u8) != 0u8 || (b != 0u8 && b != 0x7Fu8) {
+                return .Err("SLEB128 overflow")
+            }
+            result = result | ((b & 1u8).to_u64() << 63u64)
+            return .Ok(result.to_i64())
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 {
+            if shift < 64u64 && (b & 0x40u8) != 0u8 {
+                result = result | (0xFFFF_FFFF_FFFF_FFFFu64 << shift)
+            }
+            return .Ok(result.to_i64())
+        }
+    }
+}
+
+priv fn dw_read_cstr(data: [u8], mut pos: u64, end: u64) -> Result<str, str> {
+    let start = pos
+    while pos < end && data[pos] != 0u8 {
+        pos += 1u64
+    }
+    if pos >= end {
+        return .Err("unterminated NUL string in .debug_line")
+    }
+    let s = std.text.from_utf8_lossy(data[start..pos])
+    pos += 1u64
+    .Ok(s)
+}
+
+priv fn dw_join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." || name.starts_with("/") {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn dw_resolve_file_path(dirs: [str], dir_idx: u64, name: str) -> str {
+    if dir_idx == 0u64 || dir_idx > dirs.len() {
+        name.clone()
+    } else {
+        dw_join_path(dirs[dir_idx - 1u64], name)
+    }
+}
+
+/// Find the payload byte range `(start, end)` (after the section name) of the first Wasm custom
+/// section with `want_name`.
+pub fn find_custom_section(wasm_bytes: [u8], want_name: str) -> Option<(u64, u64)> {
+    let n = wasm_bytes.len()
+    if n < 8u64 { return .None }
+    if wasm_bytes[0] != 0x00u8 || wasm_bytes[1] != 0x61u8
+        || wasm_bytes[2] != 0x73u8 || wasm_bytes[3] != 0x6Du8 {
+        return .None
+    }
+    let want = std.bytes.of_str(want_name)
+    let pos: u64 = 8u64
+    while pos < n {
+        let sec_id = wasm_bytes[pos]
+        pos += 1u64
+        let .Ok(sec_len) = dw_read_uleb(wasm_bytes, mut pos, n) else { return .None }
+        if sec_len > n - pos { return .None }
+        let sec_end = pos + sec_len
+        if sec_id == 0u8 {
+            let cp = pos
+            if dw_read_uleb(wasm_bytes, mut cp, sec_end) is .Ok(name_len) {
+                if name_len <= sec_end - cp {
+                    if std.bytes.eq(wasm_bytes[cp..(cp + name_len)], want) {
+                        return .Some((cp + name_len, sec_end))
+                    }
+                }
+            }
+        }
+        pos = sec_end
+    }
+    .None
+}
+
+/// Parse subsection `1` (function names) from a Wasm `name` custom section payload.
+pub fn parse_name_section(data: [u8]) -> Map<u32, str> {
+    let out = Map.new<u32, str>()
+    let n = data.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sub_id = data[pos]
+        pos += 1u64
+        let .Ok(sub_len) = dw_read_uleb(data, mut pos, n) else { break }
+        if sub_len > n - pos { break }
+        let sub_end = pos + sub_len
+        if sub_id == 1u8 {
+            let sp = pos
+            let .Ok(count) = dw_read_uleb(data, mut sp, sub_end) else { break }
+            let i: u64 = 0u64
+            while i < count && sp < sub_end {
+                let .Ok(fidx) = dw_read_uleb(data, mut sp, sub_end) else { break }
+                let .Ok(nlen) = dw_read_uleb(data, mut sp, sub_end) else { break }
+                if nlen > sub_end - sp { break }
+                if fidx <= DW_MAX_U32 {
+                    let nm = std.text.from_utf8_lossy(data[sp..(sp + nlen)])
+                    out.insert(fidx.to_u32(), nm)
+                }
+                sp += nlen
+                i += 1u64
+            }
+            break
+        }
+        pos = sub_end
+    }
+    out
+}
+
+@derive(Copy)
+priv struct DwRegs {
+    addr: u64
+    op_index: u64
+    file: u64
+    line: i64
+    col: u64
+    is_stmt: bool
+    tombstoned: bool
+}
+
+priv fn dw_regs_init(default_is_stmt: bool) -> DwRegs {
+    DwRegs {
+        addr: 0u64,
+        op_index: 0u64,
+        file: 1u64,
+        line: 1i64,
+        col: 0u64,
+        is_stmt: default_is_stmt,
+        tombstoned: false,
+    }
+}
+
+priv fn dw_advance_op(mut regs: DwRegs, op_adv: u64, min_inst_len: u64, max_ops: u64) {
+    if regs.tombstoned { return }
+    let step: u64 = if max_ops == 1u64 {
+        op_adv
+    } else {
+        if op_adv > std.u64.MAX - regs.op_index {
+            regs.tombstoned = true
+            return
+        }
+        let total = regs.op_index + op_adv
+        regs.op_index = total % max_ops
+        total / max_ops
+    }
+    if step > 0u64 && min_inst_len > DW_MAX_U32 / step {
+        regs.tombstoned = true
+        return
+    }
+    let delta = step * min_inst_len
+    if delta > DW_MAX_U32 - regs.addr {
+        regs.tombstoned = true
+        return
+    }
+    regs.addr += delta
+}
+
+priv fn dw_emit_row(mut table: LineTable, regs: DwRegs, file_base: u64, unit_files_len: u64) {
+    if regs.tombstoned || regs.addr > DW_MAX_U32 { return }
+    if regs.file == 0u64 || regs.file > unit_files_len { return }
+    let gfi = file_base + (regs.file - 1u64)
+    if gfi > DW_MAX_U32 { return }
+    let line_u32: u32 = if regs.line <= 0i64 {
+        0u32
+    } else if regs.line.to_u64() > DW_MAX_U32 {
+        DW_MAX_U32.to_u32()
+    } else {
+        regs.line.to_u32()
+    }
+    let col_u32: u32 = if regs.col > DW_MAX_U32 { DW_MAX_U32.to_u32() } else { regs.col.to_u32() }
+    table.rows.push(LineRow {
+        addr: regs.addr.to_u32(),
+        file_idx: gfi.to_u32(),
+        line: line_u32,
+        col: col_u32,
+    })
+}
+
+priv fn dw_finish_seq(mut table: LineTable, seq_row_start: u64, end_addr: u64, tombstoned: bool) {
+    let row_end = table.rows.len()
+    if row_end <= seq_row_start { return }
+    if tombstoned || row_end > DW_MAX_U32 {
+        while table.rows.len() > seq_row_start {
+            let _ = try table.rows.pop()
+        }
+        return
+    }
+    let start_addr = table.rows[seq_row_start].addr
+    let end_u32: u32 = if end_addr > DW_MAX_U32 { DW_MAX_U32.to_u32() } else { end_addr.to_u32() }
+    if end_u32 > start_addr {
+        table.seqs.push(LineSeq {
+            start_addr: start_addr,
+            end_addr: end_u32,
+            row_start: seq_row_start.to_u32(),
+            row_end: row_end.to_u32(),
+        })
+    } else {
+        while table.rows.len() > seq_row_start {
+            let _ = try table.rows.pop()
+        }
+    }
+}
+
+/// Parse one or more concatenated 32-bit DWARF v2/v3/v4 `.debug_line` compilation-unit programs.
+pub fn parse_debug_line(data: [u8]) -> Result<LineTable, str> {
+    let table = LineTable.empty()
+    let n = data.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let unit_len = dw_read_u32_le(data, mut pos, n)?.to_u64()
+        if unit_len >= DW_UNIT_LEN_LIMIT {
+            return .Err("unsupported 64-bit or reserved DWARF .debug_line unit_length")
+        }
+        if unit_len > n - pos {
+            return .Err("truncated .debug_line compilation unit")
+        }
+        let unit_end = pos + unit_len
+
+        let version = dw_read_u16_le(data, mut pos, unit_end)?
+        if version < 2u16 || version > 4u16 {
+            return .Err("unsupported DWARF .debug_line version $version")
+        }
+        let header_len = dw_read_u32_le(data, mut pos, unit_end)?.to_u64()
+        if header_len > unit_end - pos {
+            return .Err("truncated .debug_line header")
+        }
+        let prog_start = pos + header_len
+
+        let fixed_need: u64 = if version >= 4u16 { 6u64 } else { 5u64 }
+        if prog_start - pos < fixed_need {
+            return .Err("truncated .debug_line header fields")
+        }
+        let min_inst_len = data[pos].to_u64()
+        pos += 1u64
+        let max_ops: u64 = if version >= 4u16 {
+            let m = data[pos].to_u64()
+            pos += 1u64
+            m
+        } else {
+            1u64
+        }
+        let default_is_stmt = data[pos] != 0u8
+        pos += 1u64
+        let line_base: i64 = data[pos].to_i8().to_i64()
+        pos += 1u64
+        let line_range = data[pos].to_u64()
+        pos += 1u64
+        let opcode_base = data[pos]
+        pos += 1u64
+
+        if min_inst_len == 0u64 { return .Err("invalid minimum_instruction_length 0") }
+        if max_ops == 0u64 { return .Err("invalid maximum_operations_per_instruction 0") }
+        if line_range == 0u64 { return .Err("invalid line_range 0") }
+        if opcode_base == 0u8 { return .Err("invalid opcode_base 0") }
+
+        let std_count = (opcode_base - 1u8).to_u64()
+        if std_count > prog_start - pos {
+            return .Err("truncated standard_opcode_lengths")
+        }
+        let std_lens: Vec<u8> = Vec.with_capacity<u8>(std_count)
+        for _ in 0..std_count {
+            std_lens.push(data[pos])
+            pos += 1u64
+        }
+
+        // include_directories (1-based in file entries; 0 = compilation directory).
+        let dirs: Vec<str> = []
+        loop {
+            if pos >= prog_start { return .Err("unterminated include_directories") }
+            if data[pos] == 0u8 {
+                pos += 1u64
+                break
+            }
+            dirs.push(dw_read_cstr(data, mut pos, prog_start)?)
+        }
+
+        // file_names (1-based in DW_LNS_set_file).
+        let file_base = table.files.len()
+        let unit_files_len: u64 = 0u64
+        loop {
+            if pos >= prog_start { return .Err("unterminated file_names") }
+            if data[pos] == 0u8 {
+                pos += 1u64
+                break
+            }
+            let fname = dw_read_cstr(data, mut pos, prog_start)?
+            let dir_idx = dw_read_uleb(data, mut pos, prog_start)?
+            let _mtime = dw_read_uleb(data, mut pos, prog_start)?
+            let _fsize = dw_read_uleb(data, mut pos, prog_start)?
+            table.files.push(dw_resolve_file_path(dirs, dir_idx, fname))
+            unit_files_len += 1u64
+        }
+
+        // Advance to the start of the line number program (skip any header padding).
+        pos = prog_start
+        let regs = dw_regs_init(default_is_stmt)
+        let seq_row_start = table.rows.len()
+
+        while pos < unit_end {
+            let op = data[pos]
+            pos += 1u64
+            if op == 0u8 {
+                let ext_len = dw_read_uleb(data, mut pos, unit_end)?
+                if ext_len == 0u64 || ext_len > unit_end - pos {
+                    return .Err("invalid extended opcode length")
+                }
+                let ext_end = pos + ext_len
+                let sub = data[pos]
+                pos += 1u64
+                if sub == DW_LNE_END_SEQUENCE {
+                    dw_finish_seq(mut table, seq_row_start, regs.addr, regs.tombstoned)
+                    seq_row_start = table.rows.len()
+                    regs = dw_regs_init(default_is_stmt)
+                } else if sub == DW_LNE_SET_ADDRESS {
+                    if table.rows.len() > seq_row_start {
+                        let prev_end = table.rows[table.rows.len() - 1u64].addr.to_u64() + 1u64
+                        dw_finish_seq(mut table, seq_row_start, prev_end, regs.tombstoned)
+                        seq_row_start = table.rows.len()
+                    }
+                    let addr_size = ext_end - pos
+                    if addr_size == 4u64 {
+                        let a = dw_read_u32_le(data, mut pos, ext_end)?.to_u64()
+                        regs.addr = a
+                        regs.tombstoned = a >= DW_TOMBSTONE_U32
+                    } else if addr_size == 8u64 {
+                        let a = dw_read_u64_le(data, mut pos, ext_end)?
+                        regs.addr = a
+                        regs.tombstoned = a >= DW_TOMBSTONE_U32
+                    } else {
+                        return .Err("unsupported DW_LNE_set_address size $addr_size")
+                    }
+                    regs.op_index = 0u64
+                } else if sub == DW_LNE_DEFINE_FILE {
+                    let fname = dw_read_cstr(data, mut pos, ext_end)?
+                    let dir_idx = dw_read_uleb(data, mut pos, ext_end)?
+                    let _mtime = dw_read_uleb(data, mut pos, ext_end)?
+                    let _fsize = dw_read_uleb(data, mut pos, ext_end)?
+                    table.files.push(dw_resolve_file_path(dirs, dir_idx, fname))
+                    unit_files_len += 1u64
+                } else if sub == DW_LNE_SET_DISCRIMINATOR {
+                    let _disc = dw_read_uleb(data, mut pos, ext_end)?
+                }
+                pos = ext_end
+            } else if op >= opcode_base {
+                let adj = (op - opcode_base).to_u64()
+                let op_adv = adj / line_range
+                let line_inc = line_base + (adj % line_range).to_i64()
+                dw_advance_op(mut regs, op_adv, min_inst_len, max_ops)
+                regs.line += line_inc
+                dw_emit_row(mut table, regs, file_base, unit_files_len)
+            } else if op == DW_LNS_COPY {
+                dw_emit_row(mut table, regs, file_base, unit_files_len)
+            } else if op == DW_LNS_ADVANCE_PC {
+                let op_adv = dw_read_uleb(data, mut pos, unit_end)?
+                dw_advance_op(mut regs, op_adv, min_inst_len, max_ops)
+            } else if op == DW_LNS_ADVANCE_LINE {
+                let delta = dw_read_sleb(data, mut pos, unit_end)?
+                regs.line += delta
+            } else if op == DW_LNS_SET_FILE {
+                regs.file = dw_read_uleb(data, mut pos, unit_end)?
+            } else if op == DW_LNS_SET_COLUMN {
+                regs.col = dw_read_uleb(data, mut pos, unit_end)?
+            } else if op == DW_LNS_NEGATE_STMT {
+                regs.is_stmt = !regs.is_stmt
+            } else if op == DW_LNS_SET_BASIC_BLOCK
+                || op == DW_LNS_SET_PROLOGUE_END
+                || op == DW_LNS_SET_EPILOGUE_BEGIN {
+                // No operands; does not affect (file, line, col) lookup.
+            } else if op == DW_LNS_CONST_ADD_PC {
+                let adj = (255u8 - opcode_base).to_u64()
+                dw_advance_op(mut regs, adj / line_range, min_inst_len, max_ops)
+            } else if op == DW_LNS_FIXED_ADVANCE_PC {
+                let delta = dw_read_u16_le(data, mut pos, unit_end)?.to_u64()
+                if !regs.tombstoned {
+                    if delta > DW_MAX_U32 - regs.addr {
+                        regs.tombstoned = true
+                    } else {
+                        regs.addr += delta
+                    }
+                }
+                regs.op_index = 0u64
+            } else if op == DW_LNS_SET_ISA {
+                let _isa = dw_read_uleb(data, mut pos, unit_end)?
+            } else {
+                // Unknown standard opcode: skip the operand count declared in the header.
+                let argc = std_lens[(op - 1u8).to_u64()].to_u64()
+                for _ in 0..argc {
+                    let _ = dw_read_uleb(data, mut pos, unit_end)?
+                }
+            }
+        }
+
+        // Discard any unterminated trailing rows without DW_LNE_end_sequence.
+        if table.rows.len() > seq_row_start {
+            while table.rows.len() > seq_row_start {
+                let _ = try table.rows.pop()
+            }
+        }
+        pos = unit_end
+    }
+
+    .Ok(table)
+}

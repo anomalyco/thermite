@@ -6,7 +6,114 @@ namespace thermite;
 // `refresh`, `status`, boolean-cut previews, scoped component cuts, and read-round batching all work
 // through the exact existing engine.
 
-priv const WE_AT_STACK: str = "Error: at\n    at thermite.blood:1:1"
+priv fn we_fallback_at_stack(entry_name: str) -> str {
+    let name = if entry_name.len > 0 { entry_name.clone() } else { "thermite.blood" }
+    "Error: at\n    at $name:1:1"
+}
+
+priv fn we_is_dep_segment(seg: str) -> bool {
+    if seg.len < 4 || !seg.starts_with("dep") { return false }
+    for i in 3..seg.len {
+        let b = seg.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return false }
+    }
+    true
+}
+
+priv fn we_is_internal_path(p: str) -> bool {
+    if p.starts_with("std/") || p.contains("/std/") { return true }
+    if p.starts_with("sdk/") || p.contains("/sdk/") { return true }
+    if p.starts_with("sdk-wasm/") || p.contains("/sdk-wasm/") { return true }
+    if p.starts_with("kit/") || p.contains("/kit/") { return true }
+    if p.starts_with("v4/sdk/") || p.contains("/v4/sdk/") { return true }
+    if p.starts_with("v4/sdk-wasm/") || p.contains("/v4/sdk-wasm/") { return true }
+    if p.starts_with("v4/kit/") || p.contains("/v4/kit/") { return true }
+    if p == "entry/entry.blood" || p.ends_with("/entry/entry.blood") { return true }
+    if p.starts_with("tm-wasm-entry/") || p.contains("/tm-wasm-entry/") { return true }
+    let parts = p.split("/")
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() && we_is_dep_segment(parts[i]) { return true }
+    }
+    false
+}
+
+/// Normalize a DWARF `.debug_line` file path into a stack-relative user path, returning `.None`
+/// for runtime/SDK/plugin-binding/entry-shim frames.
+fn thermite.wasm_user_file(raw: str, stack_files: [str]) -> Option<str> {
+    let p = raw.replace("\\", "/")
+    while p.starts_with("./") {
+        p = p[2..p.len].clone()
+    }
+    if p.len == 0 || p == "<unknown>" { return .None }
+
+    // Staged user files live under `guest/<rel>`; strip that first so a user file like
+    // `guest/sdk/helper.blood` is not mistaken for the staged `sdk/` package.
+    let from_guest: bool = false
+    if p.starts_with("guest/") {
+        p = p[6..p.len].clone()
+        from_guest = true
+    } else if thermite.rfind(p, "/guest/") is .Some(idx) {
+        p = p[(idx + 7)..p.len].clone()
+        from_guest = true
+    }
+
+    if !from_guest {
+        if we_is_internal_path(p) { return .None }
+        if p.starts_with("stack/") {
+            p = p[6..p.len].clone()
+        } else if thermite.rfind(p, "/stack/") is .Some(idx) {
+            p = p[(idx + 7)..p.len].clone()
+        }
+    }
+
+    if p.len == 0 { return .None }
+    for i in 0..stack_files.len() {
+        let sf = stack_files[i]
+        if p == sf || p.ends_with("/$sf") {
+            return .Some(sf.clone())
+        }
+    }
+    if from_guest || !p.starts_with("/") {
+        return .Some(p)
+    }
+    if thermite.rfind(p, "/") is .Some(slash) {
+        let base = p[(slash + 1)..p.len].clone()
+        if base.len > 0 { return .Some(base) }
+    }
+    .None
+}
+
+/// Format resolved Wasm stack frames into the `Error: at\n    at file:line:col` string expected
+/// by `thermite.location` / `thermite.at_of`, skipping internal SDK/std/shim frames and falling
+/// back to `<entry_name>:1:1` when no user DWARF frame is available.
+fn thermite.wasm_at_stack(frames: [tm.host.ResolvedFrame], stack_files: [str], entry_name: str) -> str {
+    let out: str = "Error: at"
+    let any: bool = false
+    for i in 0..frames.len() {
+        if frames[i].loc is .Some(loc) {
+            if loc.line == 0u32 { continue }
+            if thermite.wasm_user_file(loc.file, stack_files) is .Some(rel) {
+                let col: u32 = if loc.col > 0u32 { loc.col } else { 1u32 }
+                out.push("\n    at $rel:${loc.line}:$col")
+                any = true
+            }
+        }
+    }
+    if any { out } else { we_fallback_at_stack(entry_name) }
+}
+
+/// Return the innermost user-code `file:line` location from resolved Wasm stack frames.
+fn thermite.wasm_first_user_loc(frames: [tm.host.ResolvedFrame], stack_files: [str]) -> Option<str> {
+    for i in 0..frames.len() {
+        if frames[i].loc is .Some(loc) {
+            if loc.line == 0u32 { continue }
+            if thermite.wasm_user_file(loc.file, stack_files) is .Some(rel) {
+                return .Some("$rel:${loc.line}")
+            }
+        }
+    }
+    .None
+}
 
 priv struct WeState {
     session: tm.host.PlanSession
@@ -19,11 +126,22 @@ priv struct WeState {
     secret_deps: Map<u64, Vec<str>>
     /// `// plugin <alias> "<source>"` directives declared in `thermite.blood`.
     directives: Vec<thermite.BloodPluginDirective>
+    /// Relative paths of user `.blood` files in the stack (for DWARF frame filtering).
+    stack_file_names: Vec<str>
+    /// Entry file name (e.g. `thermite.blood`).
+    entry_name: str
+    /// Optional `file:line` recorded per `session.cuts` index when a cut is raised.
+    cut_locs: Map<u64, str>
     /// Next index into `w.input.assumptions` for boolean-cut previews.
     assumption_idx: u64
 }
 
-priv fn we_new(stage: str, move directives: Vec<thermite.BloodPluginDirective>) -> WeState {
+priv fn we_new(
+    stage: str,
+    move directives: Vec<thermite.BloodPluginDirective>,
+    move stack_file_names: Vec<str>,
+    entry_name: str,
+) -> WeState {
     WeState {
         session: tm.host.PlanSession.new(stage),
         ref_exprs: Map.new<u64, jv.Json>(),
@@ -31,6 +149,9 @@ priv fn we_new(stage: str, move directives: Vec<thermite.BloodPluginDirective>) 
         v3_to_secret: Map.new<str, u64>(),
         secret_deps: Map.new<u64, Vec<str>>(),
         directives,
+        stack_file_names,
+        entry_name: entry_name.clone(),
+        cut_locs: Map.new<u64, str>(),
         assumption_idx: 0u64,
     }
 }
@@ -283,6 +404,8 @@ priv fn we_dispatch(
     mut st: WeState,
     op: i32,
     req_bytes: [u8],
+    at_stack: str,
+    at_loc: str,
 ) -> tm.host.DispatchOutcome needs { rt.Backend, thermite.PluginBox, thermite.HandleStore, std.sys.Host, thermite.JournalCache } {
     if op == tm.host.OP_DECLARE || op == tm.host.OP_READ || op == tm.host.OP_REF_GET
         || op == tm.host.OP_INSTANCE || op == tm.host.OP_COMPONENT_ENTER {
@@ -309,11 +432,11 @@ priv fn we_dispatch(
         let from: Vec<str> = []
         let cfg_jv = match we_to_v3(st, cfg_v4, mut from) {
             .Ok(v) => v,
-            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check plugin config", .Some("thermite.blood"))),
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check plugin config", .Some(at_loc.clone()))),
         }
         w.state.crossing = []
         let res: jv.Json = try {
-            thermite.h_plugin(mut w, [jv.s(source), cfg_jv, jv.b(true), jv.s(WE_AT_STACK)])?
+            thermite.h_plugin(mut w, [jv.s(source), cfg_jv, jv.b(true), jv.s(at_stack)])?
         } catch {
             r => return we_abort_raise(mut w, r),
         }
@@ -344,17 +467,17 @@ priv fn we_dispatch(
         let from: Vec<str> = []
         let props_jv = match we_to_v3(st, props_v4, mut from) {
             .Ok(v) => v,
-            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource props", .Some("thermite.blood"))),
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource props", .Some(at_loc.clone()))),
         }
         let opts_jv = match we_to_v3(st, opts_v4, mut from) {
             .Ok(v) => v,
-            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource options", .Some("thermite.blood"))),
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check resource options", .Some(at_loc.clone()))),
         }
         thermite.set_extend(mut from, st.session.scope_deps_all())
 
         w.state.crossing = []
         let res: jv.Json = try {
-            thermite.h_declare(mut w, [jv.s(inst_id), jv.s(type_name), jv.s(id), props_jv, opts_jv, jv.s(WE_AT_STACK)])?
+            thermite.h_declare(mut w, [jv.s(inst_id), jv.s(type_name), jv.s(id), props_jv, opts_jv, jv.s(at_stack)])?
         } catch {
             r => return we_abort_raise(mut w, r),
         }
@@ -422,11 +545,11 @@ priv fn we_dispatch(
         let from: Vec<str> = []
         let args_jv = match we_to_v3(st, args_v4, mut from) {
             .Ok(v) => v,
-            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check read arguments", .Some("thermite.blood"))),
+            .Err(m) => return we_abort_raise(mut w, thermite.raise_diag("E_PROGRAM", m, "check read arguments", .Some(at_loc.clone()))),
         }
         w.state.crossing = []
         let ans: jv.Json = try {
-            thermite.h_read(mut w, [jv.s(inst_id), jv.s(type_name), args_jv, jv.s(WE_AT_STACK)])?
+            thermite.h_read(mut w, [jv.s(inst_id), jv.s(type_name), args_jv, jv.s(at_stack)])?
         } catch {
             r => return we_abort_raise(mut w, r),
         }
@@ -441,7 +564,7 @@ priv fn we_dispatch(
                 return .Reply(tm.host.reply_wait(o.finish()))
             }
             return we_abort_raise(mut w, thermite.Raise.Cut { cut: thermite.Cut {
-                at: "thermite.blood",
+                at: at_loc.clone(),
                 kind: "plain",
                 why: "read $type_name depends on a value known after apply",
                 needs: [pref.clone()],
@@ -462,7 +585,7 @@ priv fn we_dispatch(
         }
         w.state.crossing = []
         try {
-            let _ = thermite.h_component_enter(mut w, [jv.s(id), opts, jv.s(WE_AT_STACK)])?
+            let _ = thermite.h_component_enter(mut w, [jv.s(id), opts, jv.s(at_stack)])?
         } catch {
             r => return we_abort_raise(mut w, r),
         }
@@ -481,7 +604,7 @@ priv fn we_dispatch(
         let name = tm.host.json_field_str(req, "name") ?? ""
         w.state.crossing = []
         let marker: jv.Json = try {
-            thermite.h_secret(mut w, [jv.s(name), jv.s(WE_AT_STACK)])?
+            thermite.h_secret(mut w, [jv.s(name), jv.s(at_stack)])?
         } catch {
             r => return we_abort_raise(mut w, r),
         }
@@ -568,7 +691,7 @@ priv fn we_dispatch(
         let path = tm.host.json_field_str(req, "path") ?? ""
         w.state.crossing = []
         let marker: jv.Json = try {
-            thermite.h_asset(mut w, [jv.s(path), jv.s(WE_AT_STACK)])?
+            thermite.h_asset(mut w, [jv.s(path), jv.s(at_stack)])?
         } catch {
             r => return we_abort_raise(mut w, r),
         }
@@ -587,7 +710,7 @@ priv fn we_dispatch(
             jv.Json.set(mut opts, "stage", jv.s(stg))
             w.state.crossing = []
             let res: jv.Json = try {
-                thermite.h_outputs(mut w, [jv.s(path), opts, jv.s(WE_AT_STACK)])?
+                thermite.h_outputs(mut w, [jv.s(path), opts, jv.s(at_stack)])?
             } catch {
                 r => return we_abort_raise(mut w, r),
             }
@@ -676,13 +799,20 @@ priv fn we_dispatch(
                 }
             }
         }
-        return st.session.dispatch(op, req_bytes)
+        let cuts_before = st.session.cuts.len()
+        let outcome = st.session.dispatch(op, req_bytes)
+        if st.session.cuts.len() > cuts_before && at_loc != st.entry_name {
+            for ci in cuts_before..st.session.cuts.len() {
+                st.cut_locs.insert(ci, at_loc.clone())
+            }
+        }
+        return outcome
     }
 
     st.session.dispatch(op, req_bytes)
 }
 
-priv fn we_cut_from_record(st: WeState, rec: tm.host.CutRecord) -> thermite.Cut {
+priv fn we_cut_from_record(st: WeState, cut_idx: u64, rec: tm.host.CutRecord) -> thermite.Cut {
     let needs: Vec<str> = []
     if st.ref_exprs.lookup(rec.ref_id) is .Some(expr) {
         let refs = thermite.refs_of(expr)
@@ -692,7 +822,8 @@ priv fn we_cut_from_record(st: WeState, rec: tm.host.CutRecord) -> thermite.Cut 
         needs.push("ref:${rec.ref_id}")
     }
     let is_bool = rec.kind == "bool" || rec.kind == "is_some"
-    let where_str = if rec.component.len > 0 { "thermite.blood (${rec.component})" } else { "thermite.blood" }
+    let base_at = st.cut_locs.lookup(cut_idx) ?? st.entry_name.clone()
+    let where_str = if rec.component.len > 0 { "$base_at (${rec.component})" } else { base_at }
     let why = if rec.component.len > 0 {
         "component '${rec.component}' called .get() on a value known after apply"
     } else {
@@ -761,7 +892,9 @@ fn thermite.run_wasm_pass(
     w.entry_name = entry_name.clone()
     w.entry_code = entry_src
 
-    let st = we_new(w.ctx.stage, move directives)
+    let stack_file_names: Vec<str> = Vec.with_capacity<str>(stack_files.len())
+    for f in stack_files { stack_file_names.push(f.path.clone()) }
+    let st = we_new(w.ctx.stage, move directives, move stack_file_names, entry_name)
     let limits = tm.host.Limits {
         fuel: 200_000_000u64,
         max_memory_pages: 2048u32,
@@ -799,13 +932,27 @@ fn thermite.run_wasm_pass(
                 break
             },
             .HostCall { op, req } => {
-                let outcome = we_dispatch(mut w, mut st, op, req)
+                let (at_stack, at_loc) = if inv.has_debug_lines() {
+                    let frames = inv.backtrace()
+                    let s = thermite.wasm_at_stack(frames, st.stack_file_names, entry_name)
+                    let l = thermite.wasm_first_user_loc(frames, st.stack_file_names) ?? entry_name.clone()
+                    (s, l)
+                } else {
+                    (we_fallback_at_stack(entry_name), entry_name.clone())
+                }
+                let outcome = we_dispatch(mut w, mut st, op, req, at_stack, at_loc)
                 if inv.apply_outcome(move outcome) is .Err(err) {
                     run_err = .Some(err)
                     break
                 }
             },
         }
+    }
+    let err_at: str = if run_err.is_some() && inv.has_debug_lines() {
+        let frames = inv.backtrace()
+        thermite.wasm_first_user_loc(frames, st.stack_file_names) ?? entry_name.clone()
+    } else {
+        entry_name.clone()
     }
     inv.close()
 
@@ -818,7 +965,7 @@ fn thermite.run_wasm_pass(
             thermite.Raise.Wait => (),
         }
     } else if run_err is .Some(err) {
-        out.diagnostics.push(thermite.Diag.at(thermite.diag(err.code(), "$err", "fix the error in thermite.blood"), entry_name))
+        out.diagnostics.push(thermite.Diag.at(thermite.diag(err.code(), "$err", "fix the error in thermite.blood"), err_at))
     } else if run_out is .Some(ro) {
         match ro.status {
             .Error => {
@@ -831,7 +978,7 @@ fn thermite.run_wasm_pass(
             .Wait => (),
             .Cut => {
                 if st.session.cuts.len() > 0 {
-                    out.cut = .Some(we_cut_from_record(st, st.session.cuts[0]))
+                    out.cut = .Some(we_cut_from_record(st, 0u64, st.session.cuts[0]))
                 } else {
                     out.cut = .Some(thermite.Cut {
                         at: entry_name.clone(),
@@ -846,7 +993,7 @@ fn thermite.run_wasm_pass(
                 if st.session.cuts.len() > 0 {
                     // One or more scoped `tm.component` cuts fired; siblings were still declared,
                     // and the plan is incomplete until the cut's producers land.
-                    out.cut = .Some(we_cut_from_record(st, st.session.cuts[0]))
+                    out.cut = .Some(we_cut_from_record(st, 0u64, st.session.cuts[0]))
                 } else if !ro.output.is_empty() {
                     let parsed: std.json.Value = try { std.json.Value.parse_bytes(ro.output)? } catch { _ => .Null }
                     let dummy_from: Vec<str> = []

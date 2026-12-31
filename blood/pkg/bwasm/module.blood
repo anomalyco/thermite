@@ -97,6 +97,13 @@ pub struct Module {
     /// Concatenated register-machine bytecode for all defined functions in this module.
     pub code: Vec<u64>,
     pub funcs: Vec<CompiledFunc>,
+    /// Byte offset of the Wasm `CODE` section payload (start of the body-count LEB) in the raw
+    /// module bytes, or `0` when the module has no code section.
+    pub code_section_offset: u64,
+    /// Sorted, strictly increasing packed `(ir_pc << 32) | code_offset` entries mapping compiled
+    /// IR PCs back to Wasm `CODE`-section-payload-relative byte offsets when
+    /// `config.track_code_offsets` is enabled.
+    pub pc_map: Vec<u64>,
     pub max_frame_words: u32,
     pub uses_simd: bool,
 }
@@ -167,6 +174,45 @@ pub fn Module.mem_type(m: Module, mem_idx: u32) -> Option<MemType> {
             .None
         }
     }
+}
+
+/// Return the module-level function index (including imported functions) owning IR `pc`.
+pub fn Module.func_idx_at(m: Module, pc: u32) -> Option<u32> {
+    let n = m.funcs.len()
+    if n == 0u64 || pc < m.funcs[0u64].entry_pc {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.funcs[mid].entry_pc <= pc {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some(m.num_imported_funcs + lo.to_u32())
+}
+
+/// Return the Wasm `CODE`-section-payload-relative byte offset recorded for IR `pc`,
+/// or `.None` if `config.track_code_offsets` was disabled or `pc` precedes all mapped entries.
+pub fn Module.code_offset_at(m: Module, pc: u32) -> Option<u32> {
+    let n = m.pc_map.len()
+    if n == 0u64 || pc < (m.pc_map[0u64] >> 32u64).to_u32() {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if (m.pc_map[mid] >> 32u64).to_u32() <= pc {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some((m.pc_map[lo] & 0xFFFF_FFFFu64).to_u32())
 }
 
 fn mark_declared_func(mut m: Module, idx: u32) {

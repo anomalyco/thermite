@@ -1,0 +1,522 @@
+/// Unit and integration tests for DWARF v2/v3/v4 `.debug_line`, Wasm `name` section parsing,
+/// and `bwasm` / `Invocation` call-stack resolution on host calls and traps.
+namespace tm.host
+
+priv fn dt_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn dt_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn dt_push_uleb(mut out: Vec<u8>, val: u64) {
+    let v = val
+    loop {
+        let b = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+priv fn dt_push_sleb(mut out: Vec<u8>, val: i64) {
+    let bits = val.to_u64()
+    let neg = val < 0i64
+    loop {
+        let b = (bits & 0x7Fu64).to_u8()
+        bits = if neg { (bits >> 7u64) | 0xFE00_0000_0000_0000u64 } else { bits >> 7u64 }
+        let sign = (b & 0x40u8) != 0u8
+        if (bits == 0u64 && !sign) || (bits == 0xFFFF_FFFF_FFFF_FFFFu64 && sign) {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80u8)
+    }
+}
+
+priv fn dt_push_cstr(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out.push(0u8)
+}
+
+priv fn dt_push_bytes(mut out: Vec<u8>, bs: [u8]) {
+    for i in 0..bs.len() { out.push(bs[i]) }
+}
+
+priv fn dt_push_custom(mut out: Vec<u8>, name: str, body: [u8]) {
+    let pay: Vec<u8> = []
+    let nb = std.bytes.of_str(name)
+    dt_push_uleb(mut pay, nb.len())
+    dt_push_bytes(mut pay, nb)
+    dt_push_bytes(mut pay, body)
+    out.push(0u8)
+    dt_push_uleb(mut out, pay.len())
+    dt_push_bytes(mut out, pay)
+}
+
+priv fn dt_push_sec(mut out: Vec<u8>, id: u8, pay: [u8]) {
+    out.push(id)
+    dt_push_uleb(mut out, pay.len())
+    dt_push_bytes(mut out, pay)
+}
+
+/// Build a 32-bit DWARF v2/v3/v4 `.debug_line` unit with `line_base = -5`, `line_range = 14`,
+/// and `opcode_base = 13` (plus optional extra unknown standard opcode when `extra_std_argc >= 0`).
+priv fn dt_build_unit(
+    version: u16,
+    max_ops: u8,
+    dirs: [str],
+    files: [(str, u64)],
+    prog: [u8],
+    extra_std_argc: i32 = -1,
+) -> Vec<u8> {
+    let hdr: Vec<u8> = []
+    hdr.push(1u8) // min_inst_len
+    if version >= 4u16 {
+        hdr.push(max_ops)
+    }
+    hdr.push(1u8)    // default_is_stmt
+    hdr.push(0xFBu8) // line_base = -5
+    hdr.push(14u8)   // line_range
+    let op_base: u8 = if extra_std_argc >= 0 { 14u8 } else { 13u8 }
+    hdr.push(op_base)
+    // standard_opcode_lengths for 1..=12
+    let std12: [u8; 12] = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]
+    for i in 0..12 { hdr.push(std12[i]) }
+    if extra_std_argc >= 0 {
+        hdr.push(extra_std_argc.to_u8())
+    }
+    for i in 0..dirs.len() { dt_push_cstr(mut hdr, dirs[i]) }
+    hdr.push(0u8)
+    for i in 0..files.len() {
+        dt_push_cstr(mut hdr, files[i].0)
+        dt_push_uleb(mut hdr, files[i].1)
+        hdr.push(0u8) // mtime
+        hdr.push(0u8) // size
+    }
+    hdr.push(0u8)
+
+    let out: Vec<u8> = []
+    let unit_len: u32 = (2u64 + 4u64 + hdr.len() + prog.len()).to_u32()
+    dt_push_u32_le(mut out, unit_len)
+    dt_push_u16_le(mut out, version)
+    dt_push_u32_le(mut out, hdr.len().to_u32())
+    dt_push_bytes(mut out, hdr)
+    dt_push_bytes(mut out, prog)
+    out
+}
+
+priv fn dt_set_addr32(mut prog: Vec<u8>, addr: u32) {
+    prog.push(0u8)
+    prog.push(5u8)
+    prog.push(2u8) // DW_LNE_set_address
+    dt_push_u32_le(mut prog, addr)
+}
+
+priv fn dt_end_seq(mut prog: Vec<u8>) {
+    prog.push(0u8)
+    prog.push(1u8)
+    prog.push(1u8) // DW_LNE_end_sequence
+}
+
+priv fn dt_special(addr_adv: u64, line_delta: i64, op_base: u64 = 13u64) -> u8 {
+    ((line_delta + 5i64).to_u64() + 14u64 * addr_adv + op_base).to_u8()
+}
+
+test "dwarf: v4 special, standard, extended opcodes, multi-file/dir, and end_sequence" {
+    let prog: Vec<u8> = []
+    // Sequence 1: 0x10..0x60
+    dt_set_addr32(mut prog, 0x10u32)
+    // Set col=5, special opcode: addr_adv=2 (0x12), line_delta=+3 (line 1->4)
+    prog.push(5u8); dt_push_uleb(mut prog, 5u64)
+    prog.push(dt_special(2u64, 3i64, 14u64))
+    // Special opcode with negative line delta: addr_adv=4 (0x16), line_delta=-2 (line 4->2)
+    prog.push(dt_special(4u64, -2i64, 14u64))
+    // DW_LNS_set_file 2 (guest/net.blood), DW_LNS_advance_line +200 (multi-byte SLEB -> 202),
+    // DW_LNS_advance_pc +10 (0x20), DW_LNS_set_column 0, DW_LNS_copy
+    prog.push(4u8); dt_push_uleb(mut prog, 2u64)
+    prog.push(3u8); dt_push_sleb(mut prog, 200i64)
+    prog.push(2u8); dt_push_uleb(mut prog, 10u64)
+    prog.push(5u8); dt_push_uleb(mut prog, 0u64)
+    prog.push(6u8)  // negate_stmt
+    prog.push(10u8) // prologue_end
+    prog.push(11u8) // epilogue_begin
+    prog.push(12u8); dt_push_uleb(mut prog, 1u64) // set_isa
+    // Unknown standard opcode 13 with 2 ULEB operands (declared in header).
+    prog.push(13u8); dt_push_uleb(mut prog, 999u64); dt_push_uleb(mut prog, 42u64)
+    // DW_LNE_set_discriminator (4) and an unknown extended opcode (0x7F).
+    prog.push(0u8); prog.push(2u8); prog.push(4u8); prog.push(7u8)
+    prog.push(0u8); prog.push(3u8); prog.push(0x7Fu8); prog.push(0xAAu8); prog.push(0xBBu8)
+    prog.push(1u8) // DW_LNS_copy -> 0x20: guest/net.blood:202:0
+
+    // DW_LNS_advance_line -150 (202->52), DW_LNS_const_add_pc ((255-14)/14 = 17 -> 0x31), copy
+    prog.push(3u8); dt_push_sleb(mut prog, -150i64)
+    prog.push(8u8)
+    prog.push(1u8) // 0x31: guest/net.blood:52:0
+
+    // Duplicate-address row at 0x31: last row wins (line 53).
+    prog.push(3u8); dt_push_sleb(mut prog, 1i64)
+    prog.push(1u8) // 0x31: guest/net.blood:53:0
+
+    // DW_LNS_fixed_advance_pc +0x0F (0x40), DW_LNE_define_file (file 4 = sdk/extra.blood), set_file 4, copy
+    prog.push(9u8); dt_push_u16_le(mut prog, 0x0Fu16)
+    let df: Vec<u8> = [3u8]
+    dt_push_cstr(mut df, "extra.blood")
+    dt_push_uleb(mut df, 2u64) // dir 2 = "sdk/"
+    df.push(0u8); df.push(0u8)
+    prog.push(0u8); dt_push_uleb(mut prog, df.len()); dt_push_bytes(mut prog, df)
+    prog.push(4u8); dt_push_uleb(mut prog, 4u64)
+    prog.push(1u8) // 0x40: sdk/extra.blood:53:0
+
+    // line == 0 row at 0x50 (compiler-generated -> lookup returns .None)
+    prog.push(2u8); dt_push_uleb(mut prog, 0x10u64)
+    prog.push(3u8); dt_push_sleb(mut prog, -53i64)
+    prog.push(1u8)
+
+    // End sequence at 0x60.
+    prog.push(2u8); dt_push_uleb(mut prog, 0x10u64)
+    dt_end_seq(mut prog)
+
+    // Sequence 2: verify registers reset after end_sequence (file=1, line=1, col=0).
+    dt_set_addr32(mut prog, 0x80u32)
+    prog.push(1u8) // 0x80: thermite.blood:1:0
+    prog.push(2u8); dt_push_uleb(mut prog, 4u64)
+    prog.push(4u8); dt_push_uleb(mut prog, 3u64) // file 3 = /abs/path.blood (ignores dir 1)
+    prog.push(1u8) // 0x84: /abs/path.blood:1:0
+    prog.push(2u8); dt_push_uleb(mut prog, 4u64)
+    dt_end_seq(mut prog) // ends at 0x88
+
+    let raw = dt_build_unit(
+        4u16, 1u8,
+        ["guest", "sdk/"],
+        [("thermite.blood", 0u64), ("net.blood", 1u64), ("/abs/path.blood", 1u64)],
+        prog,
+        2,
+    )
+    let tbl = match parse_debug_line(raw) {
+        .Ok(t) => t,
+        .Err(e) => { std.test.fail_msg("parse_debug_line failed: $e"); return },
+    }
+
+    assert tbl.lookup(0x10u32) is .None // before first emitted row (0x12)
+    assert tbl.lookup(0x12u32) == .Some(SourceLoc { file: "thermite.blood", line: 4u32, col: 5u32 })
+    assert tbl.lookup(0x15u32) == .Some(SourceLoc { file: "thermite.blood", line: 4u32, col: 5u32 })
+    assert tbl.lookup(0x16u32) == .Some(SourceLoc { file: "thermite.blood", line: 2u32, col: 5u32 })
+    assert tbl.lookup(0x20u32) == .Some(SourceLoc { file: "guest/net.blood", line: 202u32, col: 0u32 })
+    assert tbl.lookup(0x31u32) == .Some(SourceLoc { file: "guest/net.blood", line: 53u32, col: 0u32 })
+    assert tbl.lookup(0x40u32) == .Some(SourceLoc { file: "sdk/extra.blood", line: 53u32, col: 0u32 })
+    assert tbl.lookup(0x50u32) is .None // line 0
+    assert tbl.lookup(0x60u32) is .None // exclusive end_sequence
+    assert tbl.lookup(0x70u32) is .None // gap between sequences
+    assert tbl.lookup(0x80u32) == .Some(SourceLoc { file: "thermite.blood", line: 1u32, col: 0u32 })
+    assert tbl.lookup(0x84u32) == .Some(SourceLoc { file: "/abs/path.blood", line: 1u32, col: 0u32 })
+    assert tbl.lookup(0x88u32) is .None
+}
+
+test "dwarf: tombstones, multi-CU concatenation, v2/v3 headers, and max_ops_per_inst" {
+    // CU 1: DWARF v3 (no max_ops_per_inst byte) with a tombstoned sequence and a real one.
+    let p1: Vec<u8> = []
+    dt_set_addr32(mut p1, 0xFFFF_FFFFu32) // GC'd function tombstone from bld / wasm-ld
+    p1.push(2u8); dt_push_uleb(mut p1, 10u64) // must not overflow or wrap to low addr!
+    p1.push(1u8)
+    p1.push(2u8); dt_push_uleb(mut p1, 10u64)
+    dt_end_seq(mut p1)
+
+    dt_set_addr32(mut p1, 0xFFFF_FFFEu32) // second tombstone value
+    p1.push(1u8)
+    p1.push(2u8); dt_push_uleb(mut p1, 4u64)
+    dt_end_seq(mut p1)
+
+    dt_set_addr32(mut p1, 0x100u32)
+    p1.push(dt_special(0u64, 6i64)) // line 7
+    p1.push(2u8); dt_push_uleb(mut p1, 8u64)
+    dt_end_seq(mut p1)
+    let u1 = dt_build_unit(3u16, 1u8, ["."], [("a.blood", 1u64)], p1)
+
+    // CU 2: DWARF v4 with max_ops_per_inst = 2 (out-of-order lower address 0x20).
+    let p2: Vec<u8> = []
+    dt_set_addr32(mut p2, 0x20u32)
+    p2.push(2u8); dt_push_uleb(mut p2, 3u64) // op_index 0+3 -> addr += 1 (0x21), op_index = 1
+    p2.push(3u8); dt_push_sleb(mut p2, 9i64) // line 10
+    p2.push(1u8)
+    p2.push(2u8); dt_push_uleb(mut p2, 1u64) // op_index 1+1 -> addr += 1 (0x22), op_index = 0
+    p2.push(3u8); dt_push_sleb(mut p2, 1i64) // line 11
+    p2.push(1u8)
+    p2.push(2u8); dt_push_uleb(mut p2, 4u64) // addr += 2 (0x24)
+    dt_end_seq(mut p2)
+    let u2 = dt_build_unit(4u16, 2u8, ["guest"], [("b.blood", 1u64)], p2)
+
+    let merged: Vec<u8> = []
+    dt_push_bytes(mut merged, u1)
+    dt_push_bytes(mut merged, u2)
+    let tbl = match parse_debug_line(merged) {
+        .Ok(t) => t,
+        .Err(e) => { std.test.fail_msg("parse_debug_line failed: $e"); return },
+    }
+
+    assert tbl.lookup(0x09u32) is .None
+    assert tbl.lookup(0xFFFF_FFFFu32) is .None
+    assert tbl.lookup(0x100u32) == .Some(SourceLoc { file: "a.blood", line: 7u32, col: 0u32 })
+    assert tbl.lookup(0x21u32) == .Some(SourceLoc { file: "guest/b.blood", line: 10u32, col: 0u32 })
+    assert tbl.lookup(0x22u32) == .Some(SourceLoc { file: "guest/b.blood", line: 11u32, col: 0u32 })
+    assert tbl.lookup(0x24u32) is .None
+}
+
+test "dwarf: malformed and unsupported inputs fail cleanly" {
+    assert parse_debug_line([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]) is .Err(_) // 64-bit DWARF
+    assert parse_debug_line([0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8]) is .Err(_) // truncated unit
+    let v5 = dt_build_unit(5u16, 1u8, [], [], [])
+    assert parse_debug_line(v5) is .Err(_) // unsupported v5
+
+    // DebugInfo.from_wasm ignores malformed .debug_line gracefully.
+    let w: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    dt_push_custom(mut w, ".debug_line", [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    let info = DebugInfo.from_wasm(w)
+    assert !info.has_lines()
+}
+
+/// Build a Wasm module importing `env.tm_host_call(i32, i32, i32) -> i32` (func 0) and defining:
+/// - func 1: `tm_abi_version() -> i32` (returns 1)
+/// - func 2: `helper(i32) -> i32` (calls `tm_host_call(1, 0, 0)`, drops result, then `unreachable`)
+/// - func 3: `tm_run(i32) -> i32` (calls `helper(local 0)`)
+/// Optionally attaches `.debug_line` (mapping `helper`'s call to line 12:5, trap to line 15:5,
+/// and `tm_run`'s call to line 20:9) and a `name` custom section.
+priv fn dt_build_call_and_trap_wasm(with_dwarf: bool, with_names: bool) -> Vec<u8> {
+    let m: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // Type section: 0=(i32,i32,i32)->i32, 1=()->i32, 2=(i32)->i32
+    dt_push_sec(mut m, 1u8, [
+        3u8,
+        0x60u8, 3u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+        0x60u8, 0u8, 1u8, 0x7Fu8,
+        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+
+    // Import section: env.tm_host_call : type 0 (func 0)
+    let imp: Vec<u8> = [1u8]
+    dt_push_uleb(mut imp, 3u64); dt_push_bytes(mut imp, b"env")
+    dt_push_uleb(mut imp, 12u64); dt_push_bytes(mut imp, b"tm_host_call")
+    imp.push(0u8); imp.push(0u8)
+    dt_push_sec(mut m, 2u8, imp)
+
+    // Function section: 3 defined funcs (types 1, 2, 2)
+    dt_push_sec(mut m, 3u8, [3u8, 1u8, 2u8, 2u8])
+
+    // Memory section: 1 page
+    dt_push_sec(mut m, 5u8, [1u8, 0u8, 1u8])
+
+    // Export section: memory, tm_abi_version (1), tm_run (3)
+    let exp: Vec<u8> = [3u8]
+    dt_push_uleb(mut exp, 6u64); dt_push_bytes(mut exp, b"memory"); exp.push(2u8); exp.push(0u8)
+    dt_push_uleb(mut exp, 14u64); dt_push_bytes(mut exp, b"tm_abi_version"); exp.push(0u8); exp.push(1u8)
+    dt_push_uleb(mut exp, 6u64); dt_push_bytes(mut exp, b"tm_run"); exp.push(0u8); exp.push(3u8)
+    dt_push_sec(mut m, 7u8, exp)
+
+    // Code section payload (record exact payload-relative offsets).
+    let code: Vec<u8> = [3u8]
+    // func 1: tm_abi_version -> 0 locals, i32.const 1, end
+    let b1: [u8; 4] = [0u8, 0x41u8, 1u8, 0x0Bu8]
+    dt_push_uleb(mut code, 4u64); dt_push_bytes(mut code, b1)
+
+    // func 2: helper -> 0 locals, i32.const 1, i32.const 0, i32.const 0, call 0, drop, unreachable, end
+    let b2: [u8; 12] = [0u8, 0x41u8, 1u8, 0x41u8, 0u8, 0x41u8, 0u8, 0x10u8, 0u8, 0x1Au8, 0x00u8, 0x0Bu8]
+    dt_push_uleb(mut code, 12u64)
+    let b2_start = code.len().to_u32()
+    dt_push_bytes(mut code, b2)
+    let b2_call_off = b2_start + 7u32 // 0x10 0x00
+    let b2_trap_off = b2_start + 10u32 // 0x00 (unreachable)
+    let b2_end = code.len().to_u32()
+
+    // func 3: tm_run -> 0 locals, local.get 0, call 2, end
+    let b3: [u8; 6] = [0u8, 0x20u8, 0u8, 0x10u8, 2u8, 0x0Bu8]
+    dt_push_uleb(mut code, 6u64)
+    let b3_start = code.len().to_u32()
+    dt_push_bytes(mut code, b3)
+    let b3_call_off = b3_start + 3u32 // 0x10 0x02
+    let b3_end = code.len().to_u32()
+
+    dt_push_sec(mut m, 10u8, code)
+
+    if with_dwarf {
+        let prog: Vec<u8> = []
+        // helper sequence
+        dt_set_addr32(mut prog, b2_start)
+        prog.push(2u8); dt_push_uleb(mut prog, (b2_call_off - b2_start).to_u64())
+        prog.push(3u8); dt_push_sleb(mut prog, 11i64) // line 12
+        prog.push(5u8); dt_push_uleb(mut prog, 5u64)  // col 5
+        prog.push(1u8)
+        prog.push(2u8); dt_push_uleb(mut prog, (b2_trap_off - b2_call_off).to_u64())
+        prog.push(3u8); dt_push_sleb(mut prog, 3i64)  // line 15
+        prog.push(1u8)
+        prog.push(2u8); dt_push_uleb(mut prog, (b2_end - b2_trap_off).to_u64())
+        dt_end_seq(mut prog)
+
+        // tm_run sequence
+        dt_set_addr32(mut prog, b3_start)
+        prog.push(2u8); dt_push_uleb(mut prog, (b3_call_off - b3_start).to_u64())
+        prog.push(3u8); dt_push_sleb(mut prog, 19i64) // line 20
+        prog.push(5u8); dt_push_uleb(mut prog, 9u64)  // col 9
+        prog.push(1u8)
+        prog.push(2u8); dt_push_uleb(mut prog, (b3_end - b3_call_off).to_u64())
+        dt_end_seq(mut prog)
+
+        let dl = dt_build_unit(4u16, 1u8, ["guest"], [("thermite.blood", 1u64)], prog)
+        dt_push_custom(mut m, ".debug_line", dl)
+    }
+
+    if with_names {
+        let sub: Vec<u8> = [2u8]
+        dt_push_uleb(mut sub, 2u64); dt_push_uleb(mut sub, 6u64); dt_push_bytes(mut sub, b"helper")
+        dt_push_uleb(mut sub, 3u64); dt_push_uleb(mut sub, 6u64); dt_push_bytes(mut sub, b"tm_run")
+        let nm: Vec<u8> = [1u8]
+        dt_push_uleb(mut nm, sub.len())
+        dt_push_bytes(mut nm, sub)
+        dt_push_custom(mut m, "name", nm)
+    }
+
+    m
+}
+
+test "runner resolves DWARF .debug_line frames on host call and trap" {
+    let wasm = dt_build_call_and_trap_wasm(true, true)
+    let inv = Invocation.start(wasm, [], Limits.default())?
+    assert inv.has_debug_lines()
+
+    let ev = inv.next()?
+    assert ev is .HostCall { op: 1, .. }
+    let hc_frames = inv.backtrace()
+    assert hc_frames.len() == 2u64
+    assert hc_frames[0].func_idx == 2u32
+    assert hc_frames[0].func_name == .Some("helper")
+    assert hc_frames[0].loc == .Some(SourceLoc { file: "guest/thermite.blood", line: 12u32, col: 5u32 })
+    assert hc_frames[1].func_idx == 3u32
+    assert hc_frames[1].func_name == .Some("tm_run")
+    assert hc_frames[1].loc == .Some(SourceLoc { file: "guest/thermite.blood", line: 20u32, col: 9u32 })
+
+    inv.resume_reply(reply_ok(json_str("dev")))?
+    let res = inv.next()
+    assert res is .Err(.Trap { .. })
+    if res is .Err(.Trap { code, message }) {
+        assert code == "unreachable"
+        assert message.contains("at helper (guest/thermite.blood:15:5)")
+        assert message.contains("at tm_run (guest/thermite.blood:20:9)")
+    }
+    let trap_frames = inv.backtrace()
+    assert trap_frames.len() == 2u64
+    assert trap_frames[0].loc == .Some(SourceLoc { file: "guest/thermite.blood", line: 15u32, col: 5u32 })
+    assert trap_frames[1].loc == .Some(SourceLoc { file: "guest/thermite.blood", line: 20u32, col: 9u32 })
+    inv.close()
+}
+
+test "runner falls back to name section and wasm+0x offset when .debug_line is absent" {
+    let wasm = dt_build_call_and_trap_wasm(false, true)
+    let inv = Invocation.start(wasm, [], Limits.default())?
+    assert !inv.has_debug_lines()
+    let ev = inv.next()?
+    assert ev is .HostCall { .. }
+    inv.resume_reply(reply_ok(json_str("dev")))?
+    let res = inv.next()
+    if res is .Err(.Trap { code, message }) {
+        assert code == "unreachable"
+        assert message.contains("at helper (wasm+0x")
+        assert message.contains("at tm_run (wasm+0x")
+    } else {
+        std.test.fail_msg("expected Trap")
+    }
+    inv.close()
+}
+
+priv fn dt_run_cmd(bin: str, args: [str]) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(bin)
+    for i in 0..args.len() { std.sys.arg(mut c, args[i]) }
+    let out = try { std.sys.Process.run_status(c)? } catch { _ => return false }
+    out.status is .Code { code: 0 }
+}
+
+test "runner resolves real DWARF v4 .debug_line from clang and bb+bld when available" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let .Some(clang) = std.sys.which("clang", std.sys.WhichMode.BinaryOnly) else { return }
+        let pid = std.sys.Process.pid()
+        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let dir = std.path.join(base, "tm-dwarf-test-$pid")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let c_path = std.path.join(dir, "sample.c")
+        let src = "extern int tm_host_call(int op, int ptr, int len);\nint tm_abi_version(void) { return 1; }\nstatic int __attribute__((noinline)) boom(int x) {\n    int r = tm_host_call(1, 0, 0);\n    if (x == 0 && r >= 0) __builtin_trap();\n    return r;\n}\nint tm_run(int n) {\n    return boom(n);\n}\n"
+        std.sys.write_text(c_path, src)?
+
+        // 1. clang + wasm-ld (DWARF v4)
+        if std.sys.which("wasm-ld", std.sys.WhichMode.BinaryOnly) is .Some(wld) {
+            let o_path = std.path.join(dir, "cl.o")
+            let w_path = std.path.join(dir, "cl.wasm")
+            if dt_run_cmd(clang, ["--target=wasm32-unknown-unknown", "-O0", "-gline-tables-only", "-gdwarf-4", "-c", c_path.clone(), "-o", o_path.clone()])
+                && dt_run_cmd(wld, [o_path.clone(), "-o", w_path.clone(), "--no-entry", "--allow-undefined", "--export=tm_abi_version", "--export=tm_run", "--export-memory"]) {
+                let bytes = std.sys.Fs.read(w_path)?
+                let inv = Invocation.start(bytes, [], Limits.default())?
+                assert inv.has_debug_lines()
+                let ev = inv.next()?
+                assert ev is .HostCall { op: 1, .. }
+                let hcf = inv.backtrace()
+                assert hcf.len() >= 2u64
+                if hcf[0].loc is .Some(l0) {
+                    assert l0.file.ends_with("sample.c") && l0.line == 4u32
+                } else { std.test.fail_msg("clang: missing host-call loc on boom") }
+                if hcf[1].loc is .Some(l1) {
+                    assert l1.file.ends_with("sample.c") && l1.line == 9u32
+                } else { std.test.fail_msg("clang: missing host-call loc on tm_run") }
+                inv.resume_reply(reply_ok(json_str("ok")))?
+                let tr = inv.next()
+                assert tr is .Err(.Trap { .. })
+                let tf = inv.backtrace()
+                assert tf.len() >= 2u64
+                if tf[0].loc is .Some(tl0) {
+                    assert tl0.file.ends_with("sample.c") && tl0.line == 5u32
+                } else { std.test.fail_msg("clang: missing trap loc on boom") }
+                inv.close()
+            }
+        }
+
+        // 2. bb -g + bld (DWARF v4) when BB_BIN and BLOOD_WASM_LD are provided.
+        if std.sys.Env.var_non_empty("BB_BIN") is .Some(bb) {
+            if std.sys.Env.var_non_empty("BLOOD_WASM_LD") is .Some(bld) {
+                let ll_path = std.path.join(dir, "sample.ll")
+                let o_path = std.path.join(dir, "bb.o")
+                let w_path = std.path.join(dir, "bb.wasm")
+                assert dt_run_cmd(clang, ["--target=wasm32-unknown-unknown", "-O0", "-gline-tables-only", "-gdwarf-4", "-S", "-emit-llvm", c_path.clone(), "-o", ll_path.clone()])
+                assert dt_run_cmd(bb, ["compile", ll_path.clone(), "--target=wasm32-unknown-unknown", "-O0", "-g", "-o", o_path.clone()])
+                assert dt_run_cmd(bld, [o_path.clone(), "-o", w_path.clone(), "--no-entry", "--allow-undefined", "--export=tm_abi_version", "--export=tm_run", "--export-memory", "--gc-sections"])
+                let bytes = std.sys.Fs.read(w_path)?
+                let inv = Invocation.start(bytes, [], Limits.default())?
+                assert inv.has_debug_lines()
+                let ev = inv.next()?
+                assert ev is .HostCall { op: 1, .. }
+                let hcf = inv.backtrace()
+                assert hcf.len() >= 2u64
+                if hcf[0].loc is .Some(l0) {
+                    assert l0.file.ends_with("sample.c") && l0.line == 4u32
+                } else { std.test.fail_msg("bb+bld: missing host-call loc on boom: $hcf") }
+                if hcf[1].loc is .Some(l1) {
+                    assert l1.file.ends_with("sample.c") && l1.line == 9u32
+                } else { std.test.fail_msg("bb+bld: missing host-call loc on tm_run: $hcf") }
+                inv.resume_reply(reply_ok(json_str("ok")))?
+                let tr = inv.next()
+                assert tr is .Err(.Trap { .. })
+                let tf = inv.backtrace()
+                assert tf.len() >= 2u64
+                if tf[0].loc is .Some(tl0) {
+                    assert tl0.file.ends_with("sample.c") && tl0.line == 5u32
+                } else { std.test.fail_msg("bb+bld: missing trap loc on boom: $tf") }
+                inv.close()
+            }
+        }
+    }
+}
