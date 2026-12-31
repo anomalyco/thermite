@@ -46,6 +46,7 @@ function hasEmbeddedToolchain(binPath) {
 }
 
 const hasBundledToolchain = hasEmbeddedToolchain(binary)
+  || existsSync(join(dirname(binary), "thermite-toolchain.tar.zst"))
   || existsSync(join(dirname(binary), "thermite-toolchain.tar.gz"))
   || Boolean(process.env.THERMITE_TOOLCHAIN_DIR)
   || Boolean(process.env.THERMITE_TOOLCHAIN_ARCHIVE)

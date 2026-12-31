@@ -31,21 +31,49 @@ struct thermite.ArchiveError {
 
 priv fn archive_error(text: str) -> thermite.ArchiveError { thermite.ArchiveError { text: text.clone() } }
 
-/// Unpacks a gzipped tar file.
+/// Unpacks a gzipped tar file, bounded by `thermite.MAX_UNPACKED`.
 fn thermite.unpack(move gzipped: Vec<u8>) -> thermite.Archive fails { thermite.ArchiveError } {
-    let tar: Vec<u8> = try { archive_gunzip(gzipped)? } catch {
-        std.compress.gzip.Error.OutputTooLarge => fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes"),
+    thermite.unpack_gzip_limit(move gzipped, thermite.MAX_UNPACKED)?
+}
+
+/// Unpacks a gzipped tar file with an explicit uncompressed byte limit.
+fn thermite.unpack_gzip_limit(move gzipped: Vec<u8>, max_out: u64) -> thermite.Archive fails { thermite.ArchiveError } {
+    let tar: Vec<u8> = try { archive_gunzip(gzipped, max_out)? } catch {
+        std.compress.gzip.Error.OutputTooLarge => fail archive_error("it unpacks to more than $max_out bytes"),
         e => fail archive_error("it is not a gzipped archive: ${archive_gzip_text(gzipped, e)}"),
     }
-    if tar.len() > thermite.MAX_UNPACKED { fail archive_error("it unpacks to more than ${thermite.MAX_UNPACKED} bytes") }
+    if tar.len() > max_out { fail archive_error("it unpacks to more than $max_out bytes") }
     thermite.read_tar(move tar)?
+}
+
+/// Unpacks a zstd-compressed tar file with an explicit uncompressed byte limit.
+fn thermite.unpack_zstd_limit(move compressed: Vec<u8>, max_out: u64) -> thermite.Archive fails { thermite.ArchiveError } {
+    let tar: Vec<u8> = try { std.compress.zstd.decompress(compressed.view_of(), max_out)? } catch {
+        std.compress.zstd.Error.OutputTooLarge => fail archive_error("it unpacks to more than $max_out bytes"),
+        e => fail archive_error("it is not a zstd archive: ${archive_zstd_text(e)}"),
+    }
+    if tar.len() > max_out { fail archive_error("it unpacks to more than $max_out bytes") }
+    thermite.read_tar(move tar)?
+}
+
+priv fn archive_zstd_text(e: std.compress.zstd.Error) -> str {
+    match e {
+        std.compress.zstd.Error.BadMagic => "invalid zstd frame header",
+        std.compress.zstd.Error.Corrupt => "corrupt zstd stream",
+        std.compress.zstd.Error.OutputTooLarge => "zstd output exceeds limit",
+        std.compress.zstd.Error.UnsupportedDict => "zstd dictionary frames are not supported",
+        std.compress.zstd.Error.DictMismatch => "zstd dictionary mismatch",
+        std.compress.zstd.Error.WindowTooLarge => "zstd window exceeds limit",
+        std.compress.zstd.Error.ChecksumMismatch => "corrupt zstd stream does not have a matching checksum",
+        std.compress.zstd.Error.Truncated => "unexpected end of file",
+    }
 }
 
 /// The decoded bytes of a gzip stream, as flate2's reader gives them: of the first member, whatever follows it
 /// (padding, another member, garbage) not being its to read. The decoder reads concatenated members, so what fails
 /// after a whole member is the end of what is wanted.
-priv fn archive_gunzip(input: [u8]) -> Vec<u8> fails { std.compress.gzip.Error } {
-    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: thermite.MAX_UNPACKED + 1 })
+priv fn archive_gunzip(input: [u8], max_out: u64) -> Vec<u8> fails { std.compress.gzip.Error } {
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_out + 1 })
     let out: Vec<u8> = []
     let at: u64 = 0
     try {

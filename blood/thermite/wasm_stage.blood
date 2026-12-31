@@ -607,7 +607,7 @@ priv fn ws_build_program_spec(
         files: [],
         workspace_files: move ws_files,
         target_pkg: target_pkg,
-        release: true,
+        release: false,
     })
 }
 
@@ -627,6 +627,9 @@ fn thermite.check_wasm_program(
     let spec = ws_build_program_spec(stack, plugins, stack_files, directives)?
     let tc = thermite.resolve_wasm_toolchain()?
     ws_apply_toolchain(mut spec, tc)
+    // `blood check` has no `--target` flag; set BLOOD_NATIVE_TARGET so it checks
+    // against wasm32-unknown-unknown and reuses the bundled wasm32 std proofs.
+    spec.env.push(("BLOOD_NATIVE_TARGET", "wasm32-unknown-unknown"))
     match tm.host.check_program(spec) {
         .Ok(_) => .Ok(()),
         .Err(e) => .Err(thermite.Diag.at(
@@ -717,7 +720,7 @@ fn thermite.compile_wasm_driver(plugin: thermite.Plugin) -> Result<Vec<u8>, str>
         files: [],
         workspace_files: move ws_files,
         target_pkg: target_pkg,
-        release: true,
+        release: false,
     }
     if tm.host.lookup_cached_wasm("plugin", spec) is .Some(hit) {
         return .Ok(hit.wasm)

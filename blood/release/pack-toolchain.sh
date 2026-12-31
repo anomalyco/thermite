@@ -5,15 +5,16 @@
 # Usage:
 #   pack-toolchain.sh pack \
 #     --blood-dir <dir> --bb <path> --bbtool <path> --bld <path> \
-#     --target <linux-x64|linux-arm64|macos-arm64> --out <archive.tar.gz> \
-#     [--blood-commit <sha>] [--bb-commit <sha>] [--bld-commit <sha>]
+#     --target <linux-x64|linux-arm64|macos-arm64> --out <archive.tar.zst> \
+#     [--blood-commit <sha>] [--bb-commit <sha>] [--bld-commit <sha>] \
+#     [--no-wasm-proofs] [--gzip]
 #
 #   pack-toolchain.sh embed \
-#     --bin <thermite> --archive <archive.tar.gz> --out <thermite-standalone>
+#     --bin <thermite> --archive <archive.tar.zst> --out <thermite-standalone>
 #
 # Note on macOS codesign: appending a TMTB0001 trailer after signing invalidates
 # the Mach-O code signature. On macOS, distribute a sidecar
-# `thermite-toolchain.tar.gz` next to the signed `thermite` binary (or embed
+# `thermite-toolchain.tar.zst` next to the signed `thermite` binary (or embed
 # before signing via `-sectcreate`).
 set -euo pipefail
 export LC_ALL=C
@@ -52,6 +53,7 @@ json_escape() {
 cmd_pack() {
   local blood_dir="" bb="" bbtool="" bld="" target="" out=""
   local blood_commit="" bb_commit="" bld_commit=""
+  local wasm_proofs=1 force_gzip=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -64,6 +66,8 @@ cmd_pack() {
       --blood-commit) [ "$#" -ge 2 ] || die "$1 needs a value"; blood_commit="$2"; shift 2 ;;
       --bb-commit) [ "$#" -ge 2 ] || die "$1 needs a value"; bb_commit="$2"; shift 2 ;;
       --bld-commit) [ "$#" -ge 2 ] || die "$1 needs a value"; bld_commit="$2"; shift 2 ;;
+      --no-wasm-proofs) wasm_proofs=0; shift ;;
+      --gzip) force_gzip=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown pack flag: $1" ;;
     esac
@@ -108,15 +112,25 @@ cmd_pack() {
   cp "$blood_dir/std-store/sysroot.k2" "$stage/std-store/sysroot.k2"
   chmod 0644 "$stage/std-store/sysroot.k2"
 
+  # Copy every top-level sealed sysroot file under k2-std/<hash>/ (std.pack,
+  # std.names, std.sources, std.catalog, std.catalog.index, std.paths,
+  # backing.pack, genesis.k2) so Blood avoids regenerating genesis/backing or
+  # falling back to fallback_full_stage. Omit host-only subdirectories
+  # (dev-runtime/, std-archive/, and host proofs/).
   local pack_count=0
   local pack_file
   for pack_file in "$blood_dir"/std-store/k2-std/*/std.pack; do
     [ -f "$pack_file" ] || continue
-    local hash_dir
-    hash_dir="$(basename "$(dirname "$pack_file")")"
+    local src_hash_dir hash_dir entry base
+    src_hash_dir="$(dirname "$pack_file")"
+    hash_dir="$(basename "$src_hash_dir")"
     mkdir -p "$stage/std-store/k2-std/$hash_dir"
-    cp "$pack_file" "$stage/std-store/k2-std/$hash_dir/std.pack"
-    chmod 0644 "$stage/std-store/k2-std/$hash_dir/std.pack"
+    for entry in "$src_hash_dir"/*; do
+      [ -f "$entry" ] || continue
+      base="$(basename "$entry")"
+      cp "$entry" "$stage/std-store/k2-std/$hash_dir/$base"
+      chmod 0644 "$stage/std-store/k2-std/$hash_dir/$base"
+    done
     pack_count=$((pack_count + 1))
   done
   [ "$pack_count" -gt 0 ] || die "no std-store/k2-std/*/std.pack found under $blood_dir"
@@ -152,6 +166,85 @@ exit 127
 EOF
   chmod 0755 "$stage/no-clang-stub"
 
+  # 3b. Bake pre-checked wasm32-unknown-unknown std proofs so cold Wasm builds
+  #     hit std-store/k2-std/<hash>/proofs/<wasm-hash>/memo.pack directly
+  #     instead of regenerating proofs in XDG_CACHE_HOME.
+  if [ "$wasm_proofs" -eq 1 ]; then
+    local probe="$work/probe"
+    local probe_cache="$work/probe-cache"
+    local probe_home="$work/probe-home"
+    local probe_tmp="$work/probe-tmp"
+    mkdir -p "$probe/guest" "$probe_cache" "$probe_home" "$probe_tmp"
+    cat > "$probe/workspace.blood" <<'EOF'
+Workspace {
+    members: ["guest"]
+}
+EOF
+    cat > "$probe/guest/package.blood" <<'EOF'
+Package {
+    name: "probe"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["probe_fn"]
+        common: Link { ld_flags: ["--allow-undefined", "--export-memory"] }
+    } }
+}
+EOF
+    cat > "$probe/guest/lib.blood" <<'EOF'
+namespace probe
+@export("probe_fn")
+pub fn probe_fn() -> i32 { 1 }
+EOF
+    (
+      cd "$probe"
+      env -i \
+        PATH="$PATH" \
+        HOME="$probe_home" \
+        XDG_CACHE_HOME="$probe_cache" \
+        TMPDIR="$probe_tmp" \
+        BLOOD_TOOLCHAIN=local \
+        BLOOD_JOBS="${BLOOD_JOBS:-1}" \
+        BLOOD_THREADS="${BLOOD_THREADS:-2}" \
+        BLOOD_CC="$stage/bb-cc" \
+        BB_BIN="$stage/bb" \
+        BB_REAL_CC="$stage/no-clang-stub" \
+        BLOOD_WASM_LD="$stage/bld" \
+        BB_CC_OPT=O0 \
+        BLOOD_NO_LTO=1 \
+        BLOOD_NO_VERDICT_CACHE=1 \
+        BLOOD_DEV_CC=clang \
+        BLOOD_RELEASE_CC=clang \
+        BLOOD_TEST_CC=clang \
+        "$stage/blood" --db "$work/probe-db" build probe \
+          --target wasm32-unknown-unknown --emit cdylib \
+          -o "$work/probe.wasm" --dev >/dev/null
+    ) || die "failed to generate wasm32 std proofs (pass --no-wasm-proofs when cross-packing)"
+
+    local proof_count=0
+    local memo_file
+    for memo_file in "$probe_cache"/blood/k2-std/*/proofs/*/memo.pack; do
+      [ -f "$memo_file" ] || continue
+      local src_proof_dir wasm_hash k2_hash dst_proof_dir pf pbase
+      src_proof_dir="$(dirname "$memo_file")"
+      wasm_hash="$(basename "$src_proof_dir")"
+      k2_hash="$(basename "$(dirname "$(dirname "$src_proof_dir")")")"
+      dst_proof_dir="$stage/std-store/k2-std/$k2_hash/proofs/$wasm_hash"
+      mkdir -p "$dst_proof_dir"
+      for pf in "$src_proof_dir"/*; do
+        [ -f "$pf" ] || continue
+        pbase="$(basename "$pf")"
+        case "$pbase" in
+          *.lock) continue ;;
+        esac
+        cp "$pf" "$dst_proof_dir/$pbase"
+        chmod 0644 "$dst_proof_dir/$pbase"
+      done
+      proof_count=$((proof_count + 1))
+    done
+    [ "$proof_count" -gt 0 ] || die "wasm32 probe build produced no k2-std proofs/*/memo.pack"
+    rm -rf "$probe" "$probe_cache" "$probe_home" "$probe_tmp" "$work/probe-db" "$work/probe.wasm"
+  fi
+
   # 4. License and notice files from the Blood toolchain directory.
   local lic
   for lic in "$blood_dir"/LICENSE* "$blood_dir"/*-LICENSE* "$blood_dir"/THIRD-PARTY-NOTICES*; do
@@ -178,28 +271,48 @@ EOF
     > "$stage/manifest.json"
   chmod 0644 "$stage/manifest.json"
 
-  # 6. Deterministic ustar + gzip -9 -n archive (regular files only, sorted).
+  # 6. Deterministic ustar archive (regular files only, sorted), compressed with
+  #    zstd -19 -T1 by default (or gzip -9 -n with --gzip / .tar.gz / .tgz).
+  local fmt="zstd"
+  if [ "$force_gzip" -eq 1 ]; then
+    fmt="gzip"
+  else
+    case "$out_abs" in
+      *.tar.gz|*.tgz) fmt="gzip" ;;
+    esac
+  fi
+  if [ "$fmt" = "zstd" ]; then
+    command -v zstd >/dev/null 2>&1 || die "need zstd (or pass --gzip / a .tar.gz --out path)"
+  fi
+
   local list="$work/files.txt"
   (cd "$stage" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$list"
 
   # Normalize timestamps to the Unix epoch for BSD tar as well as GNU tar.
   TZ=UTC find "$stage" -exec touch -t 197001010000.00 {} +
 
-  local tmp_out="$work/archive.tar.gz"
+  local tmp_out="$work/archive.out"
+  local -a compress_cmd
+  if [ "$fmt" = "zstd" ]; then
+    compress_cmd=(zstd -19 -T1 -q -c)
+  else
+    compress_cmd=(gzip -9 -n)
+  fi
+
   if tar --version 2>/dev/null | grep -q 'GNU tar'; then
     tar --format=ustar \
       --mtime='UTC 1970-01-01' \
       --owner=0 --group=0 --numeric-owner \
       --no-recursion \
       -C "$stage" -T "$list" -cf - \
-      | gzip -9 -n > "$tmp_out"
+      | "${compress_cmd[@]}" > "$tmp_out"
   else
     COPYFILE_DISABLE=1 tar --format=ustar \
       --uid 0 --gid 0 --uname "" --gname "" \
       --no-xattrs --no-fflags --no-mac-metadata \
       --no-recursion \
       -C "$stage" -T "$list" -cf - \
-      | gzip -9 -n > "$tmp_out"
+      | "${compress_cmd[@]}" > "$tmp_out"
   fi
 
   mv -f "$tmp_out" "$out_abs"

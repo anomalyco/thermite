@@ -105,6 +105,7 @@ test "extract_toolchain_archive unpacks, materializes bb-cc if omitted, and buil
             .Err(_) => { assert false; thermite.WasmToolchain { blood_bin: "", env: [], unset_env: [] } },
         }
         assert tc.blood_bin == thermite.join(dest, "blood")
+        assert wt_test_env_get(tc.env, "BLOOD_TOOLCHAIN") == .Some("local")
         assert wt_test_env_get(tc.env, "BLOOD_CC") == .Some(thermite.join(dest, "bb-cc"))
         assert wt_test_env_get(tc.env, "BB_BIN") == .Some(thermite.join(dest, "bb"))
         assert wt_test_env_get(tc.env, "BB_REAL_CC") == .Some(thermite.join(dest, "no-clang-stub"))
@@ -120,6 +121,60 @@ test "extract_toolchain_archive unpacks, materializes bb-cc if omitted, and buil
         // Re-extracting with .ready present skips unpacking even with bogus bytes.
         let again = thermite.extract_toolchain_archive(std.bytes.of_str("not-gzip"), sha, cache)
         assert again is .Ok(_)
+    }
+}
+
+test "extract_toolchain_archive unpacks zstd bundles, rejects bad magic/corrupt zstd, and keeps separate unpack limit" {
+    assert thermite.MAX_UNPACKED == 268435456u64
+    assert thermite.MAX_TOOLCHAIN_UNPACKED == 536870912u64
+    assert thermite.TOOLCHAIN_SIDECAR == "thermite-toolchain.tar.zst"
+    assert thermite.TOOLCHAIN_SIDECAR_GZ == "thermite-toolchain.tar.gz"
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "out/tmp"
+        let seed = std.sys.Fs.temp_seed(base)
+        let root = std.os.temp_name(base, "wt-zstd", seed.0, seed.1)
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let gz = wt_test_bundle_archive(true)
+        let raw_tar = std.compress.gzip.decompress(gz.view_of(), 1_048_576u64)?
+        let zst = std.compress.zstd.compress(raw_tar.view_of())
+        assert zst.len() >= 4
+        assert zst[0] == 0x28u8 && zst[1] == 0xb5u8 && zst[2] == 0x2fu8 && zst[3] == 0xfdu8
+
+        let sha = thermite.sha256_hex(zst.view_of())
+        let cache = thermite.join(root, "cache")
+        let dest = match thermite.extract_toolchain_archive(zst.clone(), sha, cache) {
+            .Ok(d) => d,
+            .Err(e) => { assert false; e.message },
+        }
+        assert std.sys.Fs.exists(thermite.join(dest, ".ready"))?
+        assert std.sys.Fs.exists(thermite.join(dest, "blood"))?
+        assert std.sys.Fs.exists(thermite.join(dest, "bb-cc"))?
+        assert std.sys.Fs.exists(thermite.join(dest, "std-store/sysroot.k2"))?
+
+        // Explicit unpack limit is enforced for both zstd and gzip.
+        let zst_too_big = try { let _ = thermite.unpack_zstd_limit(zst.clone(), 64u64)?; false } catch { thermite.ArchiveError { .. } => true }
+        assert zst_too_big
+        let gz_too_big = try { let _ = thermite.unpack_gzip_limit(gz.clone(), 64u64)?; false } catch { thermite.ArchiveError { .. } => true }
+        assert gz_too_big
+
+        // Unrecognized magic -> E_TOOLCHAIN.
+        let bogus = std.bytes.of_str("not-an-archive")
+        let bogus_sha = thermite.sha256_hex(bogus.view_of())
+        match thermite.extract_toolchain_archive(bogus, bogus_sha, cache) {
+            .Err(d) => assert d.code == "E_TOOLCHAIN",
+            .Ok(_) => assert false,
+        }
+
+        // Truncated zstd frame -> E_TOOLCHAIN.
+        let cut: Vec<u8> = [0x28u8, 0xb5u8, 0x2fu8, 0xfdu8, 0x00u8]
+        let cut_sha = thermite.sha256_hex(cut.view_of())
+        match thermite.extract_toolchain_archive(cut, cut_sha, cache) {
+            .Err(d) => assert d.code == "E_TOOLCHAIN",
+            .Ok(_) => assert false,
+        }
     }
 }
 
