@@ -55,25 +55,74 @@ pub fn caps() -> Vec<tm.DriverCap> {
 }
 
 // ---------------------------------------------------------------------------
+// Wire structs
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BuildProps {
+    command: Option<Vec<str>> = .None
+    output: Option<str> = .None
+    cwd: Option<str> = .None
+    /// JSON object mapping variable name to plain string or secret wire marker.
+    env: Option<std.json.Value> = .None
+    inherit: Option<Vec<str>> = .None
+    inputs: Option<std.json.Value> = .None
+    timeout_ms: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct BuildOutputs {
+    @std.Json(omit_empty: true)
+    key: Option<str> = .None
+    @std.Json(omit_empty: true)
+    path: Option<str> = .None
+    hash: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct Note {
+    key: str
+    hash: str
+}
+
+@derive(Eq, std.Json)
+priv struct PlannedOutputs {
+    key: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ApplyInput {
+    props: Option<std.json.Value> = .None
+    planned: Option<PlannedOutputs> = .None
+}
+
+@derive(std.Json)
+priv struct BuildRow {
+    inputs: Option<std.json.Value> = .None
+    outputs: Option<BuildOutputs> = .None
+}
+
+@derive(std.Json)
+priv struct RowInput {
+    row: Option<BuildRow> = .None
+}
+
+@derive(std.Json)
+priv struct BuildReadOut {
+    props: std.json.Value
+    outputs: BuildOutputs
+}
+
+// ---------------------------------------------------------------------------
 // Pure key & path helpers (matching `plugins/build/lib/key.js`)
 // ---------------------------------------------------------------------------
 
-priv fn empty_obj() -> std.json.Value {
-    std.json.object().finish()
-}
-
-priv fn empty_list() -> std.json.Value {
-    let items: buf<std.json.Value> = std.buf.new()
-    std.json.Value.List { items }
-}
-
 priv fn refuse(message: str, fix: str) -> std.json.Value {
-    let inner = std.json.object()
-    inner.push("message", std.json.Value.Str { value: message.clone() })
-    inner.push("fix", std.json.Value.Str { value: fix.clone() })
-    let outer = std.json.object()
-    outer.push("refuse", inner.finish())
-    outer.finish()
+    tm.json_obj([("refuse", tm.json_obj([
+        ("message", tm.json_str(message)),
+        ("fix", tm.json_str(fix)),
+    ]))])
 }
 
 priv fn sha256_hex(data: [u8]) -> str {
@@ -81,108 +130,79 @@ priv fn sha256_hex(data: [u8]) -> str {
 }
 
 priv fn quote_json_str(s: str) -> str {
-    (std.json.Value.Str { value: s.clone() }).encode()
+    tm.json_str(s).encode()
 }
 
 /// Canonical JSON text with sorted object keys. Assets become their content
 /// hash and secrets their fingerprint; returns `.None` when any part is pending
 /// or a secret has no fingerprint yet.
 priv fn canonical(value: std.json.Value) -> Option<str> {
-    match value {
-        .List { items } => {
-            let n = std.buf.len(items)
-            let parts: Vec<str> = []
-            for i in 0u64..n {
-                let .Some(inner) = canonical(std.buf.get(items, i)) else { return .None }
-                parts.push(inner)
-            }
-            .Some("[${std.text.join(parts, ",")}]")
+    if value.is_array() {
+        let parts: Vec<str> = []
+        for item in tm.kit.items(value) {
+            let .Some(inner) = canonical(item) else { return .None }
+            parts.push(inner)
         }
-        .Object { keys, .. } => {
-            if value.get_view(r#"$pending"#) is .Some(_) {
-                return .None
-            }
-            if value.get_view(r#"$secret"#) is .Some(_) {
-                let .Some(fp_v) = value.get_view("fingerprint") else { return .None }
-                let .Some(fp) = fp_v.as_str() else { return .None }
-                let depth = match value.get_view("json") {
-                    .Some(jv) => if jv.is_null() { "0" } else { jv.encode() }
-                    .None => "0"
-                }
-                return .Some(quote_json_str("secret $fp $depth"))
-            }
-            if value.get_view(r#"$join"#) is .Some(jv) {
-                return canonical(jv)
-            }
-            if value.get_view(r#"$asset"#) is .Some(_) {
-                let h = match value.get_view("hash") {
-                    .Some(hv) => hv.as_str() ?? "undefined"
-                    .None => "undefined"
-                }
-                return .Some(quote_json_str("asset $h"))
-            }
-            let n = std.buf.len(keys)
-            let sorted: Vec<str> = []
-            for i in 0u64..n {
-                sorted.push(std.buf.get(keys, i).clone())
-            }
-            sorted.sort()
-            let parts: Vec<str> = []
-            for name in sorted {
-                if value.get_view(name) is .Some(v) {
-                    let .Some(inner) = canonical(v) else { return .None }
-                    parts.push("${quote_json_str(name)}:$inner")
-                }
-            }
-            .Some("{${std.text.join(parts, ",")}}")
-        }
-        _ => .Some(value.encode())
+        return .Some("[${std.text.join(parts, ",")}]")
     }
+    if value.is_object() {
+        if tm.kit.has(value, r#"$pending"#) {
+            return .None
+        }
+        if tm.kit.is_secret_marker(value) {
+            let .Some(fp) = tm.kit.str_at(value, "fingerprint") else { return .None }
+            let depth = match tm.kit.get_nonnull(value, "json") {
+                .Some(jv) => jv.encode(),
+                .None => "0",
+            }
+            return .Some(quote_json_str("secret $fp $depth"))
+        }
+        if tm.kit.get(value, r#"$join"#) is .Some(jv) {
+            return canonical(jv)
+        }
+        if tm.kit.has(value, r#"$asset"#) {
+            let h = tm.kit.str_at(value, "hash") ?? "undefined"
+            return .Some(quote_json_str("asset $h"))
+        }
+        let sorted = tm.kit.keys(value)
+        sorted.sort()
+        let parts: Vec<str> = []
+        for name in sorted {
+            if tm.kit.get(value, name) is .Some(v) {
+                let .Some(inner) = canonical(v) else { return .None }
+                parts.push("${quote_json_str(name)}:$inner")
+            }
+        }
+        return .Some("{${std.text.join(parts, ",")}}")
+    }
+    .Some(value.encode())
 }
 
 /// Digest of everything the program declares the build is made from.
 /// Inherited host env values are intentionally excluded so `plan()` stays pure.
 pub fn key_of(props: std.json.Value) -> Option<str> {
-    let o = std.json.object()
-    o.push("command", match props.get_view("command") {
-        .Some(v) => v.to_owned()
-        .None => std.json.Value.Null
-    })
-    o.push("cwd", match props.get_view("cwd") {
-        .Some(v) if !v.is_null() => v.to_owned()
-        _ => std.json.Value.Str { value: "." }
-    })
-    o.push("env", match props.get_view("env") {
-        .Some(v) if !v.is_null() => v.to_owned()
-        _ => empty_obj()
-    })
-    o.push("inherit", match props.get_view("inherit") {
-        .Some(v) if !v.is_null() => v.to_owned()
-        _ => empty_list()
-    })
-    o.push("inputs", match props.get_view("inputs") {
-        .Some(v) => v.to_owned()
-        .None => std.json.Value.Null
-    })
-    o.push("output", match props.get_view("output") {
-        .Some(v) => v.to_owned()
-        .None => std.json.Value.Null
-    })
-    let .Some(text) = canonical(o.finish()) else { return .None }
+    let obj = tm.json_obj([
+        ("command", tm.kit.or_null(props, "command")),
+        ("cwd", tm.kit.get_nonnull(props, "cwd") ?? tm.json_str(".")),
+        ("env", tm.kit.get_nonnull(props, "env") ?? tm.kit.empty_obj()),
+        ("inherit", tm.kit.get_nonnull(props, "inherit") ?? tm.kit.empty_list()),
+        ("inputs", tm.kit.or_null(props, "inputs")),
+        ("output", tm.kit.or_null(props, "output")),
+    ])
+    let .Some(text) = canonical(obj) else { return .None }
     .Some("sha256:${sha256_hex(text)}")
 }
 
 /// Normalized output path relative to the stack directory (`output` resolved from `cwd`).
 pub fn path_of(props: std.json.Value) -> Option<str> {
-    let cwd = match props.get_view("cwd") {
-        .Some(v) if !v.is_null() => match v.as_str() {
+    let cwd = match tm.kit.get_nonnull(props, "cwd") {
+        .Some(v) => match v.as_str() {
             .Some(s) => s
             .None => return .None
         }
-        _ => "."
+        .None => "."
     }
-    let .Some(out_v) = props.get_view("output") else { return .None }
-    let .Some(output) = out_v.as_str() else { return .None }
+    let .Some(output) = tm.kit.str_at(props, "output") else { return .None }
     let from = if output.starts_with("/") { output } else { "$cwd/$output" }
     let abs = from.starts_with("/")
     let parts: Vec<str> = []
@@ -224,41 +244,21 @@ priv fn tail(text: str, max_lines: u64) -> str {
     std.text.join(kept, "\n")
 }
 
-priv fn as_str_list(v: std.json.Value) -> Option<Vec<str>> {
-    match v {
-        .List { items } => {
-            let out: Vec<str> = []
-            let n = std.buf.len(items)
-            for i in 0u64..n {
-                let .Some(s) = std.buf.get(items, i).as_str() else { return .None }
-                out.push(s)
-            }
-            .Some(out)
-        }
-        _ => .None
-    }
-}
-
-priv fn environment_of(props: std.json.Value) -> Vec<(str, std.json.Value)> needs { tm.Env } fails { tm.DriverError } {
+priv fn environment_of(props: BuildProps) -> Vec<(str, std.json.Value)> needs { tm.Env } fails { tm.DriverError } {
     let merged = Map.new<str, std.json.Value>()
     if tm.Env.get("PATH")? is .Some(p) {
-        merged.insert("PATH", std.json.Value.Str { value: p })
+        merged.insert("PATH", tm.json_str(p))
     }
-    if props.get_view("inherit") is .Some(inh) {
-        if as_str_list(inh) is .Some(names) {
-            for name in names {
-                if tm.Env.get(name)? is .Some(val) {
-                    merged.insert(name.clone(), std.json.Value.Str { value: val })
-                }
+    if props.inherit is .Some(names) {
+        for name in names {
+            if tm.Env.get(name)? is .Some(val) {
+                merged.insert(name.clone(), tm.json_str(val))
             }
         }
     }
-    if props.get_view("env") is .Some(ev) {
-        if ev is .Object { keys, values } {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                merged.insert(std.buf.get(keys, i).clone(), std.buf.get(values, i).clone())
-            }
+    if props.env is .Some(ev) {
+        for pair in tm.kit.entries(ev) {
+            merged.insert(pair.0.clone(), pair.1.clone())
         }
     }
     let out: Vec<(str, std.json.Value)> = []
@@ -268,18 +268,12 @@ priv fn environment_of(props: std.json.Value) -> Vec<(str, std.json.Value)> need
     out
 }
 
-priv fn run_build(argv: Vec<str>, props: std.json.Value) needs { tm.Process, tm.Env } fails { tm.DriverError } {
+priv fn run_build(argv: Vec<str>, props: BuildProps) needs { tm.Process, tm.Env } fails { tm.DriverError } {
     if argv.is_empty() {
         fail tm.DriverError.msg("build command must not be empty")
     }
-    let cwd: Option<str> = match props.get_view("cwd") {
-        .Some(v) => v.as_str()
-        .None => .None
-    }
-    let timeout_ms: Option<u64> = match props.get_view("timeoutMs") {
-        .Some(v) => v.as_u64()
-        .None => .None
-    }
+    let cwd = props.cwd.clone()
+    let timeout_ms = props.timeout_ms
     let joined = std.text.join(argv, " ")
     let prog = argv[0].clone()
     let req = tm.ExecRequest {
@@ -298,19 +292,15 @@ priv fn run_build(argv: Vec<str>, props: std.json.Value) needs { tm.Process, tm.
                     .Some(d) => ", or no directory $d to run it in"
                     .None => ""
                 }
-                fail tm.DriverError.typed("build.NotFound", "there is no program $prog$where_msg")
+                fail tm.kit.typed("build.NotFound", "there is no program $prog$where_msg")
             } else if e.code == "timed_out" || e.code == "ETIMEDOUT" {
-                fail tm.DriverError.typed("build.TimedOut", "$joined ran past its timeout and was stopped")
+                fail tm.kit.typed("build.TimedOut", "$joined ran past its timeout and was stopped")
             } else {
                 fail tm.DriverError.msg(e.message)
             }
         }
     }
-    let ok = match ran.code {
-        .Some(c) => c == 0i32
-        .None => false
-    }
-    if !ok {
+    if ran.code != .Some(0i32) {
         let how = match ran.code {
             .Some(c) => "exited with $c"
             .None => "was ended by signal ${ran.signal.clone() ?? "unknown"}"
@@ -318,7 +308,7 @@ priv fn run_build(argv: Vec<str>, props: std.json.Value) needs { tm.Process, tm.
         let err_tail = tail(ran.stderr, 30)
         let msg_tail = if err_tail.is_empty() { tail(ran.stdout, 30) } else { err_tail }
         let suffix = if msg_tail.is_empty() { "" } else { ":\n$msg_tail" }
-        fail tm.DriverError.typed("build.Failed", "$joined $how$suffix")
+        fail tm.kit.typed("build.Failed", "$joined $how$suffix")
     }
 }
 
@@ -355,32 +345,21 @@ priv fn hash_of(path: str) -> Option<str> needs { tm.Fs } fails { tm.DriverError
     .Some("sha256:${sha256_hex(acc.view_of())}")
 }
 
-priv struct Note {
-    key: str
-    hash: str
-}
-
 priv fn read_note(path: str) -> Option<Note> needs { tm.Fs } fails { tm.DriverError } {
     let note_path = "$path$NOTE"
     let st = try { tm.Fs.stat(note_path)? } catch { e => fail map_fs_err(e) }
     if !st.exists { return .None }
     let text = try { tm.Fs.read(note_path)? } catch { _ => return .None }
-    let parsed = try { std.json.Value.parse(text)? } catch { _ => return .None }
-    let key = match parsed.get_view("key") {
-        .Some(v) => match v.as_str() {
-            .Some(s) => s
-            .None => return .None
-        }
-        .None => return .None
-    }
-    let hash = match parsed.get_view("hash") {
-        .Some(v) => match v.as_str() {
-            .Some(s) => s
-            .None => return .None
-        }
-        .None => return .None
-    }
-    .Some(Note { key, hash })
+    try { .Some(std.json.decode<Note>(text)?) } catch { _ => .None }
+}
+
+priv fn encode_build_outputs(key: str, path: str, hash: str) -> std.json.Value fails { tm.DriverError } {
+    let outs = tm.kit.encode_value(BuildOutputs {
+        key: .Some(key.clone()),
+        path: .Some(path.clone()),
+        hash: .Some(hash.clone()),
+    })?
+    tm.json_obj([("outputs", outs)])
 }
 
 // ---------------------------------------------------------------------------
@@ -389,8 +368,8 @@ priv fn read_note(path: str) -> Option<Note> needs { tm.Fs } fails { tm.DriverEr
 
 /// Pure plan-time validation and precomputed `key` / `path` outputs.
 pub fn plan(input: std.json.Value) -> std.json.Value {
-    let .Some(props) = input.get_view("props") else { return empty_obj() }
-    if props.get_view("command") is .Some(cmd) {
+    let .Some(props) = tm.kit.get(input, "props") else { return tm.kit.empty_obj() }
+    if tm.kit.get(props, "command") is .Some(cmd) {
         if cmd.is_array() && cmd.len() == 0 {
             return refuse(
                 "command is an empty list, and a build is a program and its arguments",
@@ -398,144 +377,97 @@ pub fn plan(input: std.json.Value) -> std.json.Value {
             )
         }
     }
-    if props.get_view("output") is .Some(out_v) {
-        if out_v.as_str_view() is .Some(s) {
-            if s.is_empty() {
-                return refuse(
-                    "output is empty, and a build has a file or a directory it makes",
-                    "write the path of what the build makes, from its cwd",
-                )
-            }
+    if tm.kit.str_at(props, "output") is .Some(s) {
+        if s.is_empty() {
+            return refuse(
+                "output is empty, and a build has a file or a directory it makes",
+                "write the path of what the build makes, from its cwd",
+            )
         }
     }
     let outs = std.json.object()
     if key_of(props) is .Some(k) {
-        outs.push("key", std.json.Value.Str { value: k })
+        outs.push("key", tm.json_str(k))
     }
     if path_of(props) is .Some(p) {
-        outs.push("path", std.json.Value.Str { value: p })
+        outs.push("path", tm.json_str(p))
     }
-    let res = std.json.object()
-    res.push("outputs", outs.finish())
-    res.finish()
+    tm.json_obj([("outputs", outs.finish())])
 }
 
 pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Fs, tm.Process, tm.Env } fails { tm.DriverError } {
-    let .Some(props) = input.get_view("props") else {
+    let req = tm.kit.decode_value<ApplyInput>(input, "apply")?
+    let .Some(raw_props) = req.props else {
         fail tm.DriverError.msg("build.apply requires props")
     }
-    let planned_key: Option<str> = match input.get_view("planned") {
-        .Some(pl) => match pl.get_view("key") {
-            .Some(kv) => kv.as_str()
-            .None => .None
-        }
-        .None => .None
+    let planned_key: Option<str> = match req.planned {
+        .Some(pl) => pl.key,
+        .None => .None,
     }
     let key = match planned_key {
         .Some(k) => k
-        .None => match key_of(props) {
+        .None => match key_of(raw_props) {
             .Some(k) => k
             .None => fail tm.DriverError.msg("build.apply could not compute build key (missing planned.key for secret/pending input)")
         }
     }
-    let .Some(path) = path_of(props) else {
+    let .Some(path) = path_of(raw_props) else {
         fail tm.DriverError.msg("build.apply requires known string output and cwd")
     }
     if read_note(path)? is .Some(before) {
         if before.key == key {
             if hash_of(path)? is .Some(live_hash) {
                 if before.hash == live_hash {
-                    let outs = std.json.object()
-                    outs.push("key", std.json.Value.Str { value: key })
-                    outs.push("path", std.json.Value.Str { value: path })
-                    outs.push("hash", std.json.Value.Str { value: before.hash })
-                    let res = std.json.object()
-                    res.push("outputs", outs.finish())
-                    return res.finish()
+                    return encode_build_outputs(key, path, before.hash)?
                 }
             }
         }
     }
-    let .Some(cmd_v) = props.get_view("command") else {
+    let props = tm.kit.decode_value<BuildProps>(raw_props, "apply.props")?
+    let .Some(argv) = props.command.clone() else {
         fail tm.DriverError.msg("build.Build requires command")
-    }
-    let .Some(argv) = as_str_list(cmd_v) else {
-        fail tm.DriverError.msg("build.Build command must be a list of strings")
     }
     run_build(argv, props)?
     let .Some(hash) = hash_of(path)? else {
         let joined = std.text.join(argv, " ")
-        fail tm.DriverError.typed(
+        fail tm.kit.typed(
             "build.NoOutput",
             "$joined ran, and there is no $path: output is the path of what the build makes, from its cwd",
         )
     }
-    let note = std.json.object()
-    note.push("key", std.json.Value.Str { value: key.clone() })
-    note.push("hash", std.json.Value.Str { value: hash.clone() })
-    let note_text = "${note.finish().encode()}\n"
+    let note_text = "${std.json.encode(Note { key: key.clone(), hash: hash.clone() })}\n"
     try {
-        tm.Fs.write("$path$NOTE", std.json.Value.Str { value: note_text }, .None)?
+        tm.Fs.write("$path$NOTE", tm.json_str(note_text), .None)?
     } catch {
         e => fail map_fs_err(e)
     }
-    let outs = std.json.object()
-    outs.push("key", std.json.Value.Str { value: key })
-    outs.push("path", std.json.Value.Str { value: path })
-    outs.push("hash", std.json.Value.Str { value: hash })
-    let res = std.json.object()
-    res.push("outputs", outs.finish())
-    res.finish()
+    encode_build_outputs(key, path, hash)?
 }
 
 pub fn read(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
-    let .Some(row) = input.get_view("row") else { return std.json.Value.Null }
-    if row.is_null() { return std.json.Value.Null }
-    let inputs = match row.get_view("inputs") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
+    let req = tm.kit.decode_value<RowInput>(input, "read")?
+    let .Some(row) = req.row else { return std.json.Value.Null }
+    let prev = row.outputs ?? BuildOutputs {}
+    let live_hash: Option<str> = match prev.path {
+        .Some(p) => hash_of(p)?,
+        .None => .None,
     }
-    let outs = std.json.object()
-    let out_path: Option<str> = .None
-    if row.get_view("outputs") is .Some(prev) {
-        if prev is .Object { keys, values } {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                let k = std.buf.get(keys, i).clone()
-                if k == "hash" { continue }
-                let v = std.buf.get(values, i).clone()
-                if k == "path" {
-                    out_path = v.as_str()
-                }
-                outs.push(k, v)
-            }
-        }
-    }
-    let live_hash = match out_path {
-        .Some(p) => match hash_of(p)? {
-            .Some(h) => std.json.Value.Str { value: h }
-            .None => std.json.Value.Null
-        }
-        .None => std.json.Value.Null
-    }
-    outs.push("hash", live_hash)
-    let res = std.json.object()
-    res.push("props", inputs)
-    res.push("outputs", outs.finish())
-    res.finish()
+    tm.kit.encode_value(BuildReadOut {
+        props: row.inputs ?? tm.kit.empty_obj(),
+        outputs: BuildOutputs { key: prev.key, path: prev.path, hash: live_hash },
+    })?
 }
 
 /// Leaves the built artifact on disk and removes the sidecar note if present.
 pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { tm.DriverError } {
-    if input.get_view("row") is .Some(row) {
-        if row.get_view("outputs") is .Some(outs) {
-            if outs.get_view("path") is .Some(pv) {
-                if pv.as_str() is .Some(p) {
-                    let note_path = "$p$NOTE"
-                    let st = try { tm.Fs.stat(note_path)? } catch { e => fail map_fs_err(e) }
-                    if st.exists {
-                        try { tm.Fs.remove(note_path)? } catch { e => fail map_fs_err(e) }
-                    }
+    let req = tm.kit.decode_value<RowInput>(input, "destroy")?
+    if req.row is .Some(row) {
+        if row.outputs is .Some(outs) {
+            if outs.path is .Some(p) {
+                let note_path = "$p$NOTE"
+                let st = try { tm.Fs.stat(note_path)? } catch { e => fail map_fs_err(e) }
+                if st.exists {
+                    try { tm.Fs.remove(note_path)? } catch { e => fail map_fs_err(e) }
                 }
             }
         }
@@ -546,7 +478,7 @@ pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Fs } fails { 
 /// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy", "input": ...}`).
 pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Fs, tm.Process, tm.Env } fails { tm.DriverError } {
     let fn_name = tm.json_get_str(req, "fn") ?? ""
-    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    let input = tm.json_get_opt(req, "input") ?? tm.kit.empty_obj()
     if fn_name == "manifest" { return manifest() }
     if fn_name == "plan" { return plan(input) }
     if fn_name == "apply" { return apply(input)? }
@@ -565,7 +497,7 @@ pub struct Client {
 }
 
 pub fn new() -> Client needs { tm.Plan } {
-    Client { instance: tm.Plan.instance(SOURCE, empty_obj()) }
+    Client { instance: tm.Plan.instance(SOURCE, tm.kit.empty_obj()) }
 }
 
 pub struct BuildArgs {

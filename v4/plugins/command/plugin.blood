@@ -52,20 +52,71 @@ pub fn caps() -> Vec<tm.DriverCap> {
 }
 
 // ---------------------------------------------------------------------------
+// Wire structs
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct CommandProps {
+    run: Option<Vec<str>> = .None
+    cwd: Option<str> = .None
+    /// JSON object mapping variable name to plain string or secret wire marker.
+    env: Option<std.json.Value> = .None
+    inherit: Option<Vec<str>> = .None
+    /// Plain string or `{"$secret": ...}` / `{"$join": [...]}` wire marker.
+    stdin: Option<std.json.Value> = .None
+    triggers: Option<std.json.Value> = .None
+    destroy: Option<Vec<str>> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CommandOutputs {
+    exit_code: i64
+    stdout: str
+    stderr: str
+}
+
+@derive(std.Json)
+priv struct ApplyInput {
+    props: Option<CommandProps> = .None
+}
+
+@derive(std.Json)
+priv struct StateRow {
+    inputs: Option<std.json.Value> = .None
+    outputs: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct ReadInput {
+    row: Option<StateRow> = .None
+}
+
+@derive(std.Json)
+priv struct StateReadOut {
+    props: std.json.Value
+    outputs: std.json.Value
+}
+
+@derive(std.Json)
+priv struct DestroyRow {
+    inputs: Option<CommandProps> = .None
+}
+
+@derive(std.Json)
+priv struct DestroyInput {
+    row: Option<DestroyRow> = .None
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-priv fn empty_obj() -> std.json.Value {
-    std.json.object().finish()
-}
-
 priv fn refuse(message: str, fix: str) -> std.json.Value {
-    let inner = std.json.object()
-    inner.push("message", std.json.Value.Str { value: message.clone() })
-    inner.push("fix", std.json.Value.Str { value: fix.clone() })
-    let outer = std.json.object()
-    outer.push("refuse", inner.finish())
-    outer.finish()
+    tm.json_obj([("refuse", tm.json_obj([
+        ("message", tm.json_str(message)),
+        ("fix", tm.json_str(fix)),
+    ]))])
 }
 
 priv fn tail(text: str, max_lines: u64) -> str {
@@ -89,45 +140,24 @@ priv fn printed(text: str) -> str {
     while end > 0 && text.byte(end - 1) == '\n' {
         end -= 1
     }
-    let slice: view str = text[0..end]
-    slice.to_owned()
+    tm.kit.slice(text, 0u64, end)
 }
 
-priv fn as_str_list(v: std.json.Value) -> Option<Vec<str>> {
-    match v {
-        .List { items } => {
-            let out: Vec<str> = []
-            let n = std.buf.len(items)
-            for i in 0u64..n {
-                let .Some(s) = std.buf.get(items, i).as_str() else { return .None }
-                out.push(s)
-            }
-            .Some(out)
-        }
-        _ => .None
-    }
-}
-
-priv fn environment_of(props: std.json.Value) -> Vec<(str, std.json.Value)> needs { tm.Env } fails { tm.DriverError } {
+priv fn environment_of(props: CommandProps) -> Vec<(str, std.json.Value)> needs { tm.Env } fails { tm.DriverError } {
     let merged = Map.new<str, std.json.Value>()
     if tm.Env.get("PATH")? is .Some(p) {
-        merged.insert("PATH", std.json.Value.Str { value: p })
+        merged.insert("PATH", tm.json_str(p))
     }
-    if props.get_view("inherit") is .Some(inh) {
-        if as_str_list(inh) is .Some(names) {
-            for name in names {
-                if tm.Env.get(name)? is .Some(val) {
-                    merged.insert(name.clone(), std.json.Value.Str { value: val })
-                }
+    if props.inherit is .Some(names) {
+        for name in names {
+            if tm.Env.get(name)? is .Some(val) {
+                merged.insert(name.clone(), tm.json_str(val))
             }
         }
     }
-    if props.get_view("env") is .Some(ev) {
-        if ev is .Object { keys, values } {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                merged.insert(std.buf.get(keys, i).clone(), std.buf.get(values, i).clone())
-            }
+    if props.env is .Some(ev) {
+        for pair in tm.kit.entries(ev) {
+            merged.insert(pair.0.clone(), pair.1.clone())
         }
     }
     let out: Vec<(str, std.json.Value)> = []
@@ -137,18 +167,12 @@ priv fn environment_of(props: std.json.Value) -> Vec<(str, std.json.Value)> need
     out
 }
 
-priv fn run_cmd(argv: Vec<str>, props: std.json.Value) -> tm.ExecResult needs { tm.Process, tm.Env } fails { tm.DriverError } {
+priv fn run_cmd(argv: Vec<str>, props: CommandProps) -> tm.ExecResult needs { tm.Process, tm.Env } fails { tm.DriverError } {
     if argv.is_empty() {
         fail tm.DriverError.msg("command argv must not be empty")
     }
-    let cwd: Option<str> = match props.get_view("cwd") {
-        .Some(v) => v.as_str()
-        .None => .None
-    }
-    let stdin: Option<std.json.Value> = match props.get_view("stdin") {
-        .Some(v) => .Some(v.to_owned())
-        .None => .None
-    }
+    let cwd = props.cwd.clone()
+    let stdin = props.stdin.clone()
     let env = environment_of(props)?
     let joined = std.text.join(argv, " ")
     let prog = argv[0].clone()
@@ -168,19 +192,15 @@ priv fn run_cmd(argv: Vec<str>, props: std.json.Value) -> tm.ExecResult needs { 
                     .Some(d) => ", or no directory $d to run it in"
                     .None => ""
                 }
-                fail tm.DriverError.typed("command.NotFound", "there is no program $prog$where_msg")
+                fail tm.kit.typed("command.NotFound", "there is no program $prog$where_msg")
             } else if e.code == "timed_out" || e.code == "ETIMEDOUT" {
-                fail tm.DriverError.typed("command.TimedOut", "$joined ran past its timeout and was stopped")
+                fail tm.kit.typed("command.TimedOut", "$joined ran past its timeout and was stopped")
             } else {
                 fail tm.DriverError.msg(e.message)
             }
         }
     }
-    let ok = match ran.code {
-        .Some(c) => c == 0i32
-        .None => false
-    }
-    if !ok {
+    if ran.code != .Some(0i32) {
         let how = match ran.code {
             .Some(c) => "exited with $c"
             .None => "was ended by signal ${ran.signal.clone() ?? "unknown"}"
@@ -188,7 +208,7 @@ priv fn run_cmd(argv: Vec<str>, props: std.json.Value) -> tm.ExecResult needs { 
         let err_tail = tail(ran.stderr, 20)
         let msg_tail = if err_tail.is_empty() { tail(ran.stdout, 20) } else { err_tail }
         let suffix = if msg_tail.is_empty() { "" } else { ":\n$msg_tail" }
-        fail tm.DriverError.typed("command.Failed", "$joined $how$suffix")
+        fail tm.kit.typed("command.Failed", "$joined $how$suffix")
     }
     ran
 }
@@ -199,10 +219,9 @@ priv fn run_cmd(argv: Vec<str>, props: std.json.Value) -> tm.ExecResult needs { 
 
 /// Pure plan-time validation matching `plugins/command/plan.js`.
 pub fn plan(input: std.json.Value) -> std.json.Value {
-    let .Some(props) = input.get_view("props") else { return empty_obj() }
-    let names = ["run", "destroy"]
-    for name in names {
-        if props.get_view(name) is .Some(v) {
+    let .Some(props) = tm.kit.get(input, "props") else { return tm.kit.empty_obj() }
+    for name in ["run", "destroy"] {
+        if tm.kit.get(props, name) is .Some(v) {
             if v.is_array() && v.len() == 0 {
                 return refuse(
                     "$name is an empty list, and a command is a program and its arguments",
@@ -211,54 +230,42 @@ pub fn plan(input: std.json.Value) -> std.json.Value {
             }
         }
     }
-    empty_obj()
+    tm.kit.empty_obj()
 }
 
 pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Process, tm.Env } fails { tm.DriverError } {
-    let .Some(props) = input.get_view("props") else {
+    let req = tm.kit.decode_value<ApplyInput>(input, "apply")?
+    let .Some(props) = req.props else {
         fail tm.DriverError.msg("command.apply requires props")
     }
-    let .Some(run_v) = props.get_view("run") else {
+    let .Some(argv) = props.run.clone() else {
         fail tm.DriverError.msg("command.Command requires run")
     }
-    let .Some(argv) = as_str_list(run_v) else {
-        fail tm.DriverError.msg("command.Command run must be a list of strings")
-    }
     let ran = run_cmd(argv, props)?
-    let outs = std.json.object()
-    outs.push("exitCode", std.json.Value.from_i64((ran.code ?? 0i32).to_i64()))
-    outs.push("stdout", std.json.Value.Str { value: printed(ran.stdout) })
-    outs.push("stderr", std.json.Value.Str { value: printed(ran.stderr) })
-    let res = std.json.object()
-    res.push("outputs", outs.finish())
-    res.finish()
+    let outs = tm.kit.encode_value(CommandOutputs {
+        exit_code: (ran.code ?? 0i32).to_i64(),
+        stdout: printed(ran.stdout),
+        stderr: printed(ran.stderr),
+    })?
+    tm.json_obj([("outputs", outs)])
 }
 
 pub fn read(input: std.json.Value) -> std.json.Value fails { tm.DriverError } {
-    let .Some(row) = input.get_view("row") else { return std.json.Value.Null }
-    if row.is_null() { return std.json.Value.Null }
-    let inputs = match row.get_view("inputs") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    let outputs = match row.get_view("outputs") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    let o = std.json.object()
-    o.push("props", inputs)
-    o.push("outputs", outputs)
-    o.finish()
+    let req = tm.kit.decode_value<ReadInput>(input, "read")?
+    let .Some(row) = req.row else { return std.json.Value.Null }
+    tm.kit.encode_value(StateReadOut {
+        props: row.inputs ?? tm.kit.empty_obj(),
+        outputs: row.outputs ?? tm.kit.empty_obj(),
+    })?
 }
 
 pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Process, tm.Env } fails { tm.DriverError } {
-    if input.get_view("row") is .Some(row) {
-        if row.get_view("inputs") is .Some(props) {
-            if props.get_view("destroy") is .Some(dv) {
-                if as_str_list(dv) is .Some(argv) {
-                    if !argv.is_empty() {
-                        let _ = run_cmd(argv, props)?
-                    }
+    let req = tm.kit.decode_value<DestroyInput>(input, "destroy")?
+    if req.row is .Some(row) {
+        if row.inputs is .Some(props) {
+            if props.destroy.clone() is .Some(argv) {
+                if !argv.is_empty() {
+                    let _ = run_cmd(argv, props)?
                 }
             }
         }
@@ -269,7 +276,7 @@ pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Process, tm.E
 /// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy", "input": ...}`).
 pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Process, tm.Env } fails { tm.DriverError } {
     let fn_name = tm.json_get_str(req, "fn") ?? ""
-    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    let input = tm.json_get_opt(req, "input") ?? tm.kit.empty_obj()
     if fn_name == "manifest" { return manifest() }
     if fn_name == "plan" { return plan(input) }
     if fn_name == "apply" { return apply(input)? }
@@ -288,7 +295,7 @@ pub struct Client {
 }
 
 pub fn new() -> Client needs { tm.Plan } {
-    Client { instance: tm.Plan.instance(SOURCE, empty_obj()) }
+    Client { instance: tm.Plan.instance(SOURCE, tm.kit.empty_obj()) }
 }
 
 pub struct CommandArgs {

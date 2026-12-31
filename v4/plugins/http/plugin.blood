@@ -126,62 +126,122 @@ pub fn caps() -> Vec<tm.DriverCap> {
 }
 
 // ---------------------------------------------------------------------------
+// Wire structs
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct HttpConfig {
+    /// Plain string or `{"$secret": ...}` / `{"$join": [...]}` wire marker.
+    token: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct ExpectSpec {
+    /// Single status code or list of status codes.
+    status: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RequestSpec {
+    /// Plain string or secret wire marker.
+    url: Option<std.json.Value> = .None
+    method: Option<str> = .None
+    /// JSON object mapping header name to plain string or secret wire marker.
+    headers: Option<std.json.Value> = .None
+    /// Plain string or secret wire marker.
+    body: Option<std.json.Value> = .None
+    /// Arbitrary JSON body (may contain secret wire markers).
+    json: Option<std.json.Value> = .None
+    expect: Option<ExpectSpec> = .None
+    timeout_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct RequestOutputs {
+    status: u64
+    headers: std.json.Value
+    body: str
+}
+
+@derive(std.Json)
+priv struct ApplyInput {
+    props: Option<std.json.Value> = .None
+    config: Option<HttpConfig> = .None
+}
+
+@derive(std.Json)
+priv struct StateRow {
+    inputs: Option<std.json.Value> = .None
+    outputs: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct ReadInput {
+    row: Option<StateRow> = .None
+}
+
+@derive(std.Json)
+priv struct StateReadOut {
+    props: std.json.Value
+    outputs: std.json.Value
+}
+
+@derive(std.Json)
+priv struct DestroyInputs {
+    /// Destroy request object (may contain secret wire markers).
+    destroy: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct DestroyRow {
+    inputs: Option<DestroyInputs> = .None
+}
+
+@derive(std.Json)
+priv struct DestroyInput {
+    config: Option<HttpConfig> = .None
+    row: Option<DestroyRow> = .None
+}
+
+@derive(std.Json)
+priv struct ReadUrlArgs {
+    url: Option<std.json.Value> = .None
+    headers: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct ReadUrlInput {
+    args: Option<ReadUrlArgs> = .None
+    config: Option<HttpConfig> = .None
+}
+
+@derive(std.Json)
+priv struct ReadUrlOutput {
+    status: u64
+    headers: std.json.Value
+    body: str
+    json: std.json.Value = std.json.Value.Null
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-priv fn empty_obj() -> std.json.Value {
-    std.json.object().finish()
-}
-
 priv fn refuse(message: str, fix: str) -> std.json.Value {
-    let inner = std.json.object()
-    inner.push("message", std.json.Value.Str { value: message.clone() })
-    inner.push("fix", std.json.Value.Str { value: fix.clone() })
-    let outer = std.json.object()
-    outer.push("refuse", inner.finish())
-    outer.finish()
+    tm.json_obj([("refuse", tm.json_obj([
+        ("message", tm.json_str(message)),
+        ("fix", tm.json_str(fix)),
+    ]))])
 }
 
-priv fn is_marker(v: std.json.Value) -> bool {
-    match v {
-        .Object { keys, .. } => {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                if std.buf.get(keys, i).starts_with(r#"$"#) {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false
+priv fn decode_spec(raw: std.json.Value, label: str) -> RequestSpec fails { tm.DriverError } {
+    let spec = tm.kit.decode_value<RequestSpec>(raw, label)?
+    // Preserve an explicit `"json": null` body (distinct from an omitted `json` field).
+    if spec.json is .None && tm.kit.has(raw, "json") {
+        spec.json = .Some(std.json.Value.Null)
     }
-}
-
-priv fn contains_marker(v: std.json.Value) -> bool {
-    match v {
-        .Object { keys, values } => {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                if std.buf.get(keys, i).starts_with(r#"$"#) {
-                    return true
-                }
-                if contains_marker(std.buf.get(values, i)) {
-                    return true
-                }
-            }
-            false
-        }
-        .List { items } => {
-            let n = std.buf.len(items)
-            for i in 0u64..n {
-                if contains_marker(std.buf.get(items, i)) {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false
-    }
+    spec
 }
 
 priv fn has_http_scheme(url: str) -> bool {
@@ -196,14 +256,6 @@ priv fn has_http_scheme(url: str) -> bool {
     false
 }
 
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        out.push_byte(std.text.ascii_lower(s.byte(i)))
-    }
-    out.to_str() ?? s.clone()
-}
-
 priv fn has_header(headers: Vec<(str, std.json.Value)>, lower_name: str) -> bool {
     for h in headers {
         if std.text.eq_ignore_ascii_case(h.0, lower_name) {
@@ -214,49 +266,7 @@ priv fn has_header(headers: Vec<(str, std.json.Value)>, lower_name: str) -> bool
 }
 
 priv fn display_url(url: std.json.Value) -> str {
-    match url.as_str() {
-        .Some(s) => s
-        .None => "<secret>"
-    }
-}
-
-/// Build `"Bearer " + token`, preserving secret-handle markers via `$join`.
-priv fn bearer_value(token: std.json.Value) -> std.json.Value {
-    match token.as_str() {
-        .Some(s) => std.json.Value.Str { value: "Bearer $s" }
-        .None => {
-            let parts: buf<std.json.Value> = std.buf.new()
-            std.buf.push(mut parts, std.json.Value.Str { value: "Bearer " })
-            std.buf.push(mut parts, token.clone())
-            let o = std.json.object()
-            o.push(r#"$join"#, std.json.Value.List { items: parts })
-            o.finish()
-        }
-    }
-}
-
-/// Serialize `request.json` for `tm.Http.send`.
-/// Plain JSON encodes directly to a string; JSON containing a `$secret` / `$join`
-/// marker is wrapped in `{"$json": value}` so the host serializes and escapes
-/// secret bytes on egress without ever exposing them to Wasm.
-priv fn encode_json_body(value: std.json.Value) -> std.json.Value {
-    if contains_marker(value) {
-        let o = std.json.object()
-        o.push(r#"$json"#, value.clone())
-        o.finish()
-    } else {
-        std.json.Value.Str { value: value.encode() }
-    }
-}
-
-priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        s.clone()
-    } else {
-        let end = s.floor_char_boundary(max_bytes)
-        let head: view str = s[0..end]
-        head.to_owned()
-    }
+    url.as_str() ?? "<secret>"
 }
 
 priv fn said(body: str) -> str {
@@ -265,8 +275,7 @@ priv fn said(body: str) -> str {
         return ""
     }
     if text.len() > 500 {
-        let head = truncate_utf8(text, 500)
-        ": $head..."
+        ": ${tm.kit.truncate_utf8(text, 500)}..."
     } else {
         ": $text"
     }
@@ -274,7 +283,7 @@ priv fn said(body: str) -> str {
 
 priv struct Answer {
     method: str
-    status: u64
+    status: u16
     headers: Vec<(str, str)>
     body: str
 }
@@ -282,59 +291,33 @@ priv struct Answer {
 priv fn headers_to_json(headers: Vec<(str, str)>) -> std.json.Value {
     let o = std.json.object()
     for h in headers {
-        o.push(h.0, std.json.Value.Str { value: h.1.clone() })
+        o.push(h.0, tm.json_str(h.1))
     }
     o.finish()
 }
 
-priv fn answer_to_json(ans: Answer) -> std.json.Value {
-    let o = std.json.object()
-    o.push("status", std.json.Value.from_u64(ans.status))
-    o.push("headers", headers_to_json(ans.headers))
-    o.push("body", std.json.Value.Str { value: ans.body.clone() })
-    o.finish()
-}
-
-priv fn exchange(request: std.json.Value, config: std.json.Value) -> Answer needs { tm.Http } fails { tm.DriverError } {
-    let url = match request.get_view("url") {
-        .Some(v) => v.to_owned()
-        .None => fail tm.DriverError.msg("http request requires url")
+priv fn exchange(spec: RequestSpec, config: HttpConfig) -> Answer needs { tm.Http } fails { tm.DriverError } {
+    let .Some(url) = spec.url.clone() else {
+        fail tm.DriverError.msg("http request requires url")
     }
-    let headers: Vec<(str, std.json.Value)> = []
-    if request.get_view("headers") is .Some(hv) {
-        if hv is .Object { keys, values } {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                headers.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
-            }
-        }
+    let headers: Vec<(str, std.json.Value)> = match spec.headers {
+        .Some(hv) => tm.kit.entries(hv),
+        .None => [],
     }
-    if config.get_view("token") is .Some(tok) {
+    if config.token is .Some(tok) {
         if !tok.is_null() && !has_header(headers, "authorization") {
-            headers.push(("authorization", bearer_value(tok)))
+            headers.push(tm.kit.bearer_header(tok))
         }
     }
-    let body: Option<std.json.Value> = match request.get_view("body") {
-        .Some(v) => .Some(v.to_owned())
-        .None => .None
-    }
-    if request.get_view("json") is .Some(jv) {
-        body = .Some(encode_json_body(jv))
+    let body = spec.body.clone()
+    if spec.json is .Some(jv) {
+        body = .Some(tm.kit.encode_body(jv))
         if !has_header(headers, "content-type") {
-            headers.push(("content-type", std.json.Value.Str { value: "application/json" }))
+            headers.push(tm.header_str("content-type", "application/json"))
         }
     }
-    let method = match request.get_view("method") {
-        .Some(v) => match v.as_str() {
-            .Some(m) => m
-            .None => if body is .None { "GET" } else { "POST" }
-        }
-        .None => if body is .None { "GET" } else { "POST" }
-    }
-    let timeout_ms: Option<u64> = match request.get_view("timeoutMs") {
-        .Some(v) => v.as_u64()
-        .None => .None
-    }
+    let method = spec.method.clone() ?? (if body is .None { "GET" } else { "POST" })
+    let timeout_ms = spec.timeout_ms
     let shown_url = display_url(url)
     let req = tm.HttpRequest {
         method: method.clone()
@@ -352,90 +335,76 @@ priv fn exchange(request: std.json.Value, config: std.json.Value) -> Answer need
                     .Some(n) => "$n"
                     .None => "unknown"
                 }
-                fail tm.DriverError.typed("http.TimedOut", "$method $shown_url got no answer in $ms ms")
+                fail tm.kit.typed("http.TimedOut", "$method $shown_url got no answer in $ms ms")
             } else if e.code == "unreachable" || e.code == "ECONNREFUSED" {
-                fail tm.DriverError.typed("http.Unreachable", "$method $shown_url got no answer: ${e.message}")
+                fail tm.kit.typed("http.Unreachable", "$method $shown_url got no answer: ${e.message}")
             } else {
                 fail tm.DriverError.msg(e.message)
             }
         }
     }
-    let body_text = match resp.body.as_str() {
-        .Some(s) => s
-        .None => if resp.body.is_null() { "" } else { resp.body.encode() }
-    }
     Answer {
         method
-        status: resp.status.to_u64()
-        headers: resp.headers
-        body: truncate_utf8(body_text, MAX_BODY)
+        status: resp.status
+        headers: resp.headers.clone()
+        body: tm.kit.truncate_utf8(tm.kit.resp_text(resp), MAX_BODY)
     }
 }
 
-priv fn send_checked(request: std.json.Value, config: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
-    let ans = exchange(request, config)?
+priv fn send_checked(spec: RequestSpec, config: HttpConfig) -> RequestOutputs needs { tm.Http } fails { tm.DriverError } {
+    let shown_url = match spec.url {
+        .Some(v) => display_url(v),
+        .None => "",
+    }
+    let expect = spec.expect.clone()
+    let ans = exchange(spec, config)?
+    let status_u64 = ans.status.to_u64()
     let wanted: Vec<u64> = []
     let has_wanted = false
-    if request.get_view("expect") is .Some(exp) {
-        if exp.get_view("status") is .Some(sv) {
+    if expect is .Some(exp) {
+        if exp.status is .Some(sv) {
             has_wanted = true
-            match sv {
-                .List { items } => {
-                    let n = std.buf.len(items)
-                    for i in 0u64..n {
-                        if std.buf.get(items, i).as_u64() is .Some(code) {
-                            wanted.push(code)
-                        }
-                    }
+            if sv.is_array() {
+                for item in tm.kit.items(sv) {
+                    if item.as_u64() is .Some(code) { wanted.push(code) }
                 }
-                _ => {
-                    if sv.as_u64() is .Some(code) {
-                        wanted.push(code)
-                    }
-                }
+            } else if sv.as_u64() is .Some(code) {
+                wanted.push(code)
             }
         }
     }
-    let fine = if !has_wanted {
-        ans.status >= 200 && ans.status <= 299
-    } else {
-        wanted.contains(ans.status)
-    }
+    let fine = if !has_wanted { tm.kit.is_ok(ans.status) } else { wanted.contains(status_u64) }
     if !fine {
-        let shown_url = match request.get_view("url") {
-            .Some(v) => display_url(v)
-            .None => ""
-        }
         let expected = if !has_wanted {
             ""
         } else {
             let labels: Vec<str> = []
-            for code in wanted {
-                labels.push("$code")
-            }
+            for code in wanted { labels.push("$code") }
             ", and ${std.text.join(labels, " or ")} was expected"
         }
-        fail tm.DriverError.typed(
+        fail tm.kit.typed(
             "http.Failed",
-            "${ans.method} $shown_url answered ${ans.status}$expected${said(ans.body)}",
+            "${ans.method} $shown_url answered $status_u64$expected${said(ans.body)}",
         )
     }
-    answer_to_json(ans)
+    RequestOutputs {
+        status: status_u64,
+        headers: headers_to_json(ans.headers),
+        body: ans.body,
+    }
 }
 
 priv fn check_request(request: std.json.Value, what: str) -> Option<std.json.Value> {
-    if request.get_view("url") is .Some(uv) {
-        if uv.as_str_view() is .Some(url) {
-            if !has_http_scheme(url) {
-                return .Some(refuse(
-                    "$what goes to \"$url\", and a request goes to an http: or https: URL",
-                    "write the whole URL, with its scheme",
-                ))
-            }
+    if tm.kit.str_at(request, "url") is .Some(url) {
+        if !has_http_scheme(url) {
+            return .Some(refuse(
+                "$what goes to \"$url\", and a request goes to an http: or https: URL",
+                "write the whole URL, with its scheme",
+            ))
         }
     }
-    let has_body = request.get_view("body") is .Some(_)
-    let has_json = request.get_view("json") is .Some(_)
+    let has_body = tm.kit.has(request, "body")
+    let has_json = tm.kit.has(request, "json")
     let sends = has_body || has_json
     if has_body && has_json {
         return .Some(refuse(
@@ -443,10 +412,7 @@ priv fn check_request(request: std.json.Value, what: str) -> Option<std.json.Val
             "remove one of the two: json is sent as application/json, and body as it is",
         ))
     }
-    let method = match request.get_view("method") {
-        .Some(v) => v.as_str() ?? (if sends { "POST" } else { "GET" })
-        .None => if sends { "POST" } else { "GET" }
-    }
+    let method = tm.kit.str_at(request, "method") ?? (if sends { "POST" } else { "GET" })
     if sends && (method == "GET" || method == "HEAD") {
         return .Some(refuse(
             "$what is a $method with a body, and a $method has none",
@@ -462,61 +428,46 @@ priv fn check_request(request: std.json.Value, what: str) -> Option<std.json.Val
 
 /// Pure plan-time validation matching `plugins/http/plan.js`.
 pub fn plan(input: std.json.Value) -> std.json.Value {
-    let .Some(props) = input.get_view("props") else { return empty_obj() }
+    let .Some(props) = tm.kit.get(input, "props") else { return tm.kit.empty_obj() }
     if check_request(props, "the request") is .Some(wrong) {
         return wrong
     }
-    if props.get_view("destroy") is .Some(dest) {
-        if !dest.is_null() && !is_marker(dest) {
+    if tm.kit.get_nonnull(props, "destroy") is .Some(dest) {
+        if !tm.kit.is_marker(dest) {
             if check_request(dest, "the destroy request") is .Some(wrong) {
                 return wrong
             }
         }
     }
-    empty_obj()
+    tm.kit.empty_obj()
 }
 
 pub fn apply(input: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
-    let props = match input.get_view("props") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    let config = match input.get_view("config") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    let o = std.json.object()
-    o.push("outputs", send_checked(props, config)?)
-    o.finish()
+    let req = tm.kit.decode_value<ApplyInput>(input, "apply")?
+    let spec = decode_spec(req.props ?? tm.kit.empty_obj(), "apply.props")?
+    let config = req.config ?? HttpConfig {}
+    let outs = send_checked(spec, config)?
+    tm.json_obj([("outputs", tm.kit.encode_value(outs)?)])
 }
 
 pub fn read(input: std.json.Value) -> std.json.Value fails { tm.DriverError } {
-    let .Some(row) = input.get_view("row") else { return std.json.Value.Null }
-    if row.is_null() { return std.json.Value.Null }
-    let inputs = match row.get_view("inputs") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    let outputs = match row.get_view("outputs") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    let o = std.json.object()
-    o.push("props", inputs)
-    o.push("outputs", outputs)
-    o.finish()
+    let req = tm.kit.decode_value<ReadInput>(input, "read")?
+    let .Some(row) = req.row else { return std.json.Value.Null }
+    tm.kit.encode_value(StateReadOut {
+        props: row.inputs ?? tm.kit.empty_obj(),
+        outputs: row.outputs ?? tm.kit.empty_obj(),
+    })?
 }
 
 pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
-    let config = match input.get_view("config") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
-    }
-    if input.get_view("row") is .Some(row) {
-        if row.get_view("inputs") is .Some(inputs) {
-            if inputs.get_view("destroy") is .Some(dest) {
+    let req = tm.kit.decode_value<DestroyInput>(input, "destroy")?
+    let config = req.config ?? HttpConfig {}
+    if req.row is .Some(row) {
+        if row.inputs is .Some(inputs) {
+            if inputs.destroy is .Some(dest) {
                 if !dest.is_null() {
-                    let _ = send_checked(dest, config)?
+                    let spec = decode_spec(dest, "destroy.row.inputs.destroy")?
+                    let _ = send_checked(spec, config)?
                 }
             }
         }
@@ -527,42 +478,39 @@ pub fn destroy(input: std.json.Value) -> std.json.Value needs { tm.Http } fails 
 /// Driver handler for `http.get` and `http.find`.
 /// Returns `Null` on 404; parses `json` when `content-type` contains `"json"`.
 pub fn read_url(input: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
-    let .Some(args) = input.get_view("args") else {
+    let req = tm.kit.decode_value<ReadUrlInput>(input, "http.read")?
+    let .Some(args) = req.args else {
         fail tm.DriverError.msg("http read requires args")
     }
-    let config = match input.get_view("config") {
-        .Some(v) => v.to_owned()
-        .None => empty_obj()
+    let .Some(url) = args.url else {
+        fail tm.DriverError.msg("http read requires url")
     }
-    let url = match args.get_view("url") {
-        .Some(v) => v.to_owned()
-        .None => fail tm.DriverError.msg("http read requires url")
+    let config = req.config ?? HttpConfig {}
+    let shown_url = display_url(url)
+    let spec = RequestSpec {
+        url: .Some(url),
+        method: .Some("GET"),
+        headers: args.headers,
     }
-    let req = std.json.object()
-    req.push("url", url.clone())
-    req.push("method", std.json.Value.Str { value: "GET" })
-    if args.get_view("headers") is .Some(h) {
-        req.push("headers", h.clone())
-    }
-    let ans = exchange(req.finish(), config)?
-    if ans.status == 404 {
+    let ans = exchange(spec, config)?
+    if ans.status == 404u16 {
         return std.json.Value.Null
     }
-    let shown_url = display_url(url)
-    if ans.status < 200 || ans.status > 299 {
-        fail tm.DriverError.typed("http.Failed", "${ans.method} $shown_url answered ${ans.status}${said(ans.body)}")
+    let status_u64 = ans.status.to_u64()
+    if !tm.kit.is_ok(ans.status) {
+        fail tm.kit.typed("http.Failed", "${ans.method} $shown_url answered $status_u64${said(ans.body)}")
     }
     let content_type: str = ""
     for h in ans.headers {
         if std.text.eq_ignore_ascii_case(h.0, "content-type") {
-            content_type = ascii_lower_str(h.1)
+            content_type = tm.kit.ascii_lower(h.1)
         }
     }
     let parsed_json = if content_type.contains("json") {
         try {
             std.json.Value.parse(ans.body)?
         } catch {
-            e => fail tm.DriverError.typed(
+            e => fail tm.kit.typed(
                 "http.Failed",
                 "${ans.method} $shown_url says it answers with JSON, and its body is not: ${e.format()}",
             )
@@ -570,18 +518,18 @@ pub fn read_url(input: std.json.Value) -> std.json.Value needs { tm.Http } fails
     } else {
         std.json.Value.Null
     }
-    let o = std.json.object()
-    o.push("status", std.json.Value.from_u64(ans.status))
-    o.push("headers", headers_to_json(ans.headers))
-    o.push("body", std.json.Value.Str { value: ans.body })
-    o.push("json", parsed_json)
-    o.finish()
+    tm.kit.encode_value(ReadUrlOutput {
+        status: status_u64,
+        headers: headers_to_json(ans.headers),
+        body: ans.body,
+        json: parsed_json,
+    })?
 }
 
 /// Wasm driver entry dispatcher (`{"fn": "manifest"|"plan"|"apply"|"read"|"destroy"|"read_url"|"http.get"|"http.find", "input": ...}`).
 pub fn handle(req: std.json.Value) -> std.json.Value needs { tm.Http } fails { tm.DriverError } {
     let fn_name = tm.json_get_str(req, "fn") ?? ""
-    let input = tm.json_get_opt(req, "input") ?? empty_obj()
+    let input = tm.json_get_opt(req, "input") ?? tm.kit.empty_obj()
     if fn_name == "manifest" { return manifest() }
     if fn_name == "plan" { return plan(input) }
     if fn_name == "apply" { return apply(input)? }
@@ -754,23 +702,17 @@ pub struct Response {
 
 priv fn decode_response(v: std.json.Value) -> Option<Response> {
     if v.is_null() { return .None }
-    let status = v.get_view("status")?.as_u64()?
-    let body = v.get_view("body")?.as_str()?
+    let status = tm.kit.u64_at(v, "status")?
+    let body = tm.kit.str_at(v, "body")?
     let headers = Map.new<str, str>()
-    if v.get_view("headers") is .Some(hv) {
-        if hv is .Object { keys, values } {
-            let n = std.buf.len(keys)
-            for i in 0u64..n {
-                if std.buf.get(values, i).as_str() is .Some(val) {
-                    headers.insert(std.buf.get(keys, i).clone(), val)
-                }
+    if tm.kit.get(v, "headers") is .Some(hv) {
+        for pair in tm.kit.entries(hv) {
+            if pair.1.as_str() is .Some(val) {
+                headers.insert(pair.0.clone(), val)
             }
         }
     }
-    let json = match v.get_view("json") {
-        .Some(j) => j.to_owned()
-        .None => std.json.Value.Null
-    }
+    let json = tm.kit.or_null(v, "json")
     .Some(Response { status, headers, body, json })
 }
 
